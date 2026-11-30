@@ -37,24 +37,21 @@ Output shows the basic blocks and their connections:
 
 .. code-block:: text
 
-   CFG for fibonacci:
-   ───────────────────────────────────────
+   CFG for function: fibonacci
+   ==================================================
 
-   Block 0 (Entry):
-     n: Parameter
-     if n <= 1
+   B0:
+     [ENTRY]
+     Succs (entry -> B1)
 
-   Block 1 (True - Return):
-     return n
+   B1:
+     [Switch]
+       Condition: n <= 1
+     Succs (true -> B2, false -> B3)
 
-   Block 2 (False - Recursive):
-     temp1 = fibonacci(n - 1)
-     temp2 = fibonacci(n - 2)
-     return temp1 + temp2
-
-   Edges:
-     Block 0 → Block 1 (n <= 1 is True)
-     Block 0 → Block 2 (n <= 1 is False)
+   B2:
+     [Return]
+     Succs (normal -> B5)
 
 Understanding Basic Blocks
 ===========================

@@ -47,9 +47,10 @@ not proof that Python's dynamic behavior has been resolved. The simple algorithm
 is a syntactic approximation. Library coverage requires recursive scans or
 ``--all-scopes`` when selecting a project entry.
 
-Unified reports return exit code 3 for unresolved call sites. Invalid input or
-a hard worker failure remains nonzero and does not overwrite an existing output
-file.
+Incomplete unified reports return exit code 3 when analysis is truncated or
+source files are skipped. Unresolved call sites alone do not make a converged
+analysis incomplete. Invalid input or a hard worker failure remains nonzero and
+does not overwrite an existing output file.
 
 CLI Usage
 ---------
@@ -78,7 +79,14 @@ Options:
 
 - ``--entry``: Entry point file relative to project root (directory input only; auto-detected when omitted)
 - ``--dry-run``: Print detected entry point without running analysis
+- ``--json-schema {legacy,unified}``: Select the legacy adjacency-map JSON or
+  the unified envelope with diagnostics and completion status
 - ``--algorithm, -a``: Algorithm (``simple``, ``constraint``, or ``pycg``; default: ``constraint``)
+- ``--max-seconds``: Hard deadline for the ``pycg`` algorithm (default: 35 seconds)
+- ``--max-import-depth``: Maximum local import hops for ``pycg`` (default: 3; ``0`` inspects only the entry)
+- ``--recursive, -r``: Analyze all project source files with constraint analysis
+- ``--include-external``: Include third-party dependency source in constraint analysis
+- ``--format {text,json}``: Select human-readable text or legacy/unified JSON output
 - ``--output, -o``: Output file path
 - ``--verbose, -v``: Enable verbose output
 - ``--skip-stdlib``: Skip standard library modules in constraint analysis (default: on)
@@ -89,6 +97,7 @@ Options:
 - ``--fixpoint-max-seconds``: Constraint solver time budget (default: 60 seconds; 0 disables)
 - ``--no-fixpoint-warning``: Disable warning when fixpoint cap is hit (constraint algorithm only)
 - ``--allocation-site-sensitive-instances``: Track per-allocation instance identities (constraint algorithm only)
+- ``--all-scopes``: Analyze every project module, including unimported modules (constraint algorithm only)
 - ``--as-graph-output``: Write constraint value-flow assignment graph JSON (constraint algorithm only)
 
 Analysis Approaches

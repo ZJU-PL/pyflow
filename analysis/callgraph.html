@@ -183,9 +183,10 @@ not imply equal recall. <code class="docutils literal notranslate"><span class="
 not proof that Python’s dynamic behavior has been resolved. The simple algorithm
 is a syntactic approximation. Library coverage requires recursive scans or
 <code class="docutils literal notranslate"><span class="pre">--all-scopes</span></code> when selecting a project entry.</p>
-<p>Unified reports return exit code 3 for unresolved call sites. Invalid input or
-a hard worker failure remains nonzero and does not overwrite an existing output
-file.</p>
+<p>Incomplete unified reports return exit code 3 when analysis is truncated or
+source files are skipped. Unresolved call sites alone do not make a converged
+analysis incomplete. Invalid input or a hard worker failure remains nonzero and
+does not overwrite an existing output file.</p>
 </section>
 <section id="cli-usage">
 <h2>CLI Usage<a class="headerlink" href="#cli-usage" title="Link to this heading"></a></h2>
@@ -212,7 +213,14 @@ file.</p>
 <ul class="simple">
 <li><p><code class="docutils literal notranslate"><span class="pre">--entry</span></code>: Entry point file relative to project root (directory input only; auto-detected when omitted)</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">--dry-run</span></code>: Print detected entry point without running analysis</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">--json-schema</span> <span class="pre">{legacy,unified}</span></code>: Select the legacy adjacency-map JSON or
+the unified envelope with diagnostics and completion status</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">--algorithm,</span> <span class="pre">-a</span></code>: Algorithm (<code class="docutils literal notranslate"><span class="pre">simple</span></code>, <code class="docutils literal notranslate"><span class="pre">constraint</span></code>, or <code class="docutils literal notranslate"><span class="pre">pycg</span></code>; default: <code class="docutils literal notranslate"><span class="pre">constraint</span></code>)</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">--max-seconds</span></code>: Hard deadline for the <code class="docutils literal notranslate"><span class="pre">pycg</span></code> algorithm (default: 35 seconds)</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">--max-import-depth</span></code>: Maximum local import hops for <code class="docutils literal notranslate"><span class="pre">pycg</span></code> (default: 3; <code class="docutils literal notranslate"><span class="pre">0</span></code> inspects only the entry)</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">--recursive,</span> <span class="pre">-r</span></code>: Analyze all project source files with constraint analysis</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">--include-external</span></code>: Include third-party dependency source in constraint analysis</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">--format</span> <span class="pre">{text,json}</span></code>: Select human-readable text or legacy/unified JSON output</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">--output,</span> <span class="pre">-o</span></code>: Output file path</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">--verbose,</span> <span class="pre">-v</span></code>: Enable verbose output</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">--skip-stdlib</span></code>: Skip standard library modules in constraint analysis (default: on)</p></li>
@@ -223,6 +231,7 @@ file.</p>
 <li><p><code class="docutils literal notranslate"><span class="pre">--fixpoint-max-seconds</span></code>: Constraint solver time budget (default: 60 seconds; 0 disables)</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">--no-fixpoint-warning</span></code>: Disable warning when fixpoint cap is hit (constraint algorithm only)</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">--allocation-site-sensitive-instances</span></code>: Track per-allocation instance identities (constraint algorithm only)</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">--all-scopes</span></code>: Analyze every project module, including unimported modules (constraint algorithm only)</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">--as-graph-output</span></code>: Write constraint value-flow assignment graph JSON (constraint algorithm only)</p></li>
 </ul>
 </section>

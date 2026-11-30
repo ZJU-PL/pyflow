@@ -45,7 +45,11 @@ Options:
 
 - ``--entry``: Entry point file relative to project root (directory input only; auto-detected when omitted)
 - ``--dry-run``: Print detected entry point without running analysis
+- ``--json-schema {legacy,unified}``: Select the legacy adjacency-map JSON or
+  the unified envelope with diagnostics and completion status
 - ``--algorithm, -a``: Algorithm (``simple``, ``constraint``, or ``pycg``; default: ``constraint``)
+- ``--max-seconds``: Hard deadline for the ``pycg`` algorithm (default: 35 seconds)
+- ``--max-import-depth``: Maximum local import hops for ``pycg`` (default: 3; ``0`` inspects only the entry)
 - ``--recursive, -r``: Analyze all project source files with constraint analysis, including libraries without a unique entry
 - ``--include-external``: Include third-party dependency source (default: project sources only)
 - ``--format {text,json}``: Text is the default; JSON maps caller names to sorted callee lists, with empty lists for leaf nodes
@@ -55,10 +59,11 @@ Options:
 - ``--no-skip-stdlib``: Include standard library modules in constraint analysis
 - ``--context-sensitive``: Enable call-site context sensitivity (constraint algorithm only)
 - ``--context-depth``: Call-string depth when ``--context-sensitive`` is enabled (default: 1)
-- ``--max-import-depth``: Maximum local import hops for the ``pycg`` algorithm (default: 3; ``0`` inspects only the entry)
 - ``--fixpoint-max-iterations``: Cap fixpoint iterations (constraint algorithm only)
+- ``--fixpoint-max-seconds``: Constraint solver time budget (default: 60 seconds; ``0`` disables it)
 - ``--no-fixpoint-warning``: Disable warning when fixpoint cap is hit (constraint algorithm only)
 - ``--allocation-site-sensitive-instances``: Track per-allocation instance identities (constraint algorithm only)
+- ``--all-scopes``: Analyze every project module, including unimported modules (constraint algorithm only)
 - ``--as-graph-output``: Write constraint value-flow assignment graph JSON (constraint algorithm only)
 
 **pyflow ir**
@@ -118,7 +123,7 @@ is ``main``. Requires the optional ``z3-solver`` dependency
 Options:
 
 - ``--entry NAME``: Function to explore (default: ``main``)
-- ``--inputs JSON_ARRAY``: Initial arguments as a JSON array (default: zero for each parameter)
+- ``--inputs JSON_ARRAY``: Initial arguments as a JSON array (default: infer simple annotated types; zero for unannotated parameters)
 - ``--max-iterations N``: Maximum concrete executions (default: 50)
 - ``--max-loop-iterations N``: Concrete loop cap per ``while`` statement (default: 100)
 - ``--check-contracts``: Solve supported PEP 316 ``post:`` clauses for a counterexample
@@ -220,7 +225,7 @@ Options:
 - ``--ast-max-seconds``: Total AST-dataflow budget including source preparation (default: 30 seconds)
 - ``--ifds-total-max-seconds``: Total IFDS budget across entries and source preparation (default: 60 seconds); findings from completed entries are retained when interrupted
 - ``--framework``: Framework rule packs for taint sources/sinks/sanitizers (shared by the ``ast-dataflow``, ``cpg``, and ``ifds`` engines)
-- ``--format``: Output format: ``text``, ``screen``, ``markdown``, ``html``, ``json``, ``sarif``, ``custom``, ``csv``, ``xml``, or ``yaml``. Every engine supports ``text``, ``screen``, ``markdown``, ``html``, ``json``, ``sarif``, and ``custom``; ``csv``, ``xml``, and ``yaml`` are AST-engine only (requesting an unsupported format is an error rather than a silent text fallback).
+- ``--format``: Output format: ``text``, ``screen``, ``markdown``, ``html``, ``json``, ``sarif``, ``custom``, ``csv``, ``xml``, or ``yaml``. The shared report renderer supports every listed format for all four engines; YAML additionally requires PyYAML.
 - ``--custom-template``: Template string for ``--format custom`` (for example ``'{abspath}:{line}: {test_id} [{severity}] {msg}'``)
 - ``--output``: Output file path
 - ``--exit-code-policy``: ``report`` (default) returns zero for complete/partial reports; ``findings`` enables CI gating (1 for findings, 3 for partial/cancelled analysis). Both policies return 2 for invalid input and 4 for failed analysis
@@ -235,7 +240,6 @@ Options:
 - ``--no-deduplicate``: Show every overlapping AST rule individually
 - ``--baseline``: Previous JSON report; suppress matching rule/file/line findings
 - ``--fail-on`` / ``--fail-on-severity``: Return 1 when a reported finding reaches the selected severity, after report filtering
-- ``--json-schema {legacy,unified}``: Existing JSON formats remain the default. Unified JSON has a common versioned envelope and normalized finding fields for every engine
 - ``--ast-unknown-call-policy {preserve,havoc}``: Preserve real input kinds by default, disclosing unknown effects as partial coverage, or introduce all possible kinds conservatively
 - ``--entry-source-kind`` (aliases ``--ast-entry-source-kind``, ``--ifds-entry-source-kind``): Source kinds for AST-dataflow/IFDS library entry parameters (repeatable; disabled by default). Declared HTTP handlers remain input boundaries. Constant-only callers and unused library helpers are not implicit parameter sources.
 

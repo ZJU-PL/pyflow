@@ -125,7 +125,7 @@
 It generates branch-covering test inputs, searches for contract counterexamples, refines library behaviors from real executions, and synthesizes replay-validated pytest suites.</p>
 <section id="overview">
 <h2>Overview<a class="headerlink" href="#overview" title="Link to this heading"></a></h2>
-<p>The concolic engine pairs concrete Python execution with symbolic execution over an AST interpreter, tracking path constraints and employing Z3 to flip branches toward unexplored code paths.</p>
+<p>The concolic engine pairs concrete Python execution with symbolic execution over an AST interpreter, tracking path constraints and employing Z3 to flip branches toward unexplored code paths. Initial arguments may be supplied explicitly or inferred from simple annotations (unannotated parameters default to zero).</p>
 </section>
 <section id="features">
 <h2>Features<a class="headerlink" href="#features" title="Link to this heading"></a></h2>
@@ -165,7 +165,7 @@ pyflow<span class="w"> </span>concolic<span class="w"> </span>target.py<span cla
 <span class="n">result</span> <span class="o">=</span> <span class="n">explore_file</span><span class="p">(</span>
     <span class="s2">"target.py"</span><span class="p">,</span>
     <span class="n">entry</span><span class="o">=</span><span class="s2">"parse"</span><span class="p">,</span>
-    <span class="n">initial_inputs</span><span class="o">=</span><span class="p">[</span><span class="mi">0</span><span class="p">,</span> <span class="mi">0</span><span class="p">],</span>
+    <span class="n">initial_inputs</span><span class="o">=</span><span class="p">[</span><span class="mi">0</span><span class="p">,</span> <span class="mi">0</span><span class="p">],</span>  <span class="c1"># Omit to infer simple annotated types</span>
     <span class="n">max_iterations</span><span class="o">=</span><span class="mi">50</span><span class="p">,</span>
 <span class="p">)</span>
 

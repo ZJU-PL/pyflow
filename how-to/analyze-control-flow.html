@@ -191,24 +191,21 @@ the structure and flow of control within your Python functions.</p>
 </pre></div>
 </div>
 <p>Output shows the basic blocks and their connections:</p>
-<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>CFG for fibonacci:
-───────────────────────────────────────
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>CFG for function: fibonacci
+==================================================
 
-Block 0 (Entry):
-  n: Parameter
-  if n &lt;= 1
+B0:
+  [ENTRY]
+  Succs (entry -&gt; B1)
 
-Block 1 (True - Return):
-  return n
+B1:
+  [Switch]
+    Condition: n &lt;= 1
+  Succs (true -&gt; B2, false -&gt; B3)
 
-Block 2 (False - Recursive):
-  temp1 = fibonacci(n - 1)
-  temp2 = fibonacci(n - 2)
-  return temp1 + temp2
-
-Edges:
-  Block 0 → Block 1 (n &lt;= 1 is True)
-  Block 0 → Block 2 (n &lt;= 1 is False)
+B2:
+  [Return]
+  Succs (normal -&gt; B5)
 </pre></div>
 </div>
 </section>
