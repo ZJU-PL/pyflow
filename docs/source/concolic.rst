@@ -7,7 +7,7 @@ It generates branch-covering test inputs, searches for contract counterexamples,
 Overview
 --------
 
-The concolic engine pairs concrete Python execution with symbolic execution over an AST interpreter, tracking path constraints and employing Z3 to flip branches toward unexplored code paths.
+The concolic engine pairs concrete Python execution with symbolic execution over an AST interpreter, tracking path constraints and employing Z3 to flip branches toward unexplored code paths. Initial arguments may be supplied explicitly or inferred from simple annotations (unannotated parameters default to zero).
 
 Features
 --------
@@ -54,7 +54,7 @@ Use ``explore_file`` for programmatic exploration:
    result = explore_file(
        "target.py",
        entry="parse",
-       initial_inputs=[0, 0],
+       initial_inputs=[0, 0],  # Omit to infer simple annotated types
        max_iterations=50,
    )
 

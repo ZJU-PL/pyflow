@@ -126,6 +126,9 @@ Key options:
 - `--entry`: Entry point file relative to project root (directory input only)
 - `--dry-run`: Print detected entry point without running analysis
 - `--algorithm`, `-a`: `simple`, `constraint`, or `pycg` (default: `constraint`)
+- `--json-schema {legacy,unified}`: Select legacy adjacency-map JSON or the unified report envelope
+- `--max-seconds N`: Hard deadline for the `pycg` algorithm (default: 35 seconds)
+- `--max-import-depth N`: Maximum local import hops for `pycg` (default: 3; `0` inspects only the entry)
 - `--recursive`, `-r`: Analyze every project source file with constraint analysis; works for libraries without a unique entry
 - `--include-external`: Include third-party dependency source (default: project sources only)
 - `--format {text,json}`: Text is the default; JSON is a deterministic `{caller: [callees]}` map, including empty callee lists for leaf nodes
@@ -136,8 +139,10 @@ Key options:
 - `--context-sensitive`
 - `--context-depth`
 - `--fixpoint-max-iterations`
+- `--fixpoint-max-seconds N`: Constraint solver time budget (default: 60 seconds; `0` disables it)
 - `--no-fixpoint-warning`
 - `--allocation-site-sensitive-instances`
+- `--all-scopes`: Analyze every project module, including unimported modules (constraint only)
 - `--as-graph-output PATH`
 
 `--as-graph-output` is only supported with `--algorithm constraint`.
@@ -197,9 +202,9 @@ emitted with `"status": "skipped"`.
 pyflow concolic [OPTIONS] INPUT_PATH
 ```
 
-Explores feasible paths in one function by replaying concrete integer inputs
-and using Z3 to flip each observed branch. The default entry function is
-`main`; use `--entry` to select another function. It requires the optional
+Explores feasible paths in one function by replaying concrete scalar, list, or
+dictionary inputs and using Z3 to flip each observed branch. The default entry
+function is `main`; use `--entry` to select another function. It requires the optional
 `z3-solver` dependency, available through `pip install -e ".[concolic]"`.
 
 ```bash
@@ -208,8 +213,8 @@ pyflow concolic target.py --entry parse --inputs '[0, 0]' --json
 
 Key options:
 - `--entry NAME`: Function to explore (default: `main`)
-- `--inputs JSON_ARRAY`: Initial integer arguments; defaults to zero for each
-  positional parameter
+- `--inputs JSON_ARRAY`: Initial scalar/list/dictionary arguments; defaults to
+  simple annotated types and zero for unannotated parameters
 - `--max-iterations N`: Maximum concrete executions (default: 50)
 - `--max-loop-iterations N`: Concrete loop cap per `while` statement
   (default: 100)
