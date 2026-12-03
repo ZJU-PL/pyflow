@@ -69,7 +69,7 @@ def test_add_alloc_constraint_records_static_constraint(
     solver.add_constraint(module_scope, simple_context, constraint)
 
     assert processor.constraints[-1] == (solver, module_scope, constraint)
-    assert state._static_constraints == [(module_scope, simple_context, constraint)]
+    assert list(state._static_constraints) == [(module_scope, simple_context, constraint)]
 
 
 def test_add_copy_constraint_records_static_constraint(module_scope, simple_context):
@@ -78,7 +78,7 @@ def test_add_copy_constraint_records_static_constraint(module_scope, simple_cont
 
     solver.add_constraint(module_scope, simple_context, constraint)
 
-    assert state._static_constraints == [(module_scope, simple_context, constraint)]
+    assert list(state._static_constraints) == [(module_scope, simple_context, constraint)]
 
 
 def test_empty_solver_fixpoint_terminates(module_scope):

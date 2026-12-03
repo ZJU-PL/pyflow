@@ -249,8 +249,8 @@ class ThreeAddressTransformer(NodeTransformer):
                 # tmp = do(...); e = tmp; visit(exp)=e
                 ins = ast.Assign(targets=[e], value=tmp_l)
                 ast.copy_location(ins, exp)
-                if isinstance(e, ast.Tuple) or isinstance(e, ast.List):
-                    blk.insert(0, ins)  # assign after unpack
+                if isinstance(e, (ast.Tuple, ast.List)):
+                    blk = self.visit_Assign(ins) + blk
                 else:
                     blk.append(ins)  # load object and then assign
                 e = tmp_s
@@ -260,7 +260,7 @@ class ThreeAddressTransformer(NodeTransformer):
                 ast.copy_location(ins, exp)
                 blk.append(ins)
                 e = tmp_l
-        return self.visit_stmt_list(blk), e
+        return blk, e
 
     def visit_BinOp(self, node):
         lblk, lval = self.split_expr(node.left)
@@ -279,27 +279,6 @@ class ThreeAddressTransformer(NodeTransformer):
             ins = ast.UnaryOp(operand=val, op=node.op)
             ast.copy_location(ins, node)
             return blk, ins
-
-    def visit_BoolOp(self, node):
-        blk, elts = None, []
-        test_list = [self.visit(val) for val in node.values]
-        tmp_l, tmp_s = self.tmp_gen()
-        for tmp_blk, tmp_elt in test_list[::-1]:
-            ass_ins = ast.Assign(targets=[tmp_s], value=tmp_elt)
-            ast.copy_location(ass_ins, node)
-            tmp_blk.append(ass_ins)
-            if blk is not None:
-                if isinstance(node.op, ast.And):
-                    tmp_test = tmp_l
-                elif isinstance(node.op, ast.Or):
-                    tmp_test = ast.UnaryOp(op=ast.Not(), operand=tmp_l)
-                else:
-                    raise NotImplementedError("The op is not a bool op!")
-                e = tmp_test
-                tmp_blk.append(ast.If(test=tmp_test, body=blk, orelse=[]))
-            blk = tmp_blk
-            elts.insert(0, tmp_elt)
-        return blk, tmp_l
 
     def visit_IfExp(self, node):
         t_blk, t_val = self.split_expr(node.test)
@@ -610,10 +589,7 @@ class ThreeAddressTransformer(NodeTransformer):
             for name in ("lineno", "col_offset", "end_lineno", "end_col_offset")
         }
         blk, args, keywords = [], [], []
-        func_blk, func_elt = self.visit(node.func)
-        if not (isinstance(func_elt, ast.Name)):
-            # or isinstance(func_elt, ast.Attribute)):
-            func_blk, func_elt = self.split_expr(node.func)
+        func_blk, func_elt = self.split_expr(node.func)
         blk.extend(func_blk)
         for arg in node.args:
             arg_blk, arg_elt = self.split_expr(arg)
@@ -651,11 +627,17 @@ class ThreeAddressTransformer(NodeTransformer):
                 values.append(fvalue)
                 blk.extend(tmp_blk)
             elif isinstance(v, ast.FormattedValue):
-                tmp_blk, tmp_v = self.visit(v.value)
-                fvalue = ast.FormattedValue(value=tmp_v, conversion=v.conversion)
+                tmp_blk, tmp_v = self.split_expr(v.value)
+                blk.extend(tmp_blk)
+                spec_elt = None
+                if v.format_spec is not None:
+                    spec_blk, spec_elt = self.split_expr(v.format_spec)
+                    blk.extend(spec_blk)
+                fvalue = ast.FormattedValue(
+                    value=tmp_v, conversion=v.conversion, format_spec=spec_elt
+                )
                 ast.copy_location(fvalue, v)
                 values.append(fvalue)
-                blk.extend(tmp_blk)
         jstr = ast.JoinedStr(values=values)
         ast.copy_location(jstr, node)
         return blk, jstr
@@ -758,36 +740,59 @@ class ThreeAddressTransformer(NodeTransformer):
     }
 
     def visit_AugAssign(self, node):
-        expand_stmt = ast.Assign(
-            targets=[node.target],
-            value=ast.BinOp(left=update_ctx(node.target, Load()), op=node.op, right=node.value),
-        )
-        ast.copy_location(expand_stmt, node)
-        normal = self.visit(expand_stmt)
         inplace_name = self._INPLACE_OPS.get(type(node.op))
         if inplace_name is None or not isinstance(node.target, ast.Name):
-            return normal
+            expand_stmt = ast.Assign(
+                targets=[node.target],
+                value=ast.BinOp(
+                    left=update_ctx(node.target, Load()), op=node.op, right=node.value
+                ),
+            )
+            ast.copy_location(expand_stmt, node)
+            return self.visit(expand_stmt)
+
+        rhs_blk, rhs_val = self.split_expr(node.value)
+        load_target = ast.Name(id=node.target.id, ctx=Load())
+        store_target = ast.Name(id=node.target.id, ctx=Store())
+        ast.copy_location(load_target, node.target)
+        ast.copy_location(store_target, node.target)
+
+        tmp_l, tmp_s = self.tmp_gen()
+        bin_assign = ast.Assign(
+            targets=[tmp_s],
+            value=ast.BinOp(left=load_target, op=node.op, right=rhs_val),
+        )
+        ast.copy_location(bin_assign, node)
+        write_assign = ast.Assign(targets=[store_target], value=tmp_l)
+        ast.copy_location(write_assign, node)
+
         token = f"{getattr(node, 'lineno', 0)}_{getattr(node, 'col_offset', 0)}"
         callee_name = f"$optional_callee@inplace_{inplace_name}@{token}"
-        load = ast.Assign(
+        load_callee = ast.Assign(
             targets=[ast.Name(id=callee_name, ctx=Store())],
             value=ast.Attribute(
-                value=update_ctx(node.target, Load()),
+                value=ast.Name(id=node.target.id, ctx=Load()),
                 attr=inplace_name,
                 ctx=Load(),
             ),
         )
-        call = ast.Assign(
-            targets=[node.target],
+        call_tmp_l, call_tmp_s = self.tmp_gen()
+        call_inplace = ast.Assign(
+            targets=[call_tmp_s],
             value=ast.Call(
                 func=ast.Name(id=callee_name, ctx=Load()),
-                args=[node.value],
+                args=[rhs_val],
                 keywords=[],
             ),
         )
-        ast.copy_location(load, node)
-        ast.copy_location(call, node)
-        return normal + self.visit(load) + self.visit(call)
+        write_inplace = ast.Assign(
+            targets=[ast.Name(id=node.target.id, ctx=Store())],
+            value=call_tmp_l,
+        )
+        ast.copy_location(load_callee, node)
+        ast.copy_location(call_inplace, node)
+        ast.copy_location(write_inplace, node)
+        return [*rhs_blk, bin_assign, write_assign, load_callee, call_inplace, write_inplace]
 
     def visit_Assign(self, node):
         tgts = node.targets

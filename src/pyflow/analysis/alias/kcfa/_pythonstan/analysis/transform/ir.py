@@ -89,12 +89,16 @@ class IRTransformer(NodeVisitor):
         self.dedumplicate_nop()
 
     def dedumplicate_nop(self):
-        del_list = []
-        for stmt, next_stmt in zip(self.stmts, self.stmts[1:]):
-            if isinstance(stmt, IRPass) and not isinstance(next_stmt, Label):
-                del_list.append(stmt)
-        for stmt in del_list:
-            self.stmts.remove(stmt)
+        stmts = self.stmts
+        if len(stmts) <= 1:
+            return
+        kept = [
+            stmt
+            for idx, stmt in enumerate(stmts[:-1])
+            if not (isinstance(stmt, IRPass) and not isinstance(stmts[idx + 1], Label))
+        ]
+        kept.append(stmts[-1])
+        self.stmts = kept
 
     def process_stmts(self, stmts: List[stmt]):
         self.orig_stmts = stmts
@@ -120,7 +124,7 @@ class IRTransformer(NodeVisitor):
         func = IRFunc(qualname, func_def, is_method=isinstance(self.scope, IRClass))
         trans = IRTransformer(func)
         trans.process_stmts(func_def.body)
-        World().scope_manager.add_class(self.scope, func)
+        World().scope_manager.add_func(self.scope, func)
         World().scope_manager.set_ir(func, "ir", trans.get_stmts())
         # Import statements inside a function still resolve relative to the
         # module namespace and must be part of the module's import graph.
@@ -299,6 +303,23 @@ label_fin:
     """
 
     # TODO refine the handling of the exception expression, eg., try a.b.E: ...
+    @classmethod
+    def _extract_exception_types(cls, expr: Optional[ast.expr]) -> List[str]:
+        if expr is None:
+            return []
+        if isinstance(expr, Name):
+            return [expr.id]
+        if isinstance(expr, Tuple):
+            names: List[str] = []
+            for elt in expr.elts:
+                names.extend(cls._extract_exception_types(elt))
+            return names
+        if isinstance(expr, Starred):
+            return cls._extract_exception_types(expr.value)
+        if isinstance(expr, Attribute):
+            return [expr.attr]
+        return [ast.unparse(expr)]
+
     def visit_Try(self, node: Try):
         label_try = self.label_gen.gen()
         self.stmts.append(label_try)
@@ -336,18 +357,7 @@ label_fin:
             goto_fin = Goto()
             self.stmts.append(goto_fin)
             goto_fin_list.append(goto_fin)
-            assert (
-                isinstance(expt.type, (Name, Tuple)) or expt.type is None
-            ), f"Type of Exception should be Name or None or [Name], but got {dump(expt.type)}!"
-            expt_types = []
-            if isinstance(expt.type, Name):
-                expt_types.append(expt.type.id)
-            elif isinstance(expt.type, Tuple):
-                for e in expt.type.elts:
-                    assert isinstance(
-                        e, Name
-                    ), "Type of Exception should be Name or None or [Name]!"
-                    expt_types.append(e.id)
+            expt_types = self._extract_exception_types(expt.type)
             catch_stmt = IRCatchException(expt_types, label_try, try_end, label_e, expt)
             self.stmts.insert(catch_idx, catch_stmt)
             catch_idx += 1

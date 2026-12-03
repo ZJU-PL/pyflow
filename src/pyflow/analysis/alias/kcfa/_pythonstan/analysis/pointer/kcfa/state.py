@@ -201,7 +201,7 @@ class PointerAnalysisState:
         self._worklist: Worklist = Worklist(worklist_policy, worklist_seed, arena=self.arena)
         self._static_policy = worklist_policy
         self._static_random = random.Random(worklist_seed + 1)
-        self._static_constraints: List[Tuple["Scope", "AbstractContext", "Constraint"]] = []
+        self._static_constraints: Deque[Tuple["Scope", "AbstractContext", "Constraint"]] = deque()
         self._constraint_definitions = []
         self._constraint_definition_set = set()
         self._internal_scope = {}
@@ -223,11 +223,13 @@ class PointerAnalysisState:
     def pop_static_constraint(self):
         """Pop a pending static constraint using the configured schedule."""
         if self._static_policy == "fifo":
-            return self._static_constraints.pop(0)
+            return self._static_constraints.popleft()
         if self._static_policy == "lifo":
             return self._static_constraints.pop()
         index = self._static_random.randrange(len(self._static_constraints))
-        return self._static_constraints.pop(index)
+        item = self._static_constraints[index]
+        del self._static_constraints[index]
+        return item
 
     def mark_escaped(self, objects: Iterable["AbstractObject"]) -> None:
         self._escaped_objects.update(objects)

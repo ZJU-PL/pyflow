@@ -74,7 +74,7 @@ class Namespace:
                 parts = [path_obj.stem]
             else:
                 parts = ["__main__"]
-        return cls(parts)
+        return cls.build(parts)
 
     def to_str(self):
         return ".".join(self.names)
@@ -186,10 +186,11 @@ class NamespaceManager:
 
     def set_entry_module(self, module_path: str, root_path: str) -> Namespace:
         """Register and return the namespace of the analysis entry module."""
-        if root_path.endswith("/"):
-            root_path = root_path[:-1]
-        if module_path.startswith(root_path):
-            rel_module_path = module_path[len(root_path) + 1 :]
+        norm_root = os.path.normpath(root_path)
+        norm_mod = os.path.normpath(module_path)
+        prefix = norm_root if norm_root.endswith(os.sep) else norm_root + os.sep
+        if norm_mod.startswith(prefix):
+            rel_module_path = norm_mod[len(prefix) :]
         else:
             rel_module_path = module_path
         ns = Namespace.from_path(rel_module_path)

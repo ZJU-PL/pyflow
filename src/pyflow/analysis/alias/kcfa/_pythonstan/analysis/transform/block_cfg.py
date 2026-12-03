@@ -105,9 +105,9 @@ class BlockCFGBuilder:
             self.cfg.add_blk(blk)
             if blk.idx == 1:
                 self.cfg.add_edge(NormalEdge(entry_blk, blk))
-        for blk, next_blk in zip(blk_list, blk_list[1:]):
-            if not BaseBlockHelper.will_directly_jump(blk):
-                self.cfg.add_edge(NormalEdge(blk, next_blk))
+        for idx, blk in enumerate(blk_list):
+            if idx + 1 < len(blk_list) and not BaseBlockHelper.will_directly_jump(blk):
+                self.cfg.add_edge(NormalEdge(blk, blk_list[idx + 1]))
             for stmt in BaseBlockHelper.get_goto_stmts(blk):
                 if isinstance(stmt, Goto):
                     tgt_blk = self.lab2blk.get(stmt.label, None)

@@ -76,6 +76,7 @@ class ScopeManager:
     father: Dict[IRScope, IRScope]
     names2scope: Dict[str, IRScope]
     scope_ir: Dict[Tuple[str, str], Any]
+    _scope_obj_ir: Dict[Tuple[int, str], Any]
     file2mod: Dict[str, IRModule]
 
     def build(self):
@@ -86,6 +87,7 @@ class ScopeManager:
         self.father = {}
         self.names2scope = {}
         self.scope_ir = {}
+        self._scope_obj_ir = {}
         self.file2mod = {}
 
     def get_module_graph(self) -> ModuleGraph:
@@ -96,14 +98,21 @@ class ScopeManager:
 
     def set_ir(self, scope: IRScope, fmt: str, ir: Any):
         """Associate a derived artifact named ``fmt`` with ``scope``."""
+        self._scope_obj_ir[(id(scope), fmt)] = ir
         self.scope_ir[(scope.qualname, fmt)] = ir
 
     def get_ir(self, scope: IRScope, fmt: str) -> Any:
         """Return a previously stored artifact, or ``None``."""
+        obj_key = (id(scope), fmt)
+        if obj_key in self._scope_obj_ir:
+            return self._scope_obj_ir[obj_key]
         return self.scope_ir.get((scope.qualname, fmt), None)
 
     def check_analysis_done(self, scope: IRScope, analysis_name: str) -> bool:
-        return (scope, analysis_name) in self.scope_ir
+        return (id(scope), analysis_name) in self._scope_obj_ir or (
+            scope.qualname,
+            analysis_name,
+        ) in self.scope_ir
 
     def add_func(self, scope: IRScope, func: IRFunc):
         """Register ``func`` as a lexical child of ``scope``."""

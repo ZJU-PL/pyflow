@@ -1420,11 +1420,7 @@ class IRTranslator:
         constraints.append(
             StoreSubscrConstraint(base=container_var, index=index_var, source=value_var)
         )
-        if self.config.index_sensitive:
-            constraints.append(
-                StoreSubscrConstraint(base=container_var, index=index_var, source=value_var)
-            )
-        else:
+        if not self.config.index_sensitive:
             constraints.append(StoreConstraint(base=container_var, field=elem(), source=value_var))
 
         # Also generate __setitem__ call for custom container types
