@@ -144,15 +144,16 @@ class GeneratorProcessor(Processor):
 
         self_var = None
         leading_positional = 0
-        if isinstance(func_obj, MethodObject) and func_obj.instance_obj is not None:
+        receiver = None
+        if isinstance(func_obj, MethodObject) and not func_ir.is_static_method:
+            receiver = func_obj.class_obj if func_ir.is_class_method else func_obj.instance_obj
+        if receiver is not None:
             self_var = solver.state.get_variable(
                 scope,
                 context,
                 solver.variable_factory.make_variable(f"$self@{call.call_site.short_id()}"),
             )
-            solver.handle_new_points_to(
-                self_var, scope, PointsToSet.singleton(func_obj.instance_obj)
-            )
+            solver.handle_new_points_to(self_var, scope, PointsToSet.singleton(receiver))
             leading_positional = 1
 
         binding = self._call_service._validate_call(
@@ -182,12 +183,13 @@ class GeneratorProcessor(Processor):
         call_context = solver.context_selector.select_call_context(
             call.call_site,
             context,
-            None,
-            argument_source_signature(contextual_args, contextual_kwargs),
+            receiver,
+            argument_source_signature(contextual_args, contextual_kwargs, receiver=receiver),
         )
         definition_scope = func_obj.container_scope
+        body_obj = self._call_service._body_function(func_obj)
         callee_scope = Scope.new(
-            gen_obj,
+            body_obj,
             definition_scope.module,
             call_context,
             func_ir,
@@ -204,7 +206,7 @@ class GeneratorProcessor(Processor):
         solver.handle_new_points_to(ctx_gen_var, callee_scope, PointsToSet.singleton(gen_obj))
 
         # Translate function body constraints
-        self._translate_function_body(solver, func_obj, func_ir, callee_scope, call_context)
+        self._translate_function_body(solver, body_obj, func_ir, callee_scope, call_context)
 
         # Dispatch closure variables
         self._dispatch_closure(solver, func_obj, call_context, scope, callee_scope)
@@ -247,15 +249,16 @@ class GeneratorProcessor(Processor):
 
         self_var = None
         leading_positional = 0
-        if isinstance(func_obj, MethodObject) and func_obj.instance_obj is not None:
+        receiver = None
+        if isinstance(func_obj, MethodObject) and not func_ir.is_static_method:
+            receiver = func_obj.class_obj if func_ir.is_class_method else func_obj.instance_obj
+        if receiver is not None:
             self_var = solver.state.get_variable(
                 scope,
                 context,
                 solver.variable_factory.make_variable(f"$self@{call.call_site.short_id()}"),
             )
-            solver.handle_new_points_to(
-                self_var, scope, PointsToSet.singleton(func_obj.instance_obj)
-            )
+            solver.handle_new_points_to(self_var, scope, PointsToSet.singleton(receiver))
             leading_positional = 1
 
         binding = self._call_service._validate_call(
@@ -285,12 +288,13 @@ class GeneratorProcessor(Processor):
         call_context = solver.context_selector.select_call_context(
             call.call_site,
             context,
-            None,
-            argument_source_signature(contextual_args, contextual_kwargs),
+            receiver,
+            argument_source_signature(contextual_args, contextual_kwargs, receiver=receiver),
         )
         definition_scope = func_obj.container_scope
+        body_obj = self._call_service._body_function(func_obj)
         callee_scope = Scope.new(
-            coro_obj,
+            body_obj,
             definition_scope.module,
             call_context,
             func_ir,
@@ -307,7 +311,7 @@ class GeneratorProcessor(Processor):
         solver.handle_new_points_to(ctx_coro_var, callee_scope, PointsToSet.singleton(coro_obj))
 
         # Translate function body constraints
-        self._translate_function_body(solver, func_obj, func_ir, callee_scope, call_context)
+        self._translate_function_body(solver, body_obj, func_ir, callee_scope, call_context)
 
         # Dispatch closure variables
         self._dispatch_closure(solver, func_obj, call_context, scope, callee_scope)
@@ -340,7 +344,11 @@ class GeneratorProcessor(Processor):
         callee_scope: "Scope",
         call_context: "AbstractContext",
     ) -> None:
-        """Translate function body and add constraints."""
+        """Translate each function/context once, regardless of suspended objects."""
+        analysis_key = (func_obj, call_context)
+        if analysis_key in solver._analyzed_functions:
+            return
+        solver._analyzed_functions.add(analysis_key)
         old_scope = solver.ir_translator._current_scope
         solver.ir_translator._current_scope = func_ir
 

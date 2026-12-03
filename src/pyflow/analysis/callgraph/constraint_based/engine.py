@@ -626,6 +626,23 @@ class ConstraintCallGraphBuilder(
         # the union is provably unchanged.
         if not incoming or incoming.issubset(current):
             return False
+        if (
+            preserve_callables
+            and not self.options.strict_precision_mode
+            and UNKNOWN_VALUE in current
+            and len(current) >= max(1, int(self.options.max_values_per_binding))
+        ):
+            # UNKNOWN already covers further non-callable alternatives after
+            # widening.  Replacing the retained concrete representatives at
+            # every join needlessly invalidates all readers of a capped heap
+            # cell.  Still admit late callables so resolved call edges survive.
+            incoming = {
+                value
+                for value in incoming
+                if value != UNKNOWN_VALUE and self._is_callable_value(value)
+            }
+            if not incoming or incoming.issubset(current):
+                return False
         before = set(current)
         merged = set(current)
         merged.update(incoming)

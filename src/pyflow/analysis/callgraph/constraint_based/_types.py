@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+from functools import lru_cache
 from typing import Dict, List, Mapping, Optional, Set, Tuple
 
 from .model import (
@@ -23,6 +24,15 @@ from .model import (
     make_class,
     make_string,
 )
+
+
+@lru_cache(maxsize=2048)
+def _parse_type_expression(text: str) -> Optional[ast.expr]:
+    """Cache annotation syntax only; bindings must be resolved on every read."""
+    try:
+        return ast.parse(text, mode="eval").body
+    except SyntaxError:
+        return None
 
 
 class _TypeAnalysisMixin:
@@ -195,10 +205,7 @@ class _TypeAnalysisMixin:
                     out.add(make_string(f"#{val}"))
             return out
         if isinstance(current, NameAnnotation):
-            try:
-                expr = ast.parse(current.name, mode="eval").body
-            except SyntaxError:
-                expr = None
+            expr = _parse_type_expression(current.name)
             if expr is not None:
                 lookup_env = env or self.module_bindings.get(module_name, {})
                 resolved = self._eval_expr_static(expr, lookup_env)
@@ -212,10 +219,7 @@ class _TypeAnalysisMixin:
                         return resolved
             return self._resolve_annotation_via_bridge(module_name, current.name)
         if isinstance(current, GenericAnnotation):
-            try:
-                base_expr = ast.parse(current.base, mode="eval").body
-            except SyntaxError:
-                base_expr = None
+            base_expr = _parse_type_expression(current.base)
             if base_expr is not None:
                 lookup_env = env or self.module_bindings.get(module_name, {})
                 resolved = self._eval_expr_static(base_expr, lookup_env)

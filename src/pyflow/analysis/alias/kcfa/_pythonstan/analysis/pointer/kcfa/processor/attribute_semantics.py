@@ -85,6 +85,8 @@ class AttributeResolver(Processor):
         self._const_alloc_sites: Dict[str, AllocSite] = {}
         self._installed_field_lookups = set()
         self._installed_builtin_super = set()
+        self._class_lookup_sources = {}
+        self._instance_lookup_sources = {}
 
     def handle_field_read(
         self,
@@ -116,16 +118,11 @@ class AttributeResolver(Processor):
             return True
         if isinstance(base_obj, InstanceObject):
             raw_instance = state.raw_field(scope, context, base_obj, field)
-            # Plain functions stored on the instance (``obj.m = f``) are bound
-            # methods at runtime; deliver them through ``deliver_into`` so the
-            # call receives its receiver instead of failing the arity check.
-            bind_guard = GuardNode(lambda _edge, pts: pts.deliver_into(base_obj))
-            state._add_points_flow_edge(
-                PointerFlowEdge(NormalNode(raw_instance), bind_guard, PointerFlowKind.NORMAL)
-            )
-            state._add_points_flow_edge(
-                PointerFlowEdge(bind_guard, NormalNode(target_ctx), PointerFlowKind.NORMAL)
-            )
+            # Instance dictionary entries are already values, including plain
+            # functions and explicitly bound methods.  Only values found on
+            # the class participate in descriptor binding.  A direct edge is
+            # also reusable when this lookup is requested again.
+            state._add_var_points_flow(raw_instance, target_ctx)
             self._install_class_lookup(
                 solver,
                 scope,
@@ -290,28 +287,13 @@ class AttributeResolver(Processor):
                         return True
         return False
 
-    def _install_class_lookup(
-        self,
-        solver: "PointerSolver",
-        scope: "Scope",
-        class_obj: ClassObject,
-        field: Field,
-        target_ctx: "Ctx[Any]",
-        *,
-        instance_obj: Optional[InstanceObject] = None,
-    ) -> None:
+    def _class_lookup_source(self, solver, class_obj, field):
+        """Share raw class/MRO flow across read sites and bound receivers."""
+        key = (class_obj, field)
+        cached = self._class_lookup_sources.get(key)
+        if cached is not None:
+            return cached
         state = solver.state
-        lookup_key = (
-            "class-lookup",
-            class_obj,
-            field,
-            target_ctx,
-            instance_obj,
-        )
-        if lookup_key in self._installed_field_lookups:
-            return
-        self._installed_field_lookups.add(lookup_key)
-
         selector = SelectorNode()
         own_field = state.raw_field(
             class_obj.container_scope,
@@ -338,31 +320,93 @@ class AttributeResolver(Processor):
         selector.add_edge(own_edge, 0)
         state._add_points_flow_edge(own_edge)
 
-        class_binding = ClassBindingNode(class_obj, lookup_key)
+        class_binding = ClassBindingNode(class_obj, ("class-field", class_obj, field))
         state._add_points_flow_edge(
             PointerFlowEdge(selector, class_binding, PointerFlowKind.NORMAL)
         )
+        self._class_lookup_sources[key] = class_binding
+        if state.get_attribute_presence(class_obj, field).must_exist:
+            return class_binding
+        state.register_class_inheritance_lookup(class_obj, field, selector)
+        state.refresh_class_inheritance(class_obj, field, selector)
+        base_sources = tuple(
+            state.get_variable(
+                class_obj.container_scope,
+                class_obj.container_scope.context,
+                base_var,
+            )
+            for base_var in class_obj.base_variables
+        )
+        if base_sources:
+            state.dependencies.subscribe(
+                ("class-lookup-bases", class_obj, field),
+                base_sources,
+                lambda: state.refresh_class_inheritance(class_obj, field, selector),
+            )
+        return class_binding
+
+    def _install_class_lookup(
+        self,
+        solver: "PointerSolver",
+        scope: "Scope",
+        class_obj: ClassObject,
+        field: Field,
+        target_ctx: "Ctx[Any]",
+        *,
+        instance_obj: Optional[InstanceObject] = None,
+    ) -> None:
+        state = solver.state
+        lookup_key = (
+            "class-lookup",
+            class_obj,
+            field,
+            target_ctx,
+            instance_obj,
+        )
+        if lookup_key in self._installed_field_lookups:
+            return
+        self._installed_field_lookups.add(lookup_key)
+
+        class_binding = self._class_lookup_source(solver, class_obj, field)
         source_node = class_binding
         if instance_obj is not None:
-            instance_binding = InstanceBindingNode(instance_obj, lookup_key)
-            state._add_points_flow_edge(
-                PointerFlowEdge(
-                    class_binding,
-                    instance_binding,
-                    PointerFlowKind.NORMAL,
+            binding_key = (class_obj, field, instance_obj)
+            cached = self._instance_lookup_sources.get(binding_key)
+            if cached is None:
+                instance_binding = InstanceBindingNode(instance_obj, (class_obj, field))
+                state._add_points_flow_edge(
+                    PointerFlowEdge(class_binding, instance_binding, PointerFlowKind.NORMAL)
                 )
-            )
-            source_node = instance_binding
-            getter_var = Variable(f"$property@{stable_token(lookup_key)}", VariableKind.TEMPORARY)
-            getter_ctx = state.get_variable(scope, target_ctx.context, getter_var)
-            state._add_points_flow_edge(
-                PointerFlowEdge(source_node, NormalNode(getter_ctx), PointerFlowKind.NORMAL)
-            )
+                ordinary = GuardNode(
+                    lambda _edge, pts: PointsToSet.from_objects(
+                        (
+                            obj
+                            for obj in pts
+                            if not (isinstance(obj, MethodObject) and obj.ir.is_getter)
+                        ),
+                        arena=state.arena,
+                    )
+                )
+                state._add_points_flow_edge(
+                    PointerFlowEdge(instance_binding, ordinary, PointerFlowKind.NORMAL)
+                )
+                getters = GuardNode(
+                    lambda _edge, pts: PointsToSet.from_objects(
+                        (obj for obj in pts if isinstance(obj, MethodObject) and obj.ir.is_getter),
+                        arena=state.arena,
+                    )
+                )
+                state._add_points_flow_edge(
+                    PointerFlowEdge(instance_binding, getters, PointerFlowKind.NORMAL)
+                )
+                self._instance_lookup_sources[binding_key] = (instance_binding, ordinary, getters)
+            else:
+                instance_binding, ordinary, getters = cached
 
             applied = set()
 
             def apply_getters():
-                for method in state.get_points_to(getter_ctx):
+                for method in state.get_points_to(getters):
                     if not isinstance(method, MethodObject) or not method.ir.is_getter:
                         continue
                     if method in applied:
@@ -386,20 +430,10 @@ class AttributeResolver(Processor):
                     )
 
             state.dependencies.subscribe(
-                ("property-getters", lookup_key), (getter_ctx,), apply_getters
-            )
-            ordinary = GuardNode(
-                lambda _edge, pts: PointsToSet.from_objects(
-                    (
-                        obj
-                        for obj in pts
-                        if not (isinstance(obj, MethodObject) and obj.ir.is_getter)
-                    ),
-                    arena=state.arena,
-                )
-            )
-            state._add_points_flow_edge(
-                PointerFlowEdge(source_node, ordinary, PointerFlowKind.NORMAL)
+                ("property-getters", lookup_key),
+                (getters,),
+                apply_getters,
+                run_initial=not state.get_points_to(getters).is_empty(),
             )
             source_node = ordinary
         state._add_points_flow_edge(
@@ -409,25 +443,6 @@ class AttributeResolver(Processor):
                 PointerFlowKind.NORMAL,
             )
         )
-
-        if state.get_attribute_presence(class_obj, field).must_exist:
-            return
-        state.register_class_inheritance_lookup(class_obj, field, selector)
-        state.refresh_class_inheritance(class_obj, field, selector)
-        base_sources = tuple(
-            state.get_variable(
-                class_obj.container_scope,
-                class_obj.container_scope.context,
-                base_var,
-            )
-            for base_var in class_obj.base_variables
-        )
-        if base_sources:
-            state.dependencies.subscribe(
-                ("class-lookup-bases", *lookup_key),
-                base_sources,
-                lambda: state.refresh_class_inheritance(class_obj, field, selector),
-            )
 
     def _install_super_lookup(
         self,
@@ -740,6 +755,13 @@ class AttributeResolver(Processor):
         context = scope.context
         target_ctx = state.get_variable(scope, context, target_var)
         class_obj = base_obj.class_obj
+        lookup_key = ("instance-read", scope, base_obj, attr_field, target_ctx, call_site)
+        if lookup_key in self._installed_field_lookups:
+            return
+        # The edges and subscriptions below observe future field growth.
+        # Reinstalling them creates fresh identity-based selectors/guards,
+        # even though the semantic lookup itself has not changed.
+        self._installed_field_lookups.add(lookup_key)
         if attr_name == "__class__":
             state._worklist.add(
                 (
@@ -776,14 +798,29 @@ class AttributeResolver(Processor):
             return
         attr_token = self._attr_token(attr_name)
 
-        inst_var = self._make_object_var(
-            solver,
-            scope,
-            base_obj,
-            "attr_self",
-            call_site,
-            f"{attr_token}@{stable_token(base_obj)}",
-        )
+        def instance_var():
+            return self._make_object_var(
+                solver,
+                scope,
+                base_obj,
+                "attr_self",
+                call_site,
+                f"{attr_token}@{stable_token(base_obj)}",
+            )
+
+        def class_var():
+            return self._make_object_var(
+                solver,
+                scope,
+                class_obj,
+                "attr_cls",
+                call_site,
+                f"{attr_token}@{stable_token(class_obj)}",
+            )
+
+        def hook_args(_callee):
+            return (self._make_const_name_var(solver, scope, attr_name, call_site),)
+
         class_obj = base_obj.class_obj
         builtin_base = state.builtin_base_name(class_obj)
         if builtin_base and attr_name in state._get_builtin_methods_for_type(builtin_base):
@@ -793,50 +830,25 @@ class AttributeResolver(Processor):
                 alloc_site=AllocSite(stmt=f"<builtin_method:{attr_name}>", kind=AllocKind.BUILTIN),
                 method_name=attr_name,
                 receiver=base_obj,
-                receiver_var=inst_var,
+                receiver_var=instance_var(),
             )
             state._worklist.add((scope, NormalNode(target_ctx), PointsToSet.singleton(method_obj)))
-        class_var = self._make_object_var(
-            solver,
-            scope,
-            class_obj,
-            "attr_cls",
-            call_site,
-            f"{attr_token}@{stable_token(class_obj)}",
-        )
-        name_var = self._make_const_name_var(solver, scope, attr_name, call_site)
-
         if attr_name not in self._READ_INTERCEPT_SKIP:
-            getattribute_var = self._make_temp_var(
-                "getattribute",
-                call_site,
-                f"{attr_token}@{stable_token(base_obj)}",
-            )
-            solver.add_constraint(
+            solver._install_optional_object_method_call(
                 scope,
                 context,
-                LoadConstraint(
-                    base=inst_var,
-                    field=attr("__getattribute__"),
-                    target=getattribute_var,
-                ),
-            )
-            solver.add_constraint(
-                scope,
-                context,
-                CallConstraint(
-                    callee=getattribute_var,
-                    args=(name_var,),
-                    kwargs=(),
-                    target=target_var,
-                    call_site=call_site,
-                ),
+                owner=base_obj,
+                field=attr("__getattribute__"),
+                key_=("attribute-hook", lookup_key, "__getattribute__"),
+                args_factory=hook_args,
+                kwargs=(),
+                target=target_var,
+                call_site=call_site,
             )
 
-        selector = SelectorNode()
-        state._add_points_flow_edge(
-            PointerFlowEdge(selector, NormalNode(target_ctx), PointerFlowKind.NORMAL)
-        )
+        # These candidates are all may-values; no priority filtering occurs.
+        # Join directly into the result instead of scheduling an extra union node.
+        result_node = NormalNode(target_ctx)
 
         class_field = self._get_class_field(
             solver,
@@ -854,9 +866,8 @@ class AttributeResolver(Processor):
             # Instance ``__dict__`` entries are plain values: unlike class
             # attributes they do not get descriptor binding.
             instance_edge = PointerFlowEdge(
-                NormalNode(instance_field), selector, PointerFlowKind.NORMAL
+                NormalNode(instance_field), result_node, PointerFlowKind.NORMAL
             )
-            selector.add_edge(instance_edge, 1)
             state._add_points_flow_edge(instance_edge)
 
         if attr_field != dynamic_attr() and not is_dunder_name(attr_field.name):
@@ -864,9 +875,8 @@ class AttributeResolver(Processor):
             # cell; any named read may observe it.
             dynamic_field = state.raw_field(scope, context, base_obj, dynamic_attr())
             dynamic_edge = PointerFlowEdge(
-                NormalNode(dynamic_field), selector, PointerFlowKind.NORMAL
+                NormalNode(dynamic_field), result_node, PointerFlowKind.NORMAL
             )
-            selector.add_edge(dynamic_edge, 1)
             state._add_points_flow_edge(dynamic_edge)
 
         descriptor_var = self._make_temp_var(
@@ -893,27 +903,16 @@ class AttributeResolver(Processor):
                 target=descriptor_get_var,
             ),
         )
-        descriptor_result_var = self._make_temp_var(
-            "descriptor_result", call_site, f"{attr_token}@{stable_token(base_obj)}"
-        )
-        solver.add_constraint(
+        solver._schedule_optional_call(
             scope,
             context,
-            CallConstraint(
-                callee=descriptor_get_var,
-                args=(inst_var, class_var),
-                kwargs=(),
-                target=descriptor_result_var,
-                call_site=call_site,
-            ),
+            state.get_variable(scope, context, descriptor_get_var),
+            ("descriptor-read", lookup_key),
+            lambda _callee: (instance_var(), class_var()),
+            (),
+            target_var,
+            call_site,
         )
-        descriptor_result_ctx = state.get_variable(scope, context, descriptor_result_var)
-        descriptor_edge = PointerFlowEdge(
-            NormalNode(descriptor_result_ctx), selector, PointerFlowKind.NORMAL
-        )
-        selector.add_edge(descriptor_edge, 0)
-        state._add_points_flow_edge(descriptor_edge)
-
         # A later-discovered __get__ must not invalidate an earlier classification
         # as a plain value.  Passing the class value as well is a sound, monotone
         # over-approximation of the descriptor/plain split.
@@ -951,47 +950,21 @@ class AttributeResolver(Processor):
             PointerFlowKind.NORMAL,
         )
         state._add_points_flow_edge(class_guard_edge)
-        class_edge = PointerFlowEdge(plain_class_values, selector, PointerFlowKind.NORMAL)
-        selector.add_edge(class_edge, 3)
+        class_edge = PointerFlowEdge(plain_class_values, result_node, PointerFlowKind.NORMAL)
         state._add_points_flow_edge(class_edge)
 
         if attr_name not in self._READ_INTERCEPT_SKIP:
-            getattr_var = self._make_temp_var(
-                "getattr",
-                call_site,
-                f"{attr_token}@{stable_token(base_obj)}",
-            )
-            solver.add_constraint(
+            solver._install_optional_object_method_call(
                 scope,
                 context,
-                LoadConstraint(
-                    base=inst_var,
-                    field=attr("__getattr__"),
-                    target=getattr_var,
-                ),
+                owner=base_obj,
+                field=attr("__getattr__"),
+                key_=("attribute-hook", lookup_key, "__getattr__"),
+                args_factory=hook_args,
+                kwargs=(),
+                target=target_var,
+                call_site=call_site,
             )
-            getattr_result = self._make_temp_var(
-                "getattr_result",
-                call_site,
-                f"{attr_token}@{stable_token(base_obj)}",
-            )
-            solver.add_constraint(
-                scope,
-                context,
-                CallConstraint(
-                    callee=getattr_var,
-                    args=(name_var,),
-                    kwargs=(),
-                    target=getattr_result,
-                    call_site=call_site,
-                ),
-            )
-            getattr_ctx = state.get_variable(scope, context, getattr_result)
-            getattr_edge = PointerFlowEdge(
-                NormalNode(getattr_ctx), selector, PointerFlowKind.NORMAL
-            )
-            selector.add_edge(getattr_edge, 4)
-            state._add_points_flow_edge(getattr_edge)
 
     def _apply_instance_attr_write(
         self,

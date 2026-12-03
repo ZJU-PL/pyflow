@@ -188,19 +188,14 @@ class _FixpointSolverMixin:
         scope_key = (scope.name, scope_context)
         input_bindings = self.scope_inputs.get(scope_key, {})
         flow_bindings = self.scope_flow_bindings.get(scope_key, {})
-        normalized_bindings = tuple(
-            (
-                name,
-                tuple(sorted((value.kind, value.name) for value in values)),
-            )
-            for name, values in sorted(input_bindings.items())
+        # Closure definition contexts are part of value identity.  Dropping
+        # them can skip a newly bound closure with a different captured value.
+        # Bindings are unordered, so no sorting is needed for this hash.
+        normalized_bindings = frozenset(
+            (name, frozenset(values)) for name, values in input_bindings.items()
         )
-        normalized_flow_bindings = tuple(
-            (
-                name,
-                tuple(sorted((value.kind, value.name) for value in values)),
-            )
-            for name, values in sorted(flow_bindings.items())
+        normalized_flow_bindings = frozenset(
+            (name, frozenset(values)) for name, values in flow_bindings.items()
         )
         # Coarse, monotonic side-effect stamps used to avoid redundant re-analysis.
         return hash(
@@ -723,7 +718,10 @@ class _FixpointSolverMixin:
             return function_info.parent_scope is None
 
         queue_fifo: deque[Tuple[str, ContextKey]] = deque()
-        queue_priority: List[Tuple[Tuple[int, int, int, str, str], Tuple[str, ContextKey]]] = []
+        queue_priority: List[Tuple[Tuple[int, int, int, int, str, str], Tuple[str, ContextKey]]] = (
+            []
+        )
+        visits: Dict[Tuple[str, ContextKey], int] = {}
         queued_reasons: Dict[Tuple[str, ContextKey], Set[str]] = {}
         in_queue: Set[Tuple[str, ContextKey]] = set()
         iterations = 0
@@ -777,7 +775,10 @@ class _FixpointSolverMixin:
                 queue_fifo.append(key)
             else:
                 priority = self._prioritize_scope_context(key, reason_weight=reason_weight)
-                heapq.heappush(queue_priority, (priority, key))
+                # Within an entry/import tier, give states that have had fewer
+                # turns a chance before revisiting a high-fanout recursive one.
+                fair_priority = (priority[0], visits.get(key, 0), *priority[1:])
+                heapq.heappush(queue_priority, (fair_priority, key))
             self.solver_stats.max_queue_size = max(self.solver_stats.max_queue_size, len(in_queue))
 
         root_context = self._root_context()
@@ -831,6 +832,7 @@ class _FixpointSolverMixin:
                 _priority, (scope_name, scope_context) = heapq.heappop(queue_priority)
             reasons = queued_reasons.pop((scope_name, scope_context), {"unknown"})
             in_queue.discard((scope_name, scope_context))
+            visits[(scope_name, scope_context)] = visits.get((scope_name, scope_context), 0) + 1
             self._analyzed_scope_contexts.add((scope_name, scope_context))
             scope = self.scopes[scope_name]
 

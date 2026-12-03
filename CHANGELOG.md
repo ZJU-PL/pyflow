@@ -9,6 +9,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fixed call graph engine issues investigated from repository sweeps:
+  - k-CFA internal instance attribute reads preserve plain functions instead
+    of incorrectly binding a receiver, and repeated attribute lookups reuse
+    pointer-flow edges while continuing to observe later field writes.
+  - k-CFA unresolved-call diagnostics index resolved call sites once instead
+    of repeatedly scanning every constraint.
+  - Ordinary, generator, and coroutine method bodies share analysis according
+    to the selected context policy instead of duplicating bodies for each
+    bound receiver or suspended object. Generator/coroutine classmethods
+    receive their class argument and honor receiver-sensitive policies.
+  - Duplicate k-CFA constraints and already-propagated points-to facts no
+    longer consume solver work. Class/MRO and receiver-binding flows are
+    shared; optional attribute hooks activate only when a target is found,
+    including targets discovered after the initial lookup.
+    Immutable abstract objects cache their full identity hash, including
+    subclass fields, instead of repeatedly hashing nested receiver trees.
+  - Constraint-engine change detection retains closure definition contexts;
+    repeated annotation resolution caches syntax while reevaluating bindings.
+  - Widened constraint-engine bindings retain bounded representatives instead
+    of repeatedly replacing them on further non-callable joins, while still
+    admitting late callable targets. Priority scheduling gives less-visited
+    states a turn within each import/entry tier, and calls bind unions of
+    equivalent method receivers once.
+
 - Fixed TypeInfo precision, annotation resolution, and CallGraph/TypeInfo
   project-scale performance issues uncovered across all 100 `top100`
   repositories (`Comfy-Org--ComfyUI`, `pytorch--pytorch`, `fastapi--fastapi`,

@@ -837,8 +837,13 @@ class PythonCallService(Processor):
         logger.debug(f"Handling function call: {call.call_site} -> {method_obj.alloc_site.stmt}")
 
         definition_scope = method_obj.container_scope
+        # A bound receiver is an argument, not an additional context policy.
+        # Keeping it in Scope.obj implicitly adds object sensitivity even to
+        # 0-CFA, and recursive allocations then duplicate the entire body.
+        # Receiver-sensitive policies already encode it in call_context.
+        body_obj = self._body_function(method_obj)
         callee_scope = Scope.new(
-            method_obj,
+            body_obj,
             definition_scope.module,
             call_context,
             func_ir,
@@ -869,7 +874,7 @@ class PythonCallService(Processor):
             self_var,
         )
 
-        self._analyze_function_body(solver, method_obj, func_ir, callee_scope, call_context, call)
+        self._analyze_function_body(solver, body_obj, func_ir, callee_scope, call_context, call)
 
         if call.target:
             ret = solver.variable_factory.make_variable("$return", VariableKind.TEMPORARY)
@@ -900,6 +905,12 @@ class PythonCallService(Processor):
             )
 
         return True
+
+    @staticmethod
+    def _body_function(func_obj):
+        if isinstance(func_obj, MethodObject) and func_obj.instance_obj is not None:
+            return func_obj.inherit_into(func_obj.class_obj)
+        return func_obj
 
     def _handle_function_call(
         self,

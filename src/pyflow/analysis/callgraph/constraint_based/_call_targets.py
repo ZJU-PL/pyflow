@@ -138,6 +138,20 @@ class _CallTargetMixin:
                 target_values = {make_func(f"<builtin>.{maybe_builtin}")}
 
         out: Set[AbstractValue] = set()
+        # All receivers of the same bound method enter the same call-string
+        # context at this site.  Bind their union once instead of repeatedly
+        # reprocessing identical explicit arguments, returns and side effects.
+        method_receivers: Dict[str, Set[AbstractValue]] = {}
+        class_receivers: Dict[str, Set[AbstractValue]] = {}
+        for target in target_values:
+            if target.kind == BOUND_METHOD_KIND:
+                name, receiver = parse_bound_method(target)
+                klass, allocation = parse_instance_name(receiver)
+                method_receivers.setdefault(name, set()).add(make_instance(klass, allocation))
+            elif target.kind == BOUND_CLASS_METHOD_KIND:
+                name, receiver = parse_bound_class_method(target)
+                class_receivers.setdefault(name, set()).add(make_class(receiver))
+        invoked_methods: Set[Tuple[str, str]] = set()
 
         def add_direct_callee(callee_name: str) -> None:
             callees.add(callee_name)
@@ -1111,15 +1125,18 @@ class _CallTargetMixin:
                         self._apply_callee_side_effects(init_name, callee_context, env)
 
             elif target.kind == BOUND_METHOD_KIND:
-                method_name, receiver_instance = parse_bound_method(target)
+                method_name, _ = parse_bound_method(target)
+                marker = (target.kind, method_name)
+                if marker in invoked_methods:
+                    continue
+                invoked_methods.add(marker)
                 add_direct_callee(method_name)
                 if method_name not in self.scopes:
                     unresolved_dynamic = True
                     unresolved_reasons.add("external_bound_method")
                     out.add(UNKNOWN_VALUE)
                     continue
-                receiver_class, receiver_alloc = parse_instance_name(receiver_instance)
-                implicit_values = [{make_instance(receiver_class, receiver_alloc)}] + arg_values
+                implicit_values = [method_receivers[method_name]] + arg_values
                 callee_context = self._derive_callee_context(
                     caller_scope.name, caller_context, call_node
                 )
@@ -1148,14 +1165,18 @@ class _CallTargetMixin:
                 self._apply_callee_side_effects(method_name, callee_context, env)
 
             elif target.kind == BOUND_CLASS_METHOD_KIND:
-                method_name, receiver_class = parse_bound_class_method(target)
+                method_name, _ = parse_bound_class_method(target)
+                marker = (target.kind, method_name)
+                if marker in invoked_methods:
+                    continue
+                invoked_methods.add(marker)
                 add_direct_callee(method_name)
                 if method_name not in self.scopes:
                     unresolved_dynamic = True
                     unresolved_reasons.add("external_bound_class_method")
                     out.add(UNKNOWN_VALUE)
                     continue
-                implicit_values = [{make_class(receiver_class)}] + arg_values
+                implicit_values = [class_receivers[method_name]] + arg_values
                 callee_context = self._derive_callee_context(
                     caller_scope.name, caller_context, call_node
                 )

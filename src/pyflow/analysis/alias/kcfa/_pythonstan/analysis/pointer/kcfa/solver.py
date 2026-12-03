@@ -378,7 +378,8 @@ class PointerSolver:
     def add_constraint(
         self, scope: "Scope", context: "AbstractContext", constraint: "Constraint"
     ) -> None:
-        self.state.record_constraint_definition(scope, context, constraint)
+        if not self.state.record_constraint_definition(scope, context, constraint):
+            return
         self.processor.handle_new_constraint(self, scope, constraint)
 
         if isinstance(constraint, CopyConstraint):
@@ -655,19 +656,17 @@ class PointerSolver:
         else:
             logger.warning(f"Stopped after solver budget at {self._iteration} iterations")
 
-    def _site_has_callable_target(self, call_site) -> bool:
-        """Whether some constraint for this call site resolves to a callable.
+    def _sites_with_callable_targets(self, constraints) -> Set[str]:
+        """Index call sites with a resolved callable in one constraint pass.
 
         ``obj(...)`` on a non-callable value is re-dispatched through
         ``$call@<site>``.  When the same call also has a real target (a
         may-call of ``None`` and a decorator), the empty re-dispatch is not an
         analysis gap.
         """
-        wanted = str(call_site)
-        for scope, constraint in self.state.constraints.all():
+        sites = set()
+        for scope, constraint in constraints:
             if not isinstance(constraint, CallConstraint):
-                continue
-            if str(constraint.call_site) != wanted:
                 continue
             if constraint.callee.name.startswith(("$call@", "$metaclass_call@")):
                 continue
@@ -684,8 +683,9 @@ class PointerSolver:
                         BuiltinClassObject,
                     ),
                 ):
-                    return True
-        return False
+                    sites.add(str(constraint.call_site))
+                    break
+        return sites
 
     def _super_bound_variable_names(self) -> Set[str]:
         """Names of variables that hold objects produced by ``super()``."""
@@ -726,7 +726,9 @@ class PointerSolver:
         seen = set()
         super_names = self._super_bound_variable_names()
         attribute_bases = self._attribute_base_names()
-        for scope, constraint in self.state.constraints.all():
+        constraints = self.state.constraints.all()
+        callable_sites = self._sites_with_callable_targets(constraints)
+        for scope, constraint in constraints:
             if not isinstance(constraint, CallConstraint):
                 continue
             if constraint.callee.name.startswith(_INTERNAL_CALL_PREFIXES):
@@ -734,7 +736,7 @@ class PointerSolver:
                 # callee means the hook is absent, not that analysis failed.
                 continue
             if constraint.callee.name.startswith(("$call@", "$metaclass_call@")) and (
-                self._site_has_callable_target(constraint.call_site)
+                str(constraint.call_site) in callable_sites
             ):
                 continue
             if self._is_super_attribute_probe(constraint, super_names, attribute_bases):
@@ -850,6 +852,9 @@ class PointerSolver:
                     self._apply_constraint(constraint_scope, node.var, constraint, diff)
 
             for succ, succ_pts in self.state.pointer_flow_graph.propagate(node, diff):
+                succ_pts = succ_pts - self.state.get_points_to(succ)
+                if succ_pts.is_empty():
+                    continue
                 succ_scope = succ.var.scope if isinstance(succ, NormalNode) else None
                 self.state._worklist.add((succ_scope, succ, succ_pts))
         return self.state
@@ -1065,7 +1070,10 @@ class PointerSolver:
 
     def handle_new_points_to(self, target: "Ctx[Any]", scope: "Scope", pts: "PointsToSet") -> None:
         if not self.processor.handle_new_points_to(self, target, scope, pts):
-            self.state._worklist.add((scope, NormalNode(target), pts))
+            node = NormalNode(target)
+            delta = pts - self.state.get_points_to(node)
+            if not delta.is_empty():
+                self.state._worklist.add((scope, node, delta))
 
     def _alloc_constant(
         self, scope: "Scope", context: "AbstractContext", c: "AllocConstraint"

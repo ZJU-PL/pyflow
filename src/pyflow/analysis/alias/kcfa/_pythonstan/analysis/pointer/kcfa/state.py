@@ -251,12 +251,13 @@ class PointerAnalysisState:
         """Return every source constraint with its defining scope/context."""
         return tuple(self._constraint_definitions)
 
-    def record_constraint_definition(self, scope, context, constraint) -> None:
+    def record_constraint_definition(self, scope, context, constraint) -> bool:
         key = (scope, context, constraint)
         if key in self._constraint_definition_set:
-            return
+            return False
         self._constraint_definition_set.add(key)
         self._constraint_definitions.append(key)
+        return True
 
     def set_internal_scope(self, obj, scope):
         self._internal_scope[obj] = scope

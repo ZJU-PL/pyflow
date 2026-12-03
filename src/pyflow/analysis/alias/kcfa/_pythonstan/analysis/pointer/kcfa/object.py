@@ -4,7 +4,7 @@ This module defines the representation of heap objects in the k-CFA pointer anal
 Objects are context-sensitive and identified by their allocation site and context.
 """
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from enum import Enum
 import ast
 from typing import Optional, Tuple, Union, Dict, TYPE_CHECKING
@@ -195,6 +195,17 @@ class AbstractObject:
 
     context: "AbstractContext"
     alloc_site: AllocSite
+    _cached_hash: int = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        # Include subclass identity (receiver, defining scope, class, etc.).
+        # Rehashing that immutable tree at every PFG/dependency lookup is
+        # particularly costly for nested bound methods and suspended objects.
+        identity = tuple(getattr(self, item.name) for item in fields(self) if item.compare)
+        object.__setattr__(self, "_cached_hash", hash(identity))
+
+    def __hash__(self) -> int:
+        return self._cached_hash
 
     def __str__(self) -> str:
         """String representation showing site and context."""
@@ -225,6 +236,8 @@ class AbstractObject:
 class FunctionObject(AbstractObject):
     """Function object with context sensitivity."""
 
+    __hash__ = AbstractObject.__hash__
+
     container_scope: "Scope"
     ir: "IRFunc"
 
@@ -232,6 +245,8 @@ class FunctionObject(AbstractObject):
 @dataclass(frozen=True)
 class MethodObject(FunctionObject):
     """Function object bound to a defining class and optional receiver."""
+
+    __hash__ = AbstractObject.__hash__
 
     class_obj: "ClassObject"
     instance_obj: Optional["InstanceObject"]
@@ -254,6 +269,8 @@ class MethodObject(FunctionObject):
 class ClassObject(AbstractObject):
     """Abstract user-defined class and its lowered class body."""
 
+    __hash__ = AbstractObject.__hash__
+
     container_scope: "Scope"
     ir: "IRClass"
     base_variables: Tuple["Variable", ...] = ()
@@ -265,6 +282,8 @@ class ClassObject(AbstractObject):
 @dataclass(frozen=True)
 class ModuleObject(AbstractObject):
     """Abstract imported or entry module."""
+
+    __hash__ = AbstractObject.__hash__
 
     ir: "IRModule"
 
@@ -325,6 +344,8 @@ def canonicalize_native_access_path(path: str) -> str:
 class NativeObject(AbstractObject):
     """Canonical object supplied by an external or native Python module."""
 
+    __hash__ = AbstractObject.__hash__
+
     access_path: str
 
     def child(self, field: str) -> "NativeObject":
@@ -344,6 +365,8 @@ class NativeObject(AbstractObject):
 class NativeModuleObject(NativeObject):
     """Canonical root object for an import whose source is not lowered."""
 
+    __hash__ = AbstractObject.__hash__
+
     def __str__(self) -> str:
         return f"<native module {self.access_path}>"
 
@@ -352,6 +375,8 @@ class NativeModuleObject(NativeObject):
 class InstanceObject(AbstractObject):
     """Abstract instance associated with its allocated class object."""
 
+    __hash__ = AbstractObject.__hash__
+
     class_obj: "ClassObject"
 
 
@@ -359,12 +384,16 @@ class InstanceObject(AbstractObject):
 class ConstantObject(AbstractObject):
     """Abstract immutable scalar with a statically known value."""
 
+    __hash__ = AbstractObject.__hash__
+
     value: Union[str, int, float, bool]
 
 
 @dataclass(frozen=True)
 class SlotDescriptorObject(AbstractObject):
     """Synthetic member descriptor introduced by a fixed ``__slots__``."""
+
+    __hash__ = AbstractObject.__hash__
 
     owner: ClassObject
     slot_name: str
@@ -374,35 +403,35 @@ class SlotDescriptorObject(AbstractObject):
 class BuiltinObject(AbstractObject):
     """Builtin object (e.g., built-in functions)."""
 
-    pass
+    __hash__ = AbstractObject.__hash__
 
 
 @dataclass(frozen=True)
 class ListObject(AbstractObject):
     """List object with mutable elements tracked via elem() field."""
 
-    pass
+    __hash__ = AbstractObject.__hash__
 
 
 @dataclass(frozen=True)
 class TupleObject(AbstractObject):
     """Tuple object with immutable elements tracked via position(i) fields."""
 
-    pass
+    __hash__ = AbstractObject.__hash__
 
 
 @dataclass(frozen=True)
 class DictObject(AbstractObject):
     """Dictionary object with values tracked via key(k) and value() fields."""
 
-    pass
+    __hash__ = AbstractObject.__hash__
 
 
 @dataclass(frozen=True)
 class SetObject(AbstractObject):
     """Set object with elements tracked via elem() field."""
 
-    pass
+    __hash__ = AbstractObject.__hash__
 
 
 @dataclass(frozen=True)
@@ -412,6 +441,8 @@ class BuiltinClassObject(AbstractObject):
     Represents the builtin type objects themselves, not instances.
     Used for calls like `list()`, `dict()`, etc.
     """
+
+    __hash__ = AbstractObject.__hash__
 
     builtin_name: str  # Name of the builtin (e.g., "list", "dict", "str")
 
@@ -426,6 +457,8 @@ class BuiltinInstanceObject(AbstractObject):
     Represents instances of builtin types with specific field semantics.
     """
 
+    __hash__ = AbstractObject.__hash__
+
     builtin_type: str  # Type name (e.g., "list", "dict", "str")
 
     def __str__(self) -> str:
@@ -438,6 +471,8 @@ class BuiltinMethodObject(AbstractObject):
 
     Represents methods like list.append, dict.get, etc.
     """
+
+    __hash__ = AbstractObject.__hash__
 
     method_name: str  # Method name (e.g., "append", "get")
     receiver: "AbstractObject"  # The object this method is bound to
@@ -456,6 +491,8 @@ class BuiltinFunctionObject(AbstractObject):
     Represents standalone builtin functions, not methods.
     """
 
+    __hash__ = AbstractObject.__hash__
+
     function_name: str  # Function name (e.g., "len", "iter", "sorted")
 
     def __str__(self) -> str:
@@ -470,6 +507,8 @@ class DictViewObject(AbstractObject):
     instance's attribute cells, so ``obj.__dict__["x"] = v`` and
     ``obj.x = v`` are the same operation.
     """
+
+    __hash__ = AbstractObject.__hash__
 
     instance: "InstanceObject"
 
@@ -487,6 +526,8 @@ class TypeNewObject(AbstractObject):
     that returns an arbitrary sentinel still does not acquire the class.
     """
 
+    __hash__ = AbstractObject.__hash__
+
     def __str__(self) -> str:
         return "<type.__new__ result>"
 
@@ -499,6 +540,8 @@ class SuperObject(AbstractObject):
     intentionally distinct from ``start_type``: Python searches the
     receiver's MRO immediately after the nominated start type.
     """
+
+    __hash__ = AbstractObject.__hash__
 
     start_type: Optional["TypeRef"]
     receiver: Optional["AbstractObject"]
@@ -543,6 +586,8 @@ class GeneratorObject(AbstractObject):
         container_scope: Scope where the generator function is defined
     """
 
+    __hash__ = AbstractObject.__hash__
+
     func_obj: "FunctionObject"
     container_scope: "Scope"
 
@@ -568,6 +613,8 @@ class CoroutineObject(AbstractObject):
         func_obj: The FunctionObject that defines this coroutine
         container_scope: Scope where the async function is defined
     """
+
+    __hash__ = AbstractObject.__hash__
 
     func_obj: "FunctionObject"
     container_scope: "Scope"
