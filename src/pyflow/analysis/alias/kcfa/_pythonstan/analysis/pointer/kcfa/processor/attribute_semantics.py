@@ -39,6 +39,8 @@ from ..object import (
     ObjectFactory,
     InstanceObject,
     MethodObject,
+    ModuleObject,
+    NativeObject,
     SlotDescriptorObject,
     SuperObject,
 )
@@ -76,6 +78,14 @@ class AttributeResolver(Processor):
 
     _READ_INTERCEPT_SKIP = {"__getattribute__", "__getattr__"}
     _WRITE_INTERCEPT_SKIP = {"__setattr__"}
+    _DUNDER_GETATTRIBUTE = attr("__getattribute__")
+    _DUNDER_GETATTR = attr("__getattr__")
+    _DUNDER_SETATTR = attr("__setattr__")
+    _DUNDER_DELATTR = attr("__delattr__")
+    _DUNDER_GET = attr("__get__")
+    _DUNDER_SET = attr("__set__")
+    _DUNDER_DELETE = attr("__delete__")
+    _DYNAMIC_ATTR_FIELD = dynamic_attr()
 
     #: Builtin metamethods that ``super()`` may reach through ``type`` or
     #: the implicit ``object`` base.
@@ -87,6 +97,15 @@ class AttributeResolver(Processor):
         self._installed_builtin_super = set()
         self._class_lookup_sources = {}
         self._instance_lookup_sources = {}
+        self._plain_instance_sources = {}
+        self._active_class_bindings = set()
+        self._pending_class_binding_consumers = {}
+        self._active_class_hooks = set()
+        self._class_hook_bindings = {}
+        self._pending_class_hook_callbacks = {}
+        self._active_getters = set()
+        self._pending_getter_callbacks = {}
+        self._descriptor_magic_watchers = {}
 
     def handle_field_read(
         self,
@@ -114,7 +133,9 @@ class AttributeResolver(Processor):
                 alloc_site=AllocSite(f"<dict-view:{stable_token(base_obj)}>", AllocKind.DICT),
                 instance=base_obj,
             )
-            solver.handle_new_points_to(target_ctx, scope, PointsToSet.singleton(view))
+            solver.handle_new_points_to(
+                target_ctx, scope, PointsToSet.singleton(view, arena=state.arena)
+            )
             return True
         if isinstance(base_obj, InstanceObject):
             raw_instance = state.raw_field(scope, context, base_obj, field)
@@ -145,7 +166,9 @@ class AttributeResolver(Processor):
                     meta_ctx = state.get_variable(class_scope, class_scope.context, meta_var)
                     for meta_obj in state.get_points_to(meta_ctx):
                         solver.handle_new_points_to(
-                            target_ctx, scope, PointsToSet.singleton(meta_obj)
+                            target_ctx,
+                            scope,
+                            PointsToSet.singleton(meta_obj, arena=state.arena),
                         )
                 return True
             self._install_class_lookup(solver, scope, base_obj, field, target_ctx)
@@ -187,7 +210,8 @@ class AttributeResolver(Processor):
                                 ),
                                 method_name="__class_getitem__",
                                 receiver=base_obj,
-                            )
+                            ),
+                            arena=state.arena,
                         ),
                     )
                     solver.mark_semantic_incomplete(
@@ -246,7 +270,11 @@ class AttributeResolver(Processor):
             ),
             value,
         )
-        solver.handle_new_points_to(target_ctx, scope, PointsToSet.singleton(const))
+        solver.handle_new_points_to(
+            target_ctx,
+            scope,
+            PointsToSet.singleton(const, arena=solver.state.arena),
+        )
         return True
 
     @staticmethod
@@ -312,11 +340,13 @@ class AttributeResolver(Processor):
                 )
             )
             state._add_points_flow_edge(
-                PointerFlowEdge(NormalNode(own_field), member_guard, PointerFlowKind.NORMAL)
+                PointerFlowEdge(state.normal_node(own_field), member_guard, PointerFlowKind.NORMAL)
             )
             own_edge = PointerFlowEdge(member_guard, selector, PointerFlowKind.NORMAL)
         else:
-            own_edge = PointerFlowEdge(NormalNode(own_field), selector, PointerFlowKind.NORMAL)
+            own_edge = PointerFlowEdge(
+                state.normal_node(own_field), selector, PointerFlowKind.NORMAL
+            )
         selector.add_edge(own_edge, 0)
         state._add_points_flow_edge(own_edge)
 
@@ -345,6 +375,304 @@ class AttributeResolver(Processor):
             )
         return class_binding
 
+    def _defer_on_class_binding(
+        self,
+        solver: "PointerSolver",
+        class_obj: ClassObject,
+        field: Field,
+        callback,
+    ) -> None:
+        """Invoke ``callback(class_binding)`` once ``class_binding`` is non-empty."""
+        class_binding = self._class_lookup_source(solver, class_obj, field)
+        if (
+            class_binding in self._active_class_bindings
+            or not solver.state.get_points_to(class_binding).is_empty()
+        ):
+            self._active_class_bindings.add(class_binding)
+            callback(class_binding)
+            return
+        pending = self._pending_class_binding_consumers.get(class_binding)
+        if pending is None:
+            pending = []
+            self._pending_class_binding_consumers[class_binding] = pending
+
+            def flush() -> None:
+                if solver.state.get_points_to(class_binding).is_empty():
+                    return
+                self._active_class_bindings.add(class_binding)
+                callbacks = self._pending_class_binding_consumers.pop(class_binding, ())
+                for cb in callbacks:
+                    cb(class_binding)
+
+            solver.state.dependencies.subscribe(
+                ("class-binding-consumers", class_binding),
+                (class_binding,),
+                flush,
+            )
+        pending.append(callback)
+
+    def _defer_instance_hook(
+        self,
+        solver: "PointerSolver",
+        base_obj: InstanceObject,
+        hook_field: Field,
+        callback,
+    ) -> None:
+        """Invoke ``callback()`` only if ``hook_field`` exists on class or instance."""
+        state = solver.state
+        class_obj = base_obj.class_obj
+        class_hook_key = (class_obj, hook_field)
+        if class_hook_key in self._active_class_hooks or state.is_protocol_field_populated(
+            base_obj, hook_field
+        ):
+            callback()
+            return
+
+        activated = False
+
+        def activate_once() -> None:
+            nonlocal activated
+            if activated:
+                return
+            activated = True
+            callback()
+
+        state.register_protocol_field_listener(base_obj, hook_field, activate_once)
+
+        class_binding = self._class_hook_bindings.get(class_hook_key)
+        if class_binding is None:
+            class_binding = self._class_lookup_source(solver, class_obj, hook_field)
+            self._class_hook_bindings[class_hook_key] = class_binding
+        if not state.get_points_to(class_binding).is_empty():
+            self._active_class_hooks.add(class_hook_key)
+            activate_once()
+            return
+
+        pending = self._pending_class_hook_callbacks.get(class_hook_key)
+        if pending is None:
+            pending = []
+            self._pending_class_hook_callbacks[class_hook_key] = pending
+
+            def flush_hook() -> None:
+                if state.get_points_to(class_binding).is_empty():
+                    return
+                self._active_class_hooks.add(class_hook_key)
+                callbacks = self._pending_class_hook_callbacks.pop(class_hook_key, ())
+                for cb in callbacks:
+                    cb()
+
+            state.dependencies.subscribe(
+                ("deferred-class-hook", class_hook_key),
+                (class_binding,),
+                flush_hook,
+            )
+        pending.append(activate_once)
+
+    def _defer_on_getters(
+        self,
+        state,
+        getters: GuardNode,
+        lookup_key,
+        apply_getters,
+    ) -> None:
+        """Subscribe ``apply_getters`` only after ``getters`` becomes non-empty."""
+        if getters in self._active_getters or not state.get_points_to(getters).is_empty():
+            self._active_getters.add(getters)
+            state.dependencies.subscribe(
+                ("property-getters", lookup_key),
+                (getters,),
+                apply_getters,
+                run_initial=not state.get_points_to(getters).is_empty(),
+            )
+            return
+
+        pending = self._pending_getter_callbacks.get(getters)
+        if pending is None:
+            pending = []
+            self._pending_getter_callbacks[getters] = pending
+
+            def flush_getters() -> None:
+                if state.get_points_to(getters).is_empty():
+                    return
+                self._active_getters.add(getters)
+                items = self._pending_getter_callbacks.pop(getters, ())
+                for key, cb in items:
+                    state.dependencies.subscribe(
+                        ("property-getters", key),
+                        (getters,),
+                        cb,
+                        run_initial=True,
+                    )
+
+            state.dependencies.subscribe(
+                ("getters-active", getters),
+                (getters,),
+                flush_getters,
+            )
+        pending.append((lookup_key, apply_getters))
+
+    def _watch_class_descriptor_magic(
+        self,
+        solver: "PointerSolver",
+        class_obj: ClassObject,
+        attr_field: Field,
+        magic_field: Field,
+        callback,
+    ) -> None:
+        """Invoke ``callback()`` only if a class-binding object may expose ``magic_field``."""
+        state = solver.state
+        class_binding = self._class_lookup_source(solver, class_obj, attr_field)
+        watch_key = (class_binding, magic_field)
+        entry = self._descriptor_magic_watchers.get(watch_key)
+        if entry is None:
+            entry = {
+                "active": False,
+                "observed": set(),
+                "watched_providers": set(),
+                "callbacks": [],
+            }
+            self._descriptor_magic_watchers[watch_key] = entry
+
+            def activate() -> None:
+                if entry["active"]:
+                    return
+                entry["active"] = True
+                callbacks = entry["callbacks"]
+                entry["callbacks"] = []
+                for cb in callbacks:
+                    cb()
+
+            def inspect_binding() -> None:
+                if entry["active"]:
+                    return
+                for obj in state.get_points_to(class_binding):
+                    if obj in entry["observed"]:
+                        continue
+                    entry["observed"].add(obj)
+                    if isinstance(obj, (NativeObject, SuperObject, DictViewObject, ModuleObject)):
+                        activate()
+                        return
+                    if state.is_protocol_field_populated(obj, magic_field):
+                        activate()
+                        return
+                    state.register_protocol_field_listener(obj, magic_field, activate)
+                    target_cls = (
+                        obj.class_obj
+                        if isinstance(obj, InstanceObject)
+                        else obj if isinstance(obj, ClassObject) else None
+                    )
+                    if target_cls is not None and target_cls not in entry["watched_providers"]:
+                        entry["watched_providers"].add(target_cls)
+                        provider_binding = self._class_lookup_source(
+                            solver, target_cls, magic_field
+                        )
+                        if not state.get_points_to(provider_binding).is_empty():
+                            activate()
+                            return
+                        state.dependencies.subscribe(
+                            ("desc-magic-provider", class_binding, magic_field, target_cls),
+                            (provider_binding,),
+                            lambda pb=provider_binding: (
+                                activate() if not state.get_points_to(pb).is_empty() else None
+                            ),
+                        )
+
+            inspect_binding()
+            if not entry["active"]:
+                state.dependencies.subscribe(
+                    ("desc-magic-binding", class_binding, magic_field),
+                    (class_binding,),
+                    inspect_binding,
+                )
+
+        if entry["active"]:
+            callback()
+        else:
+            entry["callbacks"].append(callback)
+
+    def _ensure_instance_binding_nodes(
+        self,
+        state,
+        class_binding: ClassBindingNode,
+        class_obj: ClassObject,
+        field: Field,
+        instance_obj: InstanceObject,
+    ):
+        binding_key = (class_obj, field, instance_obj)
+        cached = self._instance_lookup_sources.get(binding_key)
+        if cached is not None:
+            return cached
+        instance_binding = InstanceBindingNode(instance_obj, (class_obj, field))
+        state._add_points_flow_edge(
+            PointerFlowEdge(class_binding, instance_binding, PointerFlowKind.NORMAL)
+        )
+        ordinary = GuardNode(
+            lambda _edge, pts: PointsToSet.from_objects(
+                (obj for obj in pts if not (isinstance(obj, MethodObject) and obj.ir.is_getter)),
+                arena=state.arena,
+            )
+        )
+        state._add_points_flow_edge(
+            PointerFlowEdge(instance_binding, ordinary, PointerFlowKind.NORMAL)
+        )
+        getters = GuardNode(
+            lambda _edge, pts: PointsToSet.from_objects(
+                (obj for obj in pts if isinstance(obj, MethodObject) and obj.ir.is_getter),
+                arena=state.arena,
+            )
+        )
+        state._add_points_flow_edge(
+            PointerFlowEdge(instance_binding, getters, PointerFlowKind.NORMAL)
+        )
+        result = (instance_binding, ordinary, getters)
+        self._instance_lookup_sources[binding_key] = result
+        return result
+
+    def _ensure_plain_instance_source(
+        self,
+        solver: "PointerSolver",
+        class_obj: ClassObject,
+        attr_field: Field,
+        attr_name: str,
+        instance_obj: InstanceObject,
+        class_binding: ClassBindingNode,
+    ):
+        state = solver.state
+        instance_binding, ordinary, getters = self._ensure_instance_binding_nodes(
+            state, class_binding, class_obj, attr_field, instance_obj
+        )
+        plain_key = (class_obj, attr_field, instance_obj)
+        plain_class_values = self._plain_instance_sources.get(plain_key)
+        if plain_class_values is None:
+            owner_is_dataclass = self._is_dataclass_class(class_obj)
+
+            def plain_class_objects(pts):
+                dataclass_fields = getattr(solver, "_dataclass_field_names", {}).get(
+                    class_obj, set()
+                )
+                for obj in pts:
+                    if isinstance(obj, SlotDescriptorObject):
+                        continue
+                    if attr_name in dataclass_fields:
+                        continue
+                    if owner_is_dataclass and isinstance(obj, InstanceObject):
+                        owner_name = getattr(obj.class_obj.ir, "get_qualname", lambda: "")()
+                        if owner_name.rsplit(".", 1)[-1] == "Field":
+                            continue
+                    yield obj
+
+            plain_class_values = GuardNode(
+                lambda _edge, pts: PointsToSet.from_objects(
+                    plain_class_objects(pts),
+                    arena=state.arena,
+                )
+            )
+            state._add_points_flow_edge(
+                PointerFlowEdge(ordinary, plain_class_values, PointerFlowKind.NORMAL)
+            )
+            self._plain_instance_sources[plain_key] = plain_class_values
+        return instance_binding, ordinary, getters, plain_class_values
+
     def _install_class_lookup(
         self,
         solver: "PointerSolver",
@@ -367,42 +695,21 @@ class AttributeResolver(Processor):
             return
         self._installed_field_lookups.add(lookup_key)
 
-        class_binding = self._class_lookup_source(solver, class_obj, field)
-        source_node = class_binding
-        if instance_obj is not None:
-            binding_key = (class_obj, field, instance_obj)
-            cached = self._instance_lookup_sources.get(binding_key)
-            if cached is None:
-                instance_binding = InstanceBindingNode(instance_obj, (class_obj, field))
-                state._add_points_flow_edge(
-                    PointerFlowEdge(class_binding, instance_binding, PointerFlowKind.NORMAL)
+        if instance_obj is None:
+            class_binding = self._class_lookup_source(solver, class_obj, field)
+            state._add_points_flow_edge(
+                PointerFlowEdge(
+                    class_binding,
+                    state.normal_node(target_ctx),
+                    PointerFlowKind.NORMAL,
                 )
-                ordinary = GuardNode(
-                    lambda _edge, pts: PointsToSet.from_objects(
-                        (
-                            obj
-                            for obj in pts
-                            if not (isinstance(obj, MethodObject) and obj.ir.is_getter)
-                        ),
-                        arena=state.arena,
-                    )
-                )
-                state._add_points_flow_edge(
-                    PointerFlowEdge(instance_binding, ordinary, PointerFlowKind.NORMAL)
-                )
-                getters = GuardNode(
-                    lambda _edge, pts: PointsToSet.from_objects(
-                        (obj for obj in pts if isinstance(obj, MethodObject) and obj.ir.is_getter),
-                        arena=state.arena,
-                    )
-                )
-                state._add_points_flow_edge(
-                    PointerFlowEdge(instance_binding, getters, PointerFlowKind.NORMAL)
-                )
-                self._instance_lookup_sources[binding_key] = (instance_binding, ordinary, getters)
-            else:
-                instance_binding, ordinary, getters = cached
+            )
+            return
 
+        def connect_instance_lookup(class_binding: ClassBindingNode) -> None:
+            _instance_binding, ordinary, getters = self._ensure_instance_binding_nodes(
+                state, class_binding, class_obj, field, instance_obj
+            )
             applied = set()
 
             def apply_getters():
@@ -416,7 +723,11 @@ class AttributeResolver(Processor):
                         f"$getter@{stable_token(lookup_key, method)}", VariableKind.TEMPORARY
                     )
                     callee_ctx = state.get_variable(scope, target_ctx.context, callee)
-                    solver.handle_new_points_to(callee_ctx, scope, PointsToSet.singleton(method))
+                    solver.handle_new_points_to(
+                        callee_ctx,
+                        scope,
+                        PointsToSet.singleton(method, arena=state.arena),
+                    )
                     solver.add_constraint(
                         scope,
                         target_ctx.context,
@@ -429,20 +740,16 @@ class AttributeResolver(Processor):
                         ),
                     )
 
-            state.dependencies.subscribe(
-                ("property-getters", lookup_key),
-                (getters,),
-                apply_getters,
-                run_initial=not state.get_points_to(getters).is_empty(),
+            self._defer_on_getters(state, getters, lookup_key, apply_getters)
+            state._add_points_flow_edge(
+                PointerFlowEdge(
+                    ordinary,
+                    state.normal_node(target_ctx),
+                    PointerFlowKind.NORMAL,
+                )
             )
-            source_node = ordinary
-        state._add_points_flow_edge(
-            PointerFlowEdge(
-                source_node,
-                NormalNode(target_ctx),
-                PointerFlowKind.NORMAL,
-            )
-        )
+
+        self._defer_on_class_binding(solver, class_obj, field, connect_instance_lookup)
 
     def _install_super_lookup(
         self,
@@ -599,8 +906,10 @@ class AttributeResolver(Processor):
         )
         method_var = Variable(f"$super_builtin@{stable_token(key)}", VariableKind.TEMPORARY)
         method_ctx = state.get_variable(scope, scope.context, method_var)
-        solver.handle_new_points_to(method_ctx, scope, PointsToSet.singleton(method_obj))
-        edge = PointerFlowEdge(NormalNode(method_ctx), selector, PointerFlowKind.NORMAL)
+        solver.handle_new_points_to(
+            method_ctx, scope, PointsToSet.singleton(method_obj, arena=state.arena)
+        )
+        edge = PointerFlowEdge(state.normal_node(method_ctx), selector, PointerFlowKind.NORMAL)
         selector.add_edge(edge, 1 << 20)
         state._add_points_flow_edge(edge)
         return True
@@ -660,6 +969,7 @@ class AttributeResolver(Processor):
         pts: "PointsToSet",
     ) -> None:
         attr_field, attr_name = self._resolve_attr(constraint.attr)
+        non_instances = []
         for base_obj in pts:
             if isinstance(base_obj, InstanceObject):
                 self._apply_instance_attr_read(
@@ -672,17 +982,19 @@ class AttributeResolver(Processor):
                     call_site=constraint.call_site,
                 )
             else:
-                solver._apply_load(
-                    scope,
-                    base_ctx,
-                    LoadConstraint(
-                        base=constraint.base,
-                        field=attr_field,
-                        target=constraint.target,
-                        site=constraint.call_site.statement,
-                    ),
-                    PointsToSet.singleton(base_obj),
-                )
+                non_instances.append(base_obj)
+        if non_instances:
+            solver._apply_load(
+                scope,
+                base_ctx,
+                LoadConstraint(
+                    base=constraint.base,
+                    field=attr_field,
+                    target=constraint.target,
+                    site=constraint.call_site.statement,
+                ),
+                PointsToSet.from_objects(non_instances, arena=solver.state.arena),
+            )
 
     def _apply_attr_write(
         self,
@@ -693,6 +1005,7 @@ class AttributeResolver(Processor):
         pts: "PointsToSet",
     ) -> None:
         attr_field, attr_name = self._resolve_attr(constraint.attr)
+        non_instances = []
         for base_obj in pts:
             if isinstance(base_obj, InstanceObject):
                 self._apply_instance_attr_write(
@@ -705,18 +1018,20 @@ class AttributeResolver(Processor):
                     call_site=constraint.call_site,
                 )
             else:
-                site = getattr(constraint.call_site, "statement", constraint.call_site)
-                solver._apply_store(
-                    scope,
-                    base_ctx,
-                    StoreConstraint(
-                        base=constraint.base,
-                        field=attr_field,
-                        source=constraint.source,
-                        site=site,
-                    ),
-                    PointsToSet.singleton(base_obj),
-                )
+                non_instances.append(base_obj)
+        if non_instances:
+            site = getattr(constraint.call_site, "statement", constraint.call_site)
+            solver._apply_store(
+                scope,
+                base_ctx,
+                StoreConstraint(
+                    base=constraint.base,
+                    field=attr_field,
+                    source=constraint.source,
+                    site=site,
+                ),
+                PointsToSet.from_objects(non_instances, arena=solver.state.arena),
+            )
 
     def _apply_attr_delete(
         self,
@@ -766,8 +1081,8 @@ class AttributeResolver(Processor):
             state._worklist.add(
                 (
                     scope,
-                    NormalNode(target_ctx),
-                    PointsToSet.singleton(class_obj),
+                    state.normal_node(target_ctx),
+                    PointsToSet.singleton(class_obj, arena=state.arena),
                 )
             )
             return
@@ -794,9 +1109,21 @@ class AttributeResolver(Processor):
                 alloc_site=AllocSite(f"<dict-view:{stable_token(base_obj)}>", AllocKind.DICT),
                 instance=base_obj,
             )
-            state._worklist.add((scope, NormalNode(target_ctx), PointsToSet.singleton(view)))
+            state._worklist.add(
+                (
+                    scope,
+                    state.normal_node(target_ctx),
+                    PointsToSet.singleton(view, arena=state.arena),
+                )
+            )
             return
-        attr_token = self._attr_token(attr_name)
+        attr_token = None
+
+        def get_attr_token() -> str:
+            nonlocal attr_token
+            if attr_token is None:
+                attr_token = self._attr_token(attr_name)
+            return attr_token
 
         def instance_var():
             return self._make_object_var(
@@ -805,7 +1132,7 @@ class AttributeResolver(Processor):
                 base_obj,
                 "attr_self",
                 call_site,
-                f"{attr_token}@{stable_token(base_obj)}",
+                f"{get_attr_token()}@{stable_token(base_obj)}",
             )
 
         def class_var():
@@ -815,13 +1142,12 @@ class AttributeResolver(Processor):
                 class_obj,
                 "attr_cls",
                 call_site,
-                f"{attr_token}@{stable_token(class_obj)}",
+                f"{get_attr_token()}@{stable_token(class_obj)}",
             )
 
         def hook_args(_callee):
             return (self._make_const_name_var(solver, scope, attr_name, call_site),)
 
-        class_obj = base_obj.class_obj
         builtin_base = state.builtin_base_name(class_obj)
         if builtin_base and attr_name in state._get_builtin_methods_for_type(builtin_base):
             # ``class B(list)`` instances expose the list method table.
@@ -832,31 +1158,35 @@ class AttributeResolver(Processor):
                 receiver=base_obj,
                 receiver_var=instance_var(),
             )
-            state._worklist.add((scope, NormalNode(target_ctx), PointsToSet.singleton(method_obj)))
+            state._worklist.add(
+                (
+                    scope,
+                    state.normal_node(target_ctx),
+                    PointsToSet.singleton(method_obj, arena=state.arena),
+                )
+            )
         if attr_name not in self._READ_INTERCEPT_SKIP:
-            solver._install_optional_object_method_call(
-                scope,
-                context,
-                owner=base_obj,
-                field=attr("__getattribute__"),
-                key_=("attribute-hook", lookup_key, "__getattribute__"),
-                args_factory=hook_args,
-                kwargs=(),
-                target=target_var,
-                call_site=call_site,
+            self._defer_instance_hook(
+                solver,
+                base_obj,
+                self._DUNDER_GETATTRIBUTE,
+                lambda: solver._install_optional_object_method_call(
+                    scope,
+                    context,
+                    owner=base_obj,
+                    field=self._DUNDER_GETATTRIBUTE,
+                    key_=("attribute-hook", lookup_key, "__getattribute__"),
+                    args_factory=hook_args,
+                    kwargs=(),
+                    target=target_var,
+                    call_site=call_site,
+                ),
             )
 
         # These candidates are all may-values; no priority filtering occurs.
         # Join directly into the result instead of scheduling an extra union node.
-        result_node = NormalNode(target_ctx)
+        result_node = state.normal_node(target_ctx)
 
-        class_field = self._get_class_field(
-            solver,
-            scope,
-            class_obj,
-            attr_field,
-            instance_obj=base_obj,
-        )
         if state.instance_field_allowed(class_obj, attr_field):
             instance_field = state.raw_field(scope, context, base_obj, attr_field)
             # Suppressing an instance value requires proving that the class
@@ -866,104 +1196,123 @@ class AttributeResolver(Processor):
             # Instance ``__dict__`` entries are plain values: unlike class
             # attributes they do not get descriptor binding.
             instance_edge = PointerFlowEdge(
-                NormalNode(instance_field), result_node, PointerFlowKind.NORMAL
+                state.normal_node(instance_field), result_node, PointerFlowKind.NORMAL
             )
             state._add_points_flow_edge(instance_edge)
 
-        if attr_field != dynamic_attr() and not is_dunder_name(attr_field.name):
+        if attr_field != self._DYNAMIC_ATTR_FIELD and not is_dunder_name(attr_field.name):
             # ``setattr(obj, <non-constant name>, value)`` writes the dynamic
             # cell; any named read may observe it.
-            dynamic_field = state.raw_field(scope, context, base_obj, dynamic_attr())
-            dynamic_edge = PointerFlowEdge(
-                NormalNode(dynamic_field), result_node, PointerFlowKind.NORMAL
+            state.register_dynamic_attr_reader(scope, context, base_obj, target_ctx)
+
+        def install_class_and_descriptor_flow(class_binding: ClassBindingNode) -> None:
+            _instance_binding, ordinary, getters, plain_class_values = (
+                self._ensure_plain_instance_source(
+                    solver,
+                    class_obj,
+                    attr_field,
+                    attr_name,
+                    base_obj,
+                    class_binding,
+                )
             )
-            state._add_points_flow_edge(dynamic_edge)
+            getter_lookup_key = ("class-lookup", class_obj, attr_field, target_ctx, base_obj)
+            applied = set()
 
-        descriptor_var = self._make_temp_var(
-            "descriptor", call_site, f"{attr_token}@{stable_token(base_obj)}"
-        )
-        descriptor_ctx = state.get_variable(scope, context, descriptor_var)
-        state._add_points_flow_edge(
-            PointerFlowEdge(
-                NormalNode(class_field),
-                NormalNode(descriptor_ctx),
-                PointerFlowKind.NORMAL,
-            )
-        )
-
-        descriptor_get_var = self._make_temp_var(
-            "descriptor_get", call_site, f"{attr_token}@{stable_token(base_obj)}"
-        )
-        solver.add_constraint(
-            scope,
-            context,
-            LoadConstraint(
-                base=descriptor_var,
-                field=attr("__get__"),
-                target=descriptor_get_var,
-            ),
-        )
-        solver._schedule_optional_call(
-            scope,
-            context,
-            state.get_variable(scope, context, descriptor_get_var),
-            ("descriptor-read", lookup_key),
-            lambda _callee: (instance_var(), class_var()),
-            (),
-            target_var,
-            call_site,
-        )
-        # A later-discovered __get__ must not invalidate an earlier classification
-        # as a plain value.  Passing the class value as well is a sound, monotone
-        # over-approximation of the descriptor/plain split.
-        owner_is_dataclass = self._is_dataclass_class(class_obj)
-
-        def plain_class_objects(pts):
-            dataclass_fields = getattr(solver, "_dataclass_field_names", {}).get(class_obj, set())
-            for obj in pts:
-                if isinstance(obj, SlotDescriptorObject):
-                    continue
-                if attr_name in dataclass_fields:
-                    # Dataclass field defaults live in the class namespace but
-                    # every constructed instance has its own field cell (set
-                    # by the solver's dataclass model).
-                    continue
-                if owner_is_dataclass and isinstance(obj, InstanceObject):
-                    owner_name = getattr(obj.class_obj.ir, "get_qualname", lambda: "")()
-                    if owner_name.rsplit(".", 1)[-1] == "Field":
-                        # ``field(...)`` is dataclass metadata, not the value
-                        # of the annotated instance attribute.  Keeping it in
-                        # the class-field flow made ``d.items`` resolve to a
-                        # ``Field`` object instead of the default list.
+            def apply_getters():
+                for method in state.get_points_to(getters):
+                    if not isinstance(method, MethodObject) or not method.ir.is_getter:
                         continue
-                yield obj
+                    if method in applied:
+                        continue
+                    applied.add(method)
+                    callee = Variable(
+                        f"$getter@{stable_token(getter_lookup_key, method)}",
+                        VariableKind.TEMPORARY,
+                    )
+                    callee_ctx = state.get_variable(scope, target_ctx.context, callee)
+                    solver.handle_new_points_to(
+                        callee_ctx,
+                        scope,
+                        PointsToSet.singleton(method, arena=state.arena),
+                    )
+                    solver.add_constraint(
+                        scope,
+                        target_ctx.context,
+                        CallConstraint(
+                            callee=callee,
+                            args=(),
+                            kwargs=(),
+                            target=target_ctx.content,
+                            call_site=CallSite(method.ir, scope_name=scope.stmt.get_qualname()),
+                        ),
+                    )
 
-        plain_class_values = GuardNode(
-            lambda _edge, pts: PointsToSet.from_objects(
-                plain_class_objects(pts),
-                arena=state.arena,
+            self._defer_on_getters(state, getters, getter_lookup_key, apply_getters)
+            state._add_points_flow_edge(
+                PointerFlowEdge(plain_class_values, result_node, PointerFlowKind.NORMAL)
             )
+
+            def install_descriptor_get() -> None:
+                tok = f"{get_attr_token()}@{stable_token(base_obj)}"
+                descriptor_var = self._make_temp_var("descriptor", call_site, tok)
+                descriptor_ctx = state.get_variable(scope, context, descriptor_var)
+                state._add_points_flow_edge(
+                    PointerFlowEdge(
+                        ordinary,
+                        state.normal_node(descriptor_ctx),
+                        PointerFlowKind.NORMAL,
+                    )
+                )
+                descriptor_get_var = self._make_temp_var("descriptor_get", call_site, tok)
+                solver.add_constraint(
+                    scope,
+                    context,
+                    LoadConstraint(
+                        base=descriptor_var,
+                        field=self._DUNDER_GET,
+                        target=descriptor_get_var,
+                    ),
+                )
+                solver._schedule_optional_call(
+                    scope,
+                    context,
+                    state.get_variable(scope, context, descriptor_get_var),
+                    ("descriptor-read", lookup_key),
+                    lambda _callee: (instance_var(), class_var()),
+                    (),
+                    target_var,
+                    call_site,
+                )
+
+            self._watch_class_descriptor_magic(
+                solver,
+                class_obj,
+                attr_field,
+                self._DUNDER_GET,
+                install_descriptor_get,
+            )
+
+        self._defer_on_class_binding(
+            solver, class_obj, attr_field, install_class_and_descriptor_flow
         )
-        class_guard_edge = PointerFlowEdge(
-            NormalNode(class_field),
-            plain_class_values,
-            PointerFlowKind.NORMAL,
-        )
-        state._add_points_flow_edge(class_guard_edge)
-        class_edge = PointerFlowEdge(plain_class_values, result_node, PointerFlowKind.NORMAL)
-        state._add_points_flow_edge(class_edge)
 
         if attr_name not in self._READ_INTERCEPT_SKIP:
-            solver._install_optional_object_method_call(
-                scope,
-                context,
-                owner=base_obj,
-                field=attr("__getattr__"),
-                key_=("attribute-hook", lookup_key, "__getattr__"),
-                args_factory=hook_args,
-                kwargs=(),
-                target=target_var,
-                call_site=call_site,
+            self._defer_instance_hook(
+                solver,
+                base_obj,
+                self._DUNDER_GETATTR,
+                lambda: solver._install_optional_object_method_call(
+                    scope,
+                    context,
+                    owner=base_obj,
+                    field=self._DUNDER_GETATTR,
+                    key_=("attribute-hook", lookup_key, "__getattr__"),
+                    args_factory=hook_args,
+                    kwargs=(),
+                    target=target_var,
+                    call_site=call_site,
+                ),
             )
 
     def _apply_instance_attr_write(
@@ -978,86 +1327,115 @@ class AttributeResolver(Processor):
     ) -> None:
         state = solver.state
         context = scope.context
-        attr_token = self._attr_token(attr_name)
-
-        inst_var = self._make_object_var(
-            solver,
-            scope,
-            base_obj,
-            "attr_self",
-            call_site,
-            f"{attr_token}@{stable_token(base_obj)}",
-        )
-        name_var = self._make_const_name_var(solver, scope, attr_name, call_site)
         source_ctx = state.get_variable(scope, context, source_var)
-
         class_obj = base_obj.class_obj
-        class_field = self._get_class_field(solver, scope, class_obj, attr_field)
+        write_key = ("instance-write", scope, base_obj, attr_field, source_ctx, call_site)
+        if write_key in self._installed_field_lookups:
+            return
+        self._installed_field_lookups.add(write_key)
+
+        attr_token = None
+
+        def get_attr_token() -> str:
+            nonlocal attr_token
+            if attr_token is None:
+                attr_token = self._attr_token(attr_name)
+            return attr_token
+
+        def inst_var():
+            return self._make_object_var(
+                solver,
+                scope,
+                base_obj,
+                "attr_self",
+                call_site,
+                f"{get_attr_token()}@{stable_token(base_obj)}",
+            )
+
         # Keep the ordinary instance write unless a data descriptor is known on
         # every abstract execution.  The PFG cannot retract a write that escaped
         # before descriptor discovery.
         if state.instance_field_allowed(class_obj, attr_field):
-            instance_field = state.raw_field(scope, context, base_obj, attr_field)
+            if attr_field == self._DYNAMIC_ATTR_FIELD:
+                instance_field = state.activate_dynamic_attr_writer(scope, context, base_obj)
+            else:
+                instance_field = state.raw_field(scope, context, base_obj, attr_field)
             state._add_var_points_flow(source_ctx, instance_field)
 
-        # Route every current and future class-field candidate through __set__.
-        # Non-descriptors simply produce no callable target, while descriptors
-        # discovered later are handled incrementally by the load constraint.
-        descriptor_var = self._make_temp_var(
-            "descriptor", call_site, f"{attr_token}@{stable_token(base_obj)}"
-        )
-        descriptor_ctx = state.get_variable(scope, context, descriptor_var)
-        state._add_var_points_flow(class_field, descriptor_ctx)
-        set_var = self._make_temp_var(
-            "descriptor_set", call_site, f"{attr_token}@{stable_token(base_obj)}"
-        )
-        solver.add_constraint(
-            scope,
-            context,
-            LoadConstraint(
-                base=descriptor_var,
-                field=attr("__set__"),
-                target=set_var,
-            ),
-        )
-        solver.add_constraint(
-            scope,
-            context,
-            CallConstraint(
-                callee=set_var,
-                args=(inst_var, source_var),
-                kwargs=(),
-                target=None,
-                call_site=call_site,
-            ),
-        )
+        # Route every current and future descriptor candidate through __set__
+        # lazily when the class attribute becomes non-empty and may provide __set__.
+        def install_descriptor_set(class_binding: ClassBindingNode) -> None:
+            def wire_set() -> None:
+                tok = f"{get_attr_token()}@{stable_token(base_obj)}"
+                descriptor_var = self._make_temp_var("descriptor", call_site, tok)
+                descriptor_ctx = state.get_variable(scope, context, descriptor_var)
+                state._add_points_flow_edge(
+                    PointerFlowEdge(
+                        class_binding,
+                        state.normal_node(descriptor_ctx),
+                        PointerFlowKind.NORMAL,
+                    )
+                )
+                set_var = self._make_temp_var("descriptor_set", call_site, tok)
+                solver.add_constraint(
+                    scope,
+                    context,
+                    LoadConstraint(
+                        base=descriptor_var,
+                        field=self._DUNDER_SET,
+                        target=set_var,
+                    ),
+                )
+                solver.add_constraint(
+                    scope,
+                    context,
+                    CallConstraint(
+                        callee=set_var,
+                        args=(inst_var(), source_var),
+                        kwargs=(),
+                        target=None,
+                        call_site=call_site,
+                    ),
+                )
+
+            self._watch_class_descriptor_magic(
+                solver,
+                class_obj,
+                attr_field,
+                self._DUNDER_SET,
+                wire_set,
+            )
+
+        self._defer_on_class_binding(solver, class_obj, attr_field, install_descriptor_set)
 
         if attr_name not in self._WRITE_INTERCEPT_SKIP:
-            setattr_var = self._make_temp_var(
-                "setattr",
-                call_site,
-                f"{attr_token}@{stable_token(base_obj)}",
-            )
-            solver.add_constraint(
-                scope,
-                context,
-                LoadConstraint(
-                    base=inst_var,
-                    field=attr("__setattr__"),
-                    target=setattr_var,
-                ),
-            )
-            solver.add_constraint(
-                scope,
-                context,
-                CallConstraint(
-                    callee=setattr_var,
-                    args=(name_var, source_var),
-                    kwargs=(),
-                    target=None,
-                    call_site=call_site,
-                ),
-            )
+
+            def wire_setattr() -> None:
+                tok = f"{get_attr_token()}@{stable_token(base_obj)}"
+                setattr_var = self._make_temp_var("setattr", call_site, tok)
+                solver.add_constraint(
+                    scope,
+                    context,
+                    LoadConstraint(
+                        base=inst_var(),
+                        field=self._DUNDER_SETATTR,
+                        target=setattr_var,
+                    ),
+                )
+                name_var = self._make_const_name_var(solver, scope, attr_name, call_site)
+                solver.add_constraint(
+                    scope,
+                    context,
+                    CallConstraint(
+                        callee=setattr_var,
+                        args=(name_var, source_var),
+                        kwargs=(),
+                        target=None,
+                        call_site=call_site,
+                    ),
+                )
+
+            self._defer_instance_hook(solver, base_obj, self._DUNDER_SETATTR, wire_setattr)
 
     def _apply_instance_attr_delete(
         self,
@@ -1069,57 +1447,95 @@ class AttributeResolver(Processor):
         call_site,
     ) -> None:
         context = scope.context
-        token = f"{self._attr_token(attr_name)}@{stable_token(base_obj)}"
-        inst_var = self._make_object_var(
-            solver, scope, base_obj, "attr_delete_self", call_site, token
-        )
-        name_var = self._make_const_name_var(solver, scope, attr_name, call_site)
-        class_field = self._get_class_field(solver, scope, base_obj.class_obj, attr_field)
-        descriptor_var = self._make_temp_var("delete_descriptor", call_site, token)
-        descriptor_ctx = solver.state.get_variable(scope, context, descriptor_var)
-        solver.state._add_var_points_flow(class_field, descriptor_ctx)
-        delete_var = self._make_temp_var("descriptor_delete", call_site, token)
-        solver.add_constraint(
-            scope,
-            context,
-            LoadConstraint(
-                base=descriptor_var,
-                field=attr("__delete__"),
-                target=delete_var,
-            ),
-        )
-        solver.add_constraint(
-            scope,
-            context,
-            CallConstraint(
-                callee=delete_var,
-                args=(inst_var,),
-                kwargs=(),
-                target=None,
-                call_site=call_site,
-            ),
-        )
-        delattr_var = self._make_temp_var("delattr", call_site, token)
-        solver.add_constraint(
-            scope,
-            context,
-            LoadConstraint(
-                base=inst_var,
-                field=attr("__delattr__"),
-                target=delattr_var,
-            ),
-        )
-        solver.add_constraint(
-            scope,
-            context,
-            CallConstraint(
-                callee=delattr_var,
-                args=(name_var,),
-                kwargs=(),
-                target=None,
-                call_site=call_site,
-            ),
-        )
+        state = solver.state
+        class_obj = base_obj.class_obj
+        del_key = ("instance-delete", scope, base_obj, attr_field, call_site)
+        if del_key in self._installed_field_lookups:
+            return
+        self._installed_field_lookups.add(del_key)
+
+        token_val = None
+
+        def get_token() -> str:
+            nonlocal token_val
+            if token_val is None:
+                token_val = f"{self._attr_token(attr_name)}@{stable_token(base_obj)}"
+            return token_val
+
+        def inst_var():
+            return self._make_object_var(
+                solver, scope, base_obj, "attr_delete_self", call_site, get_token()
+            )
+
+        def install_descriptor_delete(class_binding: ClassBindingNode) -> None:
+            def wire_delete() -> None:
+                tok = get_token()
+                descriptor_var = self._make_temp_var("delete_descriptor", call_site, tok)
+                descriptor_ctx = state.get_variable(scope, context, descriptor_var)
+                state._add_points_flow_edge(
+                    PointerFlowEdge(
+                        class_binding,
+                        state.normal_node(descriptor_ctx),
+                        PointerFlowKind.NORMAL,
+                    )
+                )
+                delete_var = self._make_temp_var("descriptor_delete", call_site, tok)
+                solver.add_constraint(
+                    scope,
+                    context,
+                    LoadConstraint(
+                        base=descriptor_var,
+                        field=self._DUNDER_DELETE,
+                        target=delete_var,
+                    ),
+                )
+                solver.add_constraint(
+                    scope,
+                    context,
+                    CallConstraint(
+                        callee=delete_var,
+                        args=(inst_var(),),
+                        kwargs=(),
+                        target=None,
+                        call_site=call_site,
+                    ),
+                )
+
+            self._watch_class_descriptor_magic(
+                solver,
+                class_obj,
+                attr_field,
+                self._DUNDER_DELETE,
+                wire_delete,
+            )
+
+        self._defer_on_class_binding(solver, class_obj, attr_field, install_descriptor_delete)
+
+        def wire_delattr() -> None:
+            delattr_var = self._make_temp_var("delattr", call_site, get_token())
+            solver.add_constraint(
+                scope,
+                context,
+                LoadConstraint(
+                    base=inst_var(),
+                    field=self._DUNDER_DELATTR,
+                    target=delattr_var,
+                ),
+            )
+            name_var = self._make_const_name_var(solver, scope, attr_name, call_site)
+            solver.add_constraint(
+                scope,
+                context,
+                CallConstraint(
+                    callee=delattr_var,
+                    args=(name_var,),
+                    kwargs=(),
+                    target=None,
+                    call_site=call_site,
+                ),
+            )
+
+        self._defer_instance_hook(solver, base_obj, self._DUNDER_DELATTR, wire_delattr)
 
     @staticmethod
     def _is_dataclass_class(class_obj: ClassObject) -> bool:
@@ -1203,7 +1619,9 @@ class AttributeResolver(Processor):
             kind=VariableKind.TEMPORARY,
         )
         ctx_var = solver.state.get_variable(scope, scope.context, var)
-        solver.handle_new_points_to(ctx_var, scope, PointsToSet.singleton(obj))
+        solver.handle_new_points_to(
+            ctx_var, scope, PointsToSet.singleton(obj, arena=solver.state.arena)
+        )
         return var
 
     def _get_class_field(

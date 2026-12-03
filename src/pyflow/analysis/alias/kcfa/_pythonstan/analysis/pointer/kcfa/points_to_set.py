@@ -20,6 +20,60 @@ if TYPE_CHECKING:
 __all__ = ["AnalysisArena", "PointsToSet"]
 
 
+_FUNCTION_OBJECT_TYPE = None
+_METHOD_OBJECT_TYPE = None
+_ARENA_OBJECT_TYPES = None
+
+
+def _get_function_object_type():
+    global _FUNCTION_OBJECT_TYPE
+    if _FUNCTION_OBJECT_TYPE is None:
+        from .object import FunctionObject
+
+        _FUNCTION_OBJECT_TYPE = FunctionObject
+    return _FUNCTION_OBJECT_TYPE
+
+
+def _get_method_object_type():
+    global _METHOD_OBJECT_TYPE
+    if _METHOD_OBJECT_TYPE is None:
+        from .object import MethodObject
+
+        _METHOD_OBJECT_TYPE = MethodObject
+    return _METHOD_OBJECT_TYPE
+
+
+def _get_arena_object_types():
+    global _ARENA_OBJECT_TYPES
+    if _ARENA_OBJECT_TYPES is None:
+        from .object import (
+            BuiltinClassObject,
+            BuiltinFunctionObject,
+            BuiltinMethodObject,
+            ClassObject,
+            FunctionObject,
+            MethodObject,
+            SuperObject,
+            summarize_object,
+        )
+
+        _ARENA_OBJECT_TYPES = (
+            FunctionObject,
+            MethodObject,
+            SuperObject,
+            (
+                FunctionObject,
+                MethodObject,
+                ClassObject,
+                BuiltinFunctionObject,
+                BuiltinMethodObject,
+                BuiltinClassObject,
+            ),
+            summarize_object,
+        )
+    return _ARENA_OBJECT_TYPES
+
+
 class AnalysisArena:
     """Analysis-local interner assigning dense bit positions to objects.
 
@@ -31,10 +85,16 @@ class AnalysisArena:
     def __init__(self) -> None:
         self._obj_to_id: Dict["AbstractObject", int] = {}
         self._id_to_obj: List["AbstractObject"] = []
+        self._summarized_ids: List[int] = []
         # Bitset of interned function/method objects.  Method rebinding checks
         # this before scanning a points-to set, which keeps class lookups cheap
         # on large programs where most objects are not callables.
         self.callable_mask = 0
+        self.super_mask = 0
+        self.callable_target_mask = 0
+        self._classmethod_mask = 0
+        self._instancemethod_mask = 0
+        self._summary_self_mask = 0
 
     def intern(self, obj: "AbstractObject") -> int:
         existing = self._obj_to_id.get(obj)
@@ -43,11 +103,76 @@ class AnalysisArena:
         object_id = len(self._id_to_obj)
         self._obj_to_id[obj] = object_id
         self._id_to_obj.append(obj)
-        from .object import FunctionObject
-
-        if isinstance(obj, FunctionObject):
-            self.callable_mask |= 1 << object_id
+        self._summarized_ids.append(-1)
+        bit = 1 << object_id
+        func_t, method_t, super_t, callable_targets, _summarize = _get_arena_object_types()
+        if isinstance(obj, func_t):
+            self.callable_mask |= bit
+        if isinstance(obj, method_t):
+            if obj.alloc_site.stmt.is_class_method:
+                self._classmethod_mask |= bit
+            else:
+                self._instancemethod_mask |= bit
+        if isinstance(obj, super_t):
+            self.super_mask |= bit
+        if isinstance(obj, callable_targets):
+            self.callable_target_mask |= bit
         return object_id
+
+    def summarize(self, pts: "PointsToSet") -> "PointsToSet":
+        """Summarize every object in ``pts`` using cached arena bitmasks."""
+        if pts.is_empty():
+            return PointsToSet.empty(self)
+        if pts.arena is not self:
+            pts = pts.rebase(self)
+        self_mask = self._summary_self_mask
+        total_mask = pts.objs_mask | pts.classmethods_mask | pts.instancemethods_mask
+        todo_mask = total_mask & ~self_mask
+        if todo_mask == 0:
+            return pts
+        new_objs = pts.objs_mask & self_mask
+        new_cm = pts.classmethods_mask & self_mask
+        new_im = pts.instancemethods_mask & self_mask
+        summarized_ids = self._summarized_ids
+        id_to_obj = self._id_to_obj
+        summarize_object = _get_arena_object_types()[4]
+        cm_mask = self._classmethod_mask
+        im_mask = self._instancemethod_mask
+        mask = todo_mask
+        while mask:
+            least = mask & -mask
+            object_id = least.bit_length() - 1
+            mask ^= least
+            sum_id = summarized_ids[object_id]
+            if sum_id < 0:
+                obj = id_to_obj[object_id]
+                sum_obj = summarize_object(obj)
+                if sum_obj is obj:
+                    sum_id = object_id
+                else:
+                    sum_id = self.intern(sum_obj)
+                    # refresh local bindings in case intern appended to list
+                    summarized_ids = self._summarized_ids
+                    id_to_obj = self._id_to_obj
+                    cm_mask = self._classmethod_mask
+                    im_mask = self._instancemethod_mask
+                summarized_ids[object_id] = sum_id
+                summarized_ids[sum_id] = sum_id
+                self._summary_self_mask |= 1 << sum_id
+            sum_bit = 1 << sum_id
+            if cm_mask & sum_bit:
+                new_cm |= sum_bit
+            elif im_mask & sum_bit:
+                new_im |= sum_bit
+            else:
+                new_objs |= sum_bit
+        if (
+            new_objs == pts.objs_mask
+            and new_cm == pts.classmethods_mask
+            and new_im == pts.instancemethods_mask
+        ):
+            return pts
+        return PointsToSet(new_objs, new_cm, new_im, self)
 
     def object_at(self, object_id: int) -> "AbstractObject":
         return self._id_to_obj[object_id]
@@ -98,11 +223,10 @@ class PointsToSet:
         obj: "AbstractObject",
         arena: Optional[AnalysisArena] = None,
     ) -> "PointsToSet":
-        from .object import MethodObject
-
+        method_object_type = _get_method_object_type()
         owner = arena if arena is not None else AnalysisArena()
         bit = 1 << owner.intern(obj)
-        if isinstance(obj, MethodObject):
+        if isinstance(obj, method_object_type):
             if obj.alloc_site.stmt.is_class_method:
                 return PointsToSet(0, bit, 0, owner)
             return PointsToSet(0, 0, bit, owner)
@@ -113,26 +237,24 @@ class PointsToSet:
         objs: Iterable["AbstractObject"],
         arena: Optional[AnalysisArena] = None,
     ) -> "PointsToSet":
-        from .object import MethodObject
-
-        materialized = tuple(objs)
-        if not materialized:
-            return PointsToSet.empty(arena)
-        # ``AnalysisArena`` implements ``__len__`` and a fresh arena is falsey;
-        # use an identity check so an explicitly supplied empty arena is kept.
-        owner = arena if arena is not None else AnalysisArena()
+        method_object_type = _get_method_object_type()
+        owner = arena
         objs_mask = 0
         classmethods_mask = 0
         instancemethods_mask = 0
-        for obj in materialized:
+        for obj in objs:
+            if owner is None:
+                owner = AnalysisArena()
             bit = 1 << owner.intern(obj)
-            if isinstance(obj, MethodObject):
+            if isinstance(obj, method_object_type):
                 if obj.alloc_site.stmt.is_class_method:
                     classmethods_mask |= bit
                 else:
                     instancemethods_mask |= bit
             else:
                 objs_mask |= bit
+        if not (objs_mask or classmethods_mask or instancemethods_mask):
+            return PointsToSet.empty(owner)
         return PointsToSet(
             objs_mask,
             classmethods_mask,
@@ -297,42 +419,60 @@ class PointsToSet:
         )
 
     def union(self, other: "PointsToSet") -> "PointsToSet":
-        arena = self._common_arena(other)
-        if arena is None:
-            return _EMPTY_PTS
-        left = self.rebase(arena)
-        right = other.rebase(arena)
-        new_masks = (
-            left.objs_mask | right.objs_mask,
-            left.classmethods_mask | right.classmethods_mask,
-            left.instancemethods_mask | right.instancemethods_mask,
-        )
-        if new_masks == (
-            left.objs_mask,
-            left.classmethods_mask,
-            left.instancemethods_mask,
+        arena = self.arena
+        other_arena = other.arena
+        if arena is other_arena:
+            if arena is None:
+                return _EMPTY_PTS
+            left = self
+            right = other
+        elif arena is not None:
+            if not (other.objs_mask or other.classmethods_mask or other.instancemethods_mask):
+                return self
+            left = self
+            right = other.rebase(arena)
+        else:
+            arena = other_arena
+            left = self.rebase(arena)
+            right = other
+        om = left.objs_mask | right.objs_mask
+        cm = left.classmethods_mask | right.classmethods_mask
+        im = left.instancemethods_mask | right.instancemethods_mask
+        if (
+            om == left.objs_mask
+            and cm == left.classmethods_mask
+            and im == left.instancemethods_mask
         ):
             return left
-        if new_masks == (
-            right.objs_mask,
-            right.classmethods_mask,
-            right.instancemethods_mask,
+        if (
+            om == right.objs_mask
+            and cm == right.classmethods_mask
+            and im == right.instancemethods_mask
         ):
             return right
-        return PointsToSet(*new_masks, arena)
+        return PointsToSet(om, cm, im, arena)
 
     def intersection(self, other: "PointsToSet") -> "PointsToSet":
-        arena = self._common_arena(other)
-        if arena is None:
-            return _EMPTY_PTS
-        left = self.rebase(arena)
-        right = other.rebase(arena)
-        masks = (
+        arena = self.arena
+        other_arena = other.arena
+        if arena is other_arena:
+            if arena is None:
+                return _EMPTY_PTS
+            left = self
+            right = other
+        elif arena is not None:
+            left = self
+            right = other.rebase(arena)
+        else:
+            arena = other_arena
+            left = self.rebase(arena)
+            right = other
+        return PointsToSet(
             left.objs_mask & right.objs_mask,
             left.classmethods_mask & right.classmethods_mask,
             left.instancemethods_mask & right.instancemethods_mask,
+            arena,
         )
-        return PointsToSet(*masks, arena)
 
     def is_empty(self) -> bool:
         return not (self.objs_mask or self.classmethods_mask or self.instancemethods_mask)
@@ -345,15 +485,24 @@ class PointsToSet:
         )
 
     def __iter__(self) -> Iterator["AbstractObject"]:
-        if self.is_empty():
+        if not (self.objs_mask or self.classmethods_mask or self.instancemethods_mask):
             return
-        assert self.arena is not None
-        for object_id in _iter_bits(self.classmethods_mask):
-            yield self.arena.object_at(object_id)
-        for object_id in _iter_bits(self.instancemethods_mask):
-            yield self.arena.object_at(object_id)
-        for object_id in _iter_bits(self.objs_mask):
-            yield self.arena.object_at(object_id)
+        id_to_obj = self.arena._id_to_obj
+        mask = self.classmethods_mask
+        while mask:
+            least = mask & -mask
+            yield id_to_obj[least.bit_length() - 1]
+            mask ^= least
+        mask = self.instancemethods_mask
+        while mask:
+            least = mask & -mask
+            yield id_to_obj[least.bit_length() - 1]
+            mask ^= least
+        mask = self.objs_mask
+        while mask:
+            least = mask & -mask
+            yield id_to_obj[least.bit_length() - 1]
+            mask ^= least
 
     def __contains__(self, obj: "AbstractObject") -> bool:
         if self.arena is None:
@@ -365,25 +514,36 @@ class PointsToSet:
         return bool(mask & (1 << object_id))
 
     def __sub__(self, other: "PointsToSet") -> "PointsToSet":
-        arena = self._common_arena(other)
-        if arena is None:
-            return _EMPTY_PTS
-        left = self.rebase(arena)
-        right = other.rebase(arena)
-        masks = (
-            left.objs_mask & ~right.objs_mask,
-            left.classmethods_mask & ~right.classmethods_mask,
-            left.instancemethods_mask & ~right.instancemethods_mask,
-        )
-        if masks == (
-            left.objs_mask,
-            left.classmethods_mask,
-            left.instancemethods_mask,
+        arena = self.arena
+        other_arena = other.arena
+        if arena is other_arena:
+            if arena is None:
+                return _EMPTY_PTS
+            left = self
+            right = other
+        elif arena is not None:
+            if not (other.objs_mask or other.classmethods_mask or other.instancemethods_mask):
+                return self
+            left = self
+            right = other.rebase(arena)
+        else:
+            arena = other_arena
+            left = self.rebase(arena)
+            right = other
+        om = left.objs_mask & ~right.objs_mask
+        cm = left.classmethods_mask & ~right.classmethods_mask
+        im = left.instancemethods_mask & ~right.instancemethods_mask
+        if (
+            om == left.objs_mask
+            and cm == left.classmethods_mask
+            and im == left.instancemethods_mask
         ):
             return left
-        return PointsToSet(*masks, arena)
+        return PointsToSet(om, cm, im, arena)
 
     def __eq__(self, other: object) -> bool:
+        if self is other:
+            return True
         if not isinstance(other, PointsToSet):
             return NotImplemented
         if self.is_empty() and other.is_empty():

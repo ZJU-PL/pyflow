@@ -43,7 +43,9 @@ class SuperResolveProcessor(Processor):
         )
         solver.state._heap.set_obj(scope, context, constraint.alloc_site, pending)
         solver.state.obj_scope[pending] = scope
-        solver.handle_new_points_to(target, scope, PointsToSet.singleton(pending))
+        solver.handle_new_points_to(
+            target, scope, PointsToSet.singleton(pending, arena=solver.state.arena)
+        )
         return True
 
     def handle_constraint(

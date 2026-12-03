@@ -498,8 +498,13 @@ class _ModuleAnalysisMixin:
     ) -> bool:
         changed = False
         for name, values in source.items():
-            current = target.setdefault(name, set())
-            changed = (
-                self._merge_value_set(current, set(values), preserve_callables=True) or changed
-            )
+            current = target.get(name)
+            if current is None:
+                if not values:
+                    target[name] = set()
+                else:
+                    target[name] = self._cap_values(values, preserve_callables=True)
+                    changed = True
+            elif values and not values.issubset(current):
+                changed = self._merge_value_set(current, values, preserve_callables=True) or changed
         return changed

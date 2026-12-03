@@ -31,7 +31,7 @@ from .object import *
 from .variable import VariableFactory, VariableKind, FieldAccess, Variable
 from .context import CallSite, Ctx, AbstractContext, Scope
 from .constraints import ConstraintManager, Constraint, InheritanceConstraint
-from .heap_model import HeapModel, Field, FieldKind
+from .heap_model import HeapModel, Field, FieldKind, attr, dynamic_attr
 from .pointer_flow_graph import (
     PointerFlowGraph,
     NormalNode,
@@ -55,6 +55,251 @@ if TYPE_CHECKING:
     from pyflow.analysis.alias.kcfa._pythonstan.world.scope_manager import ScopeManager
 
 __all__ = ["PointerAnalysisState"]
+
+
+_DYNAMIC_ATTR_FIELD = dynamic_attr()
+_PROTOCOL_HOOK_FIELDS = frozenset(
+    {
+        attr("__getattribute__"),
+        attr("__getattr__"),
+        attr("__setattr__"),
+        attr("__delattr__"),
+        attr("__get__"),
+        attr("__set__"),
+        attr("__delete__"),
+    }
+)
+_EMPTY_BUILTIN_METHODS: FrozenSet[str] = frozenset()
+_BUILTIN_METHODS_BY_TYPE: Dict[str, FrozenSet[str]] = {
+    "list": frozenset(
+        {
+            "append",
+            "extend",
+            "insert",
+            "remove",
+            "pop",
+            "clear",
+            "index",
+            "count",
+            "sort",
+            "reverse",
+            "copy",
+            "__getitem__",
+            "__setitem__",
+            "__delitem__",
+            "__iter__",
+            "__len__",
+            "__add__",
+            "__mul__",
+            "__iadd__",
+            "__imul__",
+        }
+    ),
+    "dict": frozenset(
+        {
+            "get",
+            "pop",
+            "popitem",
+            "clear",
+            "update",
+            "setdefault",
+            "keys",
+            "values",
+            "items",
+            "copy",
+            "__getitem__",
+            "__setitem__",
+            "__delitem__",
+            "__iter__",
+            "__len__",
+            "__contains__",
+            "__or__",
+            "__ior__",
+        }
+    ),
+    "set": frozenset(
+        {
+            "add",
+            "remove",
+            "discard",
+            "pop",
+            "clear",
+            "copy",
+            "union",
+            "intersection",
+            "difference",
+            "symmetric_difference",
+            "update",
+            "intersection_update",
+            "difference_update",
+            "__iter__",
+            "__len__",
+            "__contains__",
+            "__or__",
+            "__ior__",
+        }
+    ),
+    "tuple": frozenset(
+        {
+            "count",
+            "index",
+            "__getitem__",
+            "__iter__",
+            "__len__",
+            "__add__",
+            "__mul__",
+        }
+    ),
+    "file": frozenset(
+        {
+            "read",
+            "readline",
+            "readlines",
+            "write",
+            "writelines",
+            "close",
+            "flush",
+            "seek",
+            "tell",
+            "truncate",
+            "__enter__",
+            "__exit__",
+            "__iter__",
+            "__next__",
+        }
+    ),
+    "generator": frozenset(
+        {
+            "send",
+            "throw",
+            "close",
+            "__next__",
+            "__iter__",
+        }
+    ),
+    "async_generator": frozenset(
+        {
+            "asend",
+            "athrow",
+            "aclose",
+            "__aiter__",
+            "__anext__",
+        }
+    ),
+    "int": frozenset(
+        {
+            "__add__",
+            "__sub__",
+            "__mul__",
+            "__truediv__",
+            "__floordiv__",
+            "__mod__",
+            "__pow__",
+            "__neg__",
+            "__pos__",
+            "__abs__",
+            "__index__",
+            "__int__",
+            "__hash__",
+            "__bool__",
+            "__str__",
+            "__repr__",
+        }
+    ),
+    "float": frozenset(
+        {
+            "__add__",
+            "__sub__",
+            "__mul__",
+            "__truediv__",
+            "__floordiv__",
+            "__mod__",
+            "__pow__",
+            "__neg__",
+            "__pos__",
+            "__abs__",
+            "__float__",
+            "__hash__",
+            "__bool__",
+            "__str__",
+            "__repr__",
+        }
+    ),
+    "bool": frozenset(
+        {
+            "__add__",
+            "__sub__",
+            "__mul__",
+            "__truediv__",
+            "__floordiv__",
+            "__mod__",
+            "__neg__",
+            "__pos__",
+            "__abs__",
+            "__int__",
+            "__index__",
+            "__hash__",
+            "__bool__",
+            "__str__",
+            "__repr__",
+        }
+    ),
+    "str": frozenset(
+        {
+            "upper",
+            "lower",
+            "strip",
+            "lstrip",
+            "rstrip",
+            "casefold",
+            "capitalize",
+            "title",
+            "swapcase",
+            "split",
+            "rsplit",
+            "splitlines",
+            "partition",
+            "rpartition",
+            "join",
+            "replace",
+            "removeprefix",
+            "removesuffix",
+            "startswith",
+            "endswith",
+            "find",
+            "rfind",
+            "index",
+            "rindex",
+            "count",
+            "format",
+            "format_map",
+            "encode",
+            "decode",
+            "zfill",
+            "center",
+            "ljust",
+            "rjust",
+            "expandtabs",
+            "isdigit",
+            "isalpha",
+            "isalnum",
+            "isspace",
+            "isidentifier",
+            "islower",
+            "isupper",
+            "isnumeric",
+            "isdecimal",
+            "__getitem__",
+            "__iter__",
+            "__len__",
+            "__contains__",
+            "__add__",
+            "__mul__",
+            "__str__",
+            "__repr__",
+        }
+    ),
+}
 
 
 @dataclass(frozen=True)
@@ -175,6 +420,7 @@ class PointerAnalysisState:
             debug_monitor: Optional DebugMonitor instance for tracking
         """
         self.arena = AnalysisArena()
+        self._empty_pts = PointsToSet.empty(self.arena)
         from .type_universe import TypeUniverse
 
         self.types = TypeUniverse(self)
@@ -186,7 +432,17 @@ class PointerAnalysisState:
         self._call_edges = []  # List of CallEdge objects tracked during analysis
         self._pointer_flow_graph: PointerFlowGraph = PointerFlowGraph()
         self._field_accesses: Dict[Tuple["AbstractObject", "Field"], FieldAccess] = {}
+        self._field_ctx_cache: Dict[Tuple["AbstractObject", "Field"], Ctx[FieldAccess]] = {}
+        self._normal_nodes: Dict[Ctx[Any], NormalNode] = {}
         self._field_presence: Dict[Tuple["AbstractObject", "Field"], Tuple[bool, bool]] = {}
+        self._dynamic_attr_written: Set["AbstractObject"] = set()
+        self._pending_dynamic_attr_readers: Dict[
+            "AbstractObject", List[Tuple["Scope", "AbstractContext", Ctx[Any]]]
+        ] = defaultdict(list)
+        self._populated_protocol_fields: Set[Tuple["AbstractObject", "Field"]] = set()
+        self._protocol_field_listeners: Dict[Tuple["AbstractObject", "Field"], List[Any]] = (
+            defaultdict(list)
+        )
         #: Literal containers whose key(i) cells mirror their generic elem()
         #: cells.  Constant-index loads can then skip the imprecise elem()
         #: fallback until a mutation introduces an elem-only value.
@@ -274,7 +530,81 @@ class PointerAnalysisState:
         Returns:
             Points-to set for variable (empty if not found)
         """
-        return self._env.get(var, PointsToSet.empty(self.arena))
+        return self._env.get(var, self._empty_pts)
+
+    def normal_node(self, var: Ctx[Any]) -> NormalNode:
+        node = self._normal_nodes.get(var)
+        if node is None:
+            node = NormalNode(var)
+            self._normal_nodes[var] = node
+        return node
+
+    def _notify_field_population(self, fa: FieldAccess) -> None:
+        fld = fa.field
+        if fld == _DYNAMIC_ATTR_FIELD:
+            self._activate_dynamic_attr_obj(fa.obj)
+        elif fld in _PROTOCOL_HOOK_FIELDS:
+            key = (fa.obj, fld)
+            if key not in self._populated_protocol_fields:
+                self._populated_protocol_fields.add(key)
+            listeners = self._protocol_field_listeners.pop(key, ())
+            for callback in listeners:
+                callback()
+
+    def _activate_dynamic_attr_obj(
+        self,
+        obj: "AbstractObject",
+        dynamic_field: Optional[Ctx[FieldAccess]] = None,
+    ) -> None:
+        if obj in self._dynamic_attr_written and not self._pending_dynamic_attr_readers.get(obj):
+            return
+        self._dynamic_attr_written.add(obj)
+        pending = self._pending_dynamic_attr_readers.pop(obj, ())
+        if not pending:
+            return
+        if dynamic_field is None:
+            r_scope, r_ctx, _ = pending[0]
+            dynamic_field = self.raw_field(r_scope, r_ctx, obj, _DYNAMIC_ATTR_FIELD)
+        for _r_scope, _r_ctx, target_ctx in pending:
+            self._add_var_points_flow(dynamic_field, target_ctx)
+
+    def register_dynamic_attr_reader(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        base_obj: "AbstractObject",
+        target_ctx: Ctx[Any],
+    ) -> None:
+        if base_obj in self._dynamic_attr_written:
+            dynamic_field = self.raw_field(scope, context, base_obj, _DYNAMIC_ATTR_FIELD)
+            self._add_var_points_flow(dynamic_field, target_ctx)
+        else:
+            self._pending_dynamic_attr_readers[base_obj].append((scope, context, target_ctx))
+
+    def activate_dynamic_attr_writer(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        base_obj: "AbstractObject",
+    ) -> Ctx[FieldAccess]:
+        dynamic_field = self.raw_field(scope, context, base_obj, _DYNAMIC_ATTR_FIELD)
+        self._activate_dynamic_attr_obj(base_obj, dynamic_field)
+        return dynamic_field
+
+    def is_protocol_field_populated(self, obj: "AbstractObject", field: "Field") -> bool:
+        return (obj, field) in self._populated_protocol_fields
+
+    def register_protocol_field_listener(
+        self,
+        obj: "AbstractObject",
+        field: "Field",
+        callback: Any,
+    ) -> None:
+        key = (obj, field)
+        if key in self._populated_protocol_fields:
+            callback()
+            return
+        self._protocol_field_listeners[key].append(callback)
 
     def set_points_to(self, var: Union["Ctx[Any]", "PointerFlowNode"], pts: PointsToSet) -> bool:
         """Set points-to set for variable.
@@ -288,27 +618,36 @@ class PointerAnalysisState:
         Returns:
             True if points-to set changed
         """
-        pts = pts.rebase(self.arena)
-        old_pts = self._env.get(var, PointsToSet.empty(self.arena))
-        new_pts = old_pts.union(pts)
-
-        if new_pts != old_pts:
+        if pts.arena is not self.arena:
+            pts = pts.rebase(self.arena)
+        old_pts = self._env.get(var)
+        if old_pts is None:
+            if pts.is_empty():
+                return False
+            self._env[var] = pts
+            new_pts = pts
+        else:
+            new_pts = old_pts.union(pts)
+            if new_pts == old_pts:
+                return False
             self._env[var] = new_pts
-            self.dependencies.notify_growth(var)
 
-            # Debug monitoring
-            if self._debug_monitor and self._debug_monitor.enabled:
-                diff = new_pts - old_pts
-                added_objs = [str(obj) for obj in diff]
-                self._debug_monitor.record_points_to_update(
-                    variable_str=str(var),
-                    old_size=len(old_pts),
-                    new_size=len(new_pts),
-                    added_objects=added_objs,
-                )
+        self.dependencies.notify_growth(var)
+        if type(var) is Ctx and type(var.content) is FieldAccess:
+            self._notify_field_population(var.content)
 
-            return True
-        return False
+        # Debug monitoring
+        if self._debug_monitor and self._debug_monitor.enabled:
+            diff = new_pts - old_pts if old_pts is not None else new_pts
+            added_objs = [str(obj) for obj in diff]
+            self._debug_monitor.record_points_to_update(
+                variable_str=str(var),
+                old_size=len(old_pts) if old_pts is not None else 0,
+                new_size=len(new_pts),
+                added_objects=added_objs,
+            )
+
+        return True
 
     def replace_points_to(
         self,
@@ -322,12 +661,15 @@ class PointerAnalysisState:
         with summary objects that subsume them, so it needs a distinct and
         deliberately narrow update operation.
         """
-        pts = pts.rebase(self.arena)
-        old_pts = self._env.get(var, PointsToSet.empty(self.arena))
+        if pts.arena is not self.arena:
+            pts = pts.rebase(self.arena)
+        old_pts = self._env.get(var, self._empty_pts)
         if pts == old_pts:
             return False
         self._env[var] = pts
         self.dependencies.notify_growth(var)
+        if not pts.is_empty() and type(var) is Ctx and type(var.content) is FieldAccess:
+            self._notify_field_population(var.content)
         return True
 
     def has_field(
@@ -364,12 +706,17 @@ class PointerAnalysisState:
         field: "Field",
     ) -> AttributePresence:
         may_exist, must_exist = self._field_presence.get((obj, field), (False, False))
-        field_access = self._field_accesses.get((obj, field))
-        points_to = (
-            self.get_points_to(Ctx(obj.context, None, field_access))
-            if field_access is not None
-            else PointsToSet.empty()
-        )
+        field_ctx = self._field_ctx_cache.get((obj, field))
+        if field_ctx is not None:
+            points_to = self.get_points_to(field_ctx)
+        else:
+            field_access = self._field_accesses.get((obj, field))
+            if field_access is not None:
+                field_ctx = Ctx(obj.context, None, field_access)
+                self._field_ctx_cache[(obj, field)] = field_ctx
+                points_to = self.get_points_to(field_ctx)
+            else:
+                points_to = self._empty_pts
         if not points_to.is_empty():
             may_exist = True
         return AttributePresence(may_exist, must_exist, points_to)
@@ -583,8 +930,8 @@ class PointerAnalysisState:
             self._worklist.add(
                 (
                     scope,
-                    NormalNode(target),
-                    PointsToSet.singleton(owner),
+                    self.normal_node(target),
+                    PointsToSet.singleton(owner, arena=self.arena),
                 )
             )
         return bool(bindings)
@@ -700,11 +1047,17 @@ class PointerAnalysisState:
         binding, or ``super`` resolution.  Those are semantic queries layered
         over raw cells by processors.
         """
+        cached_ctx = self._field_ctx_cache.get((obj, field))
+        if cached_ctx is not None:
+            return cached_ctx
         field_access = self._field_accesses.get((obj, field))
         if field_access is None:
             field_access = self._variable_factory.make_field_access(obj, field)
             self.set_field(scope, context, obj, field, field_access)
-        return Ctx(obj.context, None, field_access)
+            return self._field_ctx_cache[(obj, field)]
+        cached_ctx = Ctx(obj.context, None, field_access)
+        self._field_ctx_cache[(obj, field)] = cached_ctx
+        return cached_ctx
 
     def raw_field_points_to(
         self,
@@ -717,10 +1070,13 @@ class PointerAnalysisState:
         does not allocate a field cell, install pointer-flow edges, or notify
         dependencies when the requested field has never been observed.
         """
-        field_access = self._field_accesses.get((obj, field))
-        if field_access is None:
-            return PointsToSet.empty(self.arena)
-        field_ctx = Ctx(obj.context, None, field_access)
+        field_ctx = self._field_ctx_cache.get((obj, field))
+        if field_ctx is None:
+            field_access = self._field_accesses.get((obj, field))
+            if field_access is None:
+                return self._empty_pts
+            field_ctx = Ctx(obj.context, None, field_access)
+            self._field_ctx_cache[(obj, field)] = field_ctx
         return self.get_points_to(field_ctx)
 
     def get_field(
@@ -733,7 +1089,7 @@ class PointerAnalysisState:
         """Compatibility alias for exact raw heap storage."""
         return self.raw_field(scope, context, obj, field)
 
-    def _get_builtin_methods_for_type(self, builtin_type: str) -> Set[str]:
+    def _get_builtin_methods_for_type(self, builtin_type: str) -> FrozenSet[str]:
         """Get the set of known methods for a builtin type.
 
         Args:
@@ -742,215 +1098,7 @@ class PointerAnalysisState:
         Returns:
             Set of method names
         """
-        methods = {
-            "list": {
-                "append",
-                "extend",
-                "insert",
-                "remove",
-                "pop",
-                "clear",
-                "index",
-                "count",
-                "sort",
-                "reverse",
-                "copy",
-                "__getitem__",
-                "__setitem__",
-                "__delitem__",
-                "__iter__",
-                "__len__",
-                "__add__",
-                "__mul__",
-                "__iadd__",
-                "__imul__",
-            },
-            "dict": {
-                "get",
-                "pop",
-                "popitem",
-                "clear",
-                "update",
-                "setdefault",
-                "keys",
-                "values",
-                "items",
-                "copy",
-                "__getitem__",
-                "__setitem__",
-                "__delitem__",
-                "__iter__",
-                "__len__",
-                "__contains__",
-                "__or__",
-                "__ior__",
-            },
-            "set": {
-                "add",
-                "remove",
-                "discard",
-                "pop",
-                "clear",
-                "copy",
-                "union",
-                "intersection",
-                "difference",
-                "symmetric_difference",
-                "update",
-                "intersection_update",
-                "difference_update",
-                "__iter__",
-                "__len__",
-                "__contains__",
-                "__or__",
-                "__ior__",
-            },
-            "tuple": {
-                "count",
-                "index",
-                "__getitem__",
-                "__iter__",
-                "__len__",
-                "__add__",
-                "__mul__",
-            },
-            "file": {
-                "read",
-                "readline",
-                "readlines",
-                "write",
-                "writelines",
-                "close",
-                "flush",
-                "seek",
-                "tell",
-                "truncate",
-                "__enter__",
-                "__exit__",
-                "__iter__",
-                "__next__",
-            },
-            "generator": {
-                "send",
-                "throw",
-                "close",
-                "__next__",
-                "__iter__",
-            },
-            "async_generator": {
-                "asend",
-                "athrow",
-                "aclose",
-                "__aiter__",
-                "__anext__",
-            },
-            "int": {
-                "__add__",
-                "__sub__",
-                "__mul__",
-                "__truediv__",
-                "__floordiv__",
-                "__mod__",
-                "__pow__",
-                "__neg__",
-                "__pos__",
-                "__abs__",
-                "__index__",
-                "__int__",
-                "__hash__",
-                "__bool__",
-                "__str__",
-                "__repr__",
-            },
-            "float": {
-                "__add__",
-                "__sub__",
-                "__mul__",
-                "__truediv__",
-                "__floordiv__",
-                "__mod__",
-                "__pow__",
-                "__neg__",
-                "__pos__",
-                "__abs__",
-                "__float__",
-                "__hash__",
-                "__bool__",
-                "__str__",
-                "__repr__",
-            },
-            "bool": {
-                "__add__",
-                "__sub__",
-                "__mul__",
-                "__truediv__",
-                "__floordiv__",
-                "__mod__",
-                "__neg__",
-                "__pos__",
-                "__abs__",
-                "__int__",
-                "__index__",
-                "__hash__",
-                "__bool__",
-                "__str__",
-                "__repr__",
-            },
-            "str": {
-                "upper",
-                "lower",
-                "strip",
-                "lstrip",
-                "rstrip",
-                "casefold",
-                "capitalize",
-                "title",
-                "swapcase",
-                "split",
-                "rsplit",
-                "splitlines",
-                "partition",
-                "rpartition",
-                "join",
-                "replace",
-                "removeprefix",
-                "removesuffix",
-                "startswith",
-                "endswith",
-                "find",
-                "rfind",
-                "index",
-                "rindex",
-                "count",
-                "format",
-                "format_map",
-                "encode",
-                "decode",
-                "zfill",
-                "center",
-                "ljust",
-                "rjust",
-                "expandtabs",
-                "isdigit",
-                "isalpha",
-                "isalnum",
-                "isspace",
-                "isidentifier",
-                "islower",
-                "isupper",
-                "isnumeric",
-                "isdecimal",
-                "__getitem__",
-                "__iter__",
-                "__len__",
-                "__contains__",
-                "__add__",
-                "__mul__",
-                "__str__",
-                "__repr__",
-            },
-        }
-        return methods.get(builtin_type, set())
+        return _BUILTIN_METHODS_BY_TYPE.get(builtin_type, _EMPTY_BUILTIN_METHODS)
 
     def set_field(
         self,
@@ -974,7 +1122,9 @@ class PointerAnalysisState:
         assert isinstance(
             field_access, FieldAccess
         ), f"field_access must be a FieldAccess, but got {type(field_access)}"
-        self._field_accesses[(obj, field)] = field_access
+        key_pair = (obj, field)
+        self._field_accesses[key_pair] = field_access
+        self._field_ctx_cache[key_pair] = Ctx(obj.context, None, field_access)
 
     @property
     def scope_manager(self) -> "ScopeManager":
@@ -1078,10 +1228,13 @@ class PointerAnalysisState:
 
         cvar = self._get_variable_direct(owner_scope, owner_context, var.name, var_kind)
         if cvar is None:
-            cvar = Ctx(
-                owner_context, owner_scope, self._variable_factory.make_variable(var.name, var_kind)
+            resolved_var = (
+                var
+                if type(var) is Variable and var.kind == var_kind
+                else self._variable_factory.make_variable(var.name, var_kind)
             )
-            self.set_variable(owner_scope, owner_context, var, cvar)
+            cvar = Ctx(owner_context, owner_scope, resolved_var)
+            self.set_variable(owner_scope, owner_context, resolved_var, cvar)
         return cvar
 
     def set_variable(
@@ -1121,28 +1274,30 @@ class PointerAnalysisState:
     ) -> Optional["Ctx[Variable]"]:
         assert isinstance(var_name, str), f"var_name must be a string, but got {type(var_name)}"
 
-        var = self._variable_factory.make_variable(var_name, var_kind)
-        return self._heap.get_variable(scope, context, var)
+        return self._heap.get_variable_direct(scope, context, var_name, var_kind)
 
     def _add_var_points_flow(self, src: Ctx[Any], tgt: Ctx[Any]):
         assert isinstance(src, Ctx), f"src must be a Ctx, but got {type(src)}"
         assert isinstance(tgt, Ctx), f"tgt must be a Ctx, but got {type(tgt)}"
         if src != tgt:
             self._add_points_flow_edge(
-                PointerFlowEdge(NormalNode(src), NormalNode(tgt), PointerFlowKind.NORMAL)
+                PointerFlowEdge(
+                    self.normal_node(src),
+                    self.normal_node(tgt),
+                    PointerFlowKind.NORMAL,
+                )
             )
 
     def _add_points_flow_edge(self, edge: PointerFlowEdge):
         if self.pointer_flow_graph.add_edge(edge):
             src = edge.source
+            src_pts = self.get_points_to(src)
+            if src_pts.is_empty():
+                return
             tgt = edge.target
-            pts = self.pointer_flow_graph.flow_through_edge(
-                edge, self.get_points_to(src)
-            ) - self.get_points_to(tgt)
+            pts = self.pointer_flow_graph.flow_through_edge(edge, src_pts) - self.get_points_to(tgt)
             if not pts.is_empty():
-                scope = None
-                if isinstance(tgt, NormalNode):
-                    scope = tgt.var.scope
+                scope = tgt.var.scope if isinstance(tgt, NormalNode) else None
                 self._worklist.add((scope, tgt, pts))
 
     def get_statistics(self) -> Dict[str, int]:

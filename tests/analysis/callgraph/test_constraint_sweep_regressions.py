@@ -1,6 +1,9 @@
 """Solver identity and annotation regressions from callgraph sweep profiling."""
 
 import ast
+import gc
+import textwrap
+import warnings
 
 import pytest
 
@@ -121,3 +124,189 @@ def test_equivalent_method_targets_bind_all_receivers_once(class_method, monkeyp
     )
     assert calls == [None]
     assert builder.scope_inputs[("main.Box.run", GLOBAL_CONTEXT)]["self"] == receivers
+
+
+def test_container_write_wakeups_match_between_priority_and_fifo():
+    source = textwrap.dedent("""
+        class Handler:
+            def handle(self):
+                return 1
+
+        class Box:
+            def __init__(self):
+                self.items: list[Handler] = []
+                self.table = {}
+                self.dyn = list()
+
+            def populate(self, flag):
+                h = Handler()
+                self.table["k"] = h
+                self.dyn.append(h)
+                pair = (h,)
+                [first, *rest] = [h, h]
+                self.unpacked = first
+                self.slice_view = [h, h][:]
+                self.comp = [x for x in pair]
+
+            def dispatch(self):
+                self.items[0].handle()
+                self.table["k"].handle()
+                self.dyn[0].handle()
+                self.unpacked.handle()
+                self.slice_view[0].handle()
+                self.comp[0].handle()
+
+        def run():
+            box = Box()
+            box.dispatch()
+            box.populate(True)
+
+        run()
+    """)
+    edges_by_policy = {}
+    for policy in ("priority", "fifo"):
+        builder = ConstraintCallGraphBuilder(
+            source,
+            options=AnalysisOptions(requeue_policy=policy),
+        )
+        graph = builder.build()
+        assert graph.converged
+        edges = {(src, dst) for src, dsts in graph.get().items() for dst in dsts}
+        assert ("main.Box.dispatch", "main.Handler.handle") in edges
+        edges_by_policy[policy] = edges
+    assert edges_by_policy["priority"] == edges_by_policy["fifo"]
+
+
+def test_hasattr_negative_guard_preserves_optional_instance_attributes_and_dynamic_names():
+    source = textwrap.dedent("""
+        class Widget:
+            def build_parts(self):
+                self.opt_parts = Helper()
+
+            def fallback(self):
+                return 1
+
+            def __getitem__(self, index):
+                if hasattr(self, "opt_parts"):
+                    return self.opt_parts
+                return self.fallback()
+
+        class Helper:
+            pass
+
+        def check_dynamic(w, attr_name):
+            if hasattr(w, attr_name):
+                return w.fallback()
+            return 0
+
+        w = Widget()
+        w.build_parts()
+        _ = w[0]
+        check_dynamic(w, input())
+    """)
+    edges_by_policy = {}
+    for policy in ("priority", "fifo"):
+        graph = ConstraintCallGraphBuilder(
+            source,
+            options=AnalysisOptions(requeue_policy=policy),
+        ).build()
+        assert graph.converged
+        edges = {(src, dst) for src, dsts in graph.get().items() for dst in dsts}
+        assert ("main.Widget.__getitem__", "main.Widget.fallback") in edges
+        assert ("main.check_dynamic", "main.Widget.fallback") in edges
+        edges_by_policy[policy] = edges
+    assert edges_by_policy["priority"] == edges_by_policy["fifo"]
+
+
+def test_unpopulated_parameter_assignment_avoids_spurious_unknown_field_poisoning():
+    source = textwrap.dedent("""
+        def target():
+            return 1
+
+        class Runner:
+            def __init__(self, cb):
+                self.cb = cb
+
+            def invoke(self):
+                return self.cb()
+
+        def z_consumer():
+            r = Runner(target)
+            return r.invoke()
+    """)
+    edges_by_policy = {}
+    for policy in ("priority", "fifo"):
+        graph = ConstraintCallGraphBuilder(
+            source,
+            options=AnalysisOptions(requeue_policy=policy, analyze_reachable_only=False),
+        ).build()
+        assert graph.converged
+        edges = {(src, dst) for src, dsts in graph.get().items() for dst in dsts}
+        assert ("main.Runner.invoke", "main.target") in edges
+        assert not any(dst.startswith("<dynamic>.main.Runner.invoke@") for _, dst in edges), edges
+        edges_by_policy[policy] = edges
+    assert edges_by_policy["priority"] == edges_by_policy["fifo"]
+
+
+def test_context_sensitive_closure_fallback_uses_indexed_contexts():
+    source = textwrap.dedent("""
+        def leaf():
+            return 1
+
+        def make(fn):
+            def inner():
+                return fn()
+            return inner
+
+        def call_indirect(cb):
+            return cb()
+
+        def run():
+            c = make(leaf)
+            return call_indirect(c)
+
+        run()
+    """)
+    builder = ConstraintCallGraphBuilder(
+        source,
+        options=AnalysisOptions(context_sensitive=True, context_depth=2),
+    )
+    graph = builder.build()
+    assert graph.converged
+    assert "main.leaf" in graph.get().get("main.make.inner", set())
+
+
+def test_constraint_builder_and_stub_cache_close_sqlite_without_resource_warnings(tmp_path):
+    from pyflow.analysis.typeinfo.resolution.stub_cache import StubCache
+    from pyflow.language.modules.type_stubs import StubInfo
+
+    source = textwrap.dedent("""
+        class Worker:
+            def run(self) -> int:
+                return 1
+
+        def make_worker() -> Worker:
+            return Worker()
+
+        w: Worker = make_worker()
+        w.run()
+    """)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", ResourceWarning)
+        cache = StubCache(tmp_path / "cache")
+        stub_file = tmp_path / "sample.pyi"
+        stub_file.write_text("x: int\n", encoding="utf-8")
+        cache.put(stub_file, (3, 13), StubInfo())
+        assert cache.get(stub_file, (3, 13)) is not None
+        del cache
+
+        builder = ConstraintCallGraphBuilder(
+            source,
+            entry_path=str(tmp_path / "app.py"),
+            project_root=str(tmp_path),
+            options=AnalysisOptions(use_type_hints=True, use_typeinfo_facts=True),
+        )
+        graph = builder.build()
+        assert "main.Worker.run" in graph.get().get("main", set())
+        del builder
+        gc.collect()

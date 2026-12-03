@@ -21,13 +21,34 @@ class ComposeProcessor(Processor):
 
     def __init__(self, processors: List[Processor]):
         self.processors = processors
+        self._rebuild_dispatch()
 
     def add_processor(self, processor: Processor):
         self.processors.append(processor)
+        self._rebuild_dispatch()
+
+    def _rebuild_dispatch(self) -> None:
+        hook_names = (
+            "handle_allocation",
+            "handle_call",
+            "handle_constraint",
+            "handle_new_constraint",
+            "handle_pts",
+            "handle_new_points_to",
+            "handle_field_read",
+        )
+        for hook_name in hook_names:
+            base_impl = getattr(Processor, hook_name)
+            handlers = []
+            for processor in self.processors:
+                method = getattr(processor, hook_name, None)
+                if method is not None and getattr(method, "__func__", None) is not base_impl:
+                    handlers.append(method)
+            setattr(self, f"_{hook_name}_handlers", tuple(handlers))
 
     def _call_processors(self, method_name: str, *args, **kwargs) -> bool:
-        for processor in self.processors:
-            if getattr(processor, method_name)(*args, **kwargs):
+        for method in getattr(self, f"_{method_name}_handlers", ()):
+            if method(*args, **kwargs):
                 return True
         return False
 
@@ -39,9 +60,10 @@ class ComposeProcessor(Processor):
         context: "AbstractContext",
         constraint: "Constraint",
     ) -> bool:
-        return self._call_processors(
-            "handle_allocation", solver, target, scope, context, constraint
-        )
+        for method in self._handle_allocation_handlers:
+            if method(solver, target, scope, context, constraint):
+                return True
+        return False
 
     def handle_call(
         self,
@@ -51,7 +73,10 @@ class ComposeProcessor(Processor):
         constraint: "Constraint",
         callee_obj: "AbstractObject",
     ) -> bool:
-        return self._call_processors("handle_call", solver, target, scope, constraint, callee_obj)
+        for method in self._handle_call_handlers:
+            if method(solver, target, scope, constraint, callee_obj):
+                return True
+        return False
 
     def handle_constraint(
         self,
@@ -61,30 +86,37 @@ class ComposeProcessor(Processor):
         constraint: "Constraint",
         pts: "PointsToSet",
     ) -> bool:
-        return self._call_processors("handle_constraint", solver, target, scope, constraint, pts)
+        for method in self._handle_constraint_handlers:
+            if method(solver, target, scope, constraint, pts):
+                return True
+        return False
 
     def handle_new_constraint(
         self, solver: "PointerSolver", scope: "Scope", constraint: "Constraint"
     ) -> bool:
-        return self._call_processors("handle_new_constraint", solver, scope, constraint)
+        for method in self._handle_new_constraint_handlers:
+            if method(solver, scope, constraint):
+                return True
+        return False
 
     def handle_pts(
         self, solver: "PointerSolver", target: "PointerFlowNode", scope: "Scope", pts: "PointsToSet"
     ) -> bool:
-        return self._call_processors("handle_pts", solver, target, scope, pts)
+        for method in self._handle_pts_handlers:
+            if method(solver, target, scope, pts):
+                return True
+        return False
 
     def handle_new_points_to(
         self, solver: "PointerSolver", target: "PointerFlowNode", scope: "Scope", pts: "PointsToSet"
     ) -> bool:
-        return self._call_processors("handle_new_points_to", solver, target, scope, pts)
+        for method in self._handle_new_points_to_handlers:
+            if method(solver, target, scope, pts):
+                return True
+        return False
 
     def handle_field_read(self, solver, scope, context, base_obj, field, target) -> bool:
-        return self._call_processors(
-            "handle_field_read",
-            solver,
-            scope,
-            context,
-            base_obj,
-            field,
-            target,
-        )
+        for method in self._handle_field_read_handlers:
+            if method(solver, scope, context, base_obj, field, target):
+                return True
+        return False

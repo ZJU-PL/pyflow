@@ -190,6 +190,11 @@ class DependencyResolver:
         self._diagnostics.append(f"{stage}:{file_path}: {detail}")
         self._telemetry["diagnostics"] = len(self._diagnostics)
 
+    def close(self) -> None:
+        """Close backing stub-cache SQLite connections."""
+        if hasattr(self, "stub_resolver") and self.stub_resolver is not None:
+            self.stub_resolver.close()
+
     def get_diagnostics(self) -> List[str]:
         """Get recorded extraction diagnostics."""
         return list(self._diagnostics)

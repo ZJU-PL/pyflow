@@ -183,7 +183,11 @@ class PythonCallService(Processor):
                 alloc_site=AllocSite(call.call_site.statement, AllocKind.UNKNOWN),
             )
             target_var = solver.state.get_variable(scope, context, call.target)
-            solver.handle_new_points_to(target_var, scope, PointsToSet.singleton(unknown_obj))
+            solver.handle_new_points_to(
+                target_var,
+                scope,
+                PointsToSet.singleton(unknown_obj, arena=solver.state.arena),
+            )
         return True
 
     def _analyze_function_body(
@@ -360,7 +364,9 @@ class PythonCallService(Processor):
             kind=VariableKind.TEMPORARY,
         )
         receiver_ctx = solver.state.get_variable(scope, context, receiver_var)
-        solver.handle_new_points_to(receiver_ctx, scope, PointsToSet.singleton(class_obj))
+        solver.handle_new_points_to(
+            receiver_ctx, scope, PointsToSet.singleton(class_obj, arena=solver.state.arena)
+        )
 
         edge_key = (class_obj, call, meta_obj)
         if edge_key not in self._installed_metaclass_call_edges:
@@ -709,7 +715,9 @@ class PythonCallService(Processor):
             if module_ir is None:
                 continue
             module_obj = solver.materialize_module(scope, context, module_ir, alloc_site)
-            solver.handle_new_points_to(target_var, scope, PointsToSet.singleton(module_obj))
+            solver.handle_new_points_to(
+                target_var, scope, PointsToSet.singleton(module_obj, arena=state.arena)
+            )
             resolved = True
 
         if resolved:
@@ -813,7 +821,9 @@ class PythonCallService(Processor):
             context,
             solver.variable_factory.make_variable(f"$self@{call.call_site.short_id()}"),
         )
-        solver.handle_new_points_to(self_var, scope, PointsToSet.singleton(holder_obj))
+        solver.handle_new_points_to(
+            self_var, scope, PointsToSet.singleton(holder_obj, arena=solver.state.arena)
+        )
 
         binding = self._validate_call(solver, scope, context, func_ir, call, leading_positional=1)
         if binding.definitely_invalid:
@@ -1430,7 +1440,9 @@ class PythonCallService(Processor):
 
                 # Add the tuple to the vararg parameter
                 solver.handle_new_points_to(
-                    vararg_var, callee_scope, PointsToSet.singleton(vararg_tuple_obj)
+                    vararg_var,
+                    callee_scope,
+                    PointsToSet.singleton(vararg_tuple_obj, arena=state.arena),
                 )
 
                 # All remaining positional arguments go into *args.  Each value
@@ -1561,7 +1573,9 @@ class PythonCallService(Processor):
 
                 # Add the dict to the kwarg parameter
                 solver.handle_new_points_to(
-                    kwarg_var, callee_scope, PointsToSet.singleton(kwarg_dict_obj)
+                    kwarg_var,
+                    callee_scope,
+                    PointsToSet.singleton(kwarg_dict_obj, arena=state.arena),
                 )
 
                 # Store all remaining keyword arguments into the **kwargs dict

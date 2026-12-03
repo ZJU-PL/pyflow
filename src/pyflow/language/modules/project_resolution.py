@@ -740,7 +740,8 @@ class ProjectContext:
 
         parts = module_name.split(".")
         search_path = self.get_sys_path(script_path=script_path, source=source)
-        search_path = _remove_duplicates_from_path(list(extra_sys_path) + search_path)
+        if extra_sys_path:
+            search_path = _remove_duplicates_from_path(list(extra_sys_path) + search_path)
 
         # Filesystem probing stats many candidate paths; cache both positive
         # and negative lookups keyed by the effective search path tuple so

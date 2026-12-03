@@ -340,11 +340,12 @@ class _CallTargetMixin:
                             input_changed_scope_contexts=input_changed_scope_contexts,
                         )
                         if members:
-                            self._merge_value_set(
+                            if self._merge_value_set(
                                 self.container_elements[container.name],
-                                set(members),
+                                members,
                                 preserve_callables=True,
-                            )
+                            ):
+                                self._note_container_state_changed(container.name, "*")
                     out.add(container)
                 elif callee_name in {
                     "<**PyList**>.append",

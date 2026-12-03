@@ -62,7 +62,9 @@ class ContainerProcessor(Processor):
             state.obj_scope[obj] = scope
             if self._literal_positions_are_complete(c.alloc_site):
                 state._precise_container_objects.add(obj)
-            solver.handle_new_points_to(target, scope, PointsToSet.singleton(obj))
+            solver.handle_new_points_to(
+                target, scope, PointsToSet.singleton(obj, arena=state.arena)
+            )
             return True
 
         return False

@@ -34,7 +34,7 @@ __all__ = [
 ]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class CallSite:
     """Call site identifier bound to an IR statement."""
 
@@ -52,6 +52,19 @@ class CallSite:
 
     def __hash__(self) -> int:
         return self._cached_hash
+
+    def __eq__(self, other: Any) -> bool:
+        if self is other:
+            return True
+        if type(other) is not CallSite:
+            return False
+        if self._cached_hash != other._cached_hash:
+            return False
+        return (
+            self.index == other.index
+            and self.statement == other.statement
+            and self.scope_name == other.scope_name
+        )
 
     @property
     def site_id(self) -> str:
@@ -469,7 +482,7 @@ class SummaryContext(AbstractContext[Any]):
 T = TypeVar("T")
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class Ctx(Generic[T]):
     """Content with context.
 
@@ -489,13 +502,17 @@ class Ctx(Generic[T]):
     def __hash__(self) -> int:
         return self._cached_hash
 
-    def old__eq__(self, other: Any) -> bool:
-        if not isinstance(other, Ctx):
+    def __eq__(self, other: Any) -> bool:
+        if self is other:
+            return True
+        if type(other) is not Ctx:
+            return False
+        if self._cached_hash != other._cached_hash:
             return False
         return (
             self.content == other.content
-            and self.context == other.context
             and self.scope == other.scope
+            and self.context == other.context
         )
 
     def __str__(self) -> str:

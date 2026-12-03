@@ -65,13 +65,19 @@ class NormalEdge(CFGEdge):
 class IfEdge(CFGEdge):
     """Conditional branch annotated with its test variable and truth value."""
 
-    test: str
     value: bool
 
     def __init__(self, src, tgt, test_expr, value):
         super().__init__(src, tgt)
-        self.test = ast.unparse(test_expr)
+        self._test_expr = test_expr
+        self._test_str = None
         self.value = value
+
+    @property
+    def test(self) -> str:
+        if self._test_str is None:
+            self._test_str = ast.unparse(self._test_expr)
+        return self._test_str
 
     def get_name(self) -> str:
         return f"if_{self.test}_is_{self.value}"

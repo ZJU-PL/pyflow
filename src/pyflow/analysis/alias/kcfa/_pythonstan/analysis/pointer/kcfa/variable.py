@@ -4,7 +4,7 @@ This module defines the representation of program variables in the k-CFA pointer
 Variables are context-sensitive and scoped.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Literal, Optional
 
@@ -29,7 +29,7 @@ class VariableKind(Enum):
     TEMPORARY = "temporary"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class Variable:
     """Program variable with scope and context.
 
@@ -45,6 +45,7 @@ class Variable:
 
     name: str
     kind: VariableKind = VariableKind.LOCAL
+    _cached_hash: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self):
         assert isinstance(
@@ -53,6 +54,19 @@ class Variable:
         assert isinstance(
             self.kind, VariableKind
         ), f"Variable kind must be a VariableKind, but got {type(self.kind)}"
+        object.__setattr__(self, "_cached_hash", hash((self.name, self.kind)))
+
+    def __hash__(self) -> int:
+        return self._cached_hash
+
+    def __eq__(self, other) -> bool:
+        if self is other:
+            return True
+        if type(other) is not Variable:
+            return False
+        if self._cached_hash != other._cached_hash:
+            return False
+        return self.name == other.name and self.kind == other.kind
 
     def __str__(self) -> str:
         """String representation: name@kind"""
@@ -83,7 +97,7 @@ class Variable:
         return self.kind == VariableKind.NONLOCAL
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class FieldAccess:
     """Field access for variables.
 
@@ -94,6 +108,22 @@ class FieldAccess:
 
     obj: "AbstractObject"
     field: "Field"
+    _cached_hash: int = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self):
+        object.__setattr__(self, "_cached_hash", hash((self.obj, self.field)))
+
+    def __hash__(self) -> int:
+        return self._cached_hash
+
+    def __eq__(self, other) -> bool:
+        if self is other:
+            return True
+        if type(other) is not FieldAccess:
+            return False
+        if self._cached_hash != other._cached_hash:
+            return False
+        return self.field == other.field and self.obj == other.obj
 
     def __str__(self) -> str:
         return f"{self.obj}{self.field}"

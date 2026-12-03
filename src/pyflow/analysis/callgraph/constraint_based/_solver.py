@@ -137,8 +137,12 @@ class _FixpointSolverMixin:
             class_info.bases = [name for names in candidates for name in sorted(names)]
             self._prune_redundant_generic_bases((class_name,))
             self._mro_cache.clear()
+            self._mro_epoch += 1
+            self._hook_mro_cache.clear()
             self._invalid_mro_classes.clear()
             self._uncertain_mro_classes.clear()
+            self._is_callable_cache.clear()
+            self._is_protocol_class_cache.clear()
             if self._active_changed_class_fields is not None:
                 self._active_changed_class_fields.add((class_name, "*"))
 
@@ -180,8 +184,14 @@ class _FixpointSolverMixin:
     ) -> bool:
         changed = False
         for name, values in source.items():
-            current = target.setdefault(name, set())
-            changed = self._merge_value_set(current, set(values)) or changed
+            if not values:
+                continue
+            current = target.get(name)
+            if current is None:
+                target[name] = self._cap_values(values)
+                changed = True
+            elif not values.issubset(current):
+                changed = self._merge_value_set(current, values) or changed
         return changed
 
     def _scope_state_fingerprint(self, scope: ScopeInfo, scope_context: ContextKey) -> int:
@@ -535,16 +545,30 @@ class _FixpointSolverMixin:
         ):
             target_name = test.args[0].id
             attr_names = self._resolve_string_expression_values(test.args[1], scope.module, env=env)
+            if not attr_names:
+                return copy_env(env)
             current = set(env.get(target_name, set()))
             refined: Set[AbstractValue] = set()
             for value in current:
-                has_attr = any(
-                    self._resolve_attribute({value}, attr_name) for attr_name in attr_names
-                )
-                if (positive and has_attr) or (not positive and not has_attr):
+                if value.kind == UNKNOWN_VALUE.kind:
                     refined.add(value)
-                elif value.kind == UNKNOWN_VALUE.kind:
-                    refined.add(value)
+                    continue
+                if positive:
+                    has_attr = any(
+                        self._resolve_attribute({value}, attr_name) for attr_name in attr_names
+                    )
+                    if has_attr:
+                        refined.add(value)
+                else:
+                    # Only exclude a receiver from the negative ``hasattr`` branch
+                    # when every candidate name is a static class definition (never
+                    # solely a flow-insensitive dynamic attribute assignment).
+                    definitely_present = all(
+                        self._has_definite_static_attribute(value, attr_name)
+                        for attr_name in attr_names
+                    )
+                    if not definitely_present:
+                        refined.add(value)
             return self._refine_name_binding(env, target_name, refined)
 
         if (
@@ -718,9 +742,8 @@ class _FixpointSolverMixin:
             return function_info.parent_scope is None
 
         queue_fifo: deque[Tuple[str, ContextKey]] = deque()
-        queue_priority: List[Tuple[Tuple[int, int, int, int, str, str], Tuple[str, ContextKey]]] = (
-            []
-        )
+        queue_priority: List[Tuple[Tuple[int, int, int, int, int], Tuple[str, ContextKey]]] = []
+        enqueue_seq = 0
         visits: Dict[Tuple[str, ContextKey], int] = {}
         queued_reasons: Dict[Tuple[str, ContextKey], Set[str]] = {}
         in_queue: Set[Tuple[str, ContextKey]] = set()
@@ -774,10 +797,18 @@ class _FixpointSolverMixin:
             if self.options.requeue_policy == "fifo":
                 queue_fifo.append(key)
             else:
+                nonlocal enqueue_seq
+                enqueue_seq += 1
                 priority = self._prioritize_scope_context(key, reason_weight=reason_weight)
-                # Within an entry/import tier, give states that have had fewer
-                # turns a chance before revisiting a high-fanout recursive one.
-                fair_priority = (priority[0], visits.get(key, 0), *priority[1:])
+                # Advance unvisited scopes tier-by-tier before revisiting already
+                # analyzed scopes, breaking ties in FIFO/definition order.
+                fair_priority = (
+                    visits.get(key, 0),
+                    priority[0],
+                    priority[1],
+                    priority[2],
+                    enqueue_seq,
+                )
                 heapq.heappush(queue_priority, (fair_priority, key))
             self.solver_stats.max_queue_size = max(self.solver_stats.max_queue_size, len(in_queue))
 
@@ -850,13 +881,19 @@ class _FixpointSolverMixin:
 
             previous_returns = self.scope_returns.get(scope_ctx_key, set())
             previous_callees = self.scope_callees.get(scope_ctx_key, set())
-            merged_returns = set(previous_returns)
-            merged_returns.update(result.returns)
-            capped_returns = self._cap_values(
-                merged_returns,
-                preserve_callables=True,
-            )
-            returns_changed = previous_returns != capped_returns
+            if not result.returns or result.returns.issubset(previous_returns):
+                returns_changed = False
+            else:
+                merged_returns = set(previous_returns)
+                merged_returns.update(result.returns)
+                capped_returns = self._cap_values(
+                    merged_returns,
+                    preserve_callables=True,
+                )
+                returns_changed = previous_returns != capped_returns
+                if returns_changed:
+                    self.scope_returns[scope_ctx_key] = capped_returns
+                    self._global_return_stamp += 1
             # Dynamic summaries describe the latest evaluation, not historical
             # lack of information while the worklist was still propagating.
             merged_callees = {
@@ -864,9 +901,6 @@ class _FixpointSolverMixin:
             }
             merged_callees.update(result.callees)
             callees_changed = previous_callees != merged_callees
-            if returns_changed:
-                self.scope_returns[scope_ctx_key] = set(capped_returns)
-                self._global_return_stamp += 1
             if callees_changed:
                 self.scope_callees[scope_ctx_key] = merged_callees
 
@@ -980,7 +1014,14 @@ class _FixpointSolverMixin:
             )
             if not self.callsite_callees[site]:
                 del self.callsite_callees[site]
-        env = copy_env(self.module_bindings.get(scope.module, {}))
+        module_defaults = self.module_bindings.get(scope.module, {})
+        if scope.referenced_names is not None:
+            ref_names = scope.referenced_names
+            env = {
+                name: set(values) for name, values in module_defaults.items() if name in ref_names
+            }
+        else:
+            env = copy_env(module_defaults)
         self._merge_bindings(
             env,
             self.scope_flow_bindings.get(scope_ctx_key, {}),
@@ -1008,14 +1049,19 @@ class _FixpointSolverMixin:
         for param in scope.params:
             # A parameter shadows a same-named module binding; initialize the
             # local slot empty before merging the call-site arguments.
-            env[param] = set()
-            self._merge_value_set(
-                env[param],
-                set(param_inputs.get(param, set())),
-                preserve_callables=True,
-            )
+            param_vals = param_inputs.get(param)
+            if not param_vals:
+                env[param] = set()
+            else:
+                slot: Set[AbstractValue] = set()
+                self._merge_value_set(
+                    slot,
+                    param_vals,
+                    preserve_callables=True,
+                )
+                env[param] = slot
         for closure_var in scope.closure_vars:
-            captured_values = set(param_inputs.get(closure_var, set()))
+            captured_values = param_inputs.get(closure_var)
             if captured_values:
                 self._merge_value_set(
                     env.setdefault(closure_var, set()),
@@ -1057,8 +1103,12 @@ class _FixpointSolverMixin:
 
             flow_bindings = self.scope_flow_bindings.setdefault(scope_ctx_key, {})
             input_names = set(scope.params) | set(scope.closure_vars)
+            module_defaults = self.module_bindings.get(scope.module, {})
             derived_bindings = {
-                name: values for name, values in env.items() if name not in input_names
+                name: values
+                for name, values in env.items()
+                if name not in input_names
+                and (name in flow_bindings or values != module_defaults.get(name))
             }
             flow_binding_changed = self._merge_bindings(flow_bindings, derived_bindings)
 
@@ -1080,10 +1130,12 @@ class _FixpointSolverMixin:
                     current = class_bindings[name]
                     if self._merge_value_set(
                         current,
-                        set(values),
+                        values,
                         preserve_callables=True,
                     ):
                         changed_class_fields.add((scope.class_owner, name))
+                        if name in ("__getattribute__", "__getattr__"):
+                            self._written_hook_owners[name].add(scope.class_owner)
 
             module_binding_changed = False
             if scope.name == scope.module:

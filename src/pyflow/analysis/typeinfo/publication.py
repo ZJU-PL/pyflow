@@ -177,6 +177,11 @@ class TypeFactBridge:
             )
         return self._service
 
+    def close(self) -> None:
+        """Close underlying TypeInfoService SQLite stub cache connections."""
+        if self._service is not None:
+            self._service.close()
+
     def register_module_source(
         self, module_name: str, source: str, path: str | None = None
     ) -> None:

@@ -13,6 +13,7 @@ import json
 import os
 import sqlite3
 import threading
+import weakref
 from dataclasses import asdict
 from pathlib import Path
 
@@ -97,6 +98,13 @@ def stub_info_from_dict(data: dict) -> StubInfo:
     )
 
 
+def _close_sqlite_connection(connection: sqlite3.Connection) -> None:
+    try:
+        connection.close()
+    except sqlite3.Error:
+        pass
+
+
 class StubCache:
     """SQLite-backed cache of parsed stub declarations."""
 
@@ -104,6 +112,7 @@ class StubCache:
         self.enabled = enabled
         self.cache_dir = Path(cache_dir) if cache_dir is not None else default_cache_dir()
         self._connection: sqlite3.Connection | None = None
+        self._finalizer: weakref.finalize | None = None
         self._lock = threading.Lock()
 
     def _connect(self) -> sqlite3.Connection | None:
@@ -123,6 +132,7 @@ class StubCache:
                 )
                 connection.commit()
                 self._connection = connection
+                self._finalizer = weakref.finalize(self, _close_sqlite_connection, connection)
             except (OSError, sqlite3.Error):
                 self.enabled = False
                 return None
@@ -203,7 +213,11 @@ class StubCache:
     def close(self) -> None:
         if self._connection is not None:
             with self._lock:
-                try:
-                    self._connection.close()
-                finally:
-                    self._connection = None
+                finalizer = self._finalizer
+                self._finalizer = None
+                connection = self._connection
+                self._connection = None
+                if finalizer is not None:
+                    finalizer()
+                elif connection is not None:
+                    _close_sqlite_connection(connection)

@@ -8,10 +8,8 @@ from __future__ import annotations
 
 import ast
 import math
-from collections import defaultdict
 from dataclasses import dataclass
 from typing import (
-    DefaultDict,
     Dict,
     FrozenSet,
     List,
@@ -42,7 +40,7 @@ ContextKey: TypeAlias = Tuple[str, ...]
 GLOBAL_CONTEXT: ContextKey = ("<global>",)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class AbstractValue:
     """Single abstract atom flowing through constraints."""
 
@@ -189,6 +187,21 @@ class ScopeInfo:
     class_owner: Optional[str]
     is_async: bool
     is_generator: bool
+    positional_params: Tuple[str, ...] = ()
+    pos_or_kw_set: FrozenSet[str] = frozenset()
+    kwonly_set: FrozenSet[str] = frozenset()
+    posonly_set: FrozenSet[str] = frozenset()
+    referenced_names: Optional[FrozenSet[str]] = None
+
+    def __post_init__(self) -> None:
+        if not self.positional_params and (self.posonly_params or self.pos_or_kw_params):
+            self.positional_params = (*self.posonly_params, *self.pos_or_kw_params)
+        if not self.pos_or_kw_set and self.pos_or_kw_params:
+            self.pos_or_kw_set = frozenset(self.pos_or_kw_params)
+        if not self.kwonly_set and self.kwonly_params:
+            self.kwonly_set = frozenset(self.kwonly_params)
+        if not self.posonly_set and self.posonly_params:
+            self.posonly_set = frozenset(self.posonly_params)
 
 
 @dataclass
@@ -207,7 +220,7 @@ class ScopeResult:
     flow_binding_changed: bool
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ConstraintCallSite:
     """Source-level call site with context and stable per-scope ordinal."""
 
@@ -257,8 +270,11 @@ def parse_instance_name(name: str) -> Tuple[str, Optional[str]]:
 
 def instance_class_name(value: AbstractValue) -> str:
     """Return the class component for an instance abstract value."""
-    class_name, _allocation_site = parse_instance_name(value.name)
-    return class_name
+    name = value.name
+    idx = name.find(INSTANCE_ALLOC_SEPARATOR)
+    if idx < 0:
+        return name
+    return name[:idx]
 
 
 def make_module(name: str) -> AbstractValue:
@@ -321,9 +337,11 @@ def join_envs(
     left: Mapping[str, Set[AbstractValue]], right: Mapping[str, Set[AbstractValue]]
 ) -> Dict[str, Set[AbstractValue]]:
     """Pointwise union join of two environments."""
-    out: DefaultDict[str, Set[AbstractValue]] = defaultdict(set)
-    for name, values in left.items():
-        out[name].update(values)
+    out: Dict[str, Set[AbstractValue]] = {name: set(values) for name, values in left.items()}
     for name, values in right.items():
-        out[name].update(values)
-    return dict(out)
+        existing = out.get(name)
+        if existing is None:
+            out[name] = set(values)
+        else:
+            existing.update(values)
+    return out

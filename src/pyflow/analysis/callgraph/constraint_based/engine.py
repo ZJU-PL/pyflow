@@ -34,15 +34,21 @@ from pyflow.language.modules.project_resolution import ProjectContext
 from .model import (
     AbstractValue,
     AnalysisOptions,
+    BOUND_CLASS_METHOD_KIND,
+    BOUND_METHOD_KIND,
     ClassInfo,
+    CLASS_KIND,
     CallSiteEdgeIndex,
     COROUTINE_KIND,
     ContextKey,
     ConstraintCallSite,
+    FUNC_KIND,
     FunctionInfo,
     GENERATOR_KIND,
     GLOBAL_CONTEXT,
+    INSTANCE_KIND,
     ModuleInfo,
+    PARTIAL_KIND,
     ScopeInfo,
     SolverStats,
     UNKNOWN_VALUE,
@@ -57,6 +63,16 @@ from ._state import _StateAnalysisMixin
 from ._statements import _StatementAnalysisMixin
 from ._symbols import _SymbolAnalysisMixin
 from ._types import _TypeAnalysisMixin
+
+_TRIVIAL_CALLABLE_KINDS = frozenset(
+    {
+        FUNC_KIND,
+        BOUND_METHOD_KIND,
+        BOUND_CLASS_METHOD_KIND,
+        CLASS_KIND,
+        PARTIAL_KIND,
+    }
+)
 
 
 class ConstraintCallGraphBuilder(
@@ -179,11 +195,12 @@ class ConstraintCallGraphBuilder(
         self.generator_sources: Dict[str, Tuple[str, ContextKey]] = {}
 
         # Caches/indexes used by resolver and dependency-driven requeueing.
-        self._mro_cache: Dict[str, List[str]] = {}
+        self._mro_cache: Dict[str, Tuple[str, ...]] = {}
         self._invalid_mro_classes: Set[str] = set()
         self._class_base_candidates: Dict[str, List[Set[str]]] = {}
         self._uncertain_mro_classes: Set[str] = set()
         self._container_cache: Dict[Tuple[str, ContextKey, str, int, int], AbstractValue] = {}
+        self._callsite_obj_cache: Dict[Tuple[str, ContextKey, int], ConstraintCallSite] = {}
         self.lambda_functions: Dict[Tuple[str, int, int], str] = {}
         self.lambda_functions_by_node: Dict[int, str] = {}
         self._active_scope_context: Optional[Tuple[str, ContextKey]] = None
@@ -194,7 +211,13 @@ class ConstraintCallGraphBuilder(
         self.class_field_dependents: DefaultDict[Tuple[str, str], Set[Tuple[str, ContextKey]]] = (
             defaultdict(set)
         )
+        self.class_field_dependents_by_class: DefaultDict[str, Set[Tuple[str, ContextKey]]] = (
+            defaultdict(set)
+        )
         self.container_dependents: DefaultDict[Tuple[str, str], Set[Tuple[str, ContextKey]]] = (
+            defaultdict(set)
+        )
+        self.container_dependents_by_container: DefaultDict[str, Set[Tuple[str, ContextKey]]] = (
             defaultdict(set)
         )
         self.call_dependents: DefaultDict[Tuple[str, ContextKey], Set[Tuple[str, ContextKey]]] = (
@@ -234,6 +257,43 @@ class ConstraintCallGraphBuilder(
         }
         self._typeinfo_bridge: Optional[object] = None
         self._typeinfo_registered_modules: Set[str] = set()
+        self._typeinfo_scanned_module_count: int = -1
+        self._is_callable_cache: Dict[Tuple[str, str], bool] = {}
+        self._is_protocol_class_cache: Dict[str, bool] = {}
+        self._annotation_aliases_cache: Dict[str, Tuple[int, int, int, Dict[str, str]]] = {}
+        self._type_expr_cache: Dict[
+            Tuple[str, int], Tuple[Tuple[int, int, int], ast.AST, Set[AbstractValue]]
+        ] = {}
+        self._bound_closure_contexts_by_scope: DefaultDict[str, Set[ContextKey]] = defaultdict(set)
+        self._mro_epoch = 0
+        self._maybe_missing_attr_names: Set[str] = set()
+        self._written_hook_owners: Dict[str, Set[str]] = {
+            "__getattribute__": set(),
+            "__getattr__": set(),
+        }
+        self._hook_mro_cache: Dict[
+            Tuple[str, str],
+            Tuple[
+                Tuple[str, ...],
+                Optional[str],
+                Optional[str],
+                Optional[str],
+                Tuple[str, ...],
+            ],
+        ] = {}
+        self._hook_deps_registered: DefaultDict[Tuple[str, ContextKey], Set[Tuple[str, str]]] = (
+            defaultdict(set)
+        )
+        self._typeinfo_member_cache: Dict[Tuple[str, str, int], Tuple[AbstractValue, ...]] = {}
+
+    def close(self) -> None:
+        """Close backing stub/cache SQLite connections created during analysis."""
+        stub_resolver = getattr(self, "stub_resolver", None)
+        if stub_resolver is not None and hasattr(stub_resolver, "close"):
+            stub_resolver.close()
+        bridge = getattr(self, "_typeinfo_bridge", None)
+        if bridge is not None and hasattr(bridge, "close"):
+            bridge.close()
 
     def _get_typeinfo_bridge(self):
         """Lazily initialize the TypeInfo fact bridge on first fallback query."""
@@ -270,17 +330,21 @@ class ConstraintCallGraphBuilder(
                 self._typeinfo_registered_modules.add(self.entry_module_import_name)
             self._typeinfo_bridge = bridge
         bridge = self._typeinfo_bridge
-        for mod_name, mod_info in self.modules.items():
-            if mod_name in self._typeinfo_registered_modules:
-                continue
-            self._typeinfo_registered_modules.add(mod_name)
-            if mod_info.path is None:
-                continue
-            source_text = self.additional_sources.get(mod_info.path)
-            if source_text is None:
-                source_text = self.additional_sources.get(os.path.realpath(mod_info.path))
-            if source_text is not None:
-                bridge.register_module_source(mod_name, source_text, mod_info.path)
+        if len(self.modules) != self._typeinfo_scanned_module_count:
+            for mod_name, mod_info in self.modules.items():
+                if mod_name in self._typeinfo_registered_modules:
+                    continue
+                self._typeinfo_registered_modules.add(mod_name)
+                if mod_info.path is None:
+                    continue
+                source_text = self.additional_sources.get(mod_info.path)
+                if source_text is None:
+                    source_text = self.additional_sources.get(os.path.realpath(mod_info.path))
+                if source_text is None:
+                    source_text = self.project_context.source_files.get(mod_info.path)
+                if source_text is not None:
+                    bridge.register_module_source(mod_name, source_text, mod_info.path)
+            self._typeinfo_scanned_module_count = len(self.modules)
         return bridge
 
     def _resolve_typeinfo_class_names(
@@ -352,39 +416,42 @@ class ConstraintCallGraphBuilder(
             now = time.monotonic()
             self._fixpoint_deadline = now + self.options.fixpoint_max_seconds
             self._load_deadline = now + self.options.fixpoint_max_seconds * 0.15
-        self._load_modules()
-        self._collect_symbols()
-        self._resolve_import_bindings()
-        self._resolve_module_annotated_bindings()
-        self._resolve_class_bases()
-        self._initialize_scopes()
-        self._index_call_sites()
-        semi_naive_stats = (0, 0, 0)
-        if (
-            self.options.semi_naive_presolve
-            and not self.options.context_sensitive
-            and not self._fixpoint_time_exhausted()
-            and (
-                self._fixpoint_deadline is None
-                or (self._fixpoint_deadline - time.monotonic())
-                >= (self.options.fixpoint_max_seconds or 0.0) * 0.35
-            )
-        ):
-            from ._semi_naive import run_semi_naive_presolve
+        try:
+            self._load_modules()
+            self._collect_symbols()
+            self._resolve_import_bindings()
+            self._resolve_module_annotated_bindings()
+            self._resolve_class_bases()
+            self._initialize_scopes()
+            self._index_call_sites()
+            semi_naive_stats = (0, 0, 0)
+            if (
+                self.options.semi_naive_presolve
+                and not self.options.context_sensitive
+                and not self._fixpoint_time_exhausted()
+                and (
+                    self._fixpoint_deadline is None
+                    or (self._fixpoint_deadline - time.monotonic())
+                    >= (self.options.fixpoint_max_seconds or 0.0) * 0.35
+                )
+            ):
+                from ._semi_naive import run_semi_naive_presolve
 
-            semi_naive = run_semi_naive_presolve(self)
-            semi_naive_stats = (
-                semi_naive.constraints,
-                semi_naive.propagated_facts,
-                sum(len(callees) for callees in semi_naive.edges.values()),
-            )
-        self._run_fixpoint()
-        (
-            self.solver_stats.semi_naive_constraints,
-            self.solver_stats.semi_naive_facts,
-            self.solver_stats.semi_naive_edges,
-        ) = semi_naive_stats
-        return self._materialize_graph()
+                semi_naive = run_semi_naive_presolve(self)
+                semi_naive_stats = (
+                    semi_naive.constraints,
+                    semi_naive.propagated_facts,
+                    sum(len(callees) for callees in semi_naive.edges.values()),
+                )
+            self._run_fixpoint()
+            (
+                self.solver_stats.semi_naive_constraints,
+                self.solver_stats.semi_naive_facts,
+                self.solver_stats.semi_naive_edges,
+            ) = semi_naive_stats
+            return self._materialize_graph()
+        finally:
+            self.close()
 
     def _fixpoint_time_exhausted(self) -> bool:
         return self._fixpoint_deadline is not None and time.monotonic() >= self._fixpoint_deadline
@@ -396,6 +463,7 @@ class ConstraintCallGraphBuilder(
     def _index_call_sites(self) -> None:
         """Reset lazy per-scope call-site ordinal caches."""
         self._callsite_ordinals.clear()
+        self._callsite_obj_cache.clear()
         self._callsite_ordinals_by_scope: Dict[str, Dict[int, int]] = {}
 
     def _callsite_ordinal(self, caller_scope: ScopeInfo, call_node: ast.Call) -> int:
@@ -408,19 +476,67 @@ class ConstraintCallGraphBuilder(
         if ordinals is None:
             ordinals = {}
             ordinal = 0
-
-            def _visit(node: ast.AST) -> None:
-                nonlocal ordinal
-                for child in ast.iter_child_nodes(node):
-                    _visit(child)
-                if isinstance(node, ast.Call):
+            iter_fields = ast.iter_fields
+            call_type = ast.Call
+            ast_type = ast.AST
+            leaf_types = (ast.Name, ast.Constant, ast.expr_context)
+            stack: List[Tuple[ast.AST, int]] = [(stmt, 0) for stmt in reversed(caller_scope.body)]
+            while stack:
+                node, phase = stack.pop()
+                if phase == 1:
                     ordinals[id(node)] = ordinal
                     ordinal += 1
-
-            for statement in caller_scope.body:
-                _visit(statement)
+                    continue
+                if isinstance(node, call_type):
+                    stack.append((node, 1))
+                elif isinstance(node, leaf_types):
+                    continue
+                children: List[ast.AST] = []
+                for _field, value in iter_fields(node):
+                    if isinstance(value, ast_type):
+                        children.append(value)
+                    elif isinstance(value, list):
+                        for item in value:
+                            if isinstance(item, ast_type):
+                                children.append(item)
+                for child in reversed(children):
+                    stack.append((child, 0))
             by_scope[caller_scope.name] = ordinals
         return ordinals.get(id(call_node), -1)
+
+    def _get_callsite_object(
+        self,
+        caller_scope: ScopeInfo,
+        caller_context: ContextKey,
+        call_node: ast.Call,
+    ) -> Tuple[ConstraintCallSite, ContextKey]:
+        if (
+            self._active_scope_context is not None
+            and self._active_scope_context[0] == caller_scope.name
+            and self._active_scope_context[1] == caller_context
+        ):
+            normalized_context = self._active_scope_context[1]
+        else:
+            normalized_context = self._normalize_context_for_scope(
+                caller_scope.name,
+                caller_context,
+            )
+        cache_key = (caller_scope.name, normalized_context, id(call_node))
+        site = self._callsite_obj_cache.get(cache_key)
+        if site is None:
+            site = ConstraintCallSite(
+                caller_scope=caller_scope.name,
+                caller_context=normalized_context,
+                line=int(getattr(call_node, "lineno", -1) or -1),
+                column=int(getattr(call_node, "col_offset", -1) or -1),
+                ordinal=self._callsite_ordinal(caller_scope, call_node),
+                source_path=self._scope_source_path(caller_scope),
+                is_module_scope=caller_scope.name in self.modules,
+                end_line=int(getattr(call_node, "end_lineno", -1) or -1),
+                end_column=int(getattr(call_node, "end_col_offset", -1) or -1),
+            )
+            self._callsite_obj_cache[cache_key] = site
+        return site, normalized_context
 
     def _record_callsite_callee(
         self,
@@ -430,22 +546,13 @@ class ConstraintCallGraphBuilder(
         callee_name: str,
     ) -> None:
         """Record a direct callee for a source-level call site."""
-        normalized_context = self._normalize_context_for_scope(
-            caller_scope.name,
-            caller_context,
+        site, normalized_context = self._get_callsite_object(
+            caller_scope, caller_context, call_node
         )
-        site = ConstraintCallSite(
-            caller_scope=caller_scope.name,
-            caller_context=normalized_context,
-            line=int(getattr(call_node, "lineno", -1) or -1),
-            column=int(getattr(call_node, "col_offset", -1) or -1),
-            ordinal=self._callsite_ordinal(caller_scope, call_node),
-            source_path=self._scope_source_path(caller_scope),
-            is_module_scope=caller_scope.name in self.modules,
-            end_line=int(getattr(call_node, "end_lineno", -1) or -1),
-            end_column=int(getattr(call_node, "end_col_offset", -1) or -1),
-        )
-        self.callsite_callees[site].add(callee_name)
+        bucket = self.callsite_callees[site]
+        if callee_name in bucket:
+            return
+        bucket.add(callee_name)
         if callee_name.startswith("<dynamic>."):
             self._dynamic_calls_by_scope[(caller_scope.name, normalized_context)].add(site)
 
@@ -457,21 +564,7 @@ class ConstraintCallGraphBuilder(
         callee_name: str,
     ) -> None:
         """Remove a direct call-site edge when a specializer replaces it."""
-        normalized_context = self._normalize_context_for_scope(
-            caller_scope.name,
-            caller_context,
-        )
-        site = ConstraintCallSite(
-            caller_scope=caller_scope.name,
-            caller_context=normalized_context,
-            line=int(getattr(call_node, "lineno", -1) or -1),
-            column=int(getattr(call_node, "col_offset", -1) or -1),
-            ordinal=self._callsite_ordinal(caller_scope, call_node),
-            source_path=self._scope_source_path(caller_scope),
-            is_module_scope=caller_scope.name in self.modules,
-            end_line=int(getattr(call_node, "end_lineno", -1) or -1),
-            end_column=int(getattr(call_node, "end_col_offset", -1) or -1),
-        )
+        site, _ = self._get_callsite_object(caller_scope, caller_context, call_node)
         callees = self.callsite_callees.get(site)
         if callees is None:
             return
@@ -514,7 +607,9 @@ class ConstraintCallGraphBuilder(
         self, caller_scope: str, caller_context: ContextKey, call_node: ast.Call
     ) -> ContextKey:
         if getattr(call_node, "_decorator_call", False) or caller_context[0] == "<decorator>":
-            token = f"{caller_scope}@{getattr(call_node, 'lineno', -1)}:{getattr(call_node, 'col_offset', -1)}"
+            lineno = getattr(call_node, "lineno", -1)
+            col_offset = getattr(call_node, "col_offset", -1)
+            token = f"{caller_scope}@{lineno}:{col_offset}"
             depth = max(2, self.options.context_depth)
             return ("<decorator>", *(*caller_context[1:], token)[-depth:])
         if not self.options.context_sensitive:
@@ -580,16 +675,14 @@ class ConstraintCallGraphBuilder(
             return set(values)
 
         if preserve_callables:
-            callable_values = sorted(
-                (
-                    value
-                    for value in values
-                    if value.kind != "unknown" and self._is_callable_value(value)
-                ),
-                key=lambda item: (item.kind, item.name),
-            )
-            if callable_values:
-                kept = set(callable_values)
+            trivial_callables = _TRIVIAL_CALLABLE_KINDS
+            kept = {
+                value
+                for value in values
+                if value.kind in trivial_callables
+                or (value.kind == INSTANCE_KIND and self._is_callable_value(value))
+            }
+            if kept:
                 non_callables = sorted(
                     (value for value in values if value not in kept and value != UNKNOWN_VALUE),
                     key=lambda item: (item.kind, item.name),
@@ -603,12 +696,9 @@ class ConstraintCallGraphBuilder(
                     self.solver_stats.bindings_capped += 1
                 return kept
 
-        prioritized: List[AbstractValue] = []
-        prioritized.extend(
-            sorted(
-                (value for value in values if value not in prioritized),
-                key=lambda item: (item.kind, item.name),
-            )
+        prioritized = sorted(
+            (value for value in values if value != UNKNOWN_VALUE),
+            key=lambda item: (item.kind, item.name),
         )
         kept: Set[AbstractValue] = set(prioritized[: max(0, cap - 1)])
         kept.add(UNKNOWN_VALUE)
@@ -621,31 +711,58 @@ class ConstraintCallGraphBuilder(
         incoming: Set[AbstractValue],
         preserve_callables: bool = False,
     ) -> bool:
-        # Fixpoint iterations frequently rediscover values already present in
-        # a binding.  Avoid copying, sorting, and re-hashing a capped set when
-        # the union is provably unchanged.
         if not incoming or incoming.issubset(current):
             return False
-        if (
-            preserve_callables
-            and not self.options.strict_precision_mode
-            and UNKNOWN_VALUE in current
-            and len(current) >= max(1, int(self.options.max_values_per_binding))
-        ):
-            # UNKNOWN already covers further non-callable alternatives after
-            # widening.  Replacing the retained concrete representatives at
-            # every join needlessly invalidates all readers of a capped heap
-            # cell.  Still admit late callables so resolved call edges survive.
-            incoming = {
-                value
-                for value in incoming
-                if value != UNKNOWN_VALUE and self._is_callable_value(value)
-            }
-            if not incoming or incoming.issubset(current):
-                return False
+        strict = self.options.strict_precision_mode
+        cap = 0 if strict else max(1, int(self.options.max_values_per_binding))
+        if not strict and UNKNOWN_VALUE in current and len(current) >= cap:
+            trivial_callables = _TRIVIAL_CALLABLE_KINDS
+            if preserve_callables:
+                filtered: Optional[Set[AbstractValue]] = None
+                for value in incoming:
+                    if value == UNKNOWN_VALUE or value in current:
+                        continue
+                    kind = value.kind
+                    if kind in trivial_callables or (
+                        kind == INSTANCE_KIND and self._is_callable_value(value)
+                    ):
+                        if filtered is None:
+                            filtered = {value}
+                        else:
+                            filtered.add(value)
+                if not filtered:
+                    return False
+                incoming = filtered
+            else:
+                best_incoming_key: Optional[Tuple[str, str]] = None
+                for value in incoming:
+                    if value == UNKNOWN_VALUE or value in current:
+                        continue
+                    key = (value.kind, value.name)
+                    if best_incoming_key is None or key < best_incoming_key:
+                        best_incoming_key = key
+                if best_incoming_key is None:
+                    return False
+                if cap > 1:
+                    max_kept_key = max(
+                        ((cur.kind, cur.name) for cur in current if cur != UNKNOWN_VALUE),
+                        default=None,
+                    )
+                    if max_kept_key is None or best_incoming_key >= max_kept_key:
+                        return False
+        if strict or (len(current) + len(incoming) <= cap):
+            before_len = len(current)
+            current.update(incoming)
+            return len(current) != before_len
         before = set(current)
         merged = set(current)
         merged.update(incoming)
+        if len(merged) <= cap:
+            if merged == before:
+                return False
+            current.clear()
+            current.update(merged)
+            return True
         merged = self._cap_values(merged, preserve_callables=preserve_callables)
         if merged == before:
             return False
@@ -697,12 +814,19 @@ class ConstraintCallGraphBuilder(
         module_name: str,
         dependent_scope_context: Optional[Tuple[str, ContextKey]] = None,
     ) -> None:
-        target = dependent_scope_context or self._active_scope_context
-        if target is None:
-            return
-        scope_name, scope_context = target
-        normalized = self._normalize_context_for_scope(scope_name, scope_context)
-        self.module_dependents[module_name].add((scope_name, normalized))
+        if dependent_scope_context is None:
+            normalized_pair = self._active_scope_context
+            if normalized_pair is None:
+                return
+        elif dependent_scope_context is self._active_scope_context:
+            normalized_pair = dependent_scope_context
+        else:
+            scope_name, scope_context = dependent_scope_context
+            normalized_pair = (
+                scope_name,
+                self._normalize_context_for_scope(scope_name, scope_context),
+            )
+        self.module_dependents[module_name].add(normalized_pair)
 
     def _register_instance_field_dependency(
         self,
@@ -710,14 +834,19 @@ class ConstraintCallGraphBuilder(
         attr_name: str,
         dependent_scope_context: Optional[Tuple[str, ContextKey]] = None,
     ) -> None:
-        target = dependent_scope_context or self._active_scope_context
-        if target is None:
-            return
-        scope_name, scope_context = target
-        normalized = self._normalize_context_for_scope(scope_name, scope_context)
-        self.instance_field_dependents[(instance_or_class_name, attr_name)].add(
-            (scope_name, normalized)
-        )
+        if dependent_scope_context is None:
+            normalized_pair = self._active_scope_context
+            if normalized_pair is None:
+                return
+        elif dependent_scope_context is self._active_scope_context:
+            normalized_pair = dependent_scope_context
+        else:
+            scope_name, scope_context = dependent_scope_context
+            normalized_pair = (
+                scope_name,
+                self._normalize_context_for_scope(scope_name, scope_context),
+            )
+        self.instance_field_dependents[(instance_or_class_name, attr_name)].add(normalized_pair)
 
     def _register_class_field_dependency(
         self,
@@ -725,12 +854,20 @@ class ConstraintCallGraphBuilder(
         attr_name: str,
         dependent_scope_context: Optional[Tuple[str, ContextKey]] = None,
     ) -> None:
-        target = dependent_scope_context or self._active_scope_context
-        if target is None:
-            return
-        scope_name, scope_context = target
-        normalized = self._normalize_context_for_scope(scope_name, scope_context)
-        self.class_field_dependents[(class_name, attr_name)].add((scope_name, normalized))
+        if dependent_scope_context is None:
+            normalized_pair = self._active_scope_context
+            if normalized_pair is None:
+                return
+        elif dependent_scope_context is self._active_scope_context:
+            normalized_pair = dependent_scope_context
+        else:
+            scope_name, scope_context = dependent_scope_context
+            normalized_pair = (
+                scope_name,
+                self._normalize_context_for_scope(scope_name, scope_context),
+            )
+        self.class_field_dependents[(class_name, attr_name)].add(normalized_pair)
+        self.class_field_dependents_by_class[class_name].add(normalized_pair)
 
     def _register_container_dependency(
         self,
@@ -738,12 +875,20 @@ class ConstraintCallGraphBuilder(
         key_name: str = "*",
         dependent_scope_context: Optional[Tuple[str, ContextKey]] = None,
     ) -> None:
-        target = dependent_scope_context or self._active_scope_context
-        if target is None:
-            return
-        scope_name, scope_context = target
-        normalized = self._normalize_context_for_scope(scope_name, scope_context)
-        self.container_dependents[(container_name, key_name)].add((scope_name, normalized))
+        if dependent_scope_context is None:
+            normalized_pair = self._active_scope_context
+            if normalized_pair is None:
+                return
+        elif dependent_scope_context is self._active_scope_context:
+            normalized_pair = dependent_scope_context
+        else:
+            scope_name, scope_context = dependent_scope_context
+            normalized_pair = (
+                scope_name,
+                self._normalize_context_for_scope(scope_name, scope_context),
+            )
+        self.container_dependents[(container_name, key_name)].add(normalized_pair)
+        self.container_dependents_by_container[container_name].add(normalized_pair)
 
     def _container_impacted_scope_contexts(
         self,
@@ -752,15 +897,16 @@ class ConstraintCallGraphBuilder(
         impacted: Set[Tuple[str, ContextKey]] = set()
         for container_name, key_name in changed_container_keys:
             if key_name == "*":
-                for (
-                    dep_container,
-                    _dep_key,
-                ), dependents in self.container_dependents.items():
-                    if dep_container == container_name:
-                        impacted.update(dependents)
+                deps = self.container_dependents_by_container.get(container_name)
+                if deps:
+                    impacted.update(deps)
                 continue
-            impacted.update(self.container_dependents.get((container_name, key_name), set()))
-            impacted.update(self.container_dependents.get((container_name, "*"), set()))
+            deps = self.container_dependents.get((container_name, key_name))
+            if deps:
+                impacted.update(deps)
+            wildcard_deps = self.container_dependents.get((container_name, "*"))
+            if wildcard_deps:
+                impacted.update(wildcard_deps)
         return impacted
 
     def _class_impacted_scope_contexts(
@@ -768,14 +914,16 @@ class ConstraintCallGraphBuilder(
     ) -> Set[Tuple[str, ContextKey]]:
         class_name, attr_name = changed_field
         if attr_name != "*":
-            return set(self.class_field_dependents.get((class_name, attr_name), set())) | set(
-                self.class_field_dependents.get((class_name, "*"), set())
-            )
-        impacted: Set[Tuple[str, ContextKey]] = set()
-        for (dependency_class, _dependency_attr), dependents in self.class_field_dependents.items():
-            if dependency_class == class_name:
-                impacted.update(dependents)
-        return impacted
+            deps = self.class_field_dependents.get((class_name, attr_name))
+            wildcard = self.class_field_dependents.get((class_name, "*"))
+            if not deps and not wildcard:
+                return set()
+            if not wildcard:
+                return set(deps)
+            if not deps:
+                return set(wildcard)
+            return set(deps) | set(wildcard)
+        return set(self.class_field_dependents_by_class.get(class_name, set()))
 
     def _format_value_for_debug(self, value: AbstractValue) -> str:
         if value.kind == "func":

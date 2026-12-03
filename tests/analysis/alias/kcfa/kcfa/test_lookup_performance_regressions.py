@@ -31,6 +31,11 @@ from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.processor.attr
 from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.solver import PointerSolver
 from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.state import PointerAnalysisState
 from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.variable import Variable
+from pyflow.analysis.alias.kcfa._pythonstan.graph.call_graph import (
+    AbstractCallGraph,
+    CallEdge,
+    CallKind,
+)
 from pyflow.analysis.alias.kcfa._pythonstan.ir.ir_statements import IRClass, IRFunc
 
 
@@ -253,3 +258,139 @@ after = box.value
     marker = result.points_to_name_union("marker")
     assert marker <= result.points_to_name_union("before")
     assert marker <= result.points_to_name_union("after")
+
+
+def test_call_edge_equality_and_call_graph_deduplication(call_site_factory):
+    class _Graph(AbstractCallGraph):
+        def __init__(self):
+            super().__init__()
+
+    site = call_site_factory("site")
+    other_site = call_site_factory("other")
+    edge_a = CallEdge(CallKind.FUNCTION, site, "callee_a")
+    edge_dup = CallEdge(CallKind.FUNCTION, site, "callee_a")
+    edge_diff_kind = CallEdge(
+        CallKind.METHOD if hasattr(CallKind, "METHOD") else CallKind.STATIC, site, "callee_a"
+    )
+    edge_diff_site = CallEdge(CallKind.FUNCTION, other_site, "callee_a")
+    edge_diff_callee = CallEdge(CallKind.FUNCTION, site, "callee_b")
+
+    assert edge_a == edge_dup
+    assert hash(edge_a) == hash(edge_dup)
+    assert edge_a != edge_diff_kind
+    assert edge_a != edge_diff_site
+    assert edge_a != edge_diff_callee
+    assert edge_a != None  # noqa: E711
+
+    graph = _Graph()
+    graph.add_edge(edge_a)
+    graph.add_edge(edge_dup)
+    assert graph.get_number_of_edges() == 1
+    assert len(graph.edges_out_of(site)) == 1
+    assert len(graph.edges_in_to("callee_a")) == 1
+
+
+@pytest.mark.parametrize("policy,seed", [("fifo", 0), ("lifo", 0), ("random", 11)])
+def test_demand_driven_descriptor_and_setattr_hooks_preserve_writes_and_deletes(policy, seed):
+    source = """
+class Token:
+    pass
+
+token = Token()
+seen = []
+
+class Descriptor:
+    def __get__(self, instance, owner):
+        return self.saved
+    def __set__(self, instance, value):
+        self.saved = value
+    def __delete__(self, instance):
+        seen.append(instance)
+
+class Holder:
+    def __setattr__(self, name, value):
+        seen.append(value)
+
+Holder.slot = Descriptor()
+h = Holder()
+h.slot = token
+loaded = h.slot
+del h.slot
+h.extra = token
+setattr(h, "dyn_key", token)
+exact_dyn_loaded = h.dyn_key
+setattr(h, input(), token)
+dyn_loaded = h.missing_name
+"""
+    result = PointerAnalysis(source, worklist_policy=policy, worklist_seed=seed).run()
+    assert result.fixpoint_complete
+    token_pts = result.points_to_name_union("token")
+    assert token_pts <= result.points_to_name_union("loaded")
+    assert token_pts <= result.points_to_name_union("exact_dyn_loaded")
+    assert token_pts <= result.points_to_name_union("dyn_loaded")
+    callees = {callee for _, callee in result.call_edges()}
+    assert any("__set__" in c for c in callees)
+    assert any("__get__" in c for c in callees)
+    assert any("__delete__" in c for c in callees)
+    assert any("__setattr__" in c for c in callees)
+
+
+def test_fstring_format_spec_three_address_lowering_preserves_unparse():
+    from pyflow.analysis.alias.kcfa._pythonstan.analysis.transform.three_address import (
+        ThreeAddressTransformer,
+    )
+
+    module_ast = ast.parse(
+        "def fmt(value, width, prec):\n"
+        '    a = f"{value:.2f}"\n'
+        '    b = f"{value:{width}.{prec}f}"\n'
+        "    return a, b\n"
+    )
+    transformed = ThreeAddressTransformer().visit(module_ast)
+    ast.fix_missing_locations(transformed)
+    rendered = ast.unparse(transformed)
+    assert "value" in rendered
+
+    result = PointerAnalysis(
+        "def f(x):\n" '    return f"{x:.2f}"\n' "out = f(3.14)\n",
+        max_points_to_size=2,
+    ).run()
+    assert result.fixpoint_complete
+
+
+def test_analysis_arena_summarize_caches_and_preserves_masks(module_scope, alloc_site_factory):
+    from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.context import (
+        CallStringContext,
+        CallSite,
+    )
+    from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.object import (
+        SuperObject,
+        summarize_object,
+    )
+    from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.points_to_set import (
+        AnalysisArena,
+    )
+
+    arena = AnalysisArena()
+    site_fn = AllocSite(IRFunc("f", ast.parse("def f(): pass").body[0]), AllocKind.FUNCTION)
+    site_m = AllocSite(IRFunc("m", ast.parse("def m(self): pass").body[0]), AllocKind.METHOD)
+    cls_ir = IRClass("C", ast.parse("class C:\n    pass").body[0])
+    ctx = CallStringContext(call_sites=(CallSite(site_fn.stmt, scope_name="mod"),), k=1)
+    cls_obj = ClassObject(ctx, AllocSite(cls_ir, AllocKind.CLASS), module_scope, cls_ir)
+    fn_obj = FunctionObject(ctx, site_fn, module_scope, site_fn.stmt)
+    method_obj = MethodObject(ctx, site_m, module_scope, site_m.stmt, cls_obj, None)
+    super_obj = SuperObject(ctx, alloc_site_factory(), None, None, None)
+
+    pts = PointsToSet.from_objects([cls_obj, fn_obj, method_obj, super_obj], arena=arena)
+    assert arena.super_mask != 0
+    assert arena.callable_target_mask != 0
+
+    summarized_once = arena.summarize(pts)
+    summarized_twice = arena.summarize(pts)
+    expected = PointsToSet.from_objects(
+        [summarize_object(obj) for obj in pts],
+        arena=arena,
+    )
+    assert summarized_once == expected
+    assert summarized_twice == expected
+    assert arena.summarize(summarized_once) == expected

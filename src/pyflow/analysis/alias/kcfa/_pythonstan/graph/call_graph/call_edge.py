@@ -23,6 +23,8 @@ class CallKind(Enum):
 class CallEdge(Generic[CallSite, Method]):
     """A hashable edge from a call site to one possible callee."""
 
+    __slots__ = ("kind", "callsite", "callee", "_cached_hash")
+
     kind: CallKind
     callsite: CallSite
     callee: Method
@@ -31,6 +33,7 @@ class CallEdge(Generic[CallSite, Method]):
         self.kind = kind
         self.callsite = callsite
         self.callee = callee
+        self._cached_hash = hash((kind, callsite, callee))
 
     def get_kind(self) -> CallKind:
         """Return the dispatch kind of this edge."""
@@ -45,9 +48,17 @@ class CallEdge(Generic[CallSite, Method]):
         return self.callee
 
     def __eq__(self, other):
-        if other is None or not type(self) != type(other):
+        if self is other:
+            return True
+        if type(other) is not type(self):
             return False
-        return (self.kind, self.callsite, self.callee) == (other.kind, other.callsite, other.callee)
+        if self._cached_hash != other._cached_hash:
+            return False
+        return (
+            self.kind == other.kind
+            and self.callsite == other.callsite
+            and self.callee == other.callee
+        )
 
     def __hash__(self):
-        return hash((self.kind, self.callsite, self.callee))
+        return self._cached_hash

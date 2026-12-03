@@ -38,17 +38,21 @@ class AbstractCallGraph(Generic[CallSite, Method], ABC):
 
     def add_edge(self, edge: CallEdge[CallSite, Method]):
         """Insert an edge and update all reverse and reachability indexes."""
-        if edge.get_callsite() not in self.callsite_to_edges:
-            self.callsite_to_edges[edge.get_callsite()] = {*()}
-        if edge.get_callee() not in self.callee_to_edges:
-            self.callee_to_edges[edge.get_callee()] = {*()}
-        if edge.get_callee() not in self.callsites_in:
-            self.callsites_in[edge.get_callee()] = {*()}
-        self.callsite_to_edges[edge.get_callsite()].add(edge)
-        self.callee_to_edges[edge.get_callee()].add(edge)
-        self.callsite_to_container[edge.get_callsite()] = edge.get_callee()
-        self.callsites_in[edge.get_callee()].add(edge.get_callsite())
-        self.reachable_scopes.add(edge.get_callee())
+        if edge in self.edges:
+            return
+        callsite = edge.get_callsite()
+        callee = edge.get_callee()
+        if callsite not in self.callsite_to_edges:
+            self.callsite_to_edges[callsite] = {*()}
+        if callee not in self.callee_to_edges:
+            self.callee_to_edges[callee] = {*()}
+        if callee not in self.callsites_in:
+            self.callsites_in[callee] = {*()}
+        self.callsite_to_edges[callsite].add(edge)
+        self.callee_to_edges[callee].add(edge)
+        self.callsite_to_container[callsite] = callee
+        self.callsites_in[callee].add(callsite)
+        self.reachable_scopes.add(callee)
         self.edges.add(edge)
 
     def get_callers_of(self, callee: Method) -> Set[CallSite]:

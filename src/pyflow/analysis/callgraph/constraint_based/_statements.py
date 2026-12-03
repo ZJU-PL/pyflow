@@ -281,11 +281,12 @@ class _StatementAnalysisMixin:
                 continue
             if self.container_elements.get(value.name):
                 continue
-            self._merge_value_set(
+            if self._merge_value_set(
                 self.container_elements[value.name],
-                set(element_values),
+                element_values,
                 preserve_callables=True,
-            )
+            ):
+                self._note_container_state_changed(value.name, "*")
 
     def _process_augmented_assign_statement(
         self,

@@ -611,9 +611,23 @@ class ThreeAddressTransformer(NodeTransformer):
         blk.append(ins)
         return blk, tmp_l
 
+    def _lower_format_spec(self, format_spec):
+        if format_spec is None:
+            return [], None
+        if isinstance(format_spec, ast.JoinedStr):
+            return self.visit_JoinedStr(format_spec)
+        blk, v = self.split_expr(format_spec)
+        fvalue = ast.FormattedValue(value=v, conversion=-1)
+        ast.copy_location(fvalue, format_spec)
+        jstr = ast.JoinedStr(values=[fvalue])
+        ast.copy_location(jstr, format_spec)
+        return blk, jstr
+
     def visit_FormattedValue(self, node):
         blk, v = self.split_expr(node.value)
-        fv = ast.FormattedValue(value=v, conversion=node.conversion, format_spec=node.format_spec)
+        spec_blk, spec_elt = self._lower_format_spec(node.format_spec)
+        blk.extend(spec_blk)
+        fv = ast.FormattedValue(value=v, conversion=node.conversion, format_spec=spec_elt)
         ast.copy_location(fv, node)
         return blk, fv
 
@@ -629,10 +643,8 @@ class ThreeAddressTransformer(NodeTransformer):
             elif isinstance(v, ast.FormattedValue):
                 tmp_blk, tmp_v = self.split_expr(v.value)
                 blk.extend(tmp_blk)
-                spec_elt = None
-                if v.format_spec is not None:
-                    spec_blk, spec_elt = self.split_expr(v.format_spec)
-                    blk.extend(spec_blk)
+                spec_blk, spec_elt = self._lower_format_spec(v.format_spec)
+                blk.extend(spec_blk)
                 fvalue = ast.FormattedValue(
                     value=tmp_v, conversion=v.conversion, format_spec=spec_elt
                 )
@@ -744,9 +756,7 @@ class ThreeAddressTransformer(NodeTransformer):
         if inplace_name is None or not isinstance(node.target, ast.Name):
             expand_stmt = ast.Assign(
                 targets=[node.target],
-                value=ast.BinOp(
-                    left=update_ctx(node.target, Load()), op=node.op, right=node.value
-                ),
+                value=ast.BinOp(left=update_ctx(node.target, Load()), op=node.op, right=node.value),
             )
             ast.copy_location(expand_stmt, node)
             return self.visit(expand_stmt)
@@ -1827,19 +1837,41 @@ class ThreeAddressTransformer(NodeTransformer):
 
     @staticmethod
     def _fix_locations_and_mark(root):
-        ast.fix_missing_locations(root)
-        stack = [root]
+        stack = [(root, 1, 0, 1, 0)]
         while stack:
-            cur = stack.pop()
+            cur, lineno, col_offset, end_lineno, end_col_offset = stack.pop()
+            attrs = cur._attributes
+            if "lineno" in attrs:
+                try:
+                    lineno = cur.lineno
+                except AttributeError:
+                    cur.lineno = lineno
+            if "end_lineno" in attrs:
+                val = getattr(cur, "end_lineno", None)
+                if val is None:
+                    cur.end_lineno = end_lineno
+                else:
+                    end_lineno = val
+            if "col_offset" in attrs:
+                try:
+                    col_offset = cur.col_offset
+                except AttributeError:
+                    cur.col_offset = col_offset
+            if "end_col_offset" in attrs:
+                val = getattr(cur, "end_col_offset", None)
+                if val is None:
+                    cur.end_col_offset = end_col_offset
+                else:
+                    end_col_offset = val
             cur._kcfa_locs_fixed = True
             for field in cur._fields:
                 value = getattr(cur, field, None)
                 if isinstance(value, ast.AST):
-                    stack.append(value)
+                    stack.append((value, lineno, col_offset, end_lineno, end_col_offset))
                 elif isinstance(value, list):
                     for item in value:
                         if isinstance(item, ast.AST):
-                            stack.append(item)
+                            stack.append((item, lineno, col_offset, end_lineno, end_col_offset))
 
     def visit_Expression(self, node):
         self.reset()

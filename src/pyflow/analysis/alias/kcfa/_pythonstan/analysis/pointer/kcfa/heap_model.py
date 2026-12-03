@@ -4,7 +4,7 @@ This module defines the abstraction of heap storage including field keys
 for attribute access, container elements, and dictionary values.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Optional, Dict, Tuple, Set, TYPE_CHECKING
 
@@ -43,7 +43,7 @@ class FieldKind(Enum):
     KEY = "key"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class Field:
     """Heap field key for object field access.
 
@@ -61,23 +61,40 @@ class Field:
     kind: FieldKind
     name: Optional[str] = None
     index: Optional[int] = None
+    _cached_hash: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self):
         """Validate field constraints."""
-        if self.kind == FieldKind.ATTRIBUTE and self.name is None:
+        kind = self.kind
+        name = self.name
+        index = self.index
+        if kind == FieldKind.ATTRIBUTE and name is None:
             raise ValueError("ATTRIBUTE field must have name")
-        if self.kind == FieldKind.KEY and self.name is None:
+        if kind == FieldKind.KEY and name is None:
             raise ValueError("KEY field must have name")
-        if self.kind == FieldKind.POSITION and self.index is None:
+        if kind == FieldKind.POSITION and index is None:
             raise ValueError("POSITION field must have index")
-        if self.kind in [
+        if kind in (
             FieldKind.ELEMENT,
             FieldKind.ELEMENT_ONLY,
             FieldKind.VALUE,
             FieldKind.UNKNOWN,
-        ]:
-            if self.name is not None or self.index is not None:
-                raise ValueError(f"{self.kind.value} field should not have name or index")
+        ):
+            if name is not None or index is not None:
+                raise ValueError(f"{kind.value} field should not have name or index")
+        object.__setattr__(self, "_cached_hash", hash((kind, name, index)))
+
+    def __hash__(self) -> int:
+        return self._cached_hash
+
+    def __eq__(self, other) -> bool:
+        if self is other:
+            return True
+        if type(other) is not Field:
+            return False
+        if self._cached_hash != other._cached_hash:
+            return False
+        return self.kind == other.kind and self.name == other.name and self.index == other.index
 
     def __str__(self) -> str:
         """String representation for debugging."""
@@ -88,6 +105,27 @@ class Field:
         if self.kind == FieldKind.KEY:
             return f"['{self.name}']"
         return f".{self.kind.value}"
+
+
+#: Name used for the attribute cell that holds writes whose attribute name
+#: could not be determined statically (``setattr(obj, key, value)``).
+DYNAMIC_ATTR_NAME = "<unknown>"
+
+#: Name of the synthetic field that holds the *key objects* stored in a
+#: mapping.  ``dict.keys()``/``items()``/iteration need the keys themselves,
+#: which the per-name ``key(name)`` cells cannot enumerate.
+DICT_KEYS_FIELD_NAME = "*keys*"
+
+_ELEM_FIELD = Field(FieldKind.ELEMENT, None, None)
+_ELEM_ONLY_FIELD = Field(FieldKind.ELEMENT_ONLY, None, None)
+_VALUE_FIELD = Field(FieldKind.VALUE, None, None)
+_UNKNOWN_FIELD = Field(FieldKind.UNKNOWN, None, None)
+_DICT_KEYS_FIELD = Field(FieldKind.KEY, DICT_KEYS_FIELD_NAME, None)
+_DYNAMIC_ATTR_FIELD = Field(FieldKind.ATTRIBUTE, DYNAMIC_ATTR_NAME, None)
+
+_ATTR_FIELD_CACHE: Dict[str, Field] = {DYNAMIC_ATTR_NAME: _DYNAMIC_ATTR_FIELD}
+_KEY_FIELD_CACHE: Dict[str, Field] = {DICT_KEYS_FIELD_NAME: _DICT_KEYS_FIELD}
+_MAX_FIELD_CACHE_SIZE = 65536
 
 
 def key(key_name: str) -> Field:
@@ -106,7 +144,13 @@ def key(key_name: str) -> Field:
         key_name = str(int(key_name))
     elif not isinstance(key_name, str):
         key_name = str(key_name)
-    return Field(FieldKind.KEY, key_name, None)
+    cached = _KEY_FIELD_CACHE.get(key_name)
+    if cached is not None:
+        return cached
+    fld = Field(FieldKind.KEY, key_name, None)
+    if len(_KEY_FIELD_CACHE) < _MAX_FIELD_CACHE_SIZE:
+        _KEY_FIELD_CACHE[key_name] = fld
+    return fld
 
 
 def attr(name: str) -> Field:
@@ -122,7 +166,13 @@ def attr(name: str) -> Field:
         >>> attr("foo")
         Field(kind=FieldKind.ATTRIBUTE, name="foo")
     """
-    return Field(FieldKind.ATTRIBUTE, name, None)
+    cached = _ATTR_FIELD_CACHE.get(name)
+    if cached is not None:
+        return cached
+    fld = Field(FieldKind.ATTRIBUTE, name, None)
+    if len(_ATTR_FIELD_CACHE) < _MAX_FIELD_CACHE_SIZE:
+        _ATTR_FIELD_CACHE[name] = fld
+    return fld
 
 
 def elem() -> Field:
@@ -137,12 +187,12 @@ def elem() -> Field:
         >>> elem()
         Field(kind=FieldKind.ELEMENT, name=None, index=None)
     """
-    return Field(FieldKind.ELEMENT, None, None)
+    return _ELEM_FIELD
 
 
 def elem_only() -> Field:
     """Return the cell for elements whose position is not statically known."""
-    return Field(FieldKind.ELEMENT_ONLY, None, None)
+    return _ELEM_ONLY_FIELD
 
 
 def value() -> Field:
@@ -157,12 +207,7 @@ def value() -> Field:
         >>> value()
         Field(kind=FieldKind.VALUE, name=None, index=None)
     """
-    return Field(FieldKind.VALUE, None, None)
-
-
-#: Name used for the attribute cell that holds writes whose attribute name
-#: could not be determined statically (``setattr(obj, key, value)``).
-DYNAMIC_ATTR_NAME = "<unknown>"
+    return _VALUE_FIELD
 
 
 def is_dunder_name(name: Optional[str]) -> bool:
@@ -170,20 +215,14 @@ def is_dunder_name(name: Optional[str]) -> bool:
     return bool(name) and len(name) > 4 and name.startswith("__") and name.endswith("__")
 
 
-#: Name of the synthetic field that holds the *key objects* stored in a
-#: mapping.  ``dict.keys()``/``items()``/iteration need the keys themselves,
-#: which the per-name ``key(name)`` cells cannot enumerate.
-DICT_KEYS_FIELD_NAME = "*keys*"
-
-
 def dict_keys() -> Field:
     """Return the synthetic field enumerating a mapping's key objects."""
-    return Field(FieldKind.KEY, DICT_KEYS_FIELD_NAME, None)
+    return _DICT_KEYS_FIELD
 
 
 def dynamic_attr() -> Field:
     """Return the shared field for dynamically-named attribute writes/reads."""
-    return Field(FieldKind.ATTRIBUTE, DYNAMIC_ATTR_NAME, None)
+    return _DYNAMIC_ATTR_FIELD
 
 
 def unknown() -> Field:
@@ -198,7 +237,7 @@ def unknown() -> Field:
         >>> unknown()
         Field(kind=FieldKind.UNKNOWN, name=None)
     """
-    return Field(FieldKind.UNKNOWN, None, None)
+    return _UNKNOWN_FIELD
 
 
 class HeapModel:
@@ -222,13 +261,24 @@ class HeapModel:
         self.global_vars = {}
         self.nonlocal_vars = {}
 
+    def get_variable_direct(
+        self, scope: "Scope", context: "AbstractContext", var_name: str, var_kind: VariableKind
+    ) -> Optional["Ctx[Variable]"]:
+        ctx_key = (scope.module,) if var_kind == VariableKind.GLOBAL else (context, scope)
+        registers = self.heap.get(ctx_key)
+        if registers is None:
+            return None
+        return registers.get(var_name)
+
     def get_variable(
         self, scope: "Scope", context: "AbstractContext", var: "Variable"
     ) -> Optional["Ctx[Variable]"]:
-        ctx_key = self._get_var_key(scope, context, var)
+        ctx_key = (scope.module,) if var.kind == VariableKind.GLOBAL else (context, scope)
 
-        registers = self.heap.get(ctx_key, {})
-        return registers.get(var.name, None)
+        registers = self.heap.get(ctx_key)
+        if registers is None:
+            return None
+        return registers.get(var.name)
 
     def set_variable(
         self, scope: "Scope", context: "AbstractContext", var: "Variable", ctx_var: "Ctx[Variable]"

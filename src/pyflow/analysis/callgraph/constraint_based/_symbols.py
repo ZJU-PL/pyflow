@@ -27,6 +27,14 @@ _BUILTIN_NAMES = frozenset(dir(builtins))
 
 
 _TRY_TYPES: tuple[type, ...] = (ast.Try, ast.TryStar) if hasattr(ast, "TryStar") else (ast.Try,)
+_AST_LEAF_SKIP = (
+    ast.Constant,
+    ast.expr_context,
+    ast.operator,
+    ast.unaryop,
+    ast.cmpop,
+    ast.boolop,
+)
 
 
 class _FunctionLocalNameVisitor(ast.NodeVisitor):
@@ -137,30 +145,78 @@ class _SymbolAnalysisMixin:
             for case in stmt.cases:
                 yield case.body
 
+    def _infer_function_scope_info(
+        self, node: ast.FunctionDef | ast.AsyncFunctionDef
+    ) -> tuple[set[str], set[str], set[str], bool]:
+        """Infer `(global_names, nonlocal_names, closure_vars, is_generator)` in a single pass."""
+        args = node.args
+        local_names: set[str] = {arg.arg for arg in args.posonlyargs}
+        if args.args:
+            local_names.update(arg.arg for arg in args.args)
+        if args.kwonlyargs:
+            local_names.update(arg.arg for arg in args.kwonlyargs)
+        if args.vararg:
+            local_names.add(args.vararg.arg)
+        if args.kwarg:
+            local_names.add(args.kwarg.arg)
+
+        loaded_names: Set[str] = set()
+        global_names: Set[str] = set()
+        nonlocal_names: Set[str] = set()
+        is_generator = False
+
+        name_type = ast.Name
+        load_type = ast.Load
+        store_del_types = (ast.Store, ast.Del)
+        fn_cls_types = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+        yield_types = (ast.Yield, ast.YieldFrom)
+        leaf_skip = _AST_LEAF_SKIP
+        ast_type = ast.AST
+
+        stack: list[ast.AST] = list(node.body)
+        while stack:
+            inner = stack.pop()
+            if isinstance(inner, name_type):
+                if isinstance(inner.ctx, load_type):
+                    loaded_names.add(inner.id)
+                elif isinstance(inner.ctx, store_del_types):
+                    local_names.add(inner.id)
+                continue
+            if isinstance(inner, fn_cls_types):
+                local_names.add(inner.name)
+                continue
+            if isinstance(inner, ast.Global):
+                global_names.update(inner.names)
+                continue
+            if isinstance(inner, ast.Nonlocal):
+                nonlocal_names.update(inner.names)
+                continue
+            if isinstance(inner, leaf_skip):
+                continue
+            if isinstance(inner, yield_types):
+                is_generator = True
+            for fname in inner._fields:
+                val = getattr(inner, fname, None)
+                if isinstance(val, ast_type):
+                    stack.append(val)
+                elif isinstance(val, list):
+                    for item in val:
+                        if isinstance(item, ast_type):
+                            stack.append(item)
+
+        closure = {
+            name
+            for name in loaded_names
+            if name not in local_names and name not in global_names and name not in _BUILTIN_NAMES
+        }
+        closure.update(nonlocal_names)
+        return global_names, nonlocal_names, closure, is_generator
+
     def _infer_function_scope_vars(
         self, node: ast.FunctionDef | ast.AsyncFunctionDef
     ) -> tuple[set[str], set[str], set[str]]:
         """Infer `(global_names, nonlocal_names, closure_vars)` in a single pass."""
-        local_names: set[str] = {arg.arg for arg in node.args.posonlyargs}
-        local_names.update(arg.arg for arg in node.args.args)
-        local_names.update(arg.arg for arg in node.args.kwonlyargs)
-        if node.args.vararg:
-            local_names.add(node.args.vararg.arg)
-        if node.args.kwarg:
-            local_names.add(node.args.kwarg.arg)
-
-        visitor = _FunctionLocalNameVisitor(local_names)
-        for stmt in node.body:
-            visitor.visit(stmt)
-
-        global_names = visitor.global_names
-        nonlocal_names = visitor.nonlocal_names
-        closure = {
-            name
-            for name in visitor.loaded_names
-            if name not in local_names and name not in global_names and name not in _BUILTIN_NAMES
-        }
-        closure.update(nonlocal_names)
+        global_names, nonlocal_names, closure, _ = self._infer_function_scope_info(node)
         return global_names, nonlocal_names, closure
 
     def _infer_closure_vars(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
@@ -175,23 +231,42 @@ class _SymbolAnalysisMixin:
 
     def _infer_lambda_closure_vars(self, node: ast.Lambda) -> set[str]:
         """Lambda variant of free-variable inference."""
-        local_names: set[str] = {arg.arg for arg in node.args.posonlyargs}
-        local_names.update(arg.arg for arg in node.args.args)
-        local_names.update(arg.arg for arg in node.args.kwonlyargs)
-        if node.args.vararg:
-            local_names.add(node.args.vararg.arg)
-        if node.args.kwarg:
-            local_names.add(node.args.kwarg.arg)
+        args = node.args
+        local_names: set[str] = {arg.arg for arg in args.posonlyargs}
+        if args.args:
+            local_names.update(arg.arg for arg in args.args)
+        if args.kwonlyargs:
+            local_names.update(arg.arg for arg in args.kwonlyargs)
+        if args.vararg:
+            local_names.add(args.vararg.arg)
+        if args.kwarg:
+            local_names.add(args.kwarg.arg)
 
         loaded_names: set[str] = set()
-        stored_names: set[str] = set()
-        for inner in ast.walk(node.body):
-            if isinstance(inner, ast.Name):
-                if isinstance(inner.ctx, ast.Load):
+        name_type = ast.Name
+        load_type = ast.Load
+        store_del_types = (ast.Store, ast.Del)
+        leaf_skip = _AST_LEAF_SKIP
+        ast_type = ast.AST
+        stack: list[ast.AST] = [node.body]
+        while stack:
+            inner = stack.pop()
+            if isinstance(inner, name_type):
+                if isinstance(inner.ctx, load_type):
                     loaded_names.add(inner.id)
-                elif isinstance(inner.ctx, (ast.Store, ast.Del)):
-                    stored_names.add(inner.id)
-        local_names.update(stored_names)
+                elif isinstance(inner.ctx, store_del_types):
+                    local_names.add(inner.id)
+                continue
+            if isinstance(inner, leaf_skip):
+                continue
+            for fname in inner._fields:
+                val = getattr(inner, fname, None)
+                if isinstance(val, ast_type):
+                    stack.append(val)
+                elif isinstance(val, list):
+                    for item in val:
+                        if isinstance(item, ast_type):
+                            stack.append(item)
         return {
             name for name in loaded_names if name not in local_names and name not in _BUILTIN_NAMES
         }
@@ -249,16 +324,65 @@ class _SymbolAnalysisMixin:
         if global_names is None or nonlocal_names is None:
             global_names, nonlocal_names = self._infer_scope_directives(node.body)
 
-        visitor = _ClassBodyVisitor()
-        for stmt in node.body:
-            visitor.visit(stmt)
+        local_names: Set[str] = set()
+        loaded_names: Set[str] = set()
+        name_type = ast.Name
+        load_type = ast.Load
+        store_del_types = (ast.Store, ast.Del)
+        fn_types = (ast.FunctionDef, ast.AsyncFunctionDef)
+        leaf_skip = _AST_LEAF_SKIP
+        ast_type = ast.AST
+
+        stack: list[ast.AST] = list(node.body)
+        while stack:
+            inner = stack.pop()
+            if isinstance(inner, name_type):
+                if isinstance(inner.ctx, load_type):
+                    loaded_names.add(inner.id)
+                elif isinstance(inner.ctx, store_del_types):
+                    local_names.add(inner.id)
+                continue
+            if isinstance(inner, fn_types):
+                local_names.add(inner.name)
+                stack.extend(inner.decorator_list)
+                stack.extend(inner.args.defaults)
+                for default in inner.args.kw_defaults:
+                    if default is not None:
+                        stack.append(default)
+                if inner.returns is not None:
+                    stack.append(inner.returns)
+                continue
+            if isinstance(inner, ast.ClassDef):
+                local_names.add(inner.name)
+                stack.extend(inner.bases)
+                for keyword in inner.keywords:
+                    stack.append(keyword.value)
+                stack.extend(inner.decorator_list)
+                continue
+            if isinstance(inner, ast.Import):
+                for alias in inner.names:
+                    local_names.add(alias.asname or alias.name.split(".")[0])
+                continue
+            if isinstance(inner, ast.ImportFrom):
+                for alias in inner.names:
+                    if alias.name != "*":
+                        local_names.add(alias.asname or alias.name)
+                continue
+            if isinstance(inner, leaf_skip):
+                continue
+            for fname in inner._fields:
+                val = getattr(inner, fname, None)
+                if isinstance(val, ast_type):
+                    stack.append(val)
+                elif isinstance(val, list):
+                    for item in val:
+                        if isinstance(item, ast_type):
+                            stack.append(item)
 
         closure = {
             name
-            for name in visitor.loaded_names
-            if name not in visitor.local_names
-            and name not in global_names
-            and name not in _BUILTIN_NAMES
+            for name in loaded_names
+            if name not in local_names and name not in global_names and name not in _BUILTIN_NAMES
         }
         closure.update(nonlocal_names)
         return closure
@@ -273,7 +397,9 @@ class _SymbolAnalysisMixin:
         for stmt in statements:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 nested_qualname = f"{parent_qualname}.{stmt.name}"
-                global_names, nonlocal_names, closure_vars = self._infer_function_scope_vars(stmt)
+                global_names, nonlocal_names, closure_vars, is_generator = (
+                    self._infer_function_scope_info(stmt)
+                )
                 self.functions[nested_qualname] = self._build_function_info(
                     module_name,
                     nested_qualname,
@@ -286,6 +412,7 @@ class _SymbolAnalysisMixin:
                     global_names=global_names,
                     nonlocal_names=nonlocal_names,
                     closure_vars=closure_vars,
+                    is_generator=is_generator,
                 )
                 self._collect_nested_functions(module_name, nested_qualname, stmt.body)
             elif isinstance(stmt, ast.ClassDef):
@@ -344,6 +471,8 @@ class _SymbolAnalysisMixin:
         self.classes[class_qualname] = class_info
         if parent_class_qualname is not None:
             self.class_fields[parent_class_qualname][node.name].add(make_class(class_qualname))
+            if node.name in ("__getattribute__", "__getattr__"):
+                self._written_hook_owners[node.name].add(parent_class_qualname)
 
         for child in node.body:
             if isinstance(child, ast.ClassDef):
@@ -368,7 +497,9 @@ class _SymbolAnalysisMixin:
                 or "builtins.classmethod" in decorator_names
                 or child.name == "__init_subclass__"
             )
-            global_names, nonlocal_names, closure_vars = self._infer_function_scope_vars(child)
+            global_names, nonlocal_names, closure_vars, is_generator = (
+                self._infer_function_scope_info(child)
+            )
             self.functions[method_qualname] = self._build_function_info(
                 module_name,
                 method_qualname,
@@ -381,6 +512,7 @@ class _SymbolAnalysisMixin:
                 global_names=global_names,
                 nonlocal_names=nonlocal_names,
                 closure_vars=closure_vars,
+                is_generator=is_generator,
             )
             class_info.methods[child.name] = method_qualname
             if is_staticmethod:
@@ -406,8 +538,8 @@ class _SymbolAnalysisMixin:
             for node in module_info.tree.body:
                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     qualname = f"{module_name}.{node.name}"
-                    global_names, nonlocal_names, closure_vars = self._infer_function_scope_vars(
-                        node
+                    global_names, nonlocal_names, closure_vars, is_generator = (
+                        self._infer_function_scope_info(node)
                     )
                     self.functions[qualname] = self._build_function_info(
                         module_name,
@@ -421,6 +553,7 @@ class _SymbolAnalysisMixin:
                         global_names=global_names,
                         nonlocal_names=nonlocal_names,
                         closure_vars=closure_vars,
+                        is_generator=is_generator,
                     )
                     exports[node.name].add(make_func(qualname))
                     self._collect_nested_functions(module_name, qualname, node.body)
@@ -551,33 +684,36 @@ class _SymbolAnalysisMixin:
             self.lambda_functions[(parent_scope, line, col)] = qualname
             self.lambda_functions_by_node[id(node)] = qualname
 
-        class LambdaCollector(ast.NodeVisitor):
-            def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
-                parent_scope = scope_stack[-1]
-                qualname = f"{parent_scope}.{node.name}"
-                scope_stack.append(qualname)
-                self.generic_visit(node)
+        scope_types = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+        lambda_type = ast.Lambda
+        skip_types = (ast.Name, *_AST_LEAF_SKIP)
+        ast_type = ast.AST
+        # Traverse AST iteratively in exact DFS pre-order so `<lambdaN>` numbering matches.
+        work: List[tuple[ast.AST, bool]] = [(module_tree, False)]
+        while work:
+            cur, is_exit = work.pop()
+            if is_exit:
                 scope_stack.pop()
-
-            def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
-                parent_scope = scope_stack[-1]
-                qualname = f"{parent_scope}.{node.name}"
-                scope_stack.append(qualname)
-                self.generic_visit(node)
-                scope_stack.pop()
-
-            def visit_ClassDef(self, node: ast.ClassDef) -> None:
-                parent_scope = scope_stack[-1]
-                qualname = f"{parent_scope}.{node.name}"
-                scope_stack.append(qualname)
-                self.generic_visit(node)
-                scope_stack.pop()
-
-            def visit_Lambda(self, node: ast.Lambda) -> None:
-                _register_lambda(node)
-                self.generic_visit(node)
-
-        LambdaCollector().visit(module_tree)
+                continue
+            if isinstance(cur, scope_types):
+                scope_stack.append(f"{scope_stack[-1]}.{cur.name}")
+                work.append((cur, True))
+            elif isinstance(cur, lambda_type):
+                _register_lambda(cur)
+            elif isinstance(cur, skip_types):
+                continue
+            children: List[ast.AST] = []
+            for fname in cur._fields:
+                val = getattr(cur, fname, None)
+                if isinstance(val, ast_type):
+                    children.append(val)
+                elif isinstance(val, list):
+                    for item in val:
+                        if isinstance(item, ast_type):
+                            children.append(item)
+            for child in reversed(children):
+                if not isinstance(child, skip_types):
+                    work.append((child, False))
 
     def _build_function_info(
         self,
@@ -592,6 +728,7 @@ class _SymbolAnalysisMixin:
         global_names: Set[str],
         nonlocal_names: Set[str],
         closure_vars: Set[str],
+        is_generator: Optional[bool] = None,
     ) -> FunctionInfo:
         """Build a normalized `FunctionInfo` record from a function-like AST node."""
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
@@ -620,6 +757,8 @@ class _SymbolAnalysisMixin:
             )
         else:
             raise TypeError(f"Unsupported function node type: {type(node)!r}")
+        if is_generator is None:
+            is_generator = contains_yield(node)
         return FunctionInfo(
             qualname=qualname,
             module=module_name,
@@ -641,7 +780,7 @@ class _SymbolAnalysisMixin:
             param_annotations=param_annotations,
             return_annotation=return_annotation,
             is_async=isinstance(node, ast.AsyncFunctionDef),
-            is_generator=contains_yield(node),
+            is_generator=is_generator,
         )
 
     def _resolve_import_bindings(self) -> None:
@@ -888,6 +1027,7 @@ class _SymbolAnalysisMixin:
             else:
                 body = list(function_info.node.body)
 
+            referenced_names = self._collect_scope_referenced_names(function_info)
             self.scopes[function_info.qualname] = ScopeInfo(
                 name=function_info.qualname,
                 module=function_info.module,
@@ -908,4 +1048,58 @@ class _SymbolAnalysisMixin:
                 class_owner=None,
                 is_async=function_info.is_async,
                 is_generator=function_info.is_generator,
+                referenced_names=referenced_names,
             )
+
+    def _collect_scope_referenced_names(
+        self, function_info: FunctionInfo
+    ) -> Optional[frozenset[str]]:
+        """Collect identifiers referenced anywhere inside a function/lambda subtree.
+
+        Returns ``None`` if dynamic ``eval``/``exec`` calls require full module globals.
+        """
+        names: set[str] = set(function_info.params)
+        names.update(function_info.closure_vars)
+        names.update(function_info.global_names)
+        names.update(function_info.nonlocal_names)
+        stack: List[ast.AST] = [function_info.node]
+        name_type = ast.Name
+        fn_cls_types = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+        match_as = getattr(ast, "MatchAs", ())
+        match_star = getattr(ast, "MatchStar", ())
+        match_map = getattr(ast, "MatchMapping", ())
+        leaf_skip = _AST_LEAF_SKIP
+        ast_type = ast.AST
+        while stack:
+            node = stack.pop()
+            if isinstance(node, name_type):
+                ident = node.id
+                if ident in ("eval", "exec"):
+                    return None
+                names.add(ident)
+                continue
+            if isinstance(node, fn_cls_types):
+                names.add(node.name)
+            elif isinstance(node, ast.ExceptHandler):
+                if node.name:
+                    names.add(node.name)
+            elif isinstance(node, (ast.Global, ast.Nonlocal)):
+                names.update(node.names)
+                continue
+            elif match_as and isinstance(node, (match_as, match_star)):
+                if node.name:
+                    names.add(node.name)
+            elif match_map and isinstance(node, match_map):
+                if node.rest:
+                    names.add(node.rest)
+            elif isinstance(node, leaf_skip):
+                continue
+            for fname in node._fields:
+                val = getattr(node, fname, None)
+                if isinstance(val, ast_type):
+                    stack.append(val)
+                elif isinstance(val, list):
+                    for item in val:
+                        if isinstance(item, ast_type):
+                            stack.append(item)
+        return frozenset(names)

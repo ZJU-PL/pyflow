@@ -103,6 +103,18 @@ class _TypeAnalysisMixin:
         bindings = self.module_bindings.get(module_name)
         if not bindings:
             return {}
+        cache = self._annotation_aliases_cache
+        bindings_id = id(bindings)
+        bindings_len = len(bindings)
+        stamp = self._global_module_stamp
+        cached = cache.get(module_name)
+        if (
+            cached is not None
+            and cached[0] == bindings_id
+            and cached[1] == bindings_len
+            and cached[2] == stamp
+        ):
+            return cached[3]
         aliases: Dict[str, str] = {}
         for name, values in bindings.items():
             if len(values) == 1:
@@ -114,6 +126,7 @@ class _TypeAnalysisMixin:
                     "builtins",
                 }:
                     aliases[name] = val.name
+        cache[module_name] = (bindings_id, bindings_len, stamp, aliases)
         return aliases
 
     def _resolve_annotation_via_bridge(
@@ -207,28 +220,26 @@ class _TypeAnalysisMixin:
         if isinstance(current, NameAnnotation):
             expr = _parse_type_expression(current.name)
             if expr is not None:
-                lookup_env = env or self.module_bindings.get(module_name, {})
+                module_bindings = self.module_bindings.get(module_name, {})
+                lookup_env = env or module_bindings
                 resolved = self._eval_expr_static(expr, lookup_env)
                 if resolved:
                     return resolved
-                if lookup_env is not self.module_bindings.get(module_name, {}):
-                    resolved = self._eval_expr_static(
-                        expr, self.module_bindings.get(module_name, {})
-                    )
+                if lookup_env is not module_bindings:
+                    resolved = self._eval_expr_static(expr, module_bindings)
                     if resolved:
                         return resolved
             return self._resolve_annotation_via_bridge(module_name, current.name)
         if isinstance(current, GenericAnnotation):
             base_expr = _parse_type_expression(current.base)
             if base_expr is not None:
-                lookup_env = env or self.module_bindings.get(module_name, {})
+                module_bindings = self.module_bindings.get(module_name, {})
+                lookup_env = env or module_bindings
                 resolved = self._eval_expr_static(base_expr, lookup_env)
                 if resolved:
                     return resolved
-                if lookup_env is not self.module_bindings.get(module_name, {}):
-                    resolved = self._eval_expr_static(
-                        base_expr, self.module_bindings.get(module_name, {})
-                    )
+                if lookup_env is not module_bindings:
+                    resolved = self._eval_expr_static(base_expr, module_bindings)
                     if resolved:
                         return resolved
             return self._resolve_annotation_via_bridge(module_name, current.base)
@@ -244,6 +255,32 @@ class _TypeAnalysisMixin:
     ) -> Set[AbstractValue]:
         if expr is None:
             return set()
+        if env is None:
+            stamp = (
+                self._global_module_stamp,
+                self._mro_epoch,
+                self._typeinfo_scanned_module_count,
+            )
+            cache_key = (module_name, id(expr))
+            cached = self._type_expr_cache.get(cache_key)
+            if cached is not None and cached[0] == stamp and cached[1] is expr:
+                return cached[2]
+        resolved_result = self._resolve_type_expression_values_uncached(expr, module_name, env=env)
+        if env is None:
+            stamp = (
+                self._global_module_stamp,
+                self._mro_epoch,
+                self._typeinfo_scanned_module_count,
+            )
+            self._type_expr_cache[(module_name, id(expr))] = (stamp, expr, resolved_result)
+        return resolved_result
+
+    def _resolve_type_expression_values_uncached(
+        self,
+        expr: ast.AST,
+        module_name: str,
+        env: Optional[Mapping[str, Set[AbstractValue]]] = None,
+    ) -> Set[AbstractValue]:
         from pyflow.language.annotations import (
             GenericAnnotation,
             LiteralAnnotation,
@@ -465,26 +502,36 @@ class _TypeAnalysisMixin:
         return False
 
     def _is_callable_value(self, value: AbstractValue) -> bool:
-        if value.kind in {
+        kind = value.kind
+        if kind in {
             FUNC_KIND,
             BOUND_METHOD_KIND,
             BOUND_CLASS_METHOD_KIND,
             CLASS_KIND,
             PARTIAL_KIND,
+            UNKNOWN_KIND,
         }:
             return True
-        if value.kind == INSTANCE_KIND:
+        if kind == INSTANCE_KIND:
             target_class_name = instance_class_name(value)
-            lookup_order = self._class_lookup_order(target_class_name)
-            for klass in lookup_order:
+            cache_key = (kind, target_class_name)
+            cached = self._is_callable_cache.get(cache_key)
+            if cached is not None:
+                return cached
+            result = False
+            for klass in self._class_lookup_order(target_class_name):
                 class_info = self.classes.get(klass)
                 if class_info and "__call__" in class_info.methods:
-                    return True
-        if value.kind == UNKNOWN_KIND:
-            return True
+                    result = True
+                    break
+            self._is_callable_cache[cache_key] = result
+            return result
         return False
 
     def _is_protocol_class(self, class_name: str) -> bool:
+        cached = self._is_protocol_class_cache.get(class_name)
+        if cached is not None:
+            return cached
         protocol_markers = {
             "Protocol",
             "typing.Protocol",
@@ -492,6 +539,7 @@ class _TypeAnalysisMixin:
         }
         pending = [class_name]
         seen: Set[str] = set()
+        result = False
         while pending:
             current = pending.pop()
             if current in seen:
@@ -502,10 +550,14 @@ class _TypeAnalysisMixin:
                 continue
             for base in class_info.bases:
                 if base in protocol_markers:
-                    return True
+                    result = True
+                    break
                 if base not in seen:
                     pending.append(base)
-        return False
+            if result:
+                break
+        self._is_protocol_class_cache[class_name] = result
+        return result
 
     def _protocol_required_attrs(self, class_name: str) -> Set[str]:
         out: Set[str] = set()

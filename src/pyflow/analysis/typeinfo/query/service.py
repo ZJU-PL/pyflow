@@ -573,6 +573,11 @@ class TypeInfoService(_SourceCollectionMixin, _StubCollectionMixin, _TypeLookupM
                     name for name in self._collection_stack if name != module_name
                 ]
 
+    def close(self) -> None:
+        """Close backing resources such as stub-cache SQLite connections."""
+        if hasattr(self, "stub_resolver") and self.stub_resolver is not None:
+            self.stub_resolver.close()
+
     def _ensure_collected(self, module_name: str) -> None:
         if module_name not in self._collected_modules:
             self.collect_module(module_name)

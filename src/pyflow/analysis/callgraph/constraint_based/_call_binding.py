@@ -276,17 +276,9 @@ class _CallBindingMixin:
                 active_inputs.get(name) for name in callee_function_info.closure_vars
             )
             if not has_bound_closure:
-                candidate_contexts = []
-                for (
-                    scope_key,
-                    context_key,
-                ), context_inputs in self.scope_inputs.items():
-                    if scope_key != callee_name:
-                        continue
-                    if any(context_inputs.get(name) for name in callee_function_info.closure_vars):
-                        candidate_contexts.append(context_key)
+                candidate_contexts = self._bound_closure_contexts_by_scope.get(callee_name)
                 if candidate_contexts:
-                    fallback_context = sorted(candidate_contexts)[0]
+                    fallback_context = min(candidate_contexts)
                     if fallback_context != callee_context:
                         self.solver_stats.closure_context_fallbacks += 1
                     callee_context = fallback_context
@@ -321,10 +313,10 @@ class _CallBindingMixin:
         values: Set[AbstractValue],
     ) -> Set[AbstractValue]:
         if not self.options.use_type_hints or annotation is None or not values:
-            return set(values)
+            return values
         type_values = self._resolve_type_expression_values(annotation, module_name)
         if not type_values:
-            return set(values)
+            return values
         return {value for value in values if self._matches_type_values(value, type_values)}
 
     def _refine_values_with_type_filter(
@@ -391,6 +383,10 @@ class _CallBindingMixin:
             )
             current = param_inputs.setdefault(name, set())
             if self._merge_value_set(current, set(values), preserve_callables=True):
+                if current:
+                    self._bound_closure_contexts_by_scope[dependent_scope_key[0]].add(
+                        dependent_scope_key[1]
+                    )
                 if self._active_changed_closure_scopes is not None:
                     self._active_changed_closure_scopes.add(dependent_scope_key)
 
@@ -413,10 +409,10 @@ class _CallBindingMixin:
         param_inputs = self.scope_inputs.setdefault(
             scope_key, {param: set() for param in scope.params}
         )
-        positional_params = [*scope.posonly_params, *scope.pos_or_kw_params]
-        pos_or_kw_set = set(scope.pos_or_kw_params)
-        kwonly_set = set(scope.kwonly_params)
-        posonly_set = set(scope.posonly_params)
+        positional_params = scope.positional_params
+        pos_or_kw_set = scope.pos_or_kw_set
+        kwonly_set = scope.kwonly_set
+        posonly_set = scope.posonly_set
 
         for index, values in enumerate(arg_values):
             if index < len(positional_params):
@@ -536,6 +532,7 @@ class _CallBindingMixin:
                     scope_key
                 )
         changed = False
+        has_bound_closure = False
         for name, values in captured.items():
             if name not in scope.closure_vars:
                 continue
@@ -543,4 +540,8 @@ class _CallBindingMixin:
             changed = (
                 self._merge_value_set(current, set(values), preserve_callables=True) or changed
             )
+            if current:
+                has_bound_closure = True
+        if has_bound_closure:
+            self._bound_closure_contexts_by_scope[callee_scope_name].add(scope_key[1])
         return changed

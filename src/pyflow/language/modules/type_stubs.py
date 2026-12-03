@@ -440,6 +440,12 @@ class StubResolver:
         self._stub_package_roots.clear()
         self._resolved_project_roots = None
 
+    def close(self) -> None:
+        """Close the underlying stub-cache SQLite connection, if opened."""
+        cache = self._stub_cache_instance
+        if cache is not None:
+            cache.close()
+
     def get_diagnostics(self) -> list[StubDiagnostic]:
         """Return structured resolver diagnostics."""
         return list(self._diagnostics)

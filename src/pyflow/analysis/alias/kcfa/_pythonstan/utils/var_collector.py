@@ -1,5 +1,21 @@
-from ast import NodeVisitor, expr_context, Store, Load, Del, Name
+from ast import (
+    AST,
+    AsyncFunctionDef,
+    ClassDef,
+    Constant,
+    Del,
+    FunctionDef,
+    Load,
+    Name,
+    NodeVisitor,
+    Store,
+    alias,
+    arg,
+    expr_context,
+)
 from typing import Dict, Tuple
+
+_SKIP_LEAF_TYPES = (Constant, Load, Store, Del)
 
 
 class VarCollector(NodeVisitor):
@@ -36,6 +52,53 @@ class VarCollector(NodeVisitor):
 
     def size(self):
         return len(self.var_map)
+
+    def visit(self, node):
+        if not isinstance(node, AST):
+            return super().visit(node)
+        ctx_types = self.ctx
+        has_store = Store in ctx_types
+        var_map = self.var_map
+        stack = [node]
+        while stack:
+            cur = stack.pop()
+            cur_type = type(cur)
+            if cur_type is Name:
+                if isinstance(cur.ctx, ctx_types):
+                    name_id = cur.id
+                    if name_id not in var_map:
+                        var_map[name_id] = self.next_idx
+                        self.next_idx += 1
+                continue
+            if cur_type in _SKIP_LEAF_TYPES:
+                continue
+            if cur_type is FunctionDef or cur_type is AsyncFunctionDef or cur_type is ClassDef:
+                if has_store and cur.name not in var_map:
+                    var_map[cur.name] = self.next_idx
+                    self.next_idx += 1
+                continue
+            if cur_type is arg:
+                if has_store and cur.arg not in var_map:
+                    var_map[cur.arg] = self.next_idx
+                    self.next_idx += 1
+                continue
+            if cur_type is alias:
+                if has_store and cur.name != "*" and cur.name not in var_map:
+                    var_map[cur.name] = self.next_idx
+                    self.next_idx += 1
+                continue
+            fields = cur._fields
+            if not fields:
+                continue
+            # Push in reverse order so left-to-right DFS order matches NodeVisitor.
+            for field in reversed(fields):
+                val = getattr(cur, field, None)
+                if isinstance(val, AST):
+                    stack.append(val)
+                elif isinstance(val, list):
+                    for item in reversed(val):
+                        if isinstance(item, AST):
+                            stack.append(item)
 
     def visit_Name(self, node):
         if isinstance(node.ctx, self.ctx):

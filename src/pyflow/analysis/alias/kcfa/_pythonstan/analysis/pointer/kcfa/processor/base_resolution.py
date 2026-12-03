@@ -158,7 +158,11 @@ class BaseResolutionProcessor(Processor):
                 kind=VariableKind.TEMPORARY,
             )
             receiver_ctx = solver.state.get_variable(scope, scope.context, receiver)
-            solver.handle_new_points_to(receiver_ctx, scope, PointsToSet.singleton(base_obj))
+            solver.handle_new_points_to(
+                receiver_ctx,
+                scope,
+                PointsToSet.singleton(base_obj, arena=solver.state.arena),
+            )
             method = Variable(
                 name=f"$mro_entries_method@{token}",
                 kind=VariableKind.TEMPORARY,

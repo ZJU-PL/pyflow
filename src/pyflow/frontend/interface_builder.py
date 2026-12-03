@@ -223,46 +223,49 @@ def build_interface_from_paths(
             source_files[str(file_path)] = source
         except Exception as error:
             print(f"Warning: Could not read {file_path}: {error}")
-    resolver.source_files.update(source_files)
-    resolver.project_context.source_files.update(source_files)
     try:
-        resolver.preload_sources(source_files)
-    except Exception as error:
-        print(
-            f"Warning: Source preloading failed; continuing without "
-            f"prebuilt class proxies: {error}"
+        resolver.source_files.update(source_files)
+        resolver.project_context.source_files.update(source_files)
+        try:
+            resolver.preload_sources(source_files)
+        except Exception as error:
+            print(
+                f"Warning: Source preloading failed; continuing without "
+                f"prebuilt class proxies: {error}"
+            )
+
+        known_real_paths = frozenset(
+            os.path.realpath(path) for path in source_files if path and not path.startswith("<")
         )
 
-    known_real_paths = frozenset(
-        os.path.realpath(path) for path in source_files if path and not path.startswith("<")
-    )
-
-    for file_path in paths:
-        source = source_files.get(str(file_path))
-        if source is None:
-            continue
-        try:
-            functions = resolver.extract_functions(source, str(file_path))
-            classes = resolver.get_module_classes(str(file_path))
-            _add_function_entries(interface, functions, file_path, options)
-            _add_class_entries(
-                interface,
-                classes,
-                resolver,
-                file_path,
-                options,
-                known_real_paths=known_real_paths,
-            )
-            if options.verbose:
-                print(
-                    f"Found {len(functions)} functions and {len(classes)} "
-                    f"classes in {file_path}"
+        for file_path in paths:
+            source = source_files.get(str(file_path))
+            if source is None:
+                continue
+            try:
+                functions = resolver.extract_functions(source, str(file_path))
+                classes = resolver.get_module_classes(str(file_path))
+                _add_function_entries(interface, functions, file_path, options)
+                _add_class_entries(
+                    interface,
+                    classes,
+                    resolver,
+                    file_path,
+                    options,
+                    known_real_paths=known_real_paths,
                 )
-        except Exception as error:
-            print(f"Warning: Could not parse file {file_path}: {error}")
+                if options.verbose:
+                    print(
+                        f"Found {len(functions)} functions and {len(classes)} "
+                        f"classes in {file_path}"
+                    )
+            except Exception as error:
+                print(f"Warning: Could not parse file {file_path}: {error}")
 
-    _report_resolver_state(resolver, options)
-    return interface, source_files
+        _report_resolver_state(resolver, options)
+        return interface, source_files
+    finally:
+        resolver.close()
 
 
 __all__ = [

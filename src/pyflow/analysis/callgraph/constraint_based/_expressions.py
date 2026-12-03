@@ -354,7 +354,7 @@ class _ExpressionAnalysisMixin:
                 return {make_string(f"#{expr.value}")}
             if expr.value is None:
                 return {NONE_VALUE}
-            return set()
+            return {UNKNOWN_VALUE}
 
         if isinstance(expr, ast.Starred):
             base_values = self._eval_expr(
@@ -385,19 +385,32 @@ class _ExpressionAnalysisMixin:
                 input_changed_scope_contexts,
             )
             resolved = self._resolve_attribute(base_values, expr.attr)
-            instance_values = {value for value in base_values if value.kind == INSTANCE_KIND}
-            if instance_values:
+            has_instance = False
+            all_instances = True
+            for value in base_values:
+                if value.kind == INSTANCE_KIND:
+                    has_instance = True
+                else:
+                    all_instances = False
+            if has_instance:
+                instance_values = (
+                    base_values
+                    if all_instances
+                    else {value for value in base_values if value.kind == INSTANCE_KIND}
+                )
                 # Attribute access itself is dynamically dispatchable in
                 # Python.  Preserve ordinary lookup results, but also include
                 # values returned by a user-defined __getattribute__.  A
                 # user-defined __getattr__ participates when ordinary lookup
                 # may fail.  This is deliberately additive: the call graph is
                 # a may-graph, so hooks never remove statically known targets.
-                hook_names = ["__getattribute__"]
-                if not resolved or self._attribute_maybe_missing(instance_values, expr.attr):
-                    hook_names.append("__getattr__")
+                hook_names: Tuple[str, ...] = (
+                    ("__getattribute__", "__getattr__")
+                    if (not resolved or self._attribute_maybe_missing(instance_values, expr.attr))
+                    else ("__getattribute__",)
+                )
                 for hook_name in hook_names:
-                    hook_targets = self._resolve_attribute(instance_values, hook_name)
+                    hook_targets = self._resolve_attr_hook(instance_values, hook_name)
                     if not hook_targets:
                         continue
                     hook_call = ast.copy_location(
@@ -722,19 +735,23 @@ class _ExpressionAnalysisMixin:
                 else "Set" if isinstance(expr, ast.Set) else "List"
             )
             container = self._new_container(kind, scope, scope_context, expr)
-            self._merge_value_set(
+            if self._merge_value_set(
                 self.container_elements[container.name],
-                set(out),
+                out,
                 preserve_callables=True,
-            )
+            ):
+                self._note_container_state_changed(container.name, "*")
             if isinstance(expr, (ast.List, ast.Tuple)):
+                key_map = self.container_key_values[container.name]
                 for index, values in enumerate(indexed_values):
                     if values:
-                        self._merge_value_set(
-                            self.container_key_values[container.name][f"#{index}"],
-                            set(values),
+                        key_name = f"#{index}"
+                        if self._merge_value_set(
+                            key_map[key_name],
+                            values,
                             preserve_callables=True,
-                        )
+                        ):
+                            self._note_container_state_changed(container.name, key_name)
             return {container}
 
         if isinstance(expr, ast.Dict):
@@ -755,6 +772,8 @@ class _ExpressionAnalysisMixin:
                 else:
                     key_values.append(set())
             container = self._new_container("dict", scope, scope_context, expr)
+            elem_bucket = self.container_elements[container.name]
+            key_map = self.container_key_values[container.name]
             for index, value in enumerate(expr.values):
                 evaluated_value = self._eval_expr(
                     scope,
@@ -765,25 +784,29 @@ class _ExpressionAnalysisMixin:
                     input_changed_scope_contexts,
                 )
                 out2.update(evaluated_value)
-                self._merge_value_set(
-                    self.container_elements[container.name],
-                    set(evaluated_value),
+                if self._merge_value_set(
+                    elem_bucket,
+                    evaluated_value,
                     preserve_callables=True,
-                )
+                ):
+                    self._note_container_state_changed(container.name, "*")
                 for key_name in self._string_constants(key_values[index]):
-                    self._merge_value_set(
-                        self.container_key_values[container.name][key_name],
-                        set(evaluated_value),
+                    if self._merge_value_set(
+                        key_map[key_name],
+                        evaluated_value,
                         preserve_callables=True,
-                    )
+                    ):
+                        self._note_container_state_changed(container.name, key_name)
                 if isinstance(expr.keys[index], ast.Constant) and isinstance(
                     expr.keys[index].value, int
                 ):
-                    self._merge_value_set(
-                        self.container_key_values[container.name][f"#{expr.keys[index].value}"],
-                        set(evaluated_value),
+                    int_key = f"#{expr.keys[index].value}"
+                    if self._merge_value_set(
+                        key_map[int_key],
+                        evaluated_value,
                         preserve_callables=True,
-                    )
+                    ):
+                        self._note_container_state_changed(container.name, int_key)
             return {container}
 
         if isinstance(expr, ast.ListComp):
@@ -804,11 +827,12 @@ class _ExpressionAnalysisMixin:
                 input_changed_scope_contexts,
             )
             container = self._new_container("listcomp", scope, scope_context, expr)
-            self._merge_value_set(
+            if self._merge_value_set(
                 self.container_elements[container.name],
-                set(elements),
+                elements,
                 preserve_callables=True,
-            )
+            ):
+                self._note_container_state_changed(container.name, "*")
             return {container}
 
         if isinstance(expr, ast.SetComp):
@@ -829,11 +853,12 @@ class _ExpressionAnalysisMixin:
                 input_changed_scope_contexts,
             )
             container = self._new_container("setcomp", scope, scope_context, expr)
-            self._merge_value_set(
+            if self._merge_value_set(
                 self.container_elements[container.name],
-                set(elements),
+                elements,
                 preserve_callables=True,
-            )
+            ):
+                self._note_container_state_changed(container.name, "*")
             return {container}
 
         if isinstance(expr, ast.DictComp):
@@ -862,17 +887,20 @@ class _ExpressionAnalysisMixin:
                 input_changed_scope_contexts,
             )
             container = self._new_container("dictcomp", scope, scope_context, expr)
-            self._merge_value_set(
+            if self._merge_value_set(
                 self.container_elements[container.name],
-                set(value_out),
+                value_out,
                 preserve_callables=True,
-            )
+            ):
+                self._note_container_state_changed(container.name, "*")
+            key_map = self.container_key_values[container.name]
             for key_name in self._string_constants(key_out):
-                self._merge_value_set(
-                    self.container_key_values[container.name][key_name],
-                    set(value_out),
+                if self._merge_value_set(
+                    key_map[key_name],
+                    value_out,
                     preserve_callables=True,
-                )
+                ):
+                    self._note_container_state_changed(container.name, key_name)
             return {container}
 
         if isinstance(expr, ast.GeneratorExp):
@@ -893,11 +921,12 @@ class _ExpressionAnalysisMixin:
                 input_changed_scope_contexts,
             )
             container = self._new_container("generator", scope, scope_context, expr)
-            self._merge_value_set(
+            if self._merge_value_set(
                 self.container_elements[container.name],
-                set(elements),
+                elements,
                 preserve_callables=True,
-            )
+            ):
+                self._note_container_state_changed(container.name, "*")
             return {container}
 
         if isinstance(expr, ast.IfExp):
@@ -1221,30 +1250,37 @@ class _ExpressionAnalysisMixin:
                         step = expr.slice.step.value if expr.slice.step.value != 0 else None
                     sliced_values = index_values[slice(start, stop, step)]
                     slice_container = self._new_container("slice", scope, scope_context, expr)
+                    slice_elements = self.container_elements[slice_container.name]
+                    slice_key_map = self.container_key_values[slice_container.name]
                     for index, values in enumerate(sliced_values):
-                        self._merge_value_set(
-                            self.container_elements[slice_container.name],
-                            set(values),
+                        if self._merge_value_set(
+                            slice_elements,
+                            values,
                             preserve_callables=True,
-                        )
-                        self._merge_value_set(
-                            self.container_key_values[slice_container.name][f"#{index}"],
-                            set(values),
+                        ):
+                            self._note_container_state_changed(slice_container.name, "*")
+                        key_name = f"#{index}"
+                        if self._merge_value_set(
+                            slice_key_map[key_name],
+                            values,
                             preserve_callables=True,
-                        )
+                        ):
+                            self._note_container_state_changed(slice_container.name, key_name)
                     dynamic_int_values = key_map.get("#int")
                     if dynamic_int_values:
-                        self._merge_value_set(
-                            self.container_elements[slice_container.name],
-                            set(dynamic_int_values),
+                        if self._merge_value_set(
+                            slice_elements,
+                            dynamic_int_values,
                             preserve_callables=True,
-                        )
+                        ):
+                            self._note_container_state_changed(slice_container.name, "*")
                     if not sliced_values:
-                        self._merge_value_set(
-                            self.container_elements[slice_container.name],
-                            set(self.container_elements.get(base_value.name, set())),
+                        if self._merge_value_set(
+                            slice_elements,
+                            self.container_elements.get(base_value.name, set()),
                             preserve_callables=True,
-                        )
+                        ):
+                            self._note_container_state_changed(slice_container.name, "*")
                     out7.add(slice_container)
                     continue
                 if keys:

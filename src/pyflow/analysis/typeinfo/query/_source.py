@@ -33,7 +33,7 @@ from pyflow.analysis.typeinfo.resolution.docstrings import (
     search_param_in_docstr,
     search_return_in_docstr,
 )
-from pyflow.language.source_compat import parse_python_source
+from pyflow.language.modules.workspace import parse_source_cached
 
 from ._helpers import (
     _UNSET,
@@ -190,7 +190,7 @@ class _SourceCollectionMixin:
         source: str,
         path: str | None,
     ) -> None:
-        tree = parse_python_source(source, path or module_name)
+        tree = parse_source_cached(source, path or module_name)
         exported_names: frozenset[str] | None = None
         for statement in tree.body:
             if not (

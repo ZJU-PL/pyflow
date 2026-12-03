@@ -102,21 +102,52 @@ class AssertVisitor(ast.NodeVisitor):
 # ---- High-level convenience helpers ---------------------------------------
 
 
+_SKIP_YIELD_LEAVES = (
+    ast.Name,
+    ast.Constant,
+    ast.expr_context,
+    ast.operator,
+    ast.unaryop,
+    ast.cmpop,
+    ast.boolop,
+)
+_NESTED_SCOPE_NODES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+
+
 def contains_yield(node: ast.AST) -> bool:
     """Check whether *node* (typically a function def) contains a yield expression.
 
     Does not descend into nested function/class bodies, so this determines
     whether the outer function is a generator.
-
-    Args:
-        node: The AST node to inspect (e.g. ``ast.FunctionDef``).
-
-    Returns:
-        ``True`` if a ``yield`` or ``yield from`` is found in the top-level body.
     """
-    visitor = YieldVisitor()
-    _visit_top_level(visitor, node)
-    return visitor.found_yield or visitor.found_yield_from
+    if isinstance(node, ast.Lambda):
+        stack: list[ast.AST] = [node.body]
+    elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        if not node.body:
+            return False
+        stack = list(node.body)
+    else:
+        stack = [node]
+
+    yield_types = (ast.Yield, ast.YieldFrom)
+    nested_types = _NESTED_SCOPE_NODES
+    skip_leaves = _SKIP_YIELD_LEAVES
+    ast_type = ast.AST
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, yield_types):
+            return True
+        if isinstance(cur, (nested_types, skip_leaves)):
+            continue
+        for fname in cur._fields:
+            val = getattr(cur, fname, None)
+            if isinstance(val, ast_type):
+                stack.append(val)
+            elif isinstance(val, list):
+                for item in val:
+                    if isinstance(item, ast_type):
+                        stack.append(item)
+    return False
 
 
 def get_return_info(
@@ -125,32 +156,74 @@ def get_return_info(
     """Return ``(has_return, has_empty_return)`` for *node*.
 
     Does not descend into nested function/class bodies.
-
-    Args:
-        node: The AST node to inspect.
-
-    Returns:
-        A 2-tuple ``(has_return, has_empty_return)``.
     """
-    visitor = ReturnVisitor()
-    _visit_top_level(visitor, node)
-    return visitor.has_return, visitor.has_empty_return
+    if isinstance(node, ast.Lambda):
+        stack: list[ast.AST] = [node.body]
+    elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        if not node.body:
+            return False, False
+        stack = list(node.body)
+    else:
+        stack = [node]
+
+    has_return = False
+    has_empty_return = False
+    nested_types = _NESTED_SCOPE_NODES
+    expr_type = ast.expr
+    ast_type = ast.AST
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, ast.Return):
+            has_return = True
+            if cur.value is None:
+                has_empty_return = True
+                return True, True
+            continue
+        if isinstance(cur, (nested_types, expr_type)):
+            continue
+        for fname in cur._fields:
+            val = getattr(cur, fname, None)
+            if isinstance(val, ast_type):
+                stack.append(val)
+            elif isinstance(val, list):
+                for item in val:
+                    if isinstance(item, ast_type):
+                        stack.append(item)
+    return has_return, has_empty_return
 
 
 def contains_assert(node: ast.AST) -> bool:
     """Check whether *node* contains ``assert`` statements.
 
     Does not descend into nested function/class bodies.
-
-    Args:
-        node: The AST node to inspect.
-
-    Returns:
-        ``True`` if an ``assert`` is found.
     """
-    visitor = AssertVisitor()
-    _visit_top_level(visitor, node)
-    return len(visitor.asserts) > 0
+    if isinstance(node, ast.Lambda):
+        return False
+    elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        if not node.body:
+            return False
+        stack: list[ast.AST] = list(node.body)
+    else:
+        stack = [node]
+
+    nested_types = _NESTED_SCOPE_NODES
+    expr_type = ast.expr
+    ast_type = ast.AST
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, ast.Assert):
+            return True
+        if isinstance(cur, (nested_types, expr_type)):
+            continue
+        for fname in cur._fields:
+            val = getattr(cur, fname, None)
+            if isinstance(val, ast_type):
+                stack.append(val)
+            elif isinstance(val, list):
+                for item in val:
+                    if isinstance(item, ast_type):
+                        stack.append(item)
+    return False
 
 
 # ---- Internal helpers -----------------------------------------------------

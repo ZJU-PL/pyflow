@@ -4,8 +4,7 @@ This module defines the constraint types used in the pointer analysis and
 provides efficient storage and indexing for constraint-based solving.
 """
 
-from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Set, Dict, Type, Tuple, Optional, List, TYPE_CHECKING, Union
 from collections import defaultdict
 
@@ -65,28 +64,30 @@ def argument_source_signature(
     return tuple(signature)
 
 
-class Constraint(ABC):
+_IR_STATEMENT_TYPE = None
+_ALLOC_SITE_TYPE = None
+
+
+class Constraint:
     """Base class for all pointer constraints.
 
     Constraints represent facts about pointer flow in the program.
     """
 
-    @abstractmethod
     def variables(self) -> Set["Variable"]:
         """Get all variables involved in this constraint.
 
         Returns:
             Set of variables
         """
-        pass
+        raise NotImplementedError
 
-    @abstractmethod
     def __str__(self) -> str:
         """String representation for debugging."""
-        pass
+        raise NotImplementedError
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class CopyConstraint(Constraint):
     """Copy constraint: target = source.
 
@@ -100,6 +101,24 @@ class CopyConstraint(Constraint):
     source: "Variable"
     target: "Variable"
     site: Optional["IRStatement"] = None
+    _cached_hash: int = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "_cached_hash", hash((self.source, self.target, self.site)))
+
+    def __hash__(self) -> int:
+        return self._cached_hash
+
+    def __eq__(self, other) -> bool:
+        if self is other:
+            return True
+        if type(other) is not CopyConstraint:
+            return False
+        if self._cached_hash != other._cached_hash:
+            return False
+        return (
+            self.source == other.source and self.target == other.target and self.site == other.site
+        )
 
     def variables(self) -> Set["Variable"]:
         """Get variables involved."""
@@ -109,7 +128,7 @@ class CopyConstraint(Constraint):
         return f"CopyConstraint: {self.target} = {self.source}"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class LoadConstraint(Constraint):
     """Load constraint: target = base.field or target = base[index].
 
@@ -127,6 +146,30 @@ class LoadConstraint(Constraint):
     target: "Variable"
     index: Optional["Variable"] = None
     site: Optional["IRStatement"] = None
+    _cached_hash: int = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "_cached_hash", hash((self.base, self.field, self.target, self.index, self.site))
+        )
+
+    def __hash__(self) -> int:
+        return self._cached_hash
+
+    def __eq__(self, other) -> bool:
+        if self is other:
+            return True
+        if type(other) is not LoadConstraint:
+            return False
+        if self._cached_hash != other._cached_hash:
+            return False
+        return (
+            self.base == other.base
+            and self.field == other.field
+            and self.target == other.target
+            and self.index == other.index
+            and self.site == other.site
+        )
 
     def variables(self) -> Set["Variable"]:
         """Get variables involved."""
@@ -141,7 +184,7 @@ class LoadConstraint(Constraint):
         return f"LoadConstraint: {self.target} = {self.base}{self.field}"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class AttrReadConstraint(Constraint):
     """Attribute read constraint: target = base.attr.
 
@@ -158,6 +201,29 @@ class AttrReadConstraint(Constraint):
     attr: Union[str, "Field"]
     target: "Variable"
     call_site: "CallSite"
+    _cached_hash: int = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "_cached_hash", hash((self.base, self.attr, self.target, self.call_site))
+        )
+
+    def __hash__(self) -> int:
+        return self._cached_hash
+
+    def __eq__(self, other) -> bool:
+        if self is other:
+            return True
+        if type(other) is not AttrReadConstraint:
+            return False
+        if self._cached_hash != other._cached_hash:
+            return False
+        return (
+            self.base == other.base
+            and self.attr == other.attr
+            and self.target == other.target
+            and self.call_site == other.call_site
+        )
 
     def variables(self) -> Set["Variable"]:
         """Get variables involved."""
@@ -171,7 +237,7 @@ class AttrReadConstraint(Constraint):
         return f"AttrReadConstraint: {self.target} = {self.base}{attr_str}"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class AttrWriteConstraint(Constraint):
     """Attribute write constraint: base.attr = source.
 
@@ -188,6 +254,29 @@ class AttrWriteConstraint(Constraint):
     attr: Union[str, "Field"]
     source: "Variable"
     call_site: "CallSite"
+    _cached_hash: int = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "_cached_hash", hash((self.base, self.attr, self.source, self.call_site))
+        )
+
+    def __hash__(self) -> int:
+        return self._cached_hash
+
+    def __eq__(self, other) -> bool:
+        if self is other:
+            return True
+        if type(other) is not AttrWriteConstraint:
+            return False
+        if self._cached_hash != other._cached_hash:
+            return False
+        return (
+            self.base == other.base
+            and self.attr == other.attr
+            and self.source == other.source
+            and self.call_site == other.call_site
+        )
 
     def variables(self) -> Set["Variable"]:
         """Get variables involved."""
@@ -201,13 +290,33 @@ class AttrWriteConstraint(Constraint):
         return f"AttrWriteConstraint: {self.base}{attr_str} = {self.source}"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class AttrDeleteConstraint(Constraint):
     """Descriptor-aware deletion of ``base.attr``."""
 
     base: "Variable"
     attr: Union[str, "Field"]
     call_site: "CallSite"
+    _cached_hash: int = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "_cached_hash", hash((self.base, self.attr, self.call_site)))
+
+    def __hash__(self) -> int:
+        return self._cached_hash
+
+    def __eq__(self, other) -> bool:
+        if self is other:
+            return True
+        if type(other) is not AttrDeleteConstraint:
+            return False
+        if self._cached_hash != other._cached_hash:
+            return False
+        return (
+            self.base == other.base
+            and self.attr == other.attr
+            and self.call_site == other.call_site
+        )
 
     def variables(self) -> Set["Variable"]:
         return {self.base}
@@ -217,7 +326,7 @@ class AttrDeleteConstraint(Constraint):
         return f"AttrDeleteConstraint: del {self.base}{attr_str}"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class InheritanceConstraint(Constraint):
     """Inheritance constraint: target.obj.class(.., base, ...) and base.field -> target
 
@@ -235,6 +344,30 @@ class InheritanceConstraint(Constraint):
     target: "SelectorNode"
     index: int = 0
     owner: Optional["AbstractObject"] = None
+    _cached_hash: int = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "_cached_hash", hash((self.base, self.field, self.target, self.index, self.owner))
+        )
+
+    def __hash__(self) -> int:
+        return self._cached_hash
+
+    def __eq__(self, other) -> bool:
+        if self is other:
+            return True
+        if type(other) is not InheritanceConstraint:
+            return False
+        if self._cached_hash != other._cached_hash:
+            return False
+        return (
+            self.index == other.index
+            and self.base == other.base
+            and self.field == other.field
+            and self.target == other.target
+            and self.owner == other.owner
+        )
 
     def variables(self) -> Set["Variable"]:
         """Get variables involved."""
@@ -356,7 +489,7 @@ class LoadSubscrConstraint(Constraint):
         return f"LoadSubscrConstraint: {self.target} = {self.base}[{self.index}]"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class StoreConstraint(Constraint):
     """Store constraint: base.field = source or base[index] = source.
 
@@ -374,6 +507,30 @@ class StoreConstraint(Constraint):
     source: "Variable"
     index: Optional["Variable"] = None
     site: Optional["IRStatement"] = None
+    _cached_hash: int = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "_cached_hash", hash((self.base, self.field, self.source, self.index, self.site))
+        )
+
+    def __hash__(self) -> int:
+        return self._cached_hash
+
+    def __eq__(self, other) -> bool:
+        if self is other:
+            return True
+        if type(other) is not StoreConstraint:
+            return False
+        if self._cached_hash != other._cached_hash:
+            return False
+        return (
+            self.base == other.base
+            and self.field == other.field
+            and self.source == other.source
+            and self.index == other.index
+            and self.site == other.site
+        )
 
     def variables(self) -> Set["Variable"]:
         """Get variables involved."""
@@ -415,7 +572,7 @@ class StoreSubscrConstraint(Constraint):
         return f"StoreSubscrConstraint: {self.base}[{self.index}] = {self.source}"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class AllocConstraint(Constraint):
     """Allocation constraint: target = new Object.
 
@@ -428,17 +585,36 @@ class AllocConstraint(Constraint):
 
     target: "Variable"
     alloc_site: "AllocSite"
+    _cached_hash: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self):
-        from .object import AllocSite
-        from pyflow.analysis.alias.kcfa._pythonstan.ir.ir_statements import IRStatement
+        global _ALLOC_SITE_TYPE, _IR_STATEMENT_TYPE
+        if _ALLOC_SITE_TYPE is None:
+            from .object import AllocSite
+            from pyflow.analysis.alias.kcfa._pythonstan.ir.ir_statements import IRStatement
+
+            _ALLOC_SITE_TYPE = AllocSite
+            _IR_STATEMENT_TYPE = IRStatement
 
         assert isinstance(
-            self.alloc_site, AllocSite
+            self.alloc_site, _ALLOC_SITE_TYPE
         ), f"alloc_site must be an AllocSite, but got {type(self.alloc_site)}"
         assert isinstance(
-            self.alloc_site.stmt, IRStatement
+            self.alloc_site.stmt, _IR_STATEMENT_TYPE
         ), f"alloc_site.stmt must be an IRStatement, but got {type(self.alloc_site.stmt)}"
+        object.__setattr__(self, "_cached_hash", hash((self.target, self.alloc_site)))
+
+    def __hash__(self) -> int:
+        return self._cached_hash
+
+    def __eq__(self, other) -> bool:
+        if self is other:
+            return True
+        if type(other) is not AllocConstraint:
+            return False
+        if self._cached_hash != other._cached_hash:
+            return False
+        return self.target == other.target and self.alloc_site == other.alloc_site
 
     def variables(self) -> Set["Variable"]:
         """Get variables involved."""
@@ -448,7 +624,7 @@ class AllocConstraint(Constraint):
         return f"AllocConstraint: {self.target} = new {self.alloc_site}"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class CallConstraint(Constraint):
     """Call constraint: target = callee(args...).
 
@@ -468,6 +644,7 @@ class CallConstraint(Constraint):
     target: Optional["Variable"]
     call_site: "CallSite"
     starred: Tuple[bool, ...] = ()
+    _cached_hash: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.kwargs, tuple):
@@ -476,6 +653,30 @@ class CallConstraint(Constraint):
             object.__setattr__(self, "starred", (False,) * len(self.args))
         elif len(self.starred) != len(self.args):
             raise ValueError("starred flags must match positional arguments")
+        object.__setattr__(
+            self,
+            "_cached_hash",
+            hash((self.callee, self.args, self.kwargs, self.target, self.call_site, self.starred)),
+        )
+
+    def __hash__(self) -> int:
+        return self._cached_hash
+
+    def __eq__(self, other) -> bool:
+        if self is other:
+            return True
+        if type(other) is not CallConstraint:
+            return False
+        if self._cached_hash != other._cached_hash:
+            return False
+        return (
+            self.callee == other.callee
+            and self.args == other.args
+            and self.kwargs == other.kwargs
+            and self.target == other.target
+            and self.call_site == other.call_site
+            and self.starred == other.starred
+        )
 
     def iter_args(self):
         return zip(self.args, self.starred)

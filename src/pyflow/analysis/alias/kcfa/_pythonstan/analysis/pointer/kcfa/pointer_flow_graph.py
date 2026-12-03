@@ -5,7 +5,7 @@ Special nodes filter flow for inheritance, descriptor, and MRO semantics before
 new points-to facts are placed on the solver worklist.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import (
     Dict,
     FrozenSet,
@@ -19,7 +19,6 @@ from typing import (
     Callable,
 )
 from enum import Enum
-from abc import ABC, abstractmethod
 
 from .context import Ctx
 from .object import InstanceObject, ClassObject
@@ -57,7 +56,7 @@ class PointerFlowKind(Enum):
     INSTANCE = "instance"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class PointerFlowEdge:
     """A directed, typed points-to flow between two graph nodes.
 
@@ -69,6 +68,7 @@ class PointerFlowEdge:
     source: "PointerFlowNode"
     target: "PointerFlowNode"
     kind: PointerFlowKind
+    _cached_hash: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self):
         assert isinstance(self.source, PointerFlowNode)
@@ -84,6 +84,21 @@ class PointerFlowEdge:
             assert isinstance(self.target, NormalNode) and isinstance(
                 self.target.var.content.obj, InstanceObject
             )
+        object.__setattr__(self, "_cached_hash", hash((self.source, self.target, self.kind)))
+
+    def __hash__(self) -> int:
+        return self._cached_hash
+
+    def __eq__(self, other) -> bool:
+        if self is other:
+            return True
+        if type(other) is not PointerFlowEdge:
+            return False
+        if self._cached_hash != other._cached_hash:
+            return False
+        return (
+            self.kind == other.kind and self.target == other.target and self.source == other.source
+        )
 
     def flow_through(self, pts: "PointsToSet") -> "PointsToSet":
         if self.kind == PointerFlowKind.INHERIT:
@@ -94,44 +109,89 @@ class PointerFlowEdge:
             return pts
 
 
-class PointerFlowNode(ABC):
+class PointerFlowNode:
     """Base class for nodes that may transform incoming points-to facts."""
 
-    @abstractmethod
     def flow_through(self, edge: PointerFlowEdge, pts: "PointsToSet") -> "PointsToSet":
-        pass
+        raise NotImplementedError
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class NormalNode(PointerFlowNode):
     """A context-qualified variable node that accepts all incoming objects."""
 
     var: Ctx[Any]
+    _cached_hash: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self):
         assert isinstance(self.var, Ctx), f"var must be a Ctx, but got {type(self.var)}"
+        object.__setattr__(self, "_cached_hash", hash(self.var))
+
+    def __hash__(self) -> int:
+        return self._cached_hash
+
+    def __eq__(self, other) -> bool:
+        if self is other:
+            return True
+        if type(other) is not NormalNode:
+            return False
+        if self._cached_hash != other._cached_hash:
+            return False
+        return self.var == other.var
 
     def flow_through(self, edge: PointerFlowEdge, pts: "PointsToSet") -> "PointsToSet":
         return pts
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class ClassBindingNode(PointerFlowNode):
     """Rebind inherited method objects to the class being looked up."""
 
     class_obj: ClassObject
     lookup_key: Any
+    _cached_hash: int = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self):
+        object.__setattr__(self, "_cached_hash", hash((self.class_obj, self.lookup_key)))
+
+    def __hash__(self) -> int:
+        return self._cached_hash
+
+    def __eq__(self, other) -> bool:
+        if self is other:
+            return True
+        if type(other) is not ClassBindingNode:
+            return False
+        if self._cached_hash != other._cached_hash:
+            return False
+        return self.class_obj == other.class_obj and self.lookup_key == other.lookup_key
 
     def flow_through(self, edge: PointerFlowEdge, pts: "PointsToSet") -> "PointsToSet":
         return pts.inherit_to(self.class_obj)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class InstanceBindingNode(PointerFlowNode):
     """Bind method objects to an instance without inventing a heap field."""
 
     instance_obj: InstanceObject
     lookup_key: Any
+    _cached_hash: int = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self):
+        object.__setattr__(self, "_cached_hash", hash((self.instance_obj, self.lookup_key)))
+
+    def __hash__(self) -> int:
+        return self._cached_hash
+
+    def __eq__(self, other) -> bool:
+        if self is other:
+            return True
+        if type(other) is not InstanceBindingNode:
+            return False
+        if self._cached_hash != other._cached_hash:
+            return False
+        return self.instance_obj == other.instance_obj and self.lookup_key == other.lookup_key
 
     def flow_through(self, edge: PointerFlowEdge, pts: "PointsToSet") -> "PointsToSet":
         return pts.deliver_into(self.instance_obj)
@@ -223,34 +283,34 @@ class PointerFlowGraph:
     ) -> "List[Tuple[PointerFlowNode, PointsToSet]]":
         """Propagate a points-to delta through every live outgoing edge."""
         assert isinstance(node, PointerFlowNode), f"node must be a PFNode, but got {type(node)}"
+        edges = self.succs.get(node)
+        if not edges:
+            return []
         result = []
-        for succ_edge in self.succs.get(node, frozenset()):
+        edge_counts = self._edge_activation_counts
+        edge_flow = self._edge_object_flow
+        debug_monitor = self._debug_monitor
+        track_debug = bool(debug_monitor and debug_monitor.enabled and debug_monitor.track_pfg)
+        for succ_edge in edges:
             succ_pts = succ_edge.flow_through(pts)
             if succ_pts.is_empty():
                 continue
-            succ_pts = succ_edge.target.flow_through(succ_edge, succ_pts)
+            target = succ_edge.target
+            succ_pts = target.flow_through(succ_edge, succ_pts)
             if succ_pts.is_empty():
                 continue
 
             # Track edge activation
             num_objects = len(succ_pts)
-            self._edge_activation_counts[succ_edge] = (
-                self._edge_activation_counts.get(succ_edge, 0) + 1
-            )
-            self._edge_object_flow[succ_edge] = (
-                self._edge_object_flow.get(succ_edge, 0) + num_objects
-            )
+            edge_counts[succ_edge] = edge_counts.get(succ_edge, 0) + 1
+            edge_flow[succ_edge] = edge_flow.get(succ_edge, 0) + num_objects
 
             # Debug monitoring
-            if (
-                self._debug_monitor
-                and self._debug_monitor.enabled
-                and self._debug_monitor.track_pfg
-            ):
+            if track_debug:
                 edge_id = self._edge_ids[succ_edge]
-                self._debug_monitor.record_pfg_edge_activated(edge_id, num_objects)
+                debug_monitor.record_pfg_edge_activated(edge_id, num_objects)
 
-            result.append([succ_edge.target, succ_pts])
+            result.append((target, succ_pts))
         return result
 
     def add_edge(self, edge: PointerFlowEdge) -> bool:

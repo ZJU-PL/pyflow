@@ -736,7 +736,9 @@ class BuiltinAPIHandler:
         # precise before the following unpacking subscripts are applied.
         target_ctx = self.state.get_variable(scope, context, call.target)
         list_obj = ListObject(context, AllocSite(stmt=call.stmt, kind=AllocKind.LIST))
-        solver.handle_new_points_to(target_ctx, scope, PointsToSet.singleton(list_obj))
+        solver.handle_new_points_to(
+            target_ctx, scope, PointsToSet.singleton(list_obj, arena=self.state.arena)
+        )
 
         if len(call.args) > 0:
             constraints.extend(
@@ -2475,23 +2477,39 @@ class BuiltinAPIHandler:
             for obj in arg_pts:
                 if isinstance(obj, InstanceObject):
                     self.state._worklist.add(
-                        (scope, NormalNode(target_ctx), PointsToSet.singleton(obj.class_obj))
+                        (
+                            scope,
+                            self.state.normal_node(target_ctx),
+                            PointsToSet.singleton(obj.class_obj, arena=self.state.arena),
+                        )
                     )
                     added = True
                 elif isinstance(obj, ClassObject):
                     self.state._worklist.add(
-                        (scope, NormalNode(target_ctx), PointsToSet.singleton(obj))
+                        (
+                            scope,
+                            self.state.normal_node(target_ctx),
+                            PointsToSet.singleton(obj, arena=self.state.arena),
+                        )
                     )
                     added = True
                 elif isinstance(obj, BuiltinInstanceObject):
                     builtin_cls = ObjectFactory.create_builtin_class(obj.builtin_type, context)
                     self.state._worklist.add(
-                        (scope, NormalNode(target_ctx), PointsToSet.singleton(builtin_cls))
+                        (
+                            scope,
+                            self.state.normal_node(target_ctx),
+                            PointsToSet.singleton(builtin_cls, arena=self.state.arena),
+                        )
                     )
                     added = True
                 elif isinstance(obj, BuiltinClassObject):
                     self.state._worklist.add(
-                        (scope, NormalNode(target_ctx), PointsToSet.singleton(obj))
+                        (
+                            scope,
+                            self.state.normal_node(target_ctx),
+                            PointsToSet.singleton(obj, arena=self.state.arena),
+                        )
                     )
                     added = True
             # ``arg`` may not have received its points-to set yet when this
@@ -2528,7 +2546,11 @@ class BuiltinAPIHandler:
             target_ctx = self.state.get_variable(scope, context, call.target)
             file_obj = ObjectFactory.create_builtin_instance("file", context, call.stmt)
             self.state._worklist.add(
-                (scope, NormalNode(target_ctx), PointsToSet.singleton(file_obj))
+                (
+                    scope,
+                    self.state.normal_node(target_ctx),
+                    PointsToSet.singleton(file_obj, arena=self.state.arena),
+                )
             )
         return []
 
@@ -2549,7 +2571,11 @@ class BuiltinAPIHandler:
         if call.target:
             target_ctx = self.state.get_variable(scope, context, call.target)
             self.state._worklist.add(
-                (scope, NormalNode(target_ctx), PointsToSet.singleton(method_obj.receiver))
+                (
+                    scope,
+                    self.state.normal_node(target_ctx),
+                    PointsToSet.singleton(method_obj.receiver, arena=self.state.arena),
+                )
             )
         return []
 
@@ -3040,7 +3066,11 @@ class BuiltinAPIHandler:
                         alloc_site=AllocSite(f"<dict-view:{stable_token(obj)}>", AllocKind.DICT),
                         instance=obj,
                     )
-                    solver.handle_new_points_to(target_ctx, scope, PointsToSet.singleton(view))
+                    solver.handle_new_points_to(
+                        target_ctx,
+                        scope,
+                        PointsToSet.singleton(view, arena=self.state.arena),
+                    )
 
             self.state.dependencies.subscribe(
                 ("vars-view", scope, context, call),

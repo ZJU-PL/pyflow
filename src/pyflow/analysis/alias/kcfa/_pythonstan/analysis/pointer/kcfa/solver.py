@@ -275,8 +275,8 @@ class PointerSolver:
             self.state._worklist.add(
                 (
                     scope,
-                    NormalNode(ctx_var),
-                    PointsToSet.singleton(builtin_obj),
+                    self.state.normal_node(ctx_var),
+                    PointsToSet.singleton(builtin_obj, arena=self.state.arena),
                 )
             )
 
@@ -345,6 +345,9 @@ class PointerSolver:
         self._enum_bound_classes = set()
         self._enum_member_names = defaultdict(set)
         self._dataclass_field_names = defaultdict(set)
+        self._native_effects_ref = None
+        self._native_effect_match_cache = {}
+        self._native_exhaustive_cache = {}
 
     def mark_frontend_incomplete(self) -> None:
         self._frontend_complete = False
@@ -502,7 +505,8 @@ class PointerSolver:
                         next_function_ctx,
                         scope,
                         PointsToSet.singleton(
-                            ObjectFactory.create_builtin_function("next", context)
+                            ObjectFactory.create_builtin_function("next", context),
+                            arena=self.state.arena,
                         ),
                     )
                     self.add_constraint(
@@ -665,33 +669,38 @@ class PointerSolver:
         analysis gap.
         """
         sites = set()
+        arena = self.state.arena
+        target_mask = arena.callable_target_mask
+        if not target_mask:
+            return sites
         for scope, constraint in constraints:
             if not isinstance(constraint, CallConstraint):
                 continue
             if constraint.callee.name.startswith(("$call@", "$metaclass_call@")):
                 continue
             callee = self.state.get_variable(scope, scope.context, constraint.callee)
-            for obj in self.state.get_points_to(callee):
-                if isinstance(
-                    obj,
-                    (
-                        FunctionObject,
-                        MethodObject,
-                        ClassObject,
-                        BuiltinFunctionObject,
-                        BuiltinMethodObject,
-                        BuiltinClassObject,
-                    ),
-                ):
-                    sites.add(str(constraint.call_site))
-                    break
+            pts = self.state.get_points_to(callee)
+            if pts.is_empty():
+                continue
+            pts_arena = pts.arena
+            mask = target_mask if pts_arena is arena else pts_arena.callable_target_mask
+            if (pts.objs_mask | pts.classmethods_mask | pts.instancemethods_mask) & mask:
+                sites.add(str(constraint.call_site))
         return sites
 
     def _super_bound_variable_names(self) -> Set[str]:
         """Names of variables that hold objects produced by ``super()``."""
         names: Set[str] = set()
+        arena = self.state.arena
+        super_mask = arena.super_mask
+        if not super_mask:
+            return names
         for cvar, points_to in self.state._env.items():
-            if not any(isinstance(obj, SuperObject) for obj in points_to):
+            pts_arena = points_to.arena
+            if pts_arena is None:
+                continue
+            mask = super_mask if pts_arena is arena else pts_arena.super_mask
+            if not (points_to.objs_mask & mask):
                 continue
             name = getattr(getattr(cvar, "content", cvar), "name", None)
             if name:
@@ -859,6 +868,17 @@ class PointerSolver:
                 self.state._worklist.add((succ_scope, succ, succ_pts))
         return self.state
 
+    from .object import summarize_object
+
+    _DUNDER_GET = attr("__get__")
+    _DUNDER_SET = attr("__set__")
+    _DUNDER_DELETE = attr("__delete__")
+    _DUNDER_GETATTRIBUTE = attr("__getattribute__")
+    _DUNDER_GETATTR = attr("__getattr__")
+    _DUNDER_SETATTR = attr("__setattr__")
+    _DUNDER_DELATTR = attr("__delattr__")
+    _DYNAMIC_ATTR_FIELD = dynamic_attr()
+
     def _widen_points_to_if_needed(
         self,
         node: "PointerFlowNode",
@@ -870,17 +890,15 @@ class PointerSolver:
         if limit is None:
             return current.union(incoming), incoming - current
 
-        from .object import summarize_object
-
         already_widened = node in self._widened_points_to_nodes
+        if already_widened and len(current) >= limit:
+            return current, self.state._empty_pts
+
         combined = current.union(incoming)
         if not already_widened and len(combined) <= limit:
             return combined, incoming - current
 
-        summarized = PointsToSet.from_objects(
-            (summarize_object(obj) for obj in (incoming if already_widened else combined)),
-            arena=self.state.arena,
-        )
+        summarized = self.state.arena.summarize(incoming if already_widened else combined)
         if already_widened:
             new_summaries = summarized - current
             remaining = max(0, limit - len(current))
@@ -1013,7 +1031,7 @@ class PointerSolver:
 
         if obj is not None:
             self.state._heap.set_obj(scope, context, c.alloc_site, obj)
-            pts = PointsToSet.singleton(obj)
+            pts = PointsToSet.singleton(obj, arena=self.state.arena)
             target = self.state.get_variable(scope, context, c.target)
 
             if self.config.debug_inheritance and c.alloc_site.kind == AllocKind.CLASS:
@@ -1070,7 +1088,7 @@ class PointerSolver:
 
     def handle_new_points_to(self, target: "Ctx[Any]", scope: "Scope", pts: "PointsToSet") -> None:
         if not self.processor.handle_new_points_to(self, target, scope, pts):
-            node = NormalNode(target)
+            node = self.state.normal_node(target)
             delta = pts - self.state.get_points_to(node)
             if not delta.is_empty():
                 self.state._worklist.add((scope, node, delta))
@@ -1619,7 +1637,9 @@ class PointerSolver:
         )
         callee_var = Variable(name=f"$enum_init@{token}", kind=VariableKind.TEMPORARY)
         callee_ctx = self.state.get_variable(class_scope, class_context, callee_var)
-        self.handle_new_points_to(callee_ctx, class_scope, PointsToSet.singleton(method_obj))
+        self.handle_new_points_to(
+            callee_ctx, class_scope, PointsToSet.singleton(method_obj, arena=self.state.arena)
+        )
         value_var = Variable(name=f"$enum_value@{token}", kind=VariableKind.TEMPORARY)
         value_ctx = self.state.get_variable(class_scope, class_context, value_var)
         self.state._add_var_points_flow(value_field, value_ctx)
@@ -1745,7 +1765,9 @@ class PointerSolver:
             field_ctx = self.state.raw_field(scope, context, class_obj, field)
             self.state.mark_field_presence(class_obj, field, must_exist=True)
             self.state.obj_scope[descriptor] = scope
-            self.handle_new_points_to(field_ctx, scope, PointsToSet.singleton(descriptor))
+            self.handle_new_points_to(
+                field_ctx, scope, PointsToSet.singleton(descriptor, arena=self.state.arena)
+            )
 
     def _refresh_class_construction(
         self,
@@ -1911,7 +1933,7 @@ class PointerSolver:
                         self.handle_new_points_to(
                             result_ctx,
                             scope,
-                            PointsToSet.singleton(class_obj),
+                            PointsToSet.singleton(class_obj, arena=self.state.arena),
                         )
                     self._install_class_owner_hooks(scope, context, class_obj)
 
@@ -2104,7 +2126,9 @@ class PointerSolver:
                     kind=VariableKind.TEMPORARY,
                 )
                 isolated_ctx = self.state.get_variable(scope, context, isolated)
-                self.handle_new_points_to(isolated_ctx, scope, PointsToSet.singleton(callee))
+                self.handle_new_points_to(
+                    isolated_ctx, scope, PointsToSet.singleton(callee, arena=self.state.arena)
+                )
                 self.add_constraint(
                     scope,
                     context,
@@ -2129,7 +2153,9 @@ class PointerSolver:
             kind=VariableKind.TEMPORARY,
         )
         ctx_var = self.state.get_variable(scope, context, variable)
-        self.handle_new_points_to(ctx_var, scope, PointsToSet.singleton(class_obj))
+        self.handle_new_points_to(
+            ctx_var, scope, PointsToSet.singleton(class_obj, arena=self.state.arena)
+        )
         self._class_object_variables[key_] = variable
         return variable
 
@@ -2190,7 +2216,9 @@ class PointerSolver:
             kind=VariableKind.TEMPORARY,
         )
         callee_ctx = self.state.get_variable(scope, context, callee_var)
-        self.handle_new_points_to(callee_ctx, scope, PointsToSet.singleton(metaclass_obj))
+        self.handle_new_points_to(
+            callee_ctx, scope, PointsToSet.singleton(metaclass_obj, arena=self.state.arena)
+        )
         self.add_constraint(
             scope,
             context,
@@ -2596,7 +2624,9 @@ class PointerSolver:
                 AllocSite(f"<module-getattr-name:{token}:{attr_name}>", AllocKind.CONSTANT),
                 attr_name,
             )
-            self.handle_new_points_to(name_ctx, scope, PointsToSet.singleton(const))
+            self.handle_new_points_to(
+                name_ctx, scope, PointsToSet.singleton(const, arena=self.state.arena)
+            )
             callee_var = Variable(
                 name=f"$module_getattr_callee@{token}:{attr_name}",
                 kind=VariableKind.TEMPORARY,
@@ -2646,8 +2676,7 @@ class PointerSolver:
                 # may observe that value; without this join a dynamically
                 # populated object (``__init__(**kwargs)``, dataclasses,
                 # config/ORM models) lost every field it was given.
-                dynamic_field = self.state.get_field(scope, context, base_obj, dynamic_attr())
-                self.state._add_var_points_flow(dynamic_field, target_var)
+                self.state.register_dynamic_attr_reader(scope, context, base_obj, target_var)
 
             if isinstance(base_obj, DictViewObject):
                 if (
@@ -2870,10 +2899,20 @@ class PointerSolver:
                     continue
             if isinstance(base_obj, DictViewObject):
                 view_field = self._dict_view_field(c.field)
-                field_access = self.state.raw_field(scope, context, base_obj.instance, view_field)
+                if view_field == self._DYNAMIC_ATTR_FIELD:
+                    field_access = self.state.activate_dynamic_attr_writer(
+                        scope, context, base_obj.instance
+                    )
+                else:
+                    field_access = self.state.raw_field(
+                        scope, context, base_obj.instance, view_field
+                    )
                 self.state._add_var_points_flow(source_var, field_access)
                 continue
-            field_access = self.state.raw_field(scope, context, base_obj, c.field)
+            if c.field == self._DYNAMIC_ATTR_FIELD:
+                field_access = self.state.activate_dynamic_attr_writer(scope, context, base_obj)
+            else:
+                field_access = self.state.raw_field(scope, context, base_obj, c.field)
             self.state._add_var_points_flow(source_var, field_access)
 
     def _handle_dataclass_conversion(
@@ -2892,7 +2931,7 @@ class PointerSolver:
         obj = (DictObject if as_dict else TupleObject)(
             context, AllocSite(call.call_site.statement, alloc_kind)
         )
-        self.handle_new_points_to(target, scope, PointsToSet.singleton(obj))
+        self.handle_new_points_to(target, scope, PointsToSet.singleton(obj, arena=self.state.arena))
         self.state._precise_container_objects.add(obj)
 
         source_ctx = self.state.get_variable(scope, context, call.args[0])
@@ -3067,18 +3106,49 @@ class PointerSolver:
             alloc_site=AllocSite(f"<native:{result_path}>", AllocKind.NATIVE),
             access_path=result_path,
         )
-        self.state._worklist.add((scope, NormalNode(target), PointsToSet.singleton(result)))
+        self.state._worklist.add(
+            (
+                scope,
+                self.state.normal_node(target),
+                PointsToSet.singleton(result, arena=self.state.arena),
+            )
+        )
         return True
 
-    def _has_exhaustive_native_summary(self, callee_obj: "NativeObject") -> bool:
-        return any(
-            effect.get("exhaustive", False)
-            and fnmatchcase(
-                callee_obj.access_path,
-                effect.get("access_path", ""),
-            )
-            for effect in self.config.native_effects or ()
+    def _matching_native_effects(self, access_path: str):
+        effects = self.config.native_effects or ()
+        if not effects:
+            return ()
+        if effects is not self._native_effects_ref:
+            self._native_effects_ref = effects
+            self._native_effect_match_cache.clear()
+            self._native_exhaustive_cache.clear()
+        cached = self._native_effect_match_cache.get(access_path)
+        if cached is not None:
+            return cached
+        matched = tuple(
+            effect for effect in effects if fnmatchcase(access_path, effect.get("access_path", ""))
         )
+        self._native_effect_match_cache[access_path] = matched
+        return matched
+
+    def _has_exhaustive_native_summary(self, callee_obj: "NativeObject") -> bool:
+        effects = self.config.native_effects or ()
+        if not effects:
+            return False
+        access_path = callee_obj.access_path
+        if effects is not self._native_effects_ref:
+            self._native_effects_ref = effects
+            self._native_effect_match_cache.clear()
+            self._native_exhaustive_cache.clear()
+        cached = self._native_exhaustive_cache.get(access_path)
+        if cached is not None:
+            return cached
+        result = any(
+            effect.get("exhaustive", False) for effect in self._matching_native_effects(access_path)
+        )
+        self._native_exhaustive_cache[access_path] = result
+        return result
 
     def _apply_configured_return_effects(
         self,
@@ -3087,17 +3157,21 @@ class PointerSolver:
         call: "CallConstraint",
         callee_obj: "AbstractObject",
     ) -> None:
+        effects = self.config.native_effects or ()
+        if not effects:
+            return
         access_path = self._configured_access_path(callee_obj)
         if access_path is None:
+            return
+        matched_effects = self._matching_native_effects(access_path)
+        if not matched_effects:
             return
         target = (
             self.state.get_variable(scope, context, call.target)
             if call.target is not None
             else None
         )
-        for effect in self.config.native_effects or ():
-            if not fnmatchcase(access_path, effect.get("access_path", "")):
-                continue
+        for effect in matched_effects:
             kind = effect.get("kind")
             if kind == "return_argument" and target is not None:
                 for argument in self._native_effect_variables(call, effect):
@@ -3181,7 +3255,11 @@ class PointerSolver:
                 receiver = self._configured_receiver(callee_obj, context)
                 if receiver is not None:
                     self.state._worklist.add(
-                        (scope, NormalNode(target), PointsToSet.singleton(receiver))
+                        (
+                            scope,
+                            self.state.normal_node(target),
+                            PointsToSet.singleton(receiver, arena=self.state.arena),
+                        )
                     )
             elif kind == "return_fresh" and target is not None:
                 fresh_kind_name = str(effect.get("alloc_kind", "unknown")).upper()
@@ -3190,7 +3268,13 @@ class PointerSolver:
                     context=context,
                     alloc_site=AllocSite(call.call_site.statement, fresh_kind),
                 )
-                self.state._worklist.add((scope, NormalNode(target), PointsToSet.singleton(fresh)))
+                self.state._worklist.add(
+                    (
+                        scope,
+                        self.state.normal_node(target),
+                        PointsToSet.singleton(fresh, arena=self.state.arena),
+                    )
+                )
             elif kind == "return_native" and call.target is not None:
                 result_path = canonicalize_native_access_path(f"{callee_obj.access_path}.<return>")
                 result = NativeObject(
@@ -3198,7 +3282,13 @@ class PointerSolver:
                     alloc_site=AllocSite(stmt=f"<native:{result_path}>", kind=AllocKind.NATIVE),
                     access_path=result_path,
                 )
-                self.state._worklist.add((scope, NormalNode(target), PointsToSet.singleton(result)))
+                self.state._worklist.add(
+                    (
+                        scope,
+                        self.state.normal_node(target),
+                        PointsToSet.singleton(result, arena=self.state.arena),
+                    )
+                )
             elif kind == "return_sequence" and call.target is not None:
                 self.add_constraint(
                     scope,
@@ -3228,9 +3318,7 @@ class PointerSolver:
                         ),
                     )
 
-        for effect in self.config.native_effects or ():
-            if not fnmatchcase(access_path, effect.get("access_path", "")):
-                continue
+        for effect in matched_effects:
             kind = effect.get("kind")
             if kind == "write_argument_field":
                 receivers = self._effect_variables(call, effect.get("arguments", ()))
@@ -3723,7 +3811,9 @@ class PointerSolver:
                     )
                     callee_ctx = self.state.get_variable(instance_scope, instance_ctx, callee)
                     self.handle_new_points_to(
-                        callee_ctx, instance_scope, PointsToSet.singleton(bound)
+                        callee_ctx,
+                        instance_scope,
+                        PointsToSet.singleton(bound, arena=self.state.arena),
                     )
                     self.add_constraint(
                         instance_scope,
@@ -3926,7 +4016,9 @@ class PointerSolver:
             instance = InstanceObject(context, alloc_site, class_obj)
             if call.target is not None:
                 target = self.state.get_variable(scope, context, call.target)
-                self.handle_new_points_to(target, scope, PointsToSet.singleton(instance))
+                self.handle_new_points_to(
+                    target, scope, PointsToSet.singleton(instance, arena=self.state.arena)
+                )
                 self.mark_semantic_incomplete(
                     variables=(target,),
                     kind="class_body_unavailable",
@@ -4145,7 +4237,7 @@ class PointerSolver:
                 self.handle_new_points_to(
                     target_var,
                     scope,
-                    PointsToSet.singleton(instance_obj),
+                    PointsToSet.singleton(instance_obj, arena=self.state.arena),
                 )
             return True
 
@@ -4160,13 +4252,17 @@ class PointerSolver:
         new_field = self.state.get_field(cls_scope, cls_scope.context, class_obj, attr("__new__"))
         if not has_custom_new and self.state.get_points_to(new_field).is_empty():
             self.handle_new_points_to(
-                ctx_new_result_var, scope, PointsToSet.singleton(instance_obj)
+                ctx_new_result_var,
+                scope,
+                PointsToSet.singleton(instance_obj, arena=self.state.arena),
             )
 
         # Load and call C.__new__(C, *args, **kwargs)
         cls_var = self.variable_factory.make_variable(f"$class@{call.call_site.short_id()}")
         ctx_cls_var = self.state.get_variable(scope, context, cls_var)
-        self.handle_new_points_to(ctx_cls_var, scope, PointsToSet.singleton(class_obj))
+        self.handle_new_points_to(
+            ctx_cls_var, scope, PointsToSet.singleton(class_obj, arena=self.state.arena)
+        )
 
         new_callee_var = self.variable_factory.make_variable(f"$new@{call.call_site.short_id()}")
         self.add_constraint(
@@ -4315,7 +4411,9 @@ class PointerSolver:
                     VariableKind.TEMPORARY,
                 )
                 ctx_fn = self.state.get_variable(scope, context, fn_var)
-                self.handle_new_points_to(ctx_fn, scope, PointsToSet.singleton(obj))
+                self.handle_new_points_to(
+                    ctx_fn, scope, PointsToSet.singleton(obj, arena=self.state.arena)
+                )
                 self.add_constraint(
                     scope,
                     context,
@@ -4365,7 +4463,9 @@ class PointerSolver:
             receiver = getattr(builtin_obj, "receiver", None)
             if isinstance(receiver, ClassObject) and call.target is not None:
                 target = self.state.get_variable(scope, context, call.target)
-                self.handle_new_points_to(target, scope, PointsToSet.singleton(receiver))
+                self.handle_new_points_to(
+                    target, scope, PointsToSet.singleton(receiver, arena=self.state.arena)
+                )
                 return True
 
         if isinstance(builtin_obj, BuiltinMethodObject) and builtin_obj.method_name in {
@@ -4436,7 +4536,9 @@ class PointerSolver:
                         context, alloc_site, obj
                     )
                 instance = InstanceObject(alloc_context, alloc_site, obj)
-                self.handle_new_points_to(target, scope, PointsToSet.singleton(instance))
+                self.handle_new_points_to(
+                    target, scope, PointsToSet.singleton(instance, arena=self.state.arena)
+                )
 
         self.state.dependencies.subscribe(
             ("object-new", call.call_site, cls_var), (cls_var,), allocate
@@ -4464,7 +4566,9 @@ class PointerSolver:
             context=context,
             alloc_site=AllocSite(call.call_site.statement, AllocKind.CLASS),
         )
-        self.handle_new_points_to(target, scope, PointsToSet.singleton(marker))
+        self.handle_new_points_to(
+            target, scope, PointsToSet.singleton(marker, arena=self.state.arena)
+        )
         return True
 
     def _handle_dynamic_code_builtin(

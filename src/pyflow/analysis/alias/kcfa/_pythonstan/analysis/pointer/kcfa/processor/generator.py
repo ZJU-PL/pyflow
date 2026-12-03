@@ -153,7 +153,11 @@ class GeneratorProcessor(Processor):
                 context,
                 solver.variable_factory.make_variable(f"$self@{call.call_site.short_id()}"),
             )
-            solver.handle_new_points_to(self_var, scope, PointsToSet.singleton(receiver))
+            solver.handle_new_points_to(
+                self_var,
+                scope,
+                PointsToSet.singleton(receiver, arena=solver.state.arena),
+            )
             leading_positional = 1
 
         binding = self._call_service._validate_call(
@@ -203,7 +207,11 @@ class GeneratorProcessor(Processor):
         # Set up $generator variable in callee scope for yield statements
         gen_var = solver.variable_factory.make_variable("$generator", VariableKind.TEMPORARY)
         ctx_gen_var = solver.state.get_variable(callee_scope, call_context, gen_var)
-        solver.handle_new_points_to(ctx_gen_var, callee_scope, PointsToSet.singleton(gen_obj))
+        solver.handle_new_points_to(
+            ctx_gen_var,
+            callee_scope,
+            PointsToSet.singleton(gen_obj, arena=solver.state.arena),
+        )
 
         # Translate function body constraints
         self._translate_function_body(solver, body_obj, func_ir, callee_scope, call_context)
@@ -219,7 +227,11 @@ class GeneratorProcessor(Processor):
         # If there's a call target, point it to the generator object
         if call.target:
             target_var = solver.state.get_variable(scope, context, call.target)
-            solver.handle_new_points_to(target_var, scope, PointsToSet.singleton(gen_obj))
+            solver.handle_new_points_to(
+                target_var,
+                scope,
+                PointsToSet.singleton(gen_obj, arena=solver.state.arena),
+            )
 
         # Add call edge
         call_edge = CallEdge(
@@ -258,7 +270,11 @@ class GeneratorProcessor(Processor):
                 context,
                 solver.variable_factory.make_variable(f"$self@{call.call_site.short_id()}"),
             )
-            solver.handle_new_points_to(self_var, scope, PointsToSet.singleton(receiver))
+            solver.handle_new_points_to(
+                self_var,
+                scope,
+                PointsToSet.singleton(receiver, arena=solver.state.arena),
+            )
             leading_positional = 1
 
         binding = self._call_service._validate_call(
@@ -308,7 +324,11 @@ class GeneratorProcessor(Processor):
         # Set up $coroutine variable in callee scope for return statements
         coro_var = solver.variable_factory.make_variable("$coroutine", VariableKind.TEMPORARY)
         ctx_coro_var = solver.state.get_variable(callee_scope, call_context, coro_var)
-        solver.handle_new_points_to(ctx_coro_var, callee_scope, PointsToSet.singleton(coro_obj))
+        solver.handle_new_points_to(
+            ctx_coro_var,
+            callee_scope,
+            PointsToSet.singleton(coro_obj, arena=solver.state.arena),
+        )
 
         # Translate function body constraints
         self._translate_function_body(solver, body_obj, func_ir, callee_scope, call_context)
@@ -324,7 +344,11 @@ class GeneratorProcessor(Processor):
         # If there's a call target, point it to the coroutine object
         if call.target:
             target_var = solver.state.get_variable(scope, context, call.target)
-            solver.handle_new_points_to(target_var, scope, PointsToSet.singleton(coro_obj))
+            solver.handle_new_points_to(
+                target_var,
+                scope,
+                PointsToSet.singleton(coro_obj, arena=solver.state.arena),
+            )
 
         # Add call edge
         call_edge = CallEdge(

@@ -4,10 +4,10 @@ This module defines the representation of heap objects in the k-CFA pointer anal
 Objects are context-sensitive and identified by their allocation site and context.
 """
 
-from dataclasses import dataclass, field, fields, replace
+from dataclasses import dataclass, field, fields
 from enum import Enum
 import ast
-from typing import Optional, Tuple, Union, Dict, TYPE_CHECKING
+from typing import Any, Optional, Tuple, Union, Dict, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from pyflow.analysis.alias.kcfa._pythonstan.ir.ir_statements import *
@@ -78,7 +78,58 @@ class AllocKind(Enum):
     UNKNOWN = "unknown"
 
 
-@dataclass(frozen=True)
+_IR_STATEMENT_TYPE = None
+_COMPARE_FIELDS_CACHE: Dict[type, Tuple[str, ...]] = {}
+_NON_CTX_INIT_FIELDS_CACHE: Dict[type, Tuple[str, ...]] = {}
+_TRUNCATED_CTX_CACHE: Dict[type, Any] = {}
+_SUMMARY_CTX_CACHE: Dict[Any, Any] = {}
+_CONTEXT_CLASSES = None
+
+
+def _get_ir_statement_type():
+    global _IR_STATEMENT_TYPE
+    if _IR_STATEMENT_TYPE is None:
+        from pyflow.analysis.alias.kcfa._pythonstan.ir.ir_statements import IRStatement
+
+        _IR_STATEMENT_TYPE = IRStatement
+    return _IR_STATEMENT_TYPE
+
+
+def _get_compare_fields(cls: type) -> Tuple[str, ...]:
+    cached = _COMPARE_FIELDS_CACHE.get(cls)
+    if cached is not None:
+        return cached
+    names = tuple(item.name for item in fields(cls) if item.compare)
+    _COMPARE_FIELDS_CACHE[cls] = names
+    return names
+
+
+def _get_context_classes():
+    global _CONTEXT_CLASSES
+    if _CONTEXT_CLASSES is None:
+        from .context import (
+            CallStringContext,
+            HybridContext,
+            ObjectContext,
+            ParamContext,
+            ReceiverContext,
+            SummaryContext,
+            TypeContext,
+        )
+
+        _CONTEXT_CLASSES = (
+            SummaryContext,
+            CallStringContext,
+            ObjectContext,
+            TypeContext,
+            ReceiverContext,
+            ParamContext,
+            HybridContext,
+        )
+    return _CONTEXT_CLASSES
+
+
+@dataclass(frozen=True, eq=False)
 class AllocSite:
     """Allocation site with source location information.
 
@@ -98,8 +149,6 @@ class AllocSite:
     _cached_hash: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self):
-        from pyflow.analysis.alias.kcfa._pythonstan.ir.ir_statements import IRStatement
-
         assert isinstance(
             self.kind, AllocKind
         ), f"kind must be an AllocKind, but got {type(self.kind)}"
@@ -107,8 +156,9 @@ class AllocSite:
         # For builtin objects and instances, stmt can be a string identifier
         # INSTANCE allocations use call site strings for context sensitivity
         if self.kind in (AllocKind.CLASS, AllocKind.FUNCTION, AllocKind.METHOD):
+            ir_statement_type = _get_ir_statement_type()
             assert isinstance(
-                self.stmt, IRStatement
+                self.stmt, ir_statement_type
             ), f"stmt must be an IRStatement, but got {type(self.stmt)}"
         object.__setattr__(self, "_cached_hash", hash((self.stmt, self.kind)))
 
@@ -122,19 +172,18 @@ class AllocSite:
             return False
         if self._cached_hash != other._cached_hash:
             return False
-        return self.stmt == other.stmt and self.kind == other.kind
+        return self.kind == other.kind and self.stmt == other.stmt
 
     def __str__(self) -> str:
-        from pyflow.analysis.alias.kcfa._pythonstan.ir.ir_statements import IRStatement
-
         """String representation for debugging and display."""
         if (
             self.kind == AllocKind.FUNCTION
             or self.kind == AllocKind.METHOD
             or self.kind == AllocKind.CLASS
         ):
+            ir_statement_type = _get_ir_statement_type()
             assert isinstance(
-                self.stmt, IRStatement
+                self.stmt, ir_statement_type
             ), f"stmt must be an IRStatement, but got {type(self.stmt)}"
         return f"{self.stmt}@{self.kind}"
 
@@ -163,22 +212,20 @@ class AllocSite:
         Returns:
             AllocSite extracted from node
         """
-
-        from pyflow.analysis.alias.kcfa._pythonstan.ir.ir_statements import IRStatement
-
+        ir_statement_type = _get_ir_statement_type()
         assert isinstance(
-            stmt, (IRStatement,)
+            stmt, (ir_statement_type,)
         ), f"stmt must be an IRStatement, but got {type(stmt)}"
         assert isinstance(kind, AllocKind), f"kind must be an AllocKind, but got {type(kind)}"
         if kind == AllocKind.FUNCTION or kind == AllocKind.METHOD or kind == AllocKind.CLASS:
             assert isinstance(
-                stmt, IRStatement
+                stmt, ir_statement_type
             ), f"stmt must be an IRStatement, but got {type(stmt)}"
 
         return AllocSite(stmt, kind)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class AbstractObject:
     """Abstract heap object with context sensitivity.
 
@@ -201,11 +248,28 @@ class AbstractObject:
         # Include subclass identity (receiver, defining scope, class, etc.).
         # Rehashing that immutable tree at every PFG/dependency lookup is
         # particularly costly for nested bound methods and suspended objects.
-        identity = tuple(getattr(self, item.name) for item in fields(self) if item.compare)
+        cls = type(self)
+        compare_fields = _COMPARE_FIELDS_CACHE.get(cls)
+        if compare_fields is None:
+            compare_fields = _get_compare_fields(cls)
+        identity = tuple(getattr(self, name) for name in compare_fields)
         object.__setattr__(self, "_cached_hash", hash(identity))
 
     def __hash__(self) -> int:
         return self._cached_hash
+
+    def __eq__(self, other: object) -> bool:
+        if self is other:
+            return True
+        cls = type(self)
+        if type(other) is not cls:
+            return False
+        if self._cached_hash != other._cached_hash:
+            return False
+        for name in _get_compare_fields(cls):
+            if getattr(self, name) != getattr(other, name):
+                return False
+        return True
 
     def __str__(self) -> str:
         """String representation showing site and context."""
@@ -232,7 +296,7 @@ class AbstractObject:
         return self.alloc_site
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class FunctionObject(AbstractObject):
     """Function object with context sensitivity."""
 
@@ -242,7 +306,7 @@ class FunctionObject(AbstractObject):
     ir: "IRFunc"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class MethodObject(FunctionObject):
     """Function object bound to a defining class and optional receiver."""
 
@@ -265,7 +329,7 @@ class MethodObject(FunctionObject):
 # TODO Add some types of objects
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class ClassObject(AbstractObject):
     """Abstract user-defined class and its lowered class body."""
 
@@ -279,7 +343,7 @@ class ClassObject(AbstractObject):
     effective_base_variables: Tuple["Variable", ...] = ()
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class ModuleObject(AbstractObject):
     """Abstract imported or entry module."""
 
@@ -340,7 +404,7 @@ def canonicalize_native_access_path(path: str) -> str:
     return ".".join(segments[:keep] + [_DEEP_NATIVE_SEGMENT])
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class NativeObject(AbstractObject):
     """Canonical object supplied by an external or native Python module."""
 
@@ -361,7 +425,7 @@ class NativeObject(AbstractObject):
         return f"<native {self.access_path}>"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class NativeModuleObject(NativeObject):
     """Canonical root object for an import whose source is not lowered."""
 
@@ -371,7 +435,7 @@ class NativeModuleObject(NativeObject):
         return f"<native module {self.access_path}>"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class InstanceObject(AbstractObject):
     """Abstract instance associated with its allocated class object."""
 
@@ -380,7 +444,7 @@ class InstanceObject(AbstractObject):
     class_obj: "ClassObject"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class ConstantObject(AbstractObject):
     """Abstract immutable scalar with a statically known value."""
 
@@ -389,7 +453,7 @@ class ConstantObject(AbstractObject):
     value: Union[str, int, float, bool]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class SlotDescriptorObject(AbstractObject):
     """Synthetic member descriptor introduced by a fixed ``__slots__``."""
 
@@ -399,42 +463,42 @@ class SlotDescriptorObject(AbstractObject):
     slot_name: str
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class BuiltinObject(AbstractObject):
     """Builtin object (e.g., built-in functions)."""
 
     __hash__ = AbstractObject.__hash__
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class ListObject(AbstractObject):
     """List object with mutable elements tracked via elem() field."""
 
     __hash__ = AbstractObject.__hash__
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class TupleObject(AbstractObject):
     """Tuple object with immutable elements tracked via position(i) fields."""
 
     __hash__ = AbstractObject.__hash__
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class DictObject(AbstractObject):
     """Dictionary object with values tracked via key(k) and value() fields."""
 
     __hash__ = AbstractObject.__hash__
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class SetObject(AbstractObject):
     """Set object with elements tracked via elem() field."""
 
     __hash__ = AbstractObject.__hash__
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class BuiltinClassObject(AbstractObject):
     """Builtin class object (e.g., list, dict, str types).
 
@@ -450,7 +514,7 @@ class BuiltinClassObject(AbstractObject):
         return f"<builtin_class '{self.builtin_name}' at {self.alloc_site}>"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class BuiltinInstanceObject(AbstractObject):
     """Builtin instance object (e.g., list instance, dict instance).
 
@@ -465,7 +529,7 @@ class BuiltinInstanceObject(AbstractObject):
         return f"<builtin_instance of '{self.builtin_type}' at {self.alloc_site}>"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class BuiltinMethodObject(AbstractObject):
     """Builtin method bound to an instance.
 
@@ -484,7 +548,7 @@ class BuiltinMethodObject(AbstractObject):
         return f"<builtin_method '{self.method_name}' of {self.receiver}>"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class BuiltinFunctionObject(AbstractObject):
     """Builtin function object (e.g., len, isinstance, iter).
 
@@ -499,7 +563,7 @@ class BuiltinFunctionObject(AbstractObject):
         return f"<builtin_function '{self.function_name}'>"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class DictViewObject(AbstractObject):
     """A view of an instance's attribute namespace (``obj.__dict__``).
 
@@ -516,7 +580,7 @@ class DictViewObject(AbstractObject):
         return f"<__dict__ of {self.instance}>"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class TypeNewObject(AbstractObject):
     """Result of ``type.__new__(...)`` before the concrete class is known.
 
@@ -532,7 +596,7 @@ class TypeNewObject(AbstractObject):
         return "<type.__new__ result>"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class SuperObject(AbstractObject):
     """One resolved ``super(start_type, receiver)`` alternative.
 
@@ -567,7 +631,7 @@ class SuperObject(AbstractObject):
         return f"<super at {self.alloc_site}>"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class GeneratorObject(AbstractObject):
     """Generator object returned from calling a generator function.
 
@@ -596,7 +660,7 @@ class GeneratorObject(AbstractObject):
         return f"<generator object {func_name} at {self.alloc_site}>"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class CoroutineObject(AbstractObject):
     """Coroutine object returned from calling an async function.
 
@@ -857,72 +921,132 @@ class ObjectFactory:
 # =============================================================================
 
 
+def _get_non_ctx_init_fields(cls: type) -> Tuple[str, ...]:
+    cached = _NON_CTX_INIT_FIELDS_CACHE.get(cls)
+    if cached is not None:
+        return cached
+    names = tuple(item.name for item in fields(cls) if item.init and item.name != "context")
+    _NON_CTX_INIT_FIELDS_CACHE[cls] = names
+    return names
+
+
 def truncate_context(ctx: "AbstractContext") -> "AbstractContext":
     """Truncate an analysis context to depth 0 for summary objects."""
     try:
-        from .context import SummaryContext
-    except Exception:
-        SummaryContext = None  # type: ignore
-
-    if SummaryContext is not None and isinstance(ctx, SummaryContext):
-        inner_truncated = truncate_context(ctx.inner)
-        # Preserve the summary wrapper while truncating the inner context
-        if inner_truncated == ctx.inner:
-            return ctx
-        return SummaryContext(inner_truncated)
-    try:
-        from .context import (
+        (
+            SummaryContext,
             CallStringContext,
             ObjectContext,
             TypeContext,
             ReceiverContext,
             ParamContext,
             HybridContext,
-        )
+        ) = _get_context_classes()
     except Exception:
-        # If context module fails to import (should not in normal runtime),
-        # return original context to remain sound.
         return ctx
 
-    if isinstance(ctx, CallStringContext):
-        return replace(ctx, call_sites=(), k=0)
-    if isinstance(ctx, ObjectContext):
-        return replace(ctx, alloc_sites=(), depth=0)
-    if isinstance(ctx, TypeContext):
-        return replace(ctx, types=(), depth=0)
-    if isinstance(ctx, ReceiverContext):
-        return replace(ctx, receivers=(), depth=0)
-    if isinstance(ctx, ParamContext):
-        return replace(ctx, params=(), depth=0)
-    if isinstance(ctx, HybridContext):
-        return replace(ctx, call_sites=(), alloc_sites=(), call_k=0, obj_depth=0)
+    if isinstance(ctx, SummaryContext):
+        inner_truncated = truncate_context(ctx.inner)
+        # Preserve the summary wrapper while truncating the inner context
+        if inner_truncated == ctx.inner:
+            return ctx
+        return SummaryContext(inner_truncated)
+
+    ctx_type = type(ctx)
+    if ctx_type is CallStringContext:
+        if ctx.k == 0 and not ctx.call_sites:
+            return ctx
+        cached = _TRUNCATED_CTX_CACHE.get(CallStringContext)
+        if cached is None:
+            cached = CallStringContext(call_sites=(), k=0)
+            _TRUNCATED_CTX_CACHE[CallStringContext] = cached
+        return cached
+    if ctx_type is ObjectContext:
+        if ctx.depth == 0 and not ctx.alloc_sites:
+            return ctx
+        cached = _TRUNCATED_CTX_CACHE.get(ObjectContext)
+        if cached is None:
+            cached = ObjectContext(alloc_sites=(), depth=0)
+            _TRUNCATED_CTX_CACHE[ObjectContext] = cached
+        return cached
+    if ctx_type is TypeContext:
+        if ctx.depth == 0 and not ctx.types:
+            return ctx
+        cached = _TRUNCATED_CTX_CACHE.get(TypeContext)
+        if cached is None:
+            cached = TypeContext(types=(), depth=0)
+            _TRUNCATED_CTX_CACHE[TypeContext] = cached
+        return cached
+    if ctx_type is ReceiverContext:
+        if ctx.depth == 0 and not ctx.receivers:
+            return ctx
+        cached = _TRUNCATED_CTX_CACHE.get(ReceiverContext)
+        if cached is None:
+            cached = ReceiverContext(receivers=(), depth=0)
+            _TRUNCATED_CTX_CACHE[ReceiverContext] = cached
+        return cached
+    if ctx_type is ParamContext:
+        if ctx.depth == 0 and not ctx.params:
+            return ctx
+        cached = _TRUNCATED_CTX_CACHE.get(ParamContext)
+        if cached is None:
+            cached = ParamContext(params=(), depth=0)
+            _TRUNCATED_CTX_CACHE[ParamContext] = cached
+        return cached
+    if ctx_type is HybridContext:
+        if ctx.call_k == 0 and ctx.obj_depth == 0 and not ctx.call_sites and not ctx.alloc_sites:
+            return ctx
+        cached = _TRUNCATED_CTX_CACHE.get(HybridContext)
+        if cached is None:
+            cached = HybridContext(call_sites=(), alloc_sites=(), call_k=0, obj_depth=0)
+            _TRUNCATED_CTX_CACHE[HybridContext] = cached
+        return cached
 
     # Fallback: return the same context when we do not know how to truncate
     return ctx
 
 
+def _with_summary_context(
+    obj: "AbstractObject", summary_ctx: "AbstractContext"
+) -> "AbstractObject":
+    cls = type(obj)
+    non_ctx = _get_non_ctx_init_fields(cls)
+    return cls(summary_ctx, *(getattr(obj, name) for name in non_ctx))
+
+
 def summarize_object(obj: "AbstractObject") -> "AbstractObject":
     """Create a summary object by truncating context and tagging with SummaryContext."""
-    from .context import SummaryContext
+    SummaryContext = _get_context_classes()[0]
 
     base_ctx = obj.context
 
     # If already a summary, keep the wrapper but re-truncate the inner context
     if isinstance(base_ctx, SummaryContext):
-        inner_truncated = truncate_context(base_ctx.inner)
-        if inner_truncated == base_ctx.inner:
+        cached = _SUMMARY_CTX_CACHE.get(base_ctx)
+        if cached is None:
+            inner_truncated = truncate_context(base_ctx.inner)
+            if inner_truncated == base_ctx.inner:
+                cached = base_ctx
+            else:
+                cached = SummaryContext(inner_truncated)
+            if len(_SUMMARY_CTX_CACHE) < 4096:
+                _SUMMARY_CTX_CACHE[base_ctx] = cached
+        if cached is base_ctx:
             return obj
-        return replace(obj, context=SummaryContext(inner_truncated))
+        return _with_summary_context(obj, cached)
 
-    truncated = truncate_context(base_ctx)
-    summary_ctx = SummaryContext(truncated)
-    return replace(obj, context=summary_ctx)
+    summary_ctx = _SUMMARY_CTX_CACHE.get(base_ctx)
+    if summary_ctx is None:
+        summary_ctx = SummaryContext(truncate_context(base_ctx))
+        if len(_SUMMARY_CTX_CACHE) < 4096:
+            _SUMMARY_CTX_CACHE[base_ctx] = summary_ctx
+    return _with_summary_context(obj, summary_ctx)
 
 
 def is_summary_object(obj: "AbstractObject") -> bool:
     """Check if object context is explicitly marked as a summary."""
     try:
-        from .context import SummaryContext
+        SummaryContext = _get_context_classes()[0]
     except Exception:
         return False
     return isinstance(obj.context, SummaryContext)
