@@ -316,6 +316,7 @@ def solve_dependency_scc(
         arena=parent_solver.state.arena,
     )
     sub_state._pointer_flow_graph = PointerFlowGraph()
+    sub_state._dirty_env_keys = set()
     sub_class_hierarchy = ClassHierarchyManager()
     sub_builtin_manager = BuiltinSummaryManager(sub_config)
     sub_call_service = PythonCallService()
@@ -400,53 +401,87 @@ def extract_scc_summaries(
     hydrated_var_pts = sub_solver._hydrated_var_pts
     hydrated_field_pts = sub_solver._hydrated_field_pts
 
-    cell_vars = {
-        k: dict(v)
-        for k, v in sub_state._heap.cell_vars.items()
-        if v and k not in sub_solver._hydrated_cell_var_keys
-    }
-    global_vars = {
-        k: dict(v)
-        for k, v in sub_state._heap.global_vars.items()
-        if v and k not in sub_solver._hydrated_global_var_keys
-    }
-    nonlocal_vars = {
-        k: dict(v)
-        for k, v in sub_state._heap.nonlocal_vars.items()
-        if v and k not in sub_solver._hydrated_nonlocal_var_keys
-    }
+    if len(sub_state._heap.cell_vars) > len(sub_solver._hydrated_cell_var_keys):
+        cell_vars = {
+            k: dict(v)
+            for k, v in sub_state._heap.cell_vars.items()
+            if v and k not in sub_solver._hydrated_cell_var_keys
+        }
+    else:
+        cell_vars = {}
+    if len(sub_state._heap.global_vars) > len(sub_solver._hydrated_global_var_keys):
+        global_vars = {
+            k: dict(v)
+            for k, v in sub_state._heap.global_vars.items()
+            if v and k not in sub_solver._hydrated_global_var_keys
+        }
+    else:
+        global_vars = {}
+    if len(sub_state._heap.nonlocal_vars) > len(sub_solver._hydrated_nonlocal_var_keys):
+        nonlocal_vars = {
+            k: dict(v)
+            for k, v in sub_state._heap.nonlocal_vars.items()
+            if v and k not in sub_solver._hydrated_nonlocal_var_keys
+        }
+    else:
+        nonlocal_vars = {}
     captured_cvars: Set[Any] = set()
-    for vars_map in (*cell_vars.values(), *global_vars.values(), *nonlocal_vars.values()):
-        for cv in vars_map.values():
-            if cv is not None:
-                captured_cvars.add(cv)
+    if cell_vars or global_vars or nonlocal_vars:
+        for vars_map in (*cell_vars.values(), *global_vars.values(), *nonlocal_vars.values()):
+            for cv in vars_map.values():
+                if cv is not None:
+                    captured_cvars.add(cv)
 
     runtime_class_vars: Set[Tuple[Any, Variable]] = set()
-    for obj in sub_state.obj_scope:
-        if isinstance(obj, ClassObject):
-            sc = obj.container_scope
-            for v in (
-                *obj.base_variables,
-                *obj.metaclass_variables,
-                *obj.effective_base_variables,
-                *(kv for _, kv in obj.class_keyword_variables),
-            ):
-                runtime_class_vars.add((sc, v))
+    if len(sub_state.obj_scope) > len(sub_solver._hydrated_obj_scope_keys):
+        hydrated_obj_scope_keys = sub_solver._hydrated_obj_scope_keys
+        for obj in sub_state.obj_scope:
+            if obj in hydrated_obj_scope_keys:
+                continue
+            if isinstance(obj, ClassObject):
+                sc = obj.container_scope
+                for v in (
+                    *obj.base_variables,
+                    *obj.metaclass_variables,
+                    *obj.effective_base_variables,
+                    *(kv for _, kv in obj.class_keyword_variables),
+                ):
+                    runtime_class_vars.add((sc, v))
 
     scope_vars: Dict[Any, PointsToSet] = {}
     query_scope_vars: Dict[Any, PointsToSet] = {}
     heap_fields: Dict[Any, PointsToSet] = {}
+    var_buckets_map: Dict[Any, Dict[Any, Any]] = defaultdict(dict)
+    query_var_buckets_map: Dict[Any, Dict[Any, Any]] = defaultdict(dict)
+    super_mask = arena.super_mask
+    payload_super_vars: Set[Any] = set()
 
-    for key_var, pts in sub_state._env.items():
+    if sub_state._dirty_env_keys is not None:
+        sub_env = sub_state._env
+        env_entries = ((k, sub_env[k]) for k in sub_state._dirty_env_keys if k in sub_env)
+    else:
+        env_entries = sub_state._env.items()
+
+    for key_var, pts in env_entries:
         if type(key_var) is not Ctx:
             continue
         content = key_var.content
-        if isinstance(content, Variable):
+        if type(content) is Variable:
             prev_pts = hydrated_var_pts.get(key_var, empty_pts)
+            if pts is prev_pts:
+                continue
             delta = pts - prev_pts
             if delta.is_empty():
                 continue
             v_name = content.name
+            reg_bucket_key = (
+                (key_var.scope.module,)
+                if content.kind == VariableKind.GLOBAL
+                else (key_var.context, key_var.scope)
+            )
+            reg_name_key = (
+                content.name if content.ssa_version is None else (content.name, content.ssa_version)
+            )
             if (
                 content.kind in (VariableKind.GLOBAL, VariableKind.CELL, VariableKind.NONLOCAL)
                 or not v_name.startswith("$")
@@ -455,29 +490,52 @@ def extract_scc_summaries(
                 or (key_var.scope, content) in runtime_class_vars
             ):
                 scope_vars[key_var] = delta
+                var_buckets_map[reg_bucket_key][reg_name_key] = key_var
             else:
                 query_scope_vars[key_var] = delta
-        elif isinstance(content, FieldAccess):
+                query_var_buckets_map[reg_bucket_key][reg_name_key] = key_var
+            if super_mask and (delta.objs_mask & super_mask):
+                payload_super_vars.add(key_var)
+        elif type(content) is FieldAccess:
             prev_pts = hydrated_field_pts.get(key_var, empty_pts)
+            if pts is prev_pts:
+                continue
             delta = pts - prev_pts
             if not delta.is_empty():
                 heap_fields[key_var] = delta
+                if super_mask and (delta.objs_mask & super_mask):
+                    payload_super_vars.add(key_var)
 
-    heap_objects = {
-        k: obj
-        for k, obj in sub_state._heap.objects.items()
-        if k not in sub_solver._hydrated_heap_keys
+    heap_objects = (
+        {
+            k: obj
+            for k, obj in sub_state._heap.objects.items()
+            if k not in sub_solver._hydrated_heap_keys
+        }
+        if len(sub_state._heap.objects) > len(sub_solver._hydrated_heap_keys)
+        else {}
+    )
+    field_accesses = (
+        {
+            k: fa
+            for k, fa in sub_state._field_accesses.items()
+            if k not in sub_solver._hydrated_field_access_keys
+        }
+        if len(sub_state._field_accesses) > len(sub_solver._hydrated_field_access_keys)
+        else {}
+    )
+    field_ctx_cache_entries = {
+        pair: Ctx(pair[0].context, None, fa) for pair, fa in field_accesses.items()
     }
-    field_accesses = {
-        k: fa
-        for k, fa in sub_state._field_accesses.items()
-        if k not in sub_solver._hydrated_field_access_keys
-    }
-    field_presence = {
-        k: v
-        for k, v in sub_state._field_presence.items()
-        if k not in sub_solver._hydrated_field_presence_keys
-    }
+    field_presence = (
+        {
+            k: v
+            for k, v in sub_state._field_presence.items()
+            if k not in sub_solver._hydrated_field_presence_keys
+        }
+        if len(sub_state._field_presence) > len(sub_solver._hydrated_field_presence_keys)
+        else {}
+    )
     dynamic_attr_written = frozenset(
         sub_state._dynamic_attr_written - sub_solver._hydrated_dynamic_attr_written
     )
@@ -487,14 +545,24 @@ def extract_scc_summaries(
     precise_container_objects = frozenset(
         sub_state._precise_container_objects - sub_solver._hydrated_precise_containers
     )
-    internal_scopes = {
-        k: v
-        for k, v in sub_state._internal_scope.items()
-        if k not in sub_solver._hydrated_internal_scope_keys
-    }
-    obj_scopes = {
-        k: v for k, v in sub_state.obj_scope.items() if k not in sub_solver._hydrated_obj_scope_keys
-    }
+    internal_scopes = (
+        {
+            k: v
+            for k, v in sub_state._internal_scope.items()
+            if k not in sub_solver._hydrated_internal_scope_keys
+        }
+        if len(sub_state._internal_scope) > len(sub_solver._hydrated_internal_scope_keys)
+        else {}
+    )
+    obj_scopes = (
+        {
+            k: v
+            for k, v in sub_state.obj_scope.items()
+            if k not in sub_solver._hydrated_obj_scope_keys
+        }
+        if len(sub_state.obj_scope) > len(sub_solver._hydrated_obj_scope_keys)
+        else {}
+    )
 
     class_variants: Dict[Any, FrozenSet[Any]] = {}
     for cls_obj, variants in sub_state._class_variants.items():
@@ -546,17 +614,22 @@ def extract_scc_summaries(
         if diff:
             dataclass_field_names[cls_obj] = frozenset(diff)
 
-    ssa_live_bindings = {
-        k: v
-        for k, v in sub_state._ssa_live_bindings.items()
-        if k not in sub_solver._hydrated_ssa_live_keys
-    }
+    ssa_live_bindings = (
+        {
+            k: v
+            for k, v in sub_state._ssa_live_bindings.items()
+            if k not in sub_solver._hydrated_ssa_live_keys
+        }
+        if len(sub_state._ssa_live_bindings) > len(sub_solver._hydrated_ssa_live_keys)
+        else {}
+    )
 
     escaped_objects = frozenset(sub_state._escaped_objects - sub_solver._hydrated_escaped)
-    call_edges = tuple(
-        edge
-        for edge in sub_state.call_graph.get_edges()
-        if edge not in sub_solver._hydrated_call_edges
+    raw_call_edges = sub_state.call_graph.get_edges()
+    call_edges = (
+        tuple(edge for edge in raw_call_edges if edge not in sub_solver._hydrated_call_edges)
+        if len(raw_call_edges) > len(sub_solver._hydrated_call_edges)
+        else ()
     )
     semantic_events = tuple(
         event
@@ -570,14 +643,20 @@ def extract_scc_summaries(
     )
 
     new_constraints: List[Tuple[Any, Any, Any]] = []
-    seen_constraint_pairs = set(sub_solver._hydrated_constraint_pairs)
-    for trigger_var, scoped_list in sub_state.constraints._by_variable.items():
-        for c_scope, constraint in scoped_list:
-            pair = (c_scope, constraint)
-            if pair in seen_constraint_pairs:
-                continue
-            seen_constraint_pairs.add(pair)
-            new_constraints.append((c_scope, trigger_var, constraint))
+    if not sub_solver._hydrated_constraint_pairs:
+        seen_constraint_pairs: Optional[Set[Tuple[Any, Any]]] = None
+        for trigger_var, scoped_list in sub_state.constraints._by_variable.items():
+            for c_scope, constraint in scoped_list:
+                new_constraints.append((c_scope, trigger_var, constraint))
+    else:
+        seen_constraint_pairs = set(sub_solver._hydrated_constraint_pairs)
+        for trigger_var, scoped_list in sub_state.constraints._by_variable.items():
+            for c_scope, constraint in scoped_list:
+                pair = (c_scope, constraint)
+                if pair in seen_constraint_pairs:
+                    continue
+                seen_constraint_pairs.add(pair)
+                new_constraints.append((c_scope, trigger_var, constraint))
 
     unknown_records: List[Tuple[Any, str, str, Optional[str]]] = []
     for idx, rec in enumerate(sub_solver._unknown_tracker.records):
@@ -720,6 +799,11 @@ def extract_scc_summaries(
         fixpoint_complete=sub_solver._fixpoint_complete,
         frontend_complete=sub_solver._frontend_complete,
         semantic_complete=sub_solver._semantic_complete,
+        arena=arena,
+        var_reg_buckets=tuple(var_buckets_map.items()),
+        query_var_reg_buckets=tuple(query_var_buckets_map.items()),
+        field_ctx_cache_entries=field_ctx_cache_entries,
+        super_vars=frozenset(payload_super_vars),
     )
 
     summaries: Dict[IRModule, ModuleSummary] = {}

@@ -36,7 +36,7 @@ from pyflow.analysis.alias.kcfa.graph.call_graph import (
     CallEdge,
     CallKind,
 )
-from pyflow.analysis.alias.kcfa.ir.ir_statements import IRClass, IRFunc
+from pyflow.analysis.alias.kcfa.ir.ir_statements import IRAssign, IRClass, IRFunc
 
 
 @pytest.fixture
@@ -394,3 +394,59 @@ def test_analysis_arena_summarize_caches_and_preserves_masks(module_scope, alloc
     assert summarized_once == expected
     assert summarized_twice == expected
     assert arena.summarize(summarized_once) == expected
+
+
+def test_mapping_key_hints_avoids_scanning_all_constraint_definitions(
+    module_scope, simple_context, monkeypatch
+):
+    from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.call_binding import mapping_key_hints
+
+    state = PointerAnalysisState()
+    solver = PointerSolver(state, Config(), Processor())
+
+    key_stmt = IRAssign(ast.parse("key_name = 'alpha'").body[0])
+    key_var = Variable("key_name")
+    solver.add_constraint(
+        module_scope,
+        simple_context,
+        AllocConstraint(target=key_var, alloc_site=AllocSite(key_stmt, AllocKind.CONSTANT)),
+    )
+
+    for idx in range(200):
+        unrelated_stmt = IRAssign(ast.parse(f"x_{idx} = 'v_{idx}'").body[0])
+        solver.add_constraint(
+            module_scope,
+            simple_context,
+            AllocConstraint(
+                target=Variable(f"x_{idx}"),
+                alloc_site=AllocSite(unrelated_stmt, AllocKind.CONSTANT),
+            ),
+        )
+
+    dict_stmt = IRAssign(ast.parse("payload = {key_name: 1}").body[0])
+    dict_obj = ObjectFactory.create_dict(simple_context, dict_stmt)
+    source_cvar = state.get_variable(module_scope, simple_context, Variable("payload"))
+    state.set_points_to(source_cvar, PointsToSet.singleton(dict_obj, arena=state.arena))
+
+    def fail_on_full_scan(_self):
+        raise AssertionError("mapping_key_hints must not scan state.constraint_definitions")
+
+    monkeypatch.setattr(PointerAnalysisState, "constraint_definitions", property(fail_on_full_scan))
+
+    assert mapping_key_hints(state, source_cvar) == (frozenset({"alpha"}),)
+
+
+def test_irclass_get_definitely_declared_names_caches_ast_walk(monkeypatch):
+    cls_ir = IRClass(
+        "CachedBox", ast.parse("class CachedBox:\n    a = 1\n    def m(self): pass\n").body[0]
+    )
+    assert cls_ir.get_definitely_declared_names() == {"a", "m"}
+
+    def fail_walk(_node):
+        raise AssertionError("get_definitely_declared_names should be cached")
+
+    monkeypatch.setattr(ast, "walk", fail_walk)
+    # Also ensure mutating the returned set does not corrupt the cache.
+    returned = cls_ir.get_definitely_declared_names()
+    returned.add("mutated")
+    assert cls_ir.get_definitely_declared_names() == {"a", "m"}

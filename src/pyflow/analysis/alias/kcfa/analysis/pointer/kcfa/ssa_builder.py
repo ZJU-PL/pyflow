@@ -678,16 +678,20 @@ def build_ssa_scope_plan(
         trivial in turn.
         """
         result = phi.target
-        worklist: List[_PhiRec] = [phi]
+        worklist: deque[_PhiRec] = deque([phi])
+        queued: Set[_PhiRec] = {phi}
         while worklist:
-            current = worklist.pop()
+            current = worklist.popleft()
+            queued.discard(current)
             if current.dead:
                 continue
             same: Optional[int] = None
             trivial = True
             for op in current.operands:
                 resolved = resolve_ver(current.var, op)
-                if resolved == current.target:
+                if resolved == current.target or resolved == UNDEF:
+                    continue
+                if op == same or resolved == same:
                     continue
                 if same is None:
                     same = resolved
@@ -702,8 +706,17 @@ def build_ssa_scope_plan(
             alias_map[(current.var, current.target)] = same
             if current is phi:
                 result = same
-            worklist.extend(current.users)
-        return resolve_ver(phi.var, result)
+            target_phi = phi_by_target.get((current.var, same))
+            for user in current.users:
+                if user is current or user.dead:
+                    continue
+                if target_phi is not None and user is not target_phi:
+                    target_phi.users.add(user)
+            for user in tuple(current.users):
+                if user is not current and not user.dead and user not in queued:
+                    queued.add(user)
+                    worklist.append(user)
+        return resolve_ver(phi.var, result) if result > 0 else result
 
     def _finish_phi(var_name: str, phi: _PhiRec) -> int:
         operands: List[int] = []

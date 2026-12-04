@@ -5,6 +5,7 @@ the environment (variable points-to sets) and heap (object field points-to sets)
 """
 
 from calendar import c
+import ast
 from dataclasses import dataclass
 from typing import (
     Dict,
@@ -30,7 +31,7 @@ from pyflow.analysis.alias.kcfa.graph.call_graph import AbstractCallGraph, CallE
 from .object import *
 from .variable import VariableFactory, VariableKind, FieldAccess, Variable
 from .context import CallSite, Ctx, AbstractContext, Scope
-from .constraints import ConstraintManager, Constraint, InheritanceConstraint
+from .constraints import ConstraintManager, Constraint, InheritanceConstraint, AllocConstraint
 from .heap_model import HeapModel, Field, FieldKind, attr, dynamic_attr
 from .pointer_flow_graph import (
     PointerFlowGraph,
@@ -461,6 +462,8 @@ class PointerAnalysisState:
         self._static_constraints: Deque[Tuple["Scope", "AbstractContext", "Constraint"]] = deque()
         self._constraint_definitions = []
         self._constraint_definition_set = set()
+        self._constant_alloc_definitions: Dict[Tuple[Any, Any, str], Any] = {}
+        self._ast_constant_assigns: Dict[Any, Dict[str, Any]] = {}
         self._internal_scope = {}
         self.obj_scope = {}
         self.class_hierarchy = None
@@ -468,6 +471,8 @@ class PointerAnalysisState:
         self._escaped_objects = set()
         self._construction_inputs_sealed = False
         self._ssa_live_bindings: Dict[Tuple[Any, str], FrozenSet[Variable]] = {}
+        self._dirty_env_keys: Optional[Set[Any]] = None
+        self._super_vars: Set[Any] = set()
         from .class_semantics import ClassSemantics
 
         self.classes = ClassSemantics(self)
@@ -525,12 +530,25 @@ class PointerAnalysisState:
         """Return every source constraint with its defining scope/context."""
         return tuple(self._constraint_definitions)
 
+    def _index_constraint_definition(self, scope, context, constraint) -> None:
+        if type(constraint) is AllocConstraint:
+            stmt = getattr(constraint.alloc_site, "stmt", None)
+            rval = stmt.get_rval() if hasattr(stmt, "get_rval") else None
+            if isinstance(rval, ast.Constant):
+                target_name = getattr(constraint.target, "name", None)
+                if target_name is not None:
+                    self._constant_alloc_definitions.setdefault(
+                        (scope, context, target_name),
+                        rval.value,
+                    )
+
     def record_constraint_definition(self, scope, context, constraint) -> bool:
         key = (scope, context, constraint)
         if key in self._constraint_definition_set:
             return False
         self._constraint_definition_set.add(key)
         self._constraint_definitions.append(key)
+        self._index_constraint_definition(scope, context, constraint)
         return True
 
     def set_internal_scope(self, obj, scope):
@@ -548,13 +566,26 @@ class PointerAnalysisState:
         Returns:
             Points-to set for variable (empty if not found)
         """
-        return self._env.get(var, self._empty_pts)
+        pts = self._env.get(var)
+        if pts is not None:
+            return pts
+        if type(var) is NormalNode:
+            cvar = var.var
+            var_pts = self._env.get(cvar)
+            if var_pts is not None:
+                self._normal_nodes.setdefault(cvar, var)
+                self._env[var] = var_pts
+                return var_pts
+        return self._empty_pts
 
     def normal_node(self, var: Ctx[Any]) -> NormalNode:
         node = self._normal_nodes.get(var)
         if node is None:
             node = NormalNode(var)
             self._normal_nodes[var] = node
+            var_pts = self._env.get(var)
+            if var_pts is not None:
+                self._env[node] = var_pts
         return node
 
     def _notify_field_population(self, fa: FieldAccess) -> None:
@@ -642,13 +673,28 @@ class PointerAnalysisState:
         if old_pts is None:
             if pts.is_empty():
                 return False
+            if type(var) is NormalNode:
+                var_pts = self._env.get(var.var)
+                if var_pts is not None:
+                    self._normal_nodes.setdefault(var.var, var)
+                    old_pts = var_pts
+        if old_pts is None:
             self._env[var] = pts
             new_pts = pts
         else:
             new_pts = old_pts.union(pts)
             if new_pts == old_pts:
+                if type(var) is NormalNode and var not in self._env:
+                    self._env[var] = old_pts
                 return False
             self._env[var] = new_pts
+
+        raw_var = var.var if type(var) is NormalNode else var
+        if self._dirty_env_keys is not None:
+            self._dirty_env_keys.add(raw_var)
+        super_mask = self.arena.super_mask
+        if super_mask and (new_pts.objs_mask & super_mask):
+            self._super_vars.add(raw_var)
 
         self.dependencies.notify_growth(var)
         if type(var) is Ctx and type(var.content) is FieldAccess:
@@ -681,10 +727,25 @@ class PointerAnalysisState:
         """
         if pts.arena is not self.arena:
             pts = pts.rebase(self.arena)
-        old_pts = self._env.get(var, self._empty_pts)
+        old_pts = self._env.get(var)
+        if old_pts is None and type(var) is NormalNode:
+            var_pts = self._env.get(var.var)
+            if var_pts is not None:
+                self._normal_nodes.setdefault(var.var, var)
+                old_pts = var_pts
+        if old_pts is None:
+            old_pts = self._empty_pts
         if pts == old_pts:
+            if type(var) is NormalNode and var not in self._env and old_pts is not self._empty_pts:
+                self._env[var] = old_pts
             return False
         self._env[var] = pts
+        raw_var = var.var if type(var) is NormalNode else var
+        if self._dirty_env_keys is not None:
+            self._dirty_env_keys.add(raw_var)
+        super_mask = self.arena.super_mask
+        if super_mask and (pts.objs_mask & super_mask):
+            self._super_vars.add(raw_var)
         self.dependencies.notify_growth(var)
         if not pts.is_empty() and type(var) is Ctx and type(var.content) is FieldAccess:
             self._notify_field_population(var.content)

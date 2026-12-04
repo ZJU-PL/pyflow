@@ -788,17 +788,9 @@ class PointerSolver:
     def _super_bound_variable_names(self) -> Set[str]:
         """Names of variables that hold objects produced by ``super()``."""
         names: Set[str] = set()
-        arena = self.state.arena
-        super_mask = arena.super_mask
-        if not super_mask:
+        if not self.state._super_vars:
             return names
-        for cvar, points_to in self.state._env.items():
-            pts_arena = points_to.arena
-            if pts_arena is None:
-                continue
-            mask = super_mask if pts_arena is arena else pts_arena.super_mask
-            if not (points_to.objs_mask & mask):
-                continue
+        for cvar in self.state._super_vars:
             name = getattr(getattr(cvar, "content", cvar), "name", None)
             if name:
                 names.add(name)
@@ -2680,6 +2672,7 @@ class PointerSolver:
         self._hydrated_scc_ids.add(payload.scc_uid)
 
         is_summary_solver = getattr(self, "_is_summary_solver", False)
+        track_hydrated = is_summary_solver
         state = self.state
         arena = state.arena
         empty_pts = state._empty_pts
@@ -2696,62 +2689,102 @@ class PointerSolver:
         obj_scope_map = state.obj_scope
         ssa_live_map = state._ssa_live_bindings
 
-        for k, obj in payload.heap_objects.items():
-            if k not in heap_objs:
-                heap_objs[k] = obj
-            self._hydrated_heap_keys.add(k)
+        if payload.heap_objects:
+            if heap_objs.keys().isdisjoint(payload.heap_objects):
+                heap_objs.update(payload.heap_objects)
+            else:
+                for k, obj in payload.heap_objects.items():
+                    if k not in heap_objs:
+                        heap_objs[k] = obj
+            if track_hydrated:
+                self._hydrated_heap_keys.update(payload.heap_objects)
 
-        for k, sc in payload.internal_scopes.items():
-            if k not in internal_scopes_map:
-                internal_scopes_map[k] = sc
-            self._hydrated_internal_scope_keys.add(k)
+        if payload.internal_scopes:
+            if internal_scopes_map.keys().isdisjoint(payload.internal_scopes):
+                internal_scopes_map.update(payload.internal_scopes)
+            else:
+                for k, sc in payload.internal_scopes.items():
+                    if k not in internal_scopes_map:
+                        internal_scopes_map[k] = sc
+            if track_hydrated:
+                self._hydrated_internal_scope_keys.update(payload.internal_scopes)
 
-        for obj, sc in payload.obj_scopes.items():
-            if obj not in obj_scope_map:
-                obj_scope_map[obj] = sc
-            self._hydrated_obj_scope_keys.add(obj)
+        if payload.obj_scopes:
+            if obj_scope_map.keys().isdisjoint(payload.obj_scopes):
+                obj_scope_map.update(payload.obj_scopes)
+            else:
+                for obj, sc in payload.obj_scopes.items():
+                    if obj not in obj_scope_map:
+                        obj_scope_map[obj] = sc
+            if track_hydrated:
+                self._hydrated_obj_scope_keys.update(payload.obj_scopes)
 
-        for k, live_vars in payload.ssa_live_bindings.items():
-            ssa_live_map[k] = live_vars
-            self._hydrated_ssa_live_keys.add(k)
+        if payload.ssa_live_bindings:
+            ssa_live_map.update(payload.ssa_live_bindings)
+            if track_hydrated:
+                self._hydrated_ssa_live_keys.update(payload.ssa_live_bindings)
 
         for fn_obj, vars_map in payload.cell_vars.items():
             if fn_obj not in state._heap.cell_vars:
                 state._heap.cell_vars[fn_obj] = dict(vars_map)
-            self._hydrated_cell_var_keys.add(fn_obj)
+            if track_hydrated:
+                self._hydrated_cell_var_keys.add(fn_obj)
 
         for fn_obj, vars_map in payload.global_vars.items():
             if fn_obj not in state._heap.global_vars:
                 state._heap.global_vars[fn_obj] = dict(vars_map)
-            self._hydrated_global_var_keys.add(fn_obj)
+            if track_hydrated:
+                self._hydrated_global_var_keys.add(fn_obj)
 
         for fn_obj, vars_map in payload.nonlocal_vars.items():
             if fn_obj not in state._heap.nonlocal_vars:
                 state._heap.nonlocal_vars[fn_obj] = dict(vars_map)
-            self._hydrated_nonlocal_var_keys.add(fn_obj)
+            if track_hydrated:
+                self._hydrated_nonlocal_var_keys.add(fn_obj)
 
-        for pair, fa in payload.field_accesses.items():
-            if pair not in field_accesses_map:
-                field_accesses_map[pair] = fa
-                field_ctx_cache[pair] = Ctx(pair[0].context, None, fa)
-            self._hydrated_field_access_keys.add(pair)
+        if payload.field_accesses:
+            if field_accesses_map.keys().isdisjoint(payload.field_accesses):
+                field_accesses_map.update(payload.field_accesses)
+                if payload.field_ctx_cache_entries:
+                    field_ctx_cache.update(payload.field_ctx_cache_entries)
+                else:
+                    for pair, fa in payload.field_accesses.items():
+                        field_ctx_cache[pair] = Ctx(pair[0].context, None, fa)
+            else:
+                for pair, fa in payload.field_accesses.items():
+                    if pair not in field_accesses_map:
+                        field_accesses_map[pair] = fa
+                        field_ctx_cache[pair] = payload.field_ctx_cache_entries.get(pair) or Ctx(
+                            pair[0].context, None, fa
+                        )
+            if track_hydrated:
+                self._hydrated_field_access_keys.update(payload.field_accesses)
 
-        for (obj, fld), (may_exist, must_exist) in payload.field_presence.items():
-            if may_exist:
-                state.mark_field_presence(obj, fld, must_exist=must_exist)
-            self._hydrated_field_presence_keys.add((obj, fld))
+        if payload.field_presence:
+            if state._field_presence.keys().isdisjoint(payload.field_presence):
+                state._field_presence.update(payload.field_presence)
+            else:
+                for (obj, fld), (may_exist, must_exist) in payload.field_presence.items():
+                    if may_exist:
+                        state.mark_field_presence(obj, fld, must_exist=must_exist)
+            if track_hydrated:
+                self._hydrated_field_presence_keys.update(payload.field_presence)
 
-        state._precise_container_objects.update(payload.precise_container_objects)
-        self._hydrated_precise_containers.update(payload.precise_container_objects)
+        if payload.precise_container_objects:
+            state._precise_container_objects.update(payload.precise_container_objects)
+            if track_hydrated:
+                self._hydrated_precise_containers.update(payload.precise_container_objects)
 
         for obj in payload.dynamic_attr_written:
             state._activate_dynamic_attr_obj(obj)
-            self._hydrated_dynamic_attr_written.add(obj)
+            if track_hydrated:
+                self._hydrated_dynamic_attr_written.add(obj)
 
         for obj, fld in payload.populated_protocol_fields:
             key_pf = (obj, fld)
             state._populated_protocol_fields.add(key_pf)
-            self._hydrated_populated_protocol_fields.add(key_pf)
+            if track_hydrated:
+                self._hydrated_populated_protocol_fields.add(key_pf)
             listeners = state._protocol_field_listeners.pop(key_pf, ())
             for callback in listeners:
                 callback()
@@ -2759,21 +2792,25 @@ class PointerSolver:
         for cls_obj, variants in payload.class_variants.items():
             before = set(state._class_variants.get(cls_obj, ()))
             state._class_variants[cls_obj].update(variants)
-            self._hydrated_class_variants[cls_obj].update(variants)
+            if track_hydrated:
+                self._hydrated_class_variants[cls_obj].update(variants)
             if state._class_variants[cls_obj] != before:
                 state.dependencies.notify_growth(("class-variants", cls_obj))
 
         for cls_obj, variants in payload.invalid_class_variants.items():
             state._invalid_class_variants[cls_obj].update(variants)
-            self._hydrated_invalid_class_variants[cls_obj].update(variants)
+            if track_hydrated:
+                self._hydrated_invalid_class_variants[cls_obj].update(variants)
 
         for key_pair, seqs in payload.effective_base_sequences.items():
             state._effective_base_sequences[key_pair].update(seqs)
-            self._hydrated_effective_bases[key_pair].update(seqs)
+            if track_hydrated:
+                self._hydrated_effective_bases[key_pair].update(seqs)
 
         for cls_obj, slots in payload.class_slots.items():
             state._class_slots[cls_obj] = slots
-            self._hydrated_class_slots_keys.add(cls_obj)
+            if track_hydrated:
+                self._hydrated_class_slots_keys.add(cls_obj)
 
         if self.class_hierarchy is not None:
             for cls_obj, bases in payload.class_hierarchy_bases:
@@ -2781,76 +2818,136 @@ class PointerSolver:
                     self.class_hierarchy.update_bases(cls_obj, list(bases))
                 else:
                     self.class_hierarchy.add_class(cls_obj, list(bases))
-                self._hydrated_class_hierarchy_edges.add((cls_obj, bases))
+                if track_hydrated:
+                    self._hydrated_class_hierarchy_edges.add((cls_obj, bases))
 
         for cls_obj, names in payload.enum_member_names.items():
             self._enum_member_names[cls_obj].update(names)
-            self._hydrated_enum_names[cls_obj].update(names)
+            if track_hydrated:
+                self._hydrated_enum_names[cls_obj].update(names)
 
-        self._enum_members_installed.update(payload.enum_members_installed)
-        self._hydrated_enum_installed.update(payload.enum_members_installed)
-        self._enum_bound_classes.update(payload.enum_bound_classes)
-        self._hydrated_enum_bound.update(payload.enum_bound_classes)
-        self._installed_slot_descriptors.update(payload.installed_slot_descriptors)
-        self._hydrated_slot_descriptors.update(payload.installed_slot_descriptors)
+        if payload.enum_members_installed:
+            self._enum_members_installed.update(payload.enum_members_installed)
+            if track_hydrated:
+                self._hydrated_enum_installed.update(payload.enum_members_installed)
+        if payload.enum_bound_classes:
+            self._enum_bound_classes.update(payload.enum_bound_classes)
+            if track_hydrated:
+                self._hydrated_enum_bound.update(payload.enum_bound_classes)
+        if payload.installed_slot_descriptors:
+            self._installed_slot_descriptors.update(payload.installed_slot_descriptors)
+            if track_hydrated:
+                self._hydrated_slot_descriptors.update(payload.installed_slot_descriptors)
         for cls_obj, names in payload.dataclass_field_names.items():
             self._dataclass_field_names[cls_obj].update(names)
-            self._hydrated_dataclass_names[cls_obj].update(names)
+            if track_hydrated:
+                self._hydrated_dataclass_names[cls_obj].update(names)
 
         if payload.escaped_objects:
             state._escaped_objects.update(payload.escaped_objects)
-            self._hydrated_escaped.update(payload.escaped_objects)
+            if track_hydrated:
+                self._hydrated_escaped.update(payload.escaped_objects)
 
+        if payload.super_vars:
+            state._super_vars.update(payload.super_vars)
+
+        bucket_groups = (payload.var_reg_buckets,)
+        if not is_summary_solver and payload.query_var_reg_buckets:
+            bucket_groups = (payload.var_reg_buckets, payload.query_var_reg_buckets)
+        has_prebuilt_buckets = bool(payload.var_reg_buckets) or not payload.scope_vars
+        for bucket_list in bucket_groups:
+            for reg_bucket_key, reg_entries in bucket_list:
+                existing_bucket = heap_regs.get(reg_bucket_key)
+                if existing_bucket is None:
+                    heap_regs[reg_bucket_key] = dict(reg_entries)
+                elif existing_bucket.keys().isdisjoint(reg_entries):
+                    existing_bucket.update(reg_entries)
+                else:
+                    for reg_name_key, cvar in reg_entries.items():
+                        if reg_name_key not in existing_bucket:
+                            existing_bucket[reg_name_key] = cvar
+
+        arena_matches = payload.arena is arena
         item_groups = (
-            (payload.scope_vars, self._hydrated_var_pts),
-            (payload.heap_fields, self._hydrated_field_pts),
+            (payload.scope_vars, self._hydrated_var_pts, False),
+            (payload.heap_fields, self._hydrated_field_pts, True),
         )
         if not is_summary_solver and payload.query_scope_vars:
             item_groups = (
                 *item_groups,
-                (payload.query_scope_vars, self._hydrated_var_pts),
+                (payload.query_scope_vars, self._hydrated_var_pts, False),
             )
 
-        for items, baseline_pts_map in item_groups:
+        super_mask = arena.super_mask
+        has_proto_listeners = bool(state._protocol_field_listeners)
+        for items, baseline_pts_map, is_heap_fields in item_groups:
+            if not items:
+                continue
+            if not has_prebuilt_buckets and not is_heap_fields:
+                for cvar in items:
+                    content = cvar.content
+                    if type(content) is Variable:
+                        reg_bucket_key = (
+                            (cvar.scope.module,)
+                            if content.kind == VariableKind.GLOBAL
+                            else (cvar.context, cvar.scope)
+                        )
+                        reg_name_key = (
+                            content.name
+                            if content.ssa_version is None
+                            else (content.name, content.ssa_version)
+                        )
+                        reg_bucket = heap_regs.get(reg_bucket_key)
+                        if reg_bucket is None:
+                            heap_regs[reg_bucket_key] = {reg_name_key: cvar}
+                        elif reg_name_key not in reg_bucket:
+                            reg_bucket[reg_name_key] = cvar
+
+            can_bulk = (
+                arena_matches
+                and not (is_heap_fields and has_proto_listeners)
+                and env.keys().isdisjoint(items)
+                and normal_nodes.keys().isdisjoint(items)
+                and (not deps_by_source or deps_by_source.keys().isdisjoint(items))
+                and (not constraints_by_var or constraints_by_var.keys().isdisjoint(items))
+            )
+            if can_bulk:
+                env.update(items)
+                if track_hydrated:
+                    if baseline_pts_map.keys().isdisjoint(items):
+                        baseline_pts_map.update(items)
+                    else:
+                        for cvar, pts in items.items():
+                            prev_h = baseline_pts_map.get(cvar)
+                            baseline_pts_map[cvar] = pts if prev_h is None else prev_h.union(pts)
+                continue
+
             for cvar, pts in items.items():
-                if pts.arena is not arena:
+                if not arena_matches and pts.arena is not arena:
                     pts = pts.rebase(arena)
-                content = cvar.content
-                if type(content) is Variable:
-                    reg_bucket_key = (
-                        (cvar.scope.module,)
-                        if content.kind == VariableKind.GLOBAL
-                        else (cvar.context, cvar.scope)
-                    )
-                    reg_bucket = heap_regs.get(reg_bucket_key)
-                    reg_name_key = (
-                        content.name
-                        if content.ssa_version is None
-                        else (content.name, content.ssa_version)
-                    )
-                    if reg_bucket is None:
-                        heap_regs[reg_bucket_key] = {reg_name_key: cvar}
-                    elif reg_name_key not in reg_bucket:
-                        reg_bucket[reg_name_key] = cvar
+                if super_mask and not payload.super_vars and (pts.objs_mask & super_mask):
+                    state._super_vars.add(cvar)
 
                 old_pts = env.get(cvar, empty_pts)
+                if old_pts is pts:
+                    if track_hydrated:
+                        prev_h = baseline_pts_map.get(cvar)
+                        baseline_pts_map[cvar] = pts if prev_h is None else prev_h.union(pts)
+                    continue
                 if old_pts is empty_pts:
                     diff = pts
                 else:
                     diff = pts - old_pts
-                if diff.is_empty():
+                if track_hydrated:
                     prev_hydrated = baseline_pts_map.get(cvar)
                     baseline_pts_map[cvar] = (
                         pts if prev_hydrated is None else prev_hydrated.union(pts)
                     )
+                if diff.is_empty():
                     continue
-                prev_hydrated = baseline_pts_map.get(cvar)
-                baseline_pts_map[cvar] = pts if prev_hydrated is None else prev_hydrated.union(pts)
 
                 node = normal_nodes.get(cvar)
                 if node is None:
-                    node = NormalNode(cvar)
-                    normal_nodes[cvar] = node
                     has_listeners = bool(deps_by_source.get(cvar))
                 else:
                     has_listeners = (
@@ -2859,15 +2956,17 @@ class PointerSolver:
                         or bool(deps_by_source.get(cvar))
                         or bool(deps_by_source.get(node))
                     )
-                if not has_listeners and old_pts is empty_pts and node not in env:
+                if not has_listeners and old_pts is empty_pts and node is None:
                     env[cvar] = pts
-                    env[node] = pts
-                    if type(content) is FieldAccess and state._protocol_field_listeners:
-                        state._notify_field_population(content)
+                    if is_heap_fields and has_proto_listeners:
+                        state._notify_field_population(cvar.content)
                 elif not has_listeners:
                     state.set_points_to(cvar, diff)
-                    state.set_points_to(node, diff)
+                    if node is not None:
+                        state.set_points_to(node, diff)
                 else:
+                    if node is None:
+                        node = state.normal_node(cvar)
                     state._worklist.add((getattr(cvar, "scope", None), node, diff))
 
         if not is_summary_solver:
@@ -2880,10 +2979,12 @@ class PointerSolver:
 
             def_set = state._constraint_definition_set
             def_list = state._constraint_definitions
+            index_def = state._index_constraint_definition
             for item in payload.constraint_definitions:
                 if item not in def_set:
                     def_set.add(item)
                     def_list.append(item)
+                    index_def(item[0], item[1], item[2])
 
             for c_scope, trigger_var, constraint in payload.constraints:
                 state.constraints.add(c_scope, trigger_var, constraint)

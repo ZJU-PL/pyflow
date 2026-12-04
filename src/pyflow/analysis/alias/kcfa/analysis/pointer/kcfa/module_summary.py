@@ -149,6 +149,11 @@ class SCCSummaryPayload:
     fixpoint_complete: bool = True
     frontend_complete: bool = True
     semantic_complete: bool = True
+    arena: Any = None
+    var_reg_buckets: Tuple[Tuple[Any, Dict[Any, Any]], ...] = field(default_factory=tuple)
+    query_var_reg_buckets: Tuple[Tuple[Any, Dict[Any, Any]], ...] = field(default_factory=tuple)
+    field_ctx_cache_entries: Dict[Any, Any] = field(default_factory=dict)
+    super_vars: FrozenSet[Any] = field(default_factory=frozenset)
 
 
 @dataclass(frozen=True)

@@ -1461,29 +1461,25 @@ class PythonCallService(Processor):
 
             keyword_parameters = [*positional_params, *func_args.kwonlyargs]
             maybe_dstar_params = set()
+            dstar_source_entries = (
+                [
+                    (source, source_var, self._mapping_key_sets(state, source_var))
+                    for _, source, source_var in dstar_sources
+                ]
+                if dstar_sources
+                else ()
+            )
             for param in keyword_parameters:
                 param_name = param.arg
                 if param_name in kwarg_vars or not dstar_sources:
                     continue
-                source_key_sets = [
-                    self._mapping_key_sets(state, source_var) for _, _, source_var in dstar_sources
-                ]
-                possible_presence = any(
-                    options is None or any(param_name in keys for keys in options)
-                    for options in source_key_sets
-                )
-                if not possible_presence:
-                    # The literal syntax omits the key, but mutation may add it.
-                    possible_presence = True
-                if possible_presence:
-                    maybe_dstar_params.add(param_name)
+                maybe_dstar_params.add(param_name)
                 target = solver.variable_factory.make_variable(
                     f"$dstar@{call.call_site.short_id()}@{param_name}",
                     VariableKind.TEMPORARY,
                 )
-                for _, source, source_var in dstar_sources:
+                for source, _source_var, key_sets in dstar_source_entries:
                     fields = [key(param_name)]
-                    key_sets = self._mapping_key_sets(state, source_var)
                     if key_sets is None or not any(param_name in keys for keys in key_sets):
                         fields.extend((elem(), value()))
                     for field in fields:

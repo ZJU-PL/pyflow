@@ -304,7 +304,10 @@ def test_ssa_handles_long_sequential_cfg_chain_without_recursion_error() -> None
         [
             "def long_chain(seed):",
             "    x = seed",
-            *[f"    if object():\n        y_{i} = 1\n    else:\n        y_{i} = 2" for i in range(600)],
+            *[
+                f"    if object():\n        y_{i} = 1\n    else:\n        y_{i} = 2"
+                for i in range(600)
+            ],
             "    return x",
             "class Marker:",
             "    pass",

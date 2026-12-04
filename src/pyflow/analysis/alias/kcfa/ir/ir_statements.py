@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from typing import Set, Union, List, Optional, Tuple, Type
+from typing import FrozenSet, List, Optional, Set, Tuple, Type, Union
 import ast
 import tokenize
 from ast import stmt as Statement
@@ -1753,6 +1753,7 @@ class IRClass(IRScope, IRStatement):
             self.cell_vars = {*()}
         else:
             self.cell_vars = cell_vars
+        self._definitely_declared_names_cache: Optional[FrozenSet[str]] = None
 
     def set_cell_vars(self, cell_vars: Set[str]) -> None:
         """Replaces the set of closure cell vars for nested scopes."""
@@ -1784,6 +1785,8 @@ class IRClass(IRScope, IRStatement):
 
     def get_definitely_declared_names(self) -> Set[str]:
         """Return names present on every normal exit from the class body."""
+        if self._definitely_declared_names_cache is not None:
+            return set(self._definitely_declared_names_cache)
 
         def target_names(target: ast.expr) -> Set[str]:
             if isinstance(target, ast.Name):
@@ -1841,7 +1844,8 @@ class IRClass(IRScope, IRStatement):
                     present = set.intersection(*exits)
             return present
 
-        return analyze_block(self.stmt.body, set())
+        self._definitely_declared_names_cache = frozenset(analyze_block(self.stmt.body, set()))
+        return set(self._definitely_declared_names_cache)
 
     def __repr__(self) -> str:
         """Displays decorators, bases, and keywords for the class."""

@@ -50,6 +50,9 @@ def _star_lengths(state, source_var) -> Optional[FrozenSet[int]]:
     return frozenset(lengths)
 
 
+_MISSING = object()
+
+
 def _constant_name_value(state, source_var, name: str):
     for kind in (VariableKind.TEMPORARY, VariableKind.LOCAL, VariableKind.GLOBAL):
         ctx_var = state._get_variable_direct(source_var.scope, source_var.context, name, kind)
@@ -60,19 +63,40 @@ def _constant_name_value(state, source_var, name: str):
         }
         if len(values) == 1:
             return next(iter(values))
-    for defining_scope, defining_context, constraint in state.constraint_definitions:
-        target = getattr(constraint, "target", None)
-        alloc_site = getattr(constraint, "alloc_site", None)
-        stmt = getattr(alloc_site, "stmt", None)
-        rval = stmt.get_rval() if hasattr(stmt, "get_rval") else None
-        if (
-            defining_scope == source_var.scope
-            and defining_context == source_var.context
-            and getattr(target, "name", None) == name
-            and isinstance(rval, ast.Constant)
-        ):
-            return rval.value
-    scope_ast = source_var.scope.stmt.get_ast()
+    const_allocs = getattr(state, "_constant_alloc_definitions", None)
+    if const_allocs is not None:
+        cached = const_allocs.get((source_var.scope, source_var.context, name), _MISSING)
+        if cached is not _MISSING:
+            return cached
+    else:
+        for defining_scope, defining_context, constraint in state.constraint_definitions:
+            target = getattr(constraint, "target", None)
+            alloc_site = getattr(constraint, "alloc_site", None)
+            stmt = getattr(alloc_site, "stmt", None)
+            rval = stmt.get_rval() if hasattr(stmt, "get_rval") else None
+            if (
+                defining_scope == source_var.scope
+                and defining_context == source_var.context
+                and getattr(target, "name", None) == name
+                and isinstance(rval, ast.Constant)
+            ):
+                return rval.value
+    scope_stmt = source_var.scope.stmt
+    ast_cache = getattr(state, "_ast_constant_assigns", None)
+    if ast_cache is not None:
+        scope_map = ast_cache.get(scope_stmt)
+        if scope_map is None:
+            scope_map = {}
+            scope_ast = scope_stmt.get_ast()
+            for node in ast.walk(scope_ast):
+                if not isinstance(node, ast.Assign) or not node.targets:
+                    continue
+                target = node.targets[0]
+                if isinstance(target, ast.Name) and isinstance(node.value, ast.Constant):
+                    scope_map.setdefault(target.id, node.value.value)
+            ast_cache[scope_stmt] = scope_map
+        return scope_map.get(name)
+    scope_ast = scope_stmt.get_ast()
     for node in ast.walk(scope_ast):
         if not isinstance(node, ast.Assign) or not node.targets:
             continue
