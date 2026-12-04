@@ -1008,7 +1008,7 @@ class DefensiveCapabilityAnalysis:
                 # bindings are not user-authored public surface.
                 continue
             target = getattr(constraint, "target", None)
-            if target is None:
+            if target is None or getattr(target, "ssa_version", None) is not None:
                 continue
             name = getattr(target, "name", "")
             if not name or name.startswith(("_", "$")):

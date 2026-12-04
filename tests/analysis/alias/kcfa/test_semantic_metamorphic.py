@@ -147,7 +147,9 @@ def test_base_combination_widening_retains_reachable_attribute_facts() -> None:
             )
         )
         variable = f"Choice{position}"
-        assignments.extend((f"{variable} = {left}", f"{variable} = {right}"))
+        assignments.append(
+            f"if object():\n    {variable} = {left}\nelse:\n    {variable} = {right}"
+        )
         base_names.append(variable)
 
     source = "\n\n".join(

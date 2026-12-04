@@ -17,6 +17,15 @@ Key Features
   and raw-member operations uniformly to user and builtin type references
 - **Explicit Class State**: Class construction exposes one of ``Pending``,
   ``Feasible``, ``Invalid``, or ``Unknown`` to call resolution
+- **Flow-Sensitive SSA Strong Updates**: Exception-aware Braun SSA over
+  local variables and non-escaped module globals kills dead overwrites before
+  branch/loop joins while keeping loops, ``try``/``except``/``finally``, and
+  closure/``global``/``nonlocal`` captures sound (``flow_sensitive_ssa``)
+- **Compositional SCC Module Summaries**: Analyzes non-entry strongly
+  connected components in the static import graph in isolated per-SCC
+  fixpoints (bounded by ``summary_max_iterations``) with O(1) closed-function
+  fast paths for pure helpers (``modular_summaries``) and AST-driven lazy
+  builtin initialization (``lazy_builtins``)
 - **Points-To Queries**: Answer what objects a variable or expression may
   reference
 - **Read-Only Result Facade**: Fixed-point field queries never allocate heap

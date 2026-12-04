@@ -247,7 +247,7 @@ class ThreeAddressTransformer(NodeTransformer):
             ast.copy_location(ins1, stmt)
             ins2 = ast.Assign(targets=[texp], value=tmp_l)
             ast.copy_location(ins2, stmt)
-            ass_blk.extend((ins1, ins2))
+            return [ins1] + tblk + [ins2]
         tblk = ass_blk + tblk
         return tblk
 
@@ -783,15 +783,23 @@ class ThreeAddressTransformer(NodeTransformer):
             return self.visit(expand_stmt)
 
         rhs_blk, rhs_val = self.split_expr(node.value)
-        load_target = ast.Name(id=node.target.id, ctx=Load())
+        orig_l, orig_s = self.tmp_gen()
+        orig_assign = ast.Assign(
+            targets=[orig_s],
+            value=ast.Name(id=node.target.id, ctx=Load()),
+        )
+        ast.copy_location(orig_assign, node)
+        load_bin = ast.Name(id=orig_l.id, ctx=Load())
+        load_inplace = ast.Name(id=orig_l.id, ctx=Load())
         store_target = ast.Name(id=node.target.id, ctx=Store())
-        ast.copy_location(load_target, node.target)
+        ast.copy_location(load_bin, node.target)
+        ast.copy_location(load_inplace, node.target)
         ast.copy_location(store_target, node.target)
 
         tmp_l, tmp_s = self.tmp_gen()
         bin_assign = ast.Assign(
             targets=[tmp_s],
-            value=ast.BinOp(left=load_target, op=node.op, right=rhs_val),
+            value=ast.BinOp(left=load_bin, op=node.op, right=rhs_val),
         )
         ast.copy_location(bin_assign, node)
         write_assign = ast.Assign(targets=[store_target], value=tmp_l)
@@ -802,7 +810,7 @@ class ThreeAddressTransformer(NodeTransformer):
         load_callee = ast.Assign(
             targets=[ast.Name(id=callee_name, ctx=Store())],
             value=ast.Attribute(
-                value=ast.Name(id=node.target.id, ctx=Load()),
+                value=load_inplace,
                 attr=inplace_name,
                 ctx=Load(),
             ),
@@ -820,10 +828,16 @@ class ThreeAddressTransformer(NodeTransformer):
             targets=[ast.Name(id=node.target.id, ctx=Store())],
             value=call_tmp_l,
         )
+        choice_if = ast.If(
+            test=ast.Name(id=f"$nondet_inplace_{token}", ctx=Load()),
+            body=[write_assign],
+            orelse=[write_inplace],
+        )
         ast.copy_location(load_callee, node)
         ast.copy_location(call_inplace, node)
         ast.copy_location(write_inplace, node)
-        return [*rhs_blk, bin_assign, write_assign, load_callee, call_inplace, write_inplace]
+        ast.copy_location(choice_if, node)
+        return [*rhs_blk, orig_assign, bin_assign, load_callee, call_inplace, choice_if]
 
     def visit_Assign(self, node):
         tgts = node.targets
@@ -1320,17 +1334,141 @@ class ThreeAddressTransformer(NodeTransformer):
                     blk.append(cur_blk)
         return blk
 
-    def visit_Match(self, node):
-        """Lower ``match`` conservatively for a may-analysis.
+    def _combine_nondet_branches(
+        self, branches: List[List[ast.stmt]], location: ast.AST, prefix: str
+    ) -> List[ast.stmt]:
+        if not branches:
+            return []
+        if len(branches) == 1:
+            return branches[0]
+        acc: List[ast.stmt] = branches[-1] or [ast.copy_location(ast.Pass(), location)]
+        for idx in range(len(branches) - 2, -1, -1):
+            branch_body = branches[idx] or [ast.copy_location(ast.Pass(), location)]
+            _, cond_s = self.tmp_gen()
+            if_stmt = ast.If(
+                test=ast.Name(id=f"$nondet_{prefix}_{cond_s.id}", ctx=Load()),
+                body=branch_body,
+                orelse=acc,
+            )
+            ast.copy_location(if_stmt, location)
+            acc = [if_stmt]
+        return acc
 
-        Capturing every case body in sequence is a sound over-approximation of
-        the pattern-matching control flow: each body is analyzed as reachable.
-        Capture patterns bind the subject value so that later uses of a
-        captured name still participate in propagation.  Previously this
-        method returned the raw ``ast.Match`` node, which the MIR builder
-        silently discarded, so every operation inside every case vanished
-        from the analysis.
-        """
+    def _lower_match_pattern_stmts(
+        self, pattern, subject: ast.expr, location: ast.AST
+    ) -> List[ast.stmt]:
+        if isinstance(pattern, ast.MatchAs):
+            stmts: List[ast.stmt] = []
+            if pattern.pattern is not None:
+                stmts.extend(self._lower_match_pattern_stmts(pattern.pattern, subject, location))
+            if pattern.name:
+                bind = ast.Assign(
+                    targets=[ast.Name(id=pattern.name, ctx=Store())],
+                    value=copy.deepcopy(subject),
+                )
+                ast.copy_location(bind, location)
+                stmts.extend(self.visit(bind))
+            return stmts
+        if isinstance(pattern, ast.MatchStar):
+            if not pattern.name:
+                return []
+            bind = ast.Assign(
+                targets=[ast.Name(id=pattern.name, ctx=Store())],
+                value=ast.Call(
+                    func=ast.Name(id="list", ctx=Load()),
+                    args=[copy.deepcopy(subject)],
+                    keywords=[],
+                ),
+            )
+            ast.copy_location(bind, location)
+            return self.visit(bind)
+        if isinstance(pattern, ast.MatchSequence):
+            stmts = []
+            star_index = next(
+                (
+                    index
+                    for index, child in enumerate(pattern.patterns)
+                    if isinstance(child, ast.MatchStar)
+                ),
+                None,
+            )
+            for index, child in enumerate(pattern.patterns):
+                if isinstance(child, ast.MatchStar):
+                    stmts.extend(self._lower_match_pattern_stmts(child, subject, location))
+                    continue
+                if star_index is not None and index > star_index:
+                    subscript = ast.Constant(value=index - len(pattern.patterns))
+                else:
+                    subscript = ast.Constant(value=index)
+                item = ast.Subscript(
+                    value=copy.deepcopy(subject),
+                    slice=subscript,
+                    ctx=Load(),
+                )
+                stmts.extend(self._lower_match_pattern_stmts(child, item, location))
+            return stmts
+        if isinstance(pattern, ast.MatchMapping):
+            stmts = []
+            for key, child in zip(pattern.keys, pattern.patterns):
+                item = ast.Subscript(
+                    value=copy.deepcopy(subject),
+                    slice=copy.deepcopy(key),
+                    ctx=Load(),
+                )
+                stmts.extend(self._lower_match_pattern_stmts(child, item, location))
+            if pattern.rest:
+                bind = ast.Assign(
+                    targets=[ast.Name(id=pattern.rest, ctx=Store())],
+                    value=ast.Call(
+                        func=ast.Name(id="dict", ctx=Load()),
+                        args=[copy.deepcopy(subject)],
+                        keywords=[],
+                    ),
+                )
+                ast.copy_location(bind, location)
+                stmts.extend(self.visit(bind))
+            return stmts
+        if isinstance(pattern, ast.MatchClass):
+            stmts = []
+            for name, child in zip(pattern.kwd_attrs, pattern.kwd_patterns):
+                item = ast.Attribute(value=copy.deepcopy(subject), attr=name, ctx=Load())
+                stmts.extend(self._lower_match_pattern_stmts(child, item, location))
+            match_args = self._resolve_match_args(pattern.cls)
+            for index, child in enumerate(pattern.patterns):
+                if match_args is not None and index < len(match_args):
+                    attribute = match_args[index]
+                    item = (
+                        copy.deepcopy(subject)
+                        if attribute is None
+                        else ast.Attribute(
+                            value=copy.deepcopy(subject),
+                            attr=attribute,
+                            ctx=Load(),
+                        )
+                    )
+                    stmts.extend(self._lower_match_pattern_stmts(child, item, location))
+                    continue
+                for name in ThreeAddressTransformer._pattern_capture_names(child):
+                    bind = ast.Assign(
+                        targets=[ast.Name(id=name, ctx=Store())],
+                        value=ast.Call(
+                            func=ast.Name(id="$unmodeled_match_attribute", ctx=Load()),
+                            args=[],
+                            keywords=[],
+                        ),
+                    )
+                    ast.copy_location(bind, location)
+                    stmts.extend(self.visit(bind))
+            return stmts
+        if isinstance(pattern, ast.MatchOr):
+            alt_branches = [
+                self._lower_match_pattern_stmts(alt, subject, location) for alt in pattern.patterns
+            ]
+            return self._combine_nondet_branches(alt_branches, location, "match_or")
+        return []
+
+    def visit_Match(self, node):
+        """Lower ``match`` using structured branches for sound may-analysis and SSA merges."""
         blk = []
         subj_blk, subj_val = self.split_expr(node.subject)
         blk.extend(subj_blk)
@@ -1338,131 +1476,48 @@ class ThreeAddressTransformer(NodeTransformer):
         subj_stmt = ast.Assign(targets=[subj_s], value=subj_val)
         ast.copy_location(subj_stmt, node.subject)
         blk.append(subj_stmt)
+
+        case_branches: List[List[ast.stmt]] = []
+        has_irrefutable_tail = False
         for case in node.cases:
-            for name, value in self._match_capture_bindings(
-                case.pattern, ast.Name(id=subj_l.id, ctx=Load())
-            ):
-                bind = ast.Assign(
-                    targets=[ast.Name(id=name, ctx=Store())],
-                    value=value,
-                )
-                ast.copy_location(bind, case.pattern)
-                blk.extend(self.visit(bind))
+            case_stmts: List[ast.stmt] = self._lower_match_pattern_stmts(
+                case.pattern, ast.Name(id=subj_l.id, ctx=Load()), case.pattern
+            )
             if case.guard is not None:
                 guard_blk, _ = self.split_expr(case.guard)
-                blk.extend(guard_blk)
-            blk.extend(self.visit_stmt_list(case.body))
-        return blk
+                case_stmts.extend(guard_blk)
+            case_stmts.extend(self.visit_stmt_list(case.body))
+            case_branches.append(case_stmts)
+            if (
+                case.guard is None
+                and isinstance(case.pattern, ast.MatchAs)
+                and case.pattern.pattern is None
+            ):
+                has_irrefutable_tail = True
+                break
 
-    def _match_capture_bindings(self, pattern, subject):
-        """Return conservative ``(name, value expression)`` capture bindings."""
-        bindings = []
+        if not has_irrefutable_tail:
+            # A match statement without an unconditional wildcard can fall through
+            # with pre-match variable bindings intact.
+            case_branches.append([])
 
-        def bind(current_pattern, current_subject):
-            if isinstance(current_pattern, ast.MatchAs):
-                if current_pattern.pattern is not None:
-                    bind(current_pattern.pattern, current_subject)
-                if current_pattern.name:
-                    bindings.append((current_pattern.name, copy.deepcopy(current_subject)))
-            elif isinstance(current_pattern, ast.MatchStar):
-                if current_pattern.name:
-                    bindings.append(
-                        (
-                            current_pattern.name,
-                            ast.Call(
-                                func=ast.Name(id="list", ctx=Load()),
-                                args=[copy.deepcopy(current_subject)],
-                                keywords=[],
-                            ),
-                        )
-                    )
-            elif isinstance(current_pattern, ast.MatchSequence):
-                star_index = next(
-                    (
-                        index
-                        for index, child in enumerate(current_pattern.patterns)
-                        if isinstance(child, ast.MatchStar)
-                    ),
-                    None,
+        if len(case_branches) == 1:
+            blk.extend(case_branches[0])
+        elif len(case_branches) >= 2:
+            # Build cascading if/else chain so each case gets its own path and joins via Phi.
+            acc = case_branches[-1]
+            for idx in range(len(case_branches) - 2, -1, -1):
+                _, cond_s = self.tmp_gen()
+                branch_body = case_branches[idx] or [ast.copy_location(ast.Pass(), node)]
+                if_stmt = ast.If(
+                    test=ast.Name(id=f"$nondet_match_case_{cond_s.id}", ctx=Load()),
+                    body=branch_body,
+                    orelse=acc,
                 )
-                for index, child in enumerate(current_pattern.patterns):
-                    if isinstance(child, ast.MatchStar):
-                        bind(child, current_subject)
-                        continue
-                    if star_index is not None and index > star_index:
-                        subscript = ast.Constant(value=index - len(current_pattern.patterns))
-                    else:
-                        subscript = ast.Constant(value=index)
-                    item = ast.Subscript(
-                        value=copy.deepcopy(current_subject),
-                        slice=subscript,
-                        ctx=Load(),
-                    )
-                    bind(child, item)
-            elif isinstance(current_pattern, ast.MatchMapping):
-                for key, child in zip(current_pattern.keys, current_pattern.patterns):
-                    item = ast.Subscript(
-                        value=copy.deepcopy(current_subject),
-                        slice=copy.deepcopy(key),
-                        ctx=Load(),
-                    )
-                    bind(child, item)
-                if current_pattern.rest:
-                    bindings.append(
-                        (
-                            current_pattern.rest,
-                            ast.Call(
-                                func=ast.Name(id="dict", ctx=Load()),
-                                args=[copy.deepcopy(current_subject)],
-                                keywords=[],
-                            ),
-                        )
-                    )
-            elif isinstance(current_pattern, ast.MatchClass):
-                # Keyword class patterns identify the source attributes
-                # directly. Resolve literal __match_args__ for local classes;
-                # external classes stay fail-visible instead of silently
-                # binding positional captures to the whole object.
-                for name, child in zip(current_pattern.kwd_attrs, current_pattern.kwd_patterns):
-                    item = ast.Attribute(
-                        value=copy.deepcopy(current_subject), attr=name, ctx=Load()
-                    )
-                    bind(child, item)
-                match_args = self._resolve_match_args(current_pattern.cls)
-                for index, child in enumerate(current_pattern.patterns):
-                    if match_args is not None and index < len(match_args):
-                        attribute = match_args[index]
-                        item = (
-                            copy.deepcopy(current_subject)
-                            if attribute is None
-                            else ast.Attribute(
-                                value=copy.deepcopy(current_subject),
-                                attr=attribute,
-                                ctx=Load(),
-                            )
-                        )
-                        bind(child, item)
-                        continue
-                    for name in ThreeAddressTransformer._pattern_capture_names(child):
-                        bindings.append(
-                            (
-                                name,
-                                ast.Call(
-                                    func=ast.Name(id="$unmodeled_match_attribute", ctx=Load()),
-                                    args=[],
-                                    keywords=[],
-                                ),
-                            )
-                        )
-            elif isinstance(current_pattern, ast.MatchOr):
-                for alternative in current_pattern.patterns:
-                    bind(alternative, current_subject)
-
-        bind(pattern, subject)
-        # Keep duplicate names from MatchOr alternatives: each alternative
-        # can bind the same name from a different source expression, and the
-        # points-to solver unions those paths.
-        return bindings
+                ast.copy_location(if_stmt, node.cases[idx].pattern)
+                acc = [if_stmt]
+            blk.extend(acc)
+        return blk
 
     def _resolve_match_args(self, class_expr):
         """Resolve explicit literal __match_args__ for a local class pattern."""

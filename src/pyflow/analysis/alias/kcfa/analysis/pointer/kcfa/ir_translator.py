@@ -72,7 +72,13 @@ class IRTranslator:
             IRClass, Tuple[Tuple[Optional[str], "Variable"], ...]
         ] = {}
         self._enum_value_variables: Dict[Tuple[IRClass, str], str] = {}
-        self._import_aliases: Dict[str, str] = {}
+        self._import_aliases_by_module: Dict[Optional["IRScope"], Dict[str, str]] = defaultdict(
+            dict
+        )
+        self._active_ssa_reads: Dict[str, Variable] = {}
+        self._active_ssa_writes: Dict[str, Variable] = {}
+        self._active_ssa_eligible: Set[str] = set()
+        self._ssa_live_variables: Dict[IRScope, Dict[str, Tuple[Variable, ...]]] = {}
 
         from pyflow.analysis.alias.kcfa.world import World
 
@@ -81,6 +87,11 @@ class IRTranslator:
             self.world.setup()
         self.scope_manager = self.world.scope_manager
         self.namespace_manager = self.world.namespace_manager
+
+    @property
+    def _import_aliases(self) -> Dict[str, str]:
+        module = self._enclosing_module() or self._current_scope
+        return self._import_aliases_by_module[module]
 
     def translate_function(self, func: IRFunc) -> List["Constraint"]:
         constraints = []
@@ -100,7 +111,7 @@ class IRTranslator:
             binders.difference_update(func.get_global_vars())
             binders.difference_update(func.get_nonlocal_vars())
             locals_set.update(name for name in binders if name and name.isidentifier())
-            self._translate_statements(list(stmts), constraints)
+            self._translate_scope_with_ssa(func, list(stmts), constraints)
 
         self._scope_constraints[func] = constraints
         return constraints
@@ -120,11 +131,94 @@ class IRTranslator:
         if ir is not None:
             self._current_scope = module
             self._current_module = module
-            self._translate_statements(list(ir), constraints)
+            self._translate_scope_with_ssa(module, list(ir), constraints)
 
             self._scope_constraints[module] = constraints
 
         return constraints
+
+    def get_ssa_live_variables(self, ir_scope: IRScope) -> Dict[str, Tuple[Variable, ...]]:
+        """Return recorded exit/live SSA bindings per source name for ``ir_scope``."""
+        return self._ssa_live_variables.get(ir_scope, {})
+
+    def _translate_scope_with_ssa(
+        self,
+        scope: Union[IRFunc, IRModule],
+        statements: List["IRStatement"],
+        constraints: List["Constraint"],
+    ) -> None:
+        if not getattr(self.config, "flow_sensitive_ssa", True):
+            self._translate_statements(statements, constraints)
+            return
+
+        from .ssa_builder import build_ssa_scope_plan
+
+        plan = build_ssa_scope_plan(
+            scope=scope,
+            statements=statements,
+            scope_manager=self.scope_manager,
+            variable_factory=self._var_factory,
+            resolve_kind=self._resolve_variable_kind,
+        )
+        if plan is None:
+            self._translate_statements(statements, constraints)
+            return
+
+        if plan.live_variables:
+            self._ssa_live_variables[scope] = {
+                name: tuple(vars_set) for name, vars_set in plan.live_variables.items()
+            }
+
+        prev_eligible = self._active_ssa_eligible
+        prev_reads = self._active_ssa_reads
+        prev_writes = self._active_ssa_writes
+        self._active_ssa_eligible = set(plan.eligible_vars)
+        try:
+            for stmt_idx, stmt in plan.reachable_stmts:
+                self._active_ssa_reads = plan.stmt_reads.get(stmt_idx, {})
+                self._active_ssa_writes = plan.stmt_writes.get(stmt_idx, {})
+                constraints.extend(self._process_stmt(stmt))
+        finally:
+            self._active_ssa_eligible = prev_eligible
+            self._active_ssa_reads = prev_reads
+            self._active_ssa_writes = prev_writes
+
+        for src_var, tgt_var, site in plan.phi_copies:
+            constraints.append(CopyConstraint(source=src_var, target=tgt_var, site=site))
+        for src_var, tgt_var, site in plan.module_publish_copies:
+            constraints.append(CopyConstraint(source=src_var, target=tgt_var, site=site))
+
+        positions = {
+            stmt: index for index, stmt in enumerate(statements) if isinstance(stmt, Label)
+        }
+        handlers = [stmt for stmt in statements if isinstance(stmt, IRCatchException)]
+        caught = self._make_variable("$caught_exception")
+        raised = self._make_variable("$raised_exception")
+        for handler in handlers:
+            start = positions.get(handler.from_label)
+            end = positions.get(handler.to_label)
+            if start is None or end is None or end <= start:
+                continue
+            body = statements[start + 1 : end]
+            for stmt in body:
+                if isinstance(stmt, IRRaise):
+                    constraints.append(CopyConstraint(source=raised, target=caught))
+            implicit_operations = [stmt for stmt in body if self._may_raise_implicitly(stmt)]
+            for stmt in implicit_operations:
+                constraints.append(
+                    AllocConstraint(
+                        target=caught,
+                        alloc_site=AllocSite.from_ir_node(stmt, AllocKind.UNKNOWN),
+                    )
+                )
+            if implicit_operations:
+                constraints.append(
+                    SemanticGapConstraint(
+                        target=caught,
+                        kind="implicit_exceptions_unmodeled",
+                        message="implicit exception values are not modeled for this handler",
+                    )
+                )
 
     _ENUM_BASE_NAMES = {"Enum", "IntEnum", "StrEnum", "Flag", "IntFlag"}
 
@@ -281,7 +375,7 @@ class IRTranslator:
     ) -> Tuple[Tuple[Optional[str], "Variable"], ...]:
         return self._class_keyword_variables.get(cls_stmt, ())
 
-    def _make_variable(self, name: str) -> "Variable":
+    def _resolve_variable_kind(self, name: str) -> VariableKind:
         if self._current_scope is None:
             raise RuntimeError("No active scope for variable creation")
 
@@ -294,7 +388,7 @@ class IRTranslator:
             if name == "__class__" and isinstance(
                 self.scope_manager.father.get(self._current_scope), IRClass
             ):
-                return self._var_factory.make_variable(name=name, kind=VariableKind.CELL)
+                return VariableKind.CELL
             locals_in_scope = self._local_vars.get(self._current_scope, set())
             if name in self._current_scope.get_nonlocal_vars():
                 kind = VariableKind.NONLOCAL
@@ -327,21 +421,14 @@ class IRTranslator:
             kind = VariableKind.GLOBAL
         else:
             kind = VariableKind.LOCAL
+        return kind
 
-        """
-        if name.startswith('$'):
-            kind = VariableKind.TEMPORARY
-        elif name in self._current_scope.get_nonlocal_vars():
-            kind = VariableKind.NONLOCAL
-        elif name in self._current_scope.get_cell_vars():
-            kind = VariableKind.CELL
-        elif name in self._current_scope.get_global_vars():
-            kind = VariableKind.GLOBAL
-        else:
-            kind = VariableKind.LOCAL
-        """
-
-        return self._var_factory.make_variable(name=name, kind=kind)
+    def _make_variable(self, name: str, *, for_store: bool = False) -> "Variable":
+        if for_store and name in self._active_ssa_writes:
+            return self._active_ssa_writes[name]
+        if not for_store and name in self._active_ssa_reads:
+            return self._active_ssa_reads[name]
+        return self._var_factory.make_variable(name=name, kind=self._resolve_variable_kind(name))
 
     def _register_local_var(self, name_or_var: Optional[Union[str, "Variable"]]) -> None:
         if not name_or_var:
@@ -422,6 +509,8 @@ class IRTranslator:
             while isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
                 test = test.operand
             if isinstance(test, ast.Name):
+                if test.id.startswith("$nondet_"):
+                    return ret
                 ret.extend(self._translate_truthiness(self._make_variable(test.id), stmt))
             else:
                 ret.append(
@@ -531,7 +620,7 @@ class IRTranslator:
         lval = stmt.get_lval().id
         rval = stmt.get_rval().id
         self._register_local_var(lval)
-        target_var = self._make_variable(lval)
+        target_var = self._make_variable(lval, for_store=True)
         source_var = self._make_variable(rval)
         constraints.append(CopyConstraint(source=source_var, target=target_var))
         if (
@@ -587,7 +676,7 @@ class IRTranslator:
         if stmt.target is not None and isinstance(stmt.target, ast.Name):
             target_name = stmt.target.id
             self._register_local_var(target_name)
-            target_var = self._make_variable(target_name)
+            target_var = self._make_variable(target_name, for_store=True)
             # Load from generator.$sent field (populated by generator.send())
             constraints.append(
                 LoadConstraint(base=generator_var, field=attr("$sent"), target=target_var)
@@ -599,7 +688,7 @@ class IRTranslator:
                     self._make_variable(stmt.value.id) if isinstance(stmt.value, ast.Name) else None
                 ),
                 target=(
-                    self._make_variable(stmt.target.id)
+                    self._make_variable(stmt.target.id, for_store=True)
                     if isinstance(stmt.target, ast.Name)
                     else None
                 ),
@@ -633,7 +722,7 @@ class IRTranslator:
         if target is not None and isinstance(target, ast.Name):
             target_name = target.id
             self._register_local_var(target_name)
-            target_var = self._make_variable(target_name)
+            target_var = self._make_variable(target_name, for_store=True)
         constraints.append(AwaitConstraint(awaitable=awaitable_var, target=target_var, site=stmt))
 
         return constraints
@@ -645,7 +734,7 @@ class IRTranslator:
         rval = stmt.get_rval()
 
         self._register_local_var(lval.id)
-        target_var = self._make_variable(lval.id)
+        target_var = self._make_variable(lval.id, for_store=True)
 
         if isinstance(rval, ast.List):
             alloc_site = AllocSite.from_ir_node(stmt, AllocKind.LIST)
@@ -712,12 +801,12 @@ class IRTranslator:
         elif isinstance(rval, ast.BinOp):
             lvar = self._make_variable(rval.left.id)
             rvar = self._make_variable(rval.right.id)
-            target = self._make_variable(lval.id)
+            target = self._make_variable(lval.id, for_store=True)
             constraints.extend(self._translate_binary_op(lvar, rvar, target, rval.op))
 
         elif isinstance(rval, ast.UnaryOp):
             operand = self._make_variable(rval.operand.id)
-            target = self._make_variable(lval.id)
+            target = self._make_variable(lval.id, for_store=True)
             constraints.extend(self._translate_unary_op(operand, target, rval.op, stmt))
 
         elif (
@@ -899,7 +988,7 @@ class IRTranslator:
 
         self._register_local_var(lval)
         base_var = self._make_variable(obj_name)
-        target_var = self._make_variable(lval)
+        target_var = self._make_variable(lval, for_store=True)
         attr_value = attr_name if attr_name else "<unknown>"
         call_site = CallSite(statement=stmt, scope_name=self._get_current_scope_label())
 
@@ -969,7 +1058,7 @@ class IRTranslator:
         target_var = None
         if lval:
             self._register_local_var(lval)
-            target_var = self._make_variable(lval)
+            target_var = self._make_variable(lval, for_store=True)
 
         call_site_scope = self._get_current_scope_label()
         call_site = CallSite(statement=stmt, scope_name=call_site_scope)
@@ -1312,7 +1401,7 @@ class IRTranslator:
         subslice = stmt.get_slice()
         self._register_local_var(lval)
         container_var = self._make_variable(container_name)
-        target_var = self._make_variable(lval)
+        target_var = self._make_variable(lval, for_store=True)
 
         constraints = []
 
@@ -1458,7 +1547,7 @@ class IRTranslator:
             func_alloc = AllocSite.from_ir_node(stmt, AllocKind.METHOD)
         else:
             func_alloc = AllocSite.from_ir_node(stmt, AllocKind.FUNCTION)
-        func_var = self._make_variable(stmt.name)
+        func_var = self._make_variable(stmt.name, for_store=True)
         constraints.append(AllocConstraint(target=func_var, alloc_site=func_alloc))
 
         type_params = getattr(getattr(stmt, "stmt", None), "type_params", ())
@@ -1744,7 +1833,9 @@ class IRTranslator:
                     for position, keyword in enumerate(call.keywords)
                     if keyword.arg is not None
                 )
-                factory_var = self._make_variable(f"$decorator_{owner_name}_{index}")
+                factory_var = self._make_variable(
+                    f"$decorator_{owner_name}@{stable_token(site_stmt)}_{index}"
+                )
                 constraints.append(
                     CallConstraint(
                         callee=decorator_var,
@@ -1759,7 +1850,9 @@ class IRTranslator:
                     )
                 )
                 decorator_var = factory_var
-            result_var = self._make_variable(f"{owner_name}_decorated_{index}")
+            result_var = self._make_variable(
+                f"${owner_name}_decorated@{stable_token(site_stmt)}_{index}"
+            )
             constraints.append(
                 CallConstraint(
                     callee=decorator_var,
@@ -1865,7 +1958,7 @@ class IRTranslator:
         self._class_keyword_variables[ir_cls] = tuple(class_keyword_variables)
 
         class_alloc = AllocSite.from_ir_node(ir_cls, AllocKind.CLASS)
-        class_var = self._make_variable(ir_cls.name)
+        class_var = self._make_variable(ir_cls.name, for_store=True)
         raw_class_var = self._make_variable(f"$class_result@{stable_token(ir_cls)}")
         constraints.append(AllocConstraint(target=raw_class_var, alloc_site=class_alloc))
 
@@ -1984,7 +2077,7 @@ class IRTranslator:
                     name for name in exported if name.isidentifier() and not name.startswith("_")
                 }
                 for exported_name in sorted(exported):
-                    local_var = self._make_variable(exported_name)
+                    local_var = self._make_variable(exported_name, for_store=True)
                     constraints.append(
                         LoadConstraint(
                             base=module_var,
@@ -2004,7 +2097,7 @@ class IRTranslator:
             and module_ir.get_qualname() != (stmt.module or "")
             and module_ir.get_qualname().rsplit(".", 1)[-1] == stmt.name
         ):
-            local_var = self._make_variable(stmt.asname or stmt.name)
+            local_var = self._make_variable(stmt.asname or stmt.name, for_store=True)
             constraints.append(AllocConstraint(target=local_var, alloc_site=alloc_site))
             if (
                 isinstance(self._current_scope, IRClass) and not local_var.is_temporary
@@ -2015,9 +2108,9 @@ class IRTranslator:
         # allocate the module variable
         if stmt.module is None:
             if stmt.asname is None:
-                local_var = self._make_variable(stmt.name)
+                local_var = self._make_variable(stmt.name, for_store=True)
             else:
-                local_var = self._make_variable(stmt.asname)
+                local_var = self._make_variable(stmt.asname, for_store=True)
             constraints.append(AllocConstraint(target=local_var, alloc_site=alloc_site))
         elif stmt.asname is None:
             module_name = stmt.module or ""
@@ -2027,19 +2120,27 @@ class IRTranslator:
             # then feeds its own result back into the base, and unresolved
             # native access paths grow without bound.  Use a synthetic base so
             # the imported name cannot alias the module binding.
-            if not module_name or module_name == stmt.name:
+            if (
+                not module_name
+                or module_name == stmt.name
+                or module_name in self._active_ssa_eligible
+            ):
                 module_var = self._make_variable(f"$import_module@{stable_token(stmt)}")
             else:
                 module_var = self._make_variable(module_name)
             constraints.append(AllocConstraint(target=module_var, alloc_site=alloc_site))
-            local_var = self._make_variable(stmt.name)
+            local_var = self._make_variable(stmt.name, for_store=True)
             constraints.append(
                 LoadConstraint(base=module_var, field=attr(stmt.name), target=local_var)
             )
         else:
-            module_var = self._make_variable(stmt.module)
+            module_name = stmt.module or ""
+            if module_name in self._active_ssa_eligible:
+                module_var = self._make_variable(f"$import_module@{stable_token(stmt)}")
+            else:
+                module_var = self._make_variable(stmt.module)
             constraints.append(AllocConstraint(target=module_var, alloc_site=alloc_site))
-            local_var = self._make_variable(stmt.asname)
+            local_var = self._make_variable(stmt.asname, for_store=True)
             constraints.append(
                 LoadConstraint(base=module_var, field=attr(stmt.name), target=local_var)
             )

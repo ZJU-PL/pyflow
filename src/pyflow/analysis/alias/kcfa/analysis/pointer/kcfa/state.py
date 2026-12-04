@@ -413,13 +413,14 @@ class PointerAnalysisState:
         *,
         worklist_policy: str = "fifo",
         worklist_seed: int = 0,
+        arena: Optional[AnalysisArena] = None,
     ):
         """Initialize empty analysis state.
 
         Args:
             debug_monitor: Optional DebugMonitor instance for tracking
         """
-        self.arena = AnalysisArena()
+        self.arena = arena if arena is not None else AnalysisArena()
         self._empty_pts = PointsToSet.empty(self.arena)
         from .type_universe import TypeUniverse
 
@@ -466,6 +467,7 @@ class PointerAnalysisState:
         self._semantic_events = []
         self._escaped_objects = set()
         self._construction_inputs_sealed = False
+        self._ssa_live_bindings: Dict[Tuple[Any, str], FrozenSet[Variable]] = {}
         from .class_semantics import ClassSemantics
 
         self.classes = ClassSemantics(self)
@@ -486,6 +488,22 @@ class PointerAnalysisState:
         item = self._static_constraints[index]
         del self._static_constraints[index]
         return item
+
+    def record_ssa_live_variables(
+        self, ir_scope: Any, name: str, live_vars: Iterable[Variable]
+    ) -> None:
+        """Record final/live SSA variable versions for source-level queries."""
+        self._ssa_live_bindings[(ir_scope, name)] = frozenset(live_vars)
+
+    def is_superseded_ssa_variable(self, ir_scope: Any, var: Any) -> bool:
+        """Return True when ``var`` is a strongly-updated intermediate SSA version."""
+        name = getattr(var, "name", None)
+        if name is None or ir_scope is None:
+            return False
+        live = self._ssa_live_bindings.get((ir_scope, name))
+        if live is None:
+            return False
+        return var not in live
 
     def mark_escaped(self, objects: Iterable["AbstractObject"]) -> None:
         self._escaped_objects.update(objects)
@@ -1219,19 +1237,29 @@ class PointerAnalysisState:
             owner_scope = scope
             owner_context = context
 
-        if var.name.startswith("$const") and scope.module and scope != scope.module:
+        ssa_version = getattr(var, "ssa_version", None)
+        if (
+            var.name.startswith("$const")
+            and ssa_version is None
+            and scope.module
+            and scope != scope.module
+        ):
             module_cvar = self._get_variable_direct(
-                scope.module, scope.module.context, var.name, var_kind
+                scope.module, scope.module.context, var.name, var_kind, ssa_version=ssa_version
             )
             if module_cvar is not None:
                 return module_cvar
 
-        cvar = self._get_variable_direct(owner_scope, owner_context, var.name, var_kind)
+        cvar = self._get_variable_direct(
+            owner_scope, owner_context, var.name, var_kind, ssa_version=ssa_version
+        )
         if cvar is None:
             resolved_var = (
                 var
                 if type(var) is Variable and var.kind == var_kind
-                else self._variable_factory.make_variable(var.name, var_kind)
+                else self._variable_factory.make_variable(
+                    var.name, var_kind, ssa_version=ssa_version
+                )
             )
             cvar = Ctx(owner_context, owner_scope, resolved_var)
             self.set_variable(owner_scope, owner_context, resolved_var, cvar)
@@ -1270,11 +1298,18 @@ class PointerAnalysisState:
         self._heap.global_vars[obj] = vars
 
     def _get_variable_direct(
-        self, scope: "Scope", context: "AbstractContext", var_name: str, var_kind: VariableKind
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        var_name: str,
+        var_kind: VariableKind,
+        ssa_version: Optional[int] = None,
     ) -> Optional["Ctx[Variable]"]:
         assert isinstance(var_name, str), f"var_name must be a string, but got {type(var_name)}"
 
-        return self._heap.get_variable_direct(scope, context, var_name, var_kind)
+        return self._heap.get_variable_direct(
+            scope, context, var_name, var_kind, ssa_version=ssa_version
+        )
 
     def _add_var_points_flow(self, src: Ctx[Any], tgt: Ctx[Any]):
         assert isinstance(src, Ctx), f"src must be a Ctx, but got {type(src)}"

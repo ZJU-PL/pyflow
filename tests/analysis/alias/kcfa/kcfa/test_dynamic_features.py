@@ -15,8 +15,10 @@ class Left:
 class Right:
     value = []
 
-Base = Left
-Base = Right
+if object():
+    Base = Left
+else:
+    Base = Right
 
 class C(Base):
     pass
@@ -584,10 +586,12 @@ class D(C, B):
 class E(B, C):
     pass
 
-Start = C
-Start = B
-receiver = D()
-receiver = E()
+if object():
+    Start = C
+    receiver = D()
+else:
+    Start = B
+    receiver = E()
 y = super(Start, receiver).x
 """
         for policy, seed in (

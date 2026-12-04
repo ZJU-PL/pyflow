@@ -261,14 +261,23 @@ class HeapModel:
         self.global_vars = {}
         self.nonlocal_vars = {}
 
+    @staticmethod
+    def _reg_key(var_name: str, ssa_version: Optional[int] = None):
+        return var_name if ssa_version is None else (var_name, ssa_version)
+
     def get_variable_direct(
-        self, scope: "Scope", context: "AbstractContext", var_name: str, var_kind: VariableKind
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        var_name: str,
+        var_kind: VariableKind,
+        ssa_version: Optional[int] = None,
     ) -> Optional["Ctx[Variable]"]:
         ctx_key = (scope.module,) if var_kind == VariableKind.GLOBAL else (context, scope)
         registers = self.heap.get(ctx_key)
         if registers is None:
             return None
-        return registers.get(var_name)
+        return registers.get(self._reg_key(var_name, ssa_version))
 
     def get_variable(
         self, scope: "Scope", context: "AbstractContext", var: "Variable"
@@ -278,7 +287,7 @@ class HeapModel:
         registers = self.heap.get(ctx_key)
         if registers is None:
             return None
-        return registers.get(var.name)
+        return registers.get(self._reg_key(var.name, getattr(var, "ssa_version", None)))
 
     def set_variable(
         self, scope: "Scope", context: "AbstractContext", var: "Variable", ctx_var: "Ctx[Variable]"
@@ -289,7 +298,9 @@ class HeapModel:
         if registers is None:
             registers = {}
             self.heap[ctx_key] = registers
-        registers[var.name] = ctx_var  # TODO whether use context or scope.context?
+        registers[self._reg_key(var.name, getattr(var, "ssa_version", None))] = (
+            ctx_var  # TODO whether use context or scope.context?
+        )
 
     def _get_var_key(self, scope: "Scope", context: "AbstractContext", var: "Variable"):
         if var.kind == VariableKind.TEMPORARY:

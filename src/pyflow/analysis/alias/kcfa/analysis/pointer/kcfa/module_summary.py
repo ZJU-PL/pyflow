@@ -1,38 +1,27 @@
-"""
-Module summaries for modular pointer analysis.
-
-Summaries capture cross-module analysis information including exports,
-functions, classes, and context mappings for compositional analysis.
-"""
+"""Module and SCC summaries for compositional k-CFA pointer analysis."""
 
 from dataclasses import dataclass, field
-from typing import Dict, List, FrozenSet, Tuple, Set, TYPE_CHECKING
+from typing import Any, Dict, FrozenSet, Optional, Set, Tuple, TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from .state import PointsToSet
     from .object import AllocSite
+    from .state import PointsToSet
 
-__all__ = ["FunctionSummary", "ClassSummary", "ModuleSummary"]
+__all__ = ["FunctionSummary", "ClassSummary", "SCCSummaryPayload", "ModuleSummary"]
 
 
 @dataclass(frozen=True)
 class FunctionSummary:
-    """Function summary for cross-module analysis.
-
-    Captures parameter/return flow and side effects for context-sensitive
-    inter-procedural analysis across module boundaries.
-
-    Attributes:
-        name: Function name
-        params: Parameter names in order
-        context_returns: Maps calling context to return points-to set
-        param_effects: Side effects on parameters (reference parameters)
-    """
+    """Function summary for cross-module and closed-function optimization."""
 
     name: str
     params: Tuple[str, ...] = field(default_factory=tuple)
     context_returns: Dict[str, "PointsToSet"] = field(default_factory=dict)
     param_effects: Dict[str, "PointsToSet"] = field(default_factory=dict)
+    func_ir: Optional[Any] = None
+    summary_closed: bool = False
+    param_to_return: FrozenSet[int] = field(default_factory=frozenset)
+    return_objects: Optional["PointsToSet"] = None
 
     def merge(self, other: "FunctionSummary") -> "FunctionSummary":
         """Merge with another summary for same function."""
@@ -40,8 +29,6 @@ class FunctionSummary:
             raise ValueError(
                 f"Cannot merge summaries for different functions: {self.name} vs {other.name}"
             )
-
-        from .state import PointsToSet
 
         merged_ctx_returns = dict(self.context_returns)
         for ctx, pts in other.context_returns.items():
@@ -57,25 +44,28 @@ class FunctionSummary:
             else:
                 merged_param_effects[param] = pts
 
+        merged_return_objects = self.return_objects
+        if other.return_objects is not None:
+            if merged_return_objects is None:
+                merged_return_objects = other.return_objects
+            else:
+                merged_return_objects = merged_return_objects.union(other.return_objects)
+
         return FunctionSummary(
             name=self.name,
-            params=self.params,
+            params=self.params or other.params,
             context_returns=merged_ctx_returns,
             param_effects=merged_param_effects,
+            func_ir=self.func_ir or other.func_ir,
+            summary_closed=self.summary_closed and other.summary_closed,
+            param_to_return=self.param_to_return | other.param_to_return,
+            return_objects=merged_return_objects,
         )
 
 
 @dataclass(frozen=True)
 class ClassSummary:
-    """Class summary for inheritance and attribute resolution.
-
-    Attributes:
-        name: Class name
-        alloc_site: Allocation site for class object
-        bases: Base class names
-        methods: Method summaries
-        attributes: Class attribute points-to sets
-    """
+    """Class summary for inheritance and attribute resolution."""
 
     name: str
     alloc_site: "AllocSite"
@@ -89,8 +79,6 @@ class ClassSummary:
             raise ValueError(
                 f"Cannot merge summaries for different classes: {self.name} vs {other.name}"
             )
-
-        from .state import PointsToSet
 
         merged_methods = dict(self.methods)
         for method_name, method_summary in other.methods.items():
@@ -116,21 +104,56 @@ class ClassSummary:
 
 
 @dataclass(frozen=True)
+class SCCSummaryPayload:
+    """Shared solver state delta produced by solving one dependency SCC."""
+
+    scc_uid: Any
+    imported_modules: Tuple[Any, ...] = field(default_factory=tuple)
+    scope_vars: Dict[Any, "PointsToSet"] = field(default_factory=dict)
+    query_scope_vars: Dict[Any, "PointsToSet"] = field(default_factory=dict)
+    heap_fields: Dict[Any, "PointsToSet"] = field(default_factory=dict)
+    heap_objects: Dict[Tuple[Any, Any, Any], Any] = field(default_factory=dict)
+    field_accesses: Dict[Tuple[Any, Any], Any] = field(default_factory=dict)
+    field_presence: Dict[Tuple[Any, Any], Tuple[bool, bool]] = field(default_factory=dict)
+    dynamic_attr_written: FrozenSet[Any] = field(default_factory=frozenset)
+    populated_protocol_fields: FrozenSet[Tuple[Any, Any]] = field(default_factory=frozenset)
+    precise_container_objects: FrozenSet[Any] = field(default_factory=frozenset)
+    internal_scopes: Dict[Any, Any] = field(default_factory=dict)
+    obj_scopes: Dict[Any, Any] = field(default_factory=dict)
+    cell_vars: Dict[Any, Dict[str, Any]] = field(default_factory=dict)
+    global_vars: Dict[Any, Dict[str, Any]] = field(default_factory=dict)
+    nonlocal_vars: Dict[Any, Dict[str, Any]] = field(default_factory=dict)
+    class_variants: Dict[Any, FrozenSet[Any]] = field(default_factory=dict)
+    invalid_class_variants: Dict[Any, FrozenSet[Any]] = field(default_factory=dict)
+    effective_base_sequences: Dict[Tuple[Any, int], FrozenSet[Any]] = field(default_factory=dict)
+    class_slots: Dict[Any, FrozenSet[str]] = field(default_factory=dict)
+    class_hierarchy_bases: Tuple[Tuple[Any, Tuple[Any, ...]], ...] = field(default_factory=tuple)
+    enum_member_names: Dict[Any, FrozenSet[str]] = field(default_factory=dict)
+    enum_members_installed: FrozenSet[Any] = field(default_factory=frozenset)
+    enum_bound_classes: FrozenSet[Any] = field(default_factory=frozenset)
+    installed_slot_descriptors: FrozenSet[Tuple[Any, str]] = field(default_factory=frozenset)
+    dataclass_field_names: Dict[Any, FrozenSet[str]] = field(default_factory=dict)
+    ssa_live_bindings: Dict[Tuple[Any, str], FrozenSet[Any]] = field(default_factory=dict)
+    closed_functions: Dict[Any, FunctionSummary] = field(default_factory=dict)
+    call_edges: Tuple[Any, ...] = field(default_factory=tuple)
+    semantic_events: Tuple[Any, ...] = field(default_factory=tuple)
+    constraint_definitions: Tuple[Tuple[Any, Any, Any], ...] = field(default_factory=tuple)
+    constraints: Tuple[Tuple[Any, Any, Any], ...] = field(default_factory=tuple)
+    escaped_objects: FrozenSet[Any] = field(default_factory=frozenset)
+    unknown_records: Tuple[Tuple[Any, str, str, Optional[str]], ...] = field(default_factory=tuple)
+    incomplete_scopes: Dict[Any, Tuple[Dict[str, str], ...]] = field(default_factory=dict)
+    incomplete_variables: Dict[Any, Tuple[Dict[str, str], ...]] = field(default_factory=dict)
+    global_incomplete_reasons: Tuple[Dict[str, str], ...] = field(default_factory=tuple)
+    all_scopes: FrozenSet[Any] = field(default_factory=frozenset)
+    incomplete_budget_vars: FrozenSet[Any] = field(default_factory=frozenset)
+    fixpoint_complete: bool = True
+    frontend_complete: bool = True
+    semantic_complete: bool = True
+
+
+@dataclass(frozen=True)
 class ModuleSummary:
-    """Complete module analysis summary.
-
-    Captures all cross-module visible information: exports, functions,
-    classes, and context mappings for compositional analysis.
-
-    Attributes:
-        module_name: Fully qualified module name
-        exports: Module-level exported variable points-to sets
-        functions: Exported function summaries
-        classes: Exported class summaries
-        context_map: External-to-internal context mapping
-        visible_allocs: Allocation sites visible to importers
-        external_calls: Cross-module call edges
-    """
+    """Complete module analysis summary."""
 
     module_name: str
     exports: Dict[str, "PointsToSet"] = field(default_factory=dict)
@@ -139,6 +162,10 @@ class ModuleSummary:
     context_map: Dict[str, str] = field(default_factory=dict)
     visible_allocs: FrozenSet["AllocSite"] = field(default_factory=frozenset)
     external_calls: FrozenSet[Tuple[str, str]] = field(default_factory=frozenset)
+    module_ir: Optional[Any] = None
+    canonical_module_obj: Optional[Any] = None
+    module_scope: Optional[Any] = None
+    scc_payload: Optional[SCCSummaryPayload] = None
 
     @staticmethod
     def empty(module_name: str) -> "ModuleSummary":
@@ -151,8 +178,6 @@ class ModuleSummary:
             raise ValueError(
                 f"Cannot merge summaries for different modules: {self.module_name} vs {other.module_name}"
             )
-
-        from .state import PointsToSet
 
         merged_exports = dict(self.exports)
         for var_name, pts in other.exports.items():
@@ -187,6 +212,10 @@ class ModuleSummary:
             context_map=merged_context_map,
             visible_allocs=merged_visible_allocs,
             external_calls=merged_external_calls,
+            module_ir=self.module_ir or other.module_ir,
+            canonical_module_obj=self.canonical_module_obj or other.canonical_module_obj,
+            module_scope=self.module_scope or other.module_scope,
+            scc_payload=self.scc_payload or other.scc_payload,
         )
 
     def get_export_names(self) -> Set[str]:

@@ -24,6 +24,7 @@ from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.analysis import (
 )
 from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.config import (
     DEFAULT_MAX_ITERATIONS,
+    DEFAULT_SUMMARY_MAX_ITERATIONS,
 )
 from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.object import (
     TypeNewObject,
@@ -257,11 +258,24 @@ class PointerAnalysisResult:
             kind=str(kind),
         )
 
+    def _is_superseded_ssa_binding(self, cvar) -> bool:
+        scope = getattr(cvar, "scope", None)
+        content = getattr(cvar, "content", cvar)
+        ir_scope = getattr(scope, "stmt", None)
+        checker = getattr(self._state, "is_superseded_ssa_variable", None)
+        if checker is None or ir_scope is None:
+            return False
+        return bool(checker(ir_scope, content))
+
     def _iter_named_bindings(self, var_name: str):
         seen = set()
         for cvar, pts in self._state._env.items():
             content = getattr(cvar, "content", cvar)
-            if getattr(content, "name", None) == var_name and hasattr(cvar, "scope"):
+            if (
+                getattr(content, "name", None) == var_name
+                and hasattr(cvar, "scope")
+                and not self._is_superseded_ssa_binding(cvar)
+            ):
                 seen.add(cvar)
                 yield self._binding_id(cvar), cvar, pts
         # Empty bindings may never receive an environment entry.  Recover
@@ -279,7 +293,7 @@ class PointerAnalysisResult:
                 if getattr(variable, "name", None) != var_name:
                     continue
                 cvar = self._state.get_variable(scope, context, variable)
-                if cvar in seen:
+                if cvar in seen or self._is_superseded_ssa_binding(cvar):
                     continue
                 seen.add(cvar)
                 yield (
@@ -341,7 +355,9 @@ class PointerAnalysisResult:
         bindings: list[tuple[str, set[str]]] = []
         for cvar, pts in self._state._env.items():
             content = getattr(cvar, "content", cvar)
-            if getattr(content, "name", None) == var_name:
+            if getattr(content, "name", None) == var_name and not self._is_superseded_ssa_binding(
+                cvar
+            ):
                 bindings.append((str(cvar), PointerAnalysisResult._visible_objects(pts)))
         return bindings
 
@@ -518,6 +534,10 @@ class PointerAnalysis:
         audit_scope_names: Sequence[str] = (),
         worklist_policy: str = "fifo",
         worklist_seed: int = 0,
+        flow_sensitive_ssa: bool = True,
+        modular_summaries: bool = True,
+        summary_max_iterations: int = DEFAULT_SUMMARY_MAX_ITERATIONS,
+        lazy_builtins: bool = True,
     ) -> None:
         """Configure an analysis over ``source`` with call-string depth ``k``.
 
@@ -545,6 +565,10 @@ class PointerAnalysis:
         self._audit_scope_names = tuple(audit_scope_names)
         self._worklist_policy = worklist_policy
         self._worklist_seed = worklist_seed
+        self._flow_sensitive_ssa = bool(flow_sensitive_ssa)
+        self._modular_summaries = bool(modular_summaries)
+        self._summary_max_iterations = int(summary_max_iterations)
+        self._lazy_builtins = bool(lazy_builtins)
         self._entry_file: Path | None = None
         self._project_path: Path | None = None
         self._library_paths: tuple[Path, ...] = ()
@@ -569,6 +593,10 @@ class PointerAnalysis:
         max_import_depth: int = -1,
         worklist_policy: str = "fifo",
         worklist_seed: int = 0,
+        flow_sensitive_ssa: bool = True,
+        modular_summaries: bool = True,
+        summary_max_iterations: int = DEFAULT_SUMMARY_MAX_ITERATIONS,
+        lazy_builtins: bool = True,
     ) -> "PointerAnalysis":
         """Configure analysis of a real project and its reachable imports.
 
@@ -604,6 +632,10 @@ class PointerAnalysis:
             audit_scope_names=audit_scope_names,
             worklist_policy=worklist_policy,
             worklist_seed=worklist_seed,
+            flow_sensitive_ssa=flow_sensitive_ssa,
+            modular_summaries=modular_summaries,
+            summary_max_iterations=summary_max_iterations,
+            lazy_builtins=lazy_builtins,
         )
         analysis._entry_file = entry
         resolved_project, discovered_libs = cls._resolve_project_roots(
@@ -863,6 +895,10 @@ class PointerAnalysis:
                             "audit_scope_names": list(self._audit_scope_names),
                             "worklist_policy": self._worklist_policy,
                             "worklist_seed": self._worklist_seed,
+                            "flow_sensitive_ssa": self._flow_sensitive_ssa,
+                            "modular_summaries": self._modular_summaries,
+                            "summary_max_iterations": self._summary_max_iterations,
+                            "lazy_builtins": self._lazy_builtins,
                         },
                     }
                 ],

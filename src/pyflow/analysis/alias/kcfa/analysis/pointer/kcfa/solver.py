@@ -255,6 +255,34 @@ class PointerSolver:
         if _exception_name not in BUILTIN_FUNCTIONS:
             BUILTIN_FUNCTIONS.append(_exception_name)
 
+    _IMPLICIT_BUILTINS = frozenset(
+        {
+            "AssertionError",
+            "bool",
+            "dict",
+            "iter",
+            "list",
+            "next",
+            "object",
+            "set",
+            "super",
+            "tuple",
+            "type",
+        }
+    )
+
+    @staticmethod
+    def _module_referenced_names(scope: "Scope") -> Optional[Set[str]]:
+        """Collect all ast.Name identifiers in a module if its AST is available."""
+        module = getattr(getattr(scope, "stmt", None), "stmt", None)
+        if not isinstance(module, ast.Module):
+            return None
+        names: Set[str] = set()
+        for node in ast.walk(module):
+            if isinstance(node, ast.Name):
+                names.add(node.id)
+        return names
+
     def initialize_builtins(self, scope: "Scope", context: "AbstractContext") -> None:
         """Initialize builtin function objects in a module-like scope.
 
@@ -266,8 +294,15 @@ class PointerSolver:
         Python.
         """
         shadowed = self._module_bound_names(scope)
+        referenced: Optional[Set[str]] = None
+        if getattr(self.config, "lazy_builtins", True):
+            ast_names = self._module_referenced_names(scope)
+            if ast_names is not None and not (ast_names & {"exec", "eval"}):
+                referenced = ast_names | self._IMPLICIT_BUILTINS
         for builtin_name in self.BUILTIN_FUNCTIONS:
             if builtin_name in shadowed:
+                continue
+            if referenced is not None and builtin_name not in referenced:
                 continue
             builtin_obj = ObjectFactory.create_builtin_function(builtin_name, context)
             builtin_var = Variable(name=builtin_name, kind=VariableKind.GLOBAL)
@@ -348,6 +383,57 @@ class PointerSolver:
         self._native_effects_ref = None
         self._native_effect_match_cache = {}
         self._native_exhaustive_cache = {}
+        self._synced_ssa_scopes = set()
+        self._is_summary_solver: bool = False
+        self._shared_module_summaries: Dict[Any, Any] = {}
+        self._active_scc: Set[Any] = set()
+        self._solving_modules: Set[Any] = set()
+        self._cached_module_sccs: Optional[Tuple[List[Tuple[Any, ...]], Dict[Any, int]]] = None
+        self._cached_module_graph_sig: Optional[Tuple[int, int]] = None
+        self._hydrated_summaries: Dict[Any, Any] = {}
+        self._hydrated_scc_ids: Set[Any] = set()
+        self._summarized_constraints: Set[Tuple[Any, Any]] = set()
+        self._closed_function_summaries: Dict[Any, Any] = {}
+        self._non_closable_modules: Set[Any] = set()
+        self._hydrated_var_pts: Dict[Any, PointsToSet] = {}
+        self._hydrated_field_pts: Dict[Any, PointsToSet] = {}
+        self._hydrated_heap_keys: Set[Any] = set()
+        self._hydrated_field_access_keys: Set[Any] = set()
+        self._hydrated_field_presence_keys: Set[Any] = set()
+        self._hydrated_dynamic_attr_written: Set[Any] = set()
+        self._hydrated_populated_protocol_fields: Set[Any] = set()
+        self._hydrated_precise_containers: Set[Any] = set()
+        self._hydrated_internal_scope_keys: Set[Any] = set()
+        self._hydrated_obj_scope_keys: Set[Any] = set()
+        self._hydrated_cell_var_keys: Set[Any] = set()
+        self._hydrated_global_var_keys: Set[Any] = set()
+        self._hydrated_nonlocal_var_keys: Set[Any] = set()
+        self._hydrated_class_variants: Dict[Any, Set[Any]] = defaultdict(set)
+        self._hydrated_invalid_class_variants: Dict[Any, Set[Any]] = defaultdict(set)
+        self._hydrated_effective_bases: Dict[Any, Set[Any]] = defaultdict(set)
+        self._hydrated_class_slots_keys: Set[Any] = set()
+        self._hydrated_class_hierarchy_edges: Set[Any] = set()
+        self._hydrated_enum_names: Dict[Any, Set[Any]] = defaultdict(set)
+        self._hydrated_enum_installed: Set[Any] = set()
+        self._hydrated_enum_bound: Set[Any] = set()
+        self._hydrated_slot_descriptors: Set[Any] = set()
+        self._hydrated_dataclass_names: Dict[Any, Set[Any]] = defaultdict(set)
+        self._hydrated_ssa_live_keys: Set[Any] = set()
+        self._hydrated_escaped: Set[Any] = set()
+        self._hydrated_call_edges: Set[Any] = set()
+        self._hydrated_event_indices: Set[int] = set()
+        self._hydrated_def_indices: Set[int] = set()
+        self._hydrated_constraint_pairs: Set[Tuple[Any, Any]] = set()
+        self._hydrated_unknown_indices: Set[int] = set()
+        self._hydrated_incomplete_var_keys: Set[Tuple[Any, str, str]] = set()
+        self._hydrated_incomplete_scope_keys: Set[Tuple[Any, str, str]] = set()
+        self._hydrated_global_incomplete_keys: Set[Tuple[str, str]] = set()
+
+    def _reset_iteration_state(self) -> None:
+        self._iteration = 0
+        self._fixpoint_complete = False
+        self._complete = False
+        self._stats = {"iterations": 0, "constraints_applied": 0}
 
     def mark_frontend_incomplete(self) -> None:
         self._frontend_complete = False
@@ -383,6 +469,15 @@ class PointerSolver:
     ) -> None:
         if not self.state.record_constraint_definition(scope, context, constraint):
             return
+        ir_stmt = getattr(scope, "stmt", None)
+        if (
+            self.ir_translator is not None
+            and ir_stmt is not None
+            and ir_stmt not in self._synced_ssa_scopes
+        ):
+            self._synced_ssa_scopes.add(ir_stmt)
+            for name, live_vars in self.ir_translator.get_ssa_live_variables(ir_stmt).items():
+                self.state.record_ssa_live_variables(ir_stmt, name, live_vars)
         self.processor.handle_new_constraint(self, scope, constraint)
 
         if isinstance(constraint, CopyConstraint):
@@ -674,6 +769,8 @@ class PointerSolver:
         if not target_mask:
             return sites
         for scope, constraint in constraints:
+            if (scope, constraint) in self._summarized_constraints:
+                continue
             if not isinstance(constraint, CallConstraint):
                 continue
             if constraint.callee.name.startswith(("$call@", "$metaclass_call@")):
@@ -738,6 +835,8 @@ class PointerSolver:
         constraints = self.state.constraints.all()
         callable_sites = self._sites_with_callable_targets(constraints)
         for scope, constraint in constraints:
+            if (scope, constraint) in self._summarized_constraints:
+                continue
             if not isinstance(constraint, CallConstraint):
                 continue
             if constraint.callee.name.startswith(_INTERNAL_CALL_PREFIXES):
@@ -785,6 +884,8 @@ class PointerSolver:
         report the affected target as incomplete instead.
         """
         for scope, constraint in self.state.constraints.all():
+            if (scope, constraint) in self._summarized_constraints:
+                continue
             if not isinstance(constraint, LoadSubscrConstraint):
                 continue
             index = self.state.get_variable(scope, scope.context, constraint.index)
@@ -801,7 +902,7 @@ class PointerSolver:
             )
 
     def __iter__(self):
-        self._reset()
+        self._reset_iteration_state()
         return self
 
     def __next__(self) -> "PointerAnalysisState":
@@ -2514,6 +2615,332 @@ class PointerSolver:
                 continue
         return module
 
+    def _get_module_sccs(self):
+        graph = self.state.scope_manager.module_graph
+        nodes = getattr(graph, "nodes", ()) or ()
+        succs = getattr(graph, "succs", {}) or {}
+        sig = (len(nodes), sum(len(v) for v in succs.values()))
+        if self._cached_module_sccs is None or self._cached_module_graph_sig != sig:
+            from .module_analysis import compute_module_sccs
+
+            self._cached_module_sccs = compute_module_sccs(graph)
+            self._cached_module_graph_sig = sig
+        return self._cached_module_sccs
+
+    def _apply_module_summary(self, summary, context: "AbstractContext") -> "ModuleObject":
+        """Hydrate a pre-solved module summary and its SCC state into this solver."""
+        module_ir = summary.module_ir
+        if module_ir is not None and module_ir in self._hydrated_summaries:
+            existing = self._module_objects.get(module_ir)
+            if existing is not None:
+                return existing
+
+        mod_obj = summary.canonical_module_obj
+        if mod_obj is None:
+            empty_ctx = self.context_selector.empty_context() if self.context_selector else context
+            mod_obj = ModuleObject(
+                empty_ctx,
+                AllocSite.from_ir_node(module_ir, AllocKind.MODULE),
+                module_ir,
+            )
+        mod_scope = summary.module_scope
+        if mod_scope is None and module_ir is not None:
+            empty_ctx = self.context_selector.empty_context() if self.context_selector else context
+            mod_scope = Scope.new(mod_obj, None, empty_ctx, module_ir, None)
+
+        if module_ir is not None:
+            self._hydrated_summaries[module_ir] = summary
+            self._modules.add(module_ir)
+            self._module_objects[module_ir] = mod_obj
+        if mod_scope is not None:
+            self.state.set_internal_scope(mod_obj, mod_scope)
+
+        payload = summary.scc_payload
+        if payload is not None:
+            for dep_ir in payload.imported_modules:
+                if dep_ir is not module_ir and dep_ir not in self._hydrated_summaries:
+                    dep_summary = self._shared_module_summaries.get(dep_ir)
+                    if dep_summary is not None:
+                        self._apply_module_summary(dep_summary, context)
+
+        if payload is None:
+            if mod_scope is not None:
+                for var_name, pts in summary.exports.items():
+                    cvar = self.state.get_variable(
+                        mod_scope,
+                        mod_scope.context,
+                        Variable(var_name, VariableKind.GLOBAL),
+                    )
+                    self.state.set_points_to(cvar, pts)
+                    self.state.set_points_to(self.state.normal_node(cvar), pts)
+            return mod_obj
+
+        if payload.scc_uid in self._hydrated_scc_ids:
+            return mod_obj
+        self._hydrated_scc_ids.add(payload.scc_uid)
+
+        is_summary_solver = getattr(self, "_is_summary_solver", False)
+        state = self.state
+        arena = state.arena
+        empty_pts = state._empty_pts
+        env = state._env
+        normal_nodes = state._normal_nodes
+        pfg_succs = state.pointer_flow_graph.succs
+        constraints_by_var = state.constraints._by_variable
+        deps_by_source = state.dependencies._by_source
+        heap_objs = state._heap.objects
+        heap_regs = state._heap.heap
+        field_accesses_map = state._field_accesses
+        field_ctx_cache = state._field_ctx_cache
+        internal_scopes_map = state._internal_scope
+        obj_scope_map = state.obj_scope
+        ssa_live_map = state._ssa_live_bindings
+
+        for k, obj in payload.heap_objects.items():
+            if k not in heap_objs:
+                heap_objs[k] = obj
+            self._hydrated_heap_keys.add(k)
+
+        for k, sc in payload.internal_scopes.items():
+            if k not in internal_scopes_map:
+                internal_scopes_map[k] = sc
+            self._hydrated_internal_scope_keys.add(k)
+
+        for obj, sc in payload.obj_scopes.items():
+            if obj not in obj_scope_map:
+                obj_scope_map[obj] = sc
+            self._hydrated_obj_scope_keys.add(obj)
+
+        for k, live_vars in payload.ssa_live_bindings.items():
+            ssa_live_map[k] = live_vars
+            self._hydrated_ssa_live_keys.add(k)
+
+        for fn_obj, vars_map in payload.cell_vars.items():
+            if fn_obj not in state._heap.cell_vars:
+                state._heap.cell_vars[fn_obj] = dict(vars_map)
+            self._hydrated_cell_var_keys.add(fn_obj)
+
+        for fn_obj, vars_map in payload.global_vars.items():
+            if fn_obj not in state._heap.global_vars:
+                state._heap.global_vars[fn_obj] = dict(vars_map)
+            self._hydrated_global_var_keys.add(fn_obj)
+
+        for fn_obj, vars_map in payload.nonlocal_vars.items():
+            if fn_obj not in state._heap.nonlocal_vars:
+                state._heap.nonlocal_vars[fn_obj] = dict(vars_map)
+            self._hydrated_nonlocal_var_keys.add(fn_obj)
+
+        for pair, fa in payload.field_accesses.items():
+            if pair not in field_accesses_map:
+                field_accesses_map[pair] = fa
+                field_ctx_cache[pair] = Ctx(pair[0].context, None, fa)
+            self._hydrated_field_access_keys.add(pair)
+
+        for (obj, fld), (may_exist, must_exist) in payload.field_presence.items():
+            if may_exist:
+                state.mark_field_presence(obj, fld, must_exist=must_exist)
+            self._hydrated_field_presence_keys.add((obj, fld))
+
+        state._precise_container_objects.update(payload.precise_container_objects)
+        self._hydrated_precise_containers.update(payload.precise_container_objects)
+
+        for obj in payload.dynamic_attr_written:
+            state._activate_dynamic_attr_obj(obj)
+            self._hydrated_dynamic_attr_written.add(obj)
+
+        for obj, fld in payload.populated_protocol_fields:
+            key_pf = (obj, fld)
+            state._populated_protocol_fields.add(key_pf)
+            self._hydrated_populated_protocol_fields.add(key_pf)
+            listeners = state._protocol_field_listeners.pop(key_pf, ())
+            for callback in listeners:
+                callback()
+
+        for cls_obj, variants in payload.class_variants.items():
+            before = set(state._class_variants.get(cls_obj, ()))
+            state._class_variants[cls_obj].update(variants)
+            self._hydrated_class_variants[cls_obj].update(variants)
+            if state._class_variants[cls_obj] != before:
+                state.dependencies.notify_growth(("class-variants", cls_obj))
+
+        for cls_obj, variants in payload.invalid_class_variants.items():
+            state._invalid_class_variants[cls_obj].update(variants)
+            self._hydrated_invalid_class_variants[cls_obj].update(variants)
+
+        for key_pair, seqs in payload.effective_base_sequences.items():
+            state._effective_base_sequences[key_pair].update(seqs)
+            self._hydrated_effective_bases[key_pair].update(seqs)
+
+        for cls_obj, slots in payload.class_slots.items():
+            state._class_slots[cls_obj] = slots
+            self._hydrated_class_slots_keys.add(cls_obj)
+
+        if self.class_hierarchy is not None:
+            for cls_obj, bases in payload.class_hierarchy_bases:
+                if self.class_hierarchy.has_class(cls_obj):
+                    self.class_hierarchy.update_bases(cls_obj, list(bases))
+                else:
+                    self.class_hierarchy.add_class(cls_obj, list(bases))
+                self._hydrated_class_hierarchy_edges.add((cls_obj, bases))
+
+        for cls_obj, names in payload.enum_member_names.items():
+            self._enum_member_names[cls_obj].update(names)
+            self._hydrated_enum_names[cls_obj].update(names)
+
+        self._enum_members_installed.update(payload.enum_members_installed)
+        self._hydrated_enum_installed.update(payload.enum_members_installed)
+        self._enum_bound_classes.update(payload.enum_bound_classes)
+        self._hydrated_enum_bound.update(payload.enum_bound_classes)
+        self._installed_slot_descriptors.update(payload.installed_slot_descriptors)
+        self._hydrated_slot_descriptors.update(payload.installed_slot_descriptors)
+        for cls_obj, names in payload.dataclass_field_names.items():
+            self._dataclass_field_names[cls_obj].update(names)
+            self._hydrated_dataclass_names[cls_obj].update(names)
+
+        if payload.escaped_objects:
+            state._escaped_objects.update(payload.escaped_objects)
+            self._hydrated_escaped.update(payload.escaped_objects)
+
+        item_groups = (
+            (payload.scope_vars, self._hydrated_var_pts),
+            (payload.heap_fields, self._hydrated_field_pts),
+        )
+        if not is_summary_solver and payload.query_scope_vars:
+            item_groups = (
+                *item_groups,
+                (payload.query_scope_vars, self._hydrated_var_pts),
+            )
+
+        for items, baseline_pts_map in item_groups:
+            for cvar, pts in items.items():
+                if pts.arena is not arena:
+                    pts = pts.rebase(arena)
+                content = cvar.content
+                if type(content) is Variable:
+                    reg_bucket_key = (
+                        (cvar.scope.module,)
+                        if content.kind == VariableKind.GLOBAL
+                        else (cvar.context, cvar.scope)
+                    )
+                    reg_bucket = heap_regs.get(reg_bucket_key)
+                    reg_name_key = (
+                        content.name
+                        if content.ssa_version is None
+                        else (content.name, content.ssa_version)
+                    )
+                    if reg_bucket is None:
+                        heap_regs[reg_bucket_key] = {reg_name_key: cvar}
+                    elif reg_name_key not in reg_bucket:
+                        reg_bucket[reg_name_key] = cvar
+
+                old_pts = env.get(cvar, empty_pts)
+                if old_pts is empty_pts:
+                    diff = pts
+                else:
+                    diff = pts - old_pts
+                if diff.is_empty():
+                    prev_hydrated = baseline_pts_map.get(cvar)
+                    baseline_pts_map[cvar] = (
+                        pts if prev_hydrated is None else prev_hydrated.union(pts)
+                    )
+                    continue
+                prev_hydrated = baseline_pts_map.get(cvar)
+                baseline_pts_map[cvar] = pts if prev_hydrated is None else prev_hydrated.union(pts)
+
+                node = normal_nodes.get(cvar)
+                if node is None:
+                    node = NormalNode(cvar)
+                    normal_nodes[cvar] = node
+                    has_listeners = bool(deps_by_source.get(cvar))
+                else:
+                    has_listeners = (
+                        bool(pfg_succs.get(node))
+                        or bool(constraints_by_var.get(cvar))
+                        or bool(deps_by_source.get(cvar))
+                        or bool(deps_by_source.get(node))
+                    )
+                if not has_listeners and old_pts is empty_pts and node not in env:
+                    env[cvar] = pts
+                    env[node] = pts
+                    if type(content) is FieldAccess and state._protocol_field_listeners:
+                        state._notify_field_population(content)
+                elif not has_listeners:
+                    state.set_points_to(cvar, diff)
+                    state.set_points_to(node, diff)
+                else:
+                    state._worklist.add((getattr(cvar, "scope", None), node, diff))
+
+        if not is_summary_solver:
+            for edge in payload.call_edges:
+                state.call_graph.add_edge(edge)
+                self._hydrated_call_edges.add(edge)
+
+            if payload.semantic_events:
+                state._semantic_events.extend(payload.semantic_events)
+
+            def_set = state._constraint_definition_set
+            def_list = state._constraint_definitions
+            for item in payload.constraint_definitions:
+                if item not in def_set:
+                    def_set.add(item)
+                    def_list.append(item)
+
+            for c_scope, trigger_var, constraint in payload.constraints:
+                state.constraints.add(c_scope, trigger_var, constraint)
+                self._summarized_constraints.add((c_scope, constraint))
+
+            for kind, loc, msg, ctx_str in payload.unknown_records:
+                self._unknown_tracker.record(kind, loc, msg, context=ctx_str)
+
+            for var, reasons in payload.incomplete_variables.items():
+                for reason in reasons:
+                    self.mark_semantic_incomplete(
+                        variables=(var,),
+                        kind=reason["kind"],
+                        message=reason["message"],
+                    )
+
+            for sc, reasons in payload.incomplete_scopes.items():
+                for reason in reasons:
+                    self.mark_semantic_incomplete(
+                        scopes=(sc,),
+                        kind=reason["kind"],
+                        message=reason["message"],
+                    )
+
+            for reason in payload.global_incomplete_reasons:
+                self.mark_semantic_incomplete(
+                    kind=reason["kind"],
+                    message=reason["message"],
+                )
+
+        if not payload.semantic_complete:
+            self._semantic_complete = False
+        if not payload.frontend_complete:
+            self.mark_frontend_incomplete()
+
+        if not payload.fixpoint_complete:
+            if not is_summary_solver:
+                budget_msg = (
+                    f"module summary for {summary.module_name} did not converge "
+                    "within summary budget"
+                )
+                self.mark_semantic_incomplete(
+                    variables=tuple(payload.incomplete_budget_vars),
+                    scopes=tuple(payload.all_scopes),
+                    kind=UnknownKind.SOLVER_BUDGET.value,
+                    message=budget_msg,
+                )
+            if module_ir is not None:
+                self._non_closable_modules.add(module_ir)
+            for scc_mod_obj in payload.internal_scopes:
+                if isinstance(scc_mod_obj, ModuleObject):
+                    self._non_closable_modules.add(scc_mod_obj.ir)
+        else:
+            self._closed_function_summaries.update(payload.closed_functions)
+
+        return mod_obj
+
     def materialize_module(
         self,
         scope: "Scope",
@@ -2528,12 +2955,51 @@ class PointerSolver:
         """
         if module_ir in self._module_objects:
             return self._module_objects[module_ir]
+
+        if getattr(self.config, "modular_summaries", True):
+            summary = self._shared_module_summaries.get(module_ir)
+            if summary is not None:
+                return self._apply_module_summary(summary, context)
+
+            if module_ir not in self._active_scc and module_ir not in self._solving_modules:
+                sccs, mod_to_scc = self._get_module_sccs()
+                scc_idx = mod_to_scc.get(module_ir)
+                scc_modules = sccs[scc_idx] if scc_idx is not None else (module_ir,)
+                if module_ir not in self._active_scc:
+                    from .module_analysis import solve_dependency_scc
+
+                    empty_ctx = (
+                        self.context_selector.empty_context()
+                        if self.context_selector is not None
+                        else context
+                    )
+                    scc_uid = tuple(m.get_qualname() for m in scc_modules)
+                    solved_summaries = solve_dependency_scc(
+                        parent_solver=self,
+                        trigger_module_ir=module_ir,
+                        scc_modules=scc_modules,
+                        scc_uid=scc_uid,
+                        empty_context=empty_ctx,
+                    )
+                    self._shared_module_summaries.update(solved_summaries)
+                    summary = self._shared_module_summaries.get(module_ir)
+                    if summary is not None:
+                        return self._apply_module_summary(summary, context)
+
         self._modules.add(module_ir)
-        module_obj = ModuleObject(context, alloc_site, module_ir)
+        if getattr(self.config, "modular_summaries", True) and module_ir in self._active_scc:
+            module_ctx = (
+                self.context_selector.empty_context()
+                if self.context_selector is not None
+                else context
+            )
+            mod_alloc_site = AllocSite.from_ir_node(module_ir, AllocKind.MODULE)
+            module_obj = ModuleObject(module_ctx, mod_alloc_site, module_ir)
+        else:
+            module_ctx = context
+            module_obj = ModuleObject(context, alloc_site, module_ir)
         self._module_objects[module_ir] = module_obj
 
-        # resolve the content of module
-        module_ctx = context
         ctx_scope = Scope.new(module_obj, None, module_ctx, module_ir, None)
 
         self.state.set_internal_scope(module_obj, ctx_scope)

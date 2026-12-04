@@ -337,7 +337,7 @@ first = error.args[0]
 
     def test_public_solver_limits_are_forwarded_to_the_backend(self) -> None:
         widened = PointerAnalysis(
-            "a = object()\nb = []\nx = a\nx = b\n",
+            "a = object()\nb = []\nif input():\n    x = a\nelse:\n    x = b\n",
             max_points_to_size=1,
         ).run()
         assert widened.fixpoint_complete is True
@@ -739,8 +739,10 @@ class A:
 class B:
     x = []
 
-Base = A
-Base = B
+if object():
+    Base = A
+else:
+    Base = B
 
 class C(Base):
     pass

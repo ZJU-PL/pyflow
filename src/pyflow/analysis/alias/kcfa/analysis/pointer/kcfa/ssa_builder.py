@@ -1,0 +1,1071 @@
+"""Exception-aware Braun SSA construction for k-CFA strong local and module-init updates."""
+
+from __future__ import annotations
+
+import ast
+from collections import defaultdict, deque
+from dataclasses import dataclass, field
+from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple, Union
+
+from pyflow.analysis.alias.kcfa.ir.ir_statements import (
+    Goto,
+    IRAnno,
+    IRAssign,
+    IRAwait,
+    IRCall,
+    IRCatchException,
+    IRClass,
+    IRCopy,
+    IRDel,
+    IRFunc,
+    IRImport,
+    IRLoadAttr,
+    IRLoadSubscr,
+    IRModule,
+    IRPass,
+    IRRaise,
+    IRReturn,
+    IRScope,
+    IRStatement,
+    IRStoreAttr,
+    IRStoreSubscr,
+    IRYield,
+    JumpIfFalse,
+    JumpIfTrue,
+    Label,
+)
+from .variable import Variable, VariableFactory, VariableKind
+
+__all__ = ["SSAScopePlan", "build_ssa_scope_plan"]
+
+UNDEF = -1
+ENTRY_VER = 0
+
+_NEVER_SSA_NAMES = frozenset(
+    {
+        "__class__",
+        "$return",
+        "$generator",
+        "$coroutine",
+        "$raised_exception",
+        "$caught_exception",
+        "None",
+    }
+)
+
+
+def _is_eligible_name(name: Optional[str]) -> bool:
+    if not name or name in _NEVER_SSA_NAMES:
+        return False
+    if "@" in name:
+        return False
+    if name.startswith(("$const", "$default")):
+        return False
+    return True
+
+
+def _may_raise_implicitly(stmt: IRStatement) -> bool:
+    if isinstance(
+        stmt,
+        (
+            IRCall,
+            IRImport,
+            IRDel,
+            IRLoadAttr,
+            IRStoreAttr,
+            IRLoadSubscr,
+            IRStoreSubscr,
+            IRYield,
+            IRAwait,
+            IRRaise,
+            IRFunc,
+            IRClass,
+        ),
+    ):
+        return True
+    if isinstance(stmt, IRAssign):
+        return isinstance(
+            stmt.get_rval(),
+            (ast.Attribute, ast.Subscript, ast.BinOp, ast.UnaryOp, ast.Call, ast.Await),
+        )
+    return False
+
+
+def _collect_ast_load_names(expr: Optional[ast.AST], out: Set[str]) -> None:
+    if expr is None:
+        return
+    if isinstance(expr, ast.Name):
+        out.add(expr.id)
+        return
+    for node in ast.walk(expr):
+        if isinstance(node, ast.Name):
+            out.add(node.id)
+
+
+def _statement_loads(stmt: IRStatement, scope: IRScope, *, include_exprs: bool = True) -> Set[str]:
+    """Return all identifier names read by ``stmt`` during pointer translation."""
+    loads: Set[str] = set()
+    if isinstance(stmt, IRCopy):
+        loads.add(stmt.get_rval().id)
+        if stmt.get_rval().id == "__class__" and isinstance(scope, IRFunc) and scope.args.args:
+            loads.add(scope.args.args[0].arg)
+    elif isinstance(stmt, IRAssign):
+        rval = stmt.get_rval()
+        if isinstance(rval, ast.Name):
+            if rval.id != "@caught_except":
+                loads.add(rval.id)
+            if rval.id == "__class__" and isinstance(scope, IRFunc) and scope.args.args:
+                loads.add(scope.args.args[0].arg)
+        else:
+            loads.update(stmt.get_loads())
+    elif isinstance(stmt, IRLoadAttr):
+        loads.add(stmt.get_obj().id)
+    elif isinstance(stmt, IRStoreAttr):
+        loads.add(stmt.get_obj().id)
+        loads.add(stmt.get_rval().id)
+    elif isinstance(stmt, IRLoadSubscr):
+        loads.add(stmt.get_obj().id)
+        subslice = stmt.get_slice()
+        if isinstance(subslice, ast.Name):
+            loads.add(subslice.id)
+    elif isinstance(stmt, IRStoreSubscr):
+        loads.add(stmt.get_obj().id)
+        loads.add(stmt.get_rval().id)
+        subslice = stmt.get_slice()
+        if isinstance(subslice, ast.Name):
+            loads.add(subslice.id)
+    elif isinstance(stmt, IRCall):
+        callee = stmt.get_func_name()
+        if callee:
+            loads.add(callee)
+        for arg, _ in stmt.get_args():
+            if not (arg.startswith("<Constant: ") and arg.endswith(">")):
+                loads.add(arg)
+        for _, kw_val in stmt.get_keywords():
+            loads.add(kw_val)
+    elif isinstance(stmt, IRReturn):
+        rval = stmt.get_value()
+        if rval:
+            loads.add(rval)
+            if rval == "__class__" and isinstance(scope, IRFunc) and scope.args.args:
+                loads.add(scope.args.args[0].arg)
+    elif isinstance(stmt, IRRaise):
+        if isinstance(stmt.exc, ast.Name):
+            loads.add(stmt.exc.id)
+        elif isinstance(stmt.exc, ast.Call):
+            if isinstance(stmt.exc.func, ast.Name):
+                loads.add(stmt.exc.func.id)
+            for arg in stmt.exc.args:
+                if isinstance(arg, ast.Name):
+                    loads.add(arg.id)
+                elif isinstance(arg, ast.Starred) and isinstance(arg.value, ast.Name):
+                    loads.add(arg.value.id)
+            for kw in stmt.exc.keywords:
+                if isinstance(kw.value, ast.Name):
+                    loads.add(kw.value.id)
+        if isinstance(stmt.cause, ast.Name):
+            loads.add(stmt.cause.id)
+    elif isinstance(stmt, IRDel):
+        val = stmt.value
+        if isinstance(val, ast.Attribute) and isinstance(val.value, ast.Name):
+            loads.add(val.value.id)
+        elif isinstance(val, ast.Subscript):
+            if isinstance(val.value, ast.Name):
+                loads.add(val.value.id)
+            if isinstance(val.slice, ast.Name):
+                loads.add(val.slice.id)
+    elif isinstance(stmt, IRYield):
+        if isinstance(stmt.value, ast.Name):
+            loads.add(stmt.value.id)
+    elif isinstance(stmt, IRAwait):
+        val = stmt.get_value()
+        if isinstance(val, ast.Name):
+            loads.add(val.id)
+    elif isinstance(stmt, (JumpIfTrue, JumpIfFalse)):
+        test = stmt.test
+        while isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+            test = test.operand
+        if isinstance(test, ast.Name):
+            loads.add(test.id)
+        elif include_exprs:
+            loads.update(stmt.get_loads())
+    elif isinstance(stmt, IRFunc):
+        for dec in getattr(stmt, "decorator_list", ()) or ():
+            _collect_ast_load_names(dec, loads)
+        args = getattr(stmt, "args", None)
+        if args is not None:
+            for default in getattr(args, "defaults", ()) or ():
+                _collect_ast_load_names(default, loads)
+            for default in getattr(args, "kw_defaults", ()) or ():
+                _collect_ast_load_names(default, loads)
+        for tp in getattr(getattr(stmt, "stmt", None), "type_params", ()) or ():
+            _collect_ast_load_names(getattr(tp, "bound", None), loads)
+            _collect_ast_load_names(getattr(tp, "default_value", None), loads)
+    elif isinstance(stmt, IRClass):
+        for base in stmt.get_bases():
+            _collect_ast_load_names(base, loads)
+        for kw in stmt.keywords:
+            _collect_ast_load_names(kw.value, loads)
+        for dec in stmt.decorator_list:
+            _collect_ast_load_names(dec, loads)
+    return loads
+
+
+def _statement_stores(stmt: IRStatement, scope: IRScope, scope_manager) -> Set[str]:
+    """Return variable names written by ``stmt`` within ``scope``."""
+    if isinstance(stmt, (Label, IRPass, Goto, JumpIfTrue, JumpIfFalse, IRCatchException, IRAnno)):
+        return set()
+    if isinstance(stmt, (IRStoreAttr, IRStoreSubscr, IRDel, IRReturn, IRRaise)):
+        return set()
+    if isinstance(stmt, IRImport):
+        if isinstance(stmt.stmt, ast.ImportFrom) and stmt.name == "*":
+            enclosing = scope
+            while enclosing is not None and not isinstance(enclosing, IRModule):
+                enclosing = getattr(scope_manager, "father", {}).get(enclosing)
+            if isinstance(enclosing, IRModule):
+                mod_ir = scope_manager.get_module_graph().get_succ_module(enclosing, stmt)
+                if mod_ir is not None:
+                    exported: Set[str] = set()
+                    for item in scope_manager.get_ir(mod_ir, "ir") or ():
+                        if isinstance(item, (IRClass, IRFunc)):
+                            exported.add(item.name)
+                        else:
+                            exported.update(item.get_stores())
+                    return {
+                        name
+                        for name in exported
+                        if name.isidentifier() and not name.startswith("_")
+                    }
+            return set()
+        if stmt.asname is not None:
+            return {stmt.asname}
+        if stmt.name:
+            return {stmt.name}
+        return set()
+    if isinstance(stmt, IRFunc):
+        return {stmt.name}
+    if isinstance(stmt, IRClass):
+        return {stmt.name}
+    return set(stmt.get_stores())
+
+
+def _collect_func_descendant_captures(root_func: IRFunc, scope_manager) -> Set[str]:
+    """Collect variables captured or shared by any nested scope under ``root_func``."""
+    captured: Set[str] = set()
+    visited: Set[IRScope] = set()
+    queue = deque(scope_manager.get_subscopes(root_func))
+    while queue:
+        sub = queue.popleft()
+        if sub in visited:
+            continue
+        visited.add(sub)
+        captured.update(sub.get_cell_vars())
+        captured.update(sub.get_nonlocal_vars())
+        if isinstance(sub, IRFunc):
+            stmts = scope_manager.get_ir(sub, "ir") or ()
+            loads: Set[str] = set()
+            stores: Set[str] = set(sub.get_arg_names())
+            for s in stmts:
+                loads.update(_statement_loads(s, sub))
+                stores.update(_statement_stores(s, sub, scope_manager))
+            free = loads - stores - sub.get_global_vars() - sub.get_nonlocal_vars()
+            captured.update(name for name in free if name and name.isidentifier())
+        elif isinstance(sub, IRClass):
+            stmts = scope_manager.get_ir(sub, "ir") or ()
+            loads = set()
+            stores = set()
+            for s in stmts:
+                loads.update(_statement_loads(s, sub))
+                stores.update(_statement_stores(s, sub, scope_manager))
+            free = loads - stores - sub.get_global_vars() - sub.get_nonlocal_vars()
+            captured.update(name for name in free if name and name.isidentifier())
+            loads_cls = _statement_loads(sub, root_func)
+            captured.update(name for name in loads_cls if name and name.isidentifier())
+        for child in scope_manager.get_subscopes(sub):
+            if child not in visited:
+                queue.append(child)
+    return captured
+
+
+def _collect_module_subscope_globals(
+    module: IRModule, scope_manager
+) -> Tuple[Set[str], Set[str], bool]:
+    """Return ``(mutated_globals, read_globals, has_dynamic_exec)`` under ``module``."""
+    mutated: Set[str] = set()
+    read_globals: Set[str] = set()
+    has_dynamic_exec = False
+    visited: Set[IRScope] = set()
+    queue = deque(scope_manager.get_subscopes(module))
+    while queue:
+        sub = queue.popleft()
+        if sub in visited:
+            continue
+        visited.add(sub)
+        sub_globals = set(sub.get_global_vars())
+        mutated.update(sub_globals)
+        read_globals.update(sub_globals)
+        stmts = scope_manager.get_ir(sub, "ir") or ()
+        local_binders: Set[str] = set()
+        if isinstance(sub, IRFunc):
+            local_binders.update(sub.get_arg_names())
+        loads: Set[str] = set()
+        for s in stmts:
+            if isinstance(s, IRCall) and s.func_name in {"exec", "eval", "locals", "globals"}:
+                has_dynamic_exec = True
+            loads.update(_statement_loads(s, sub))
+            local_binders.update(_statement_stores(s, sub, scope_manager))
+        local_binders.difference_update(sub_globals)
+        free = loads - local_binders - sub.get_nonlocal_vars()
+        read_globals.update(name for name in free if name and name.isidentifier())
+        for child in scope_manager.get_subscopes(sub):
+            if child not in visited:
+                queue.append(child)
+    return mutated, read_globals, has_dynamic_exec
+
+
+@dataclass
+class _SSABlock:
+    idx: int
+    stmts: List[Tuple[int, IRStatement]] = field(default_factory=list)
+    succs: List["_SSABlock"] = field(default_factory=list)
+    preds: List["_SSABlock"] = field(default_factory=list)
+    exc_handlers: Tuple[Label, ...] = ()
+    finally_handlers: Tuple[Label, ...] = ()
+    is_exit: bool = False
+    is_return_exit: bool = False
+    reachable: bool = False
+
+    def __hash__(self) -> int:
+        return self.idx
+
+    def __eq__(self, other: object) -> bool:
+        return self is other
+
+
+@dataclass
+class _PhiRec:
+    var: str
+    block: _SSABlock
+    target: int
+    operands: List[int] = field(default_factory=list)
+    users: Set["_PhiRec"] = field(default_factory=set)
+    dead: bool = False
+
+    def __hash__(self) -> int:
+        return self.target
+
+    def __eq__(self, other: object) -> bool:
+        return self is other
+
+
+@dataclass
+class SSAScopePlan:
+    """Computed SSA translation plan for a single function or module scope."""
+
+    scope: IRScope
+    is_module: bool
+    eligible_vars: Dict[str, VariableKind]
+    reachable_stmts: Tuple[Tuple[int, IRStatement], ...]
+    stmt_reads: Dict[int, Dict[str, Variable]]
+    stmt_writes: Dict[int, Dict[str, Variable]]
+    phi_copies: Tuple[Tuple[Variable, Variable, Optional[IRStatement]], ...]
+    module_publish_copies: Tuple[Tuple[Variable, Variable, Optional[IRStatement]], ...]
+    live_variables: Dict[str, FrozenSet[Variable]]
+
+
+def _build_exception_aware_cfg(
+    statements: List[IRStatement], is_module: bool
+) -> Tuple[List[_SSABlock], _SSABlock]:
+    label_pos: Dict[Label, int] = {
+        stmt: idx for idx, stmt in enumerate(statements) if isinstance(stmt, Label)
+    }
+    n = len(statements)
+    exc_ranges: List[Tuple[int, int, Label]] = []
+    finally_ranges: List[Tuple[int, int, Label]] = []
+    for stmt in statements:
+        if not isinstance(stmt, IRCatchException):
+            continue
+        start = label_pos.get(stmt.from_label)
+        if start is None:
+            continue
+        if stmt.exception is None:
+            end = label_pos.get(stmt.goto_label)
+            if end is None:
+                end = label_pos.get(stmt.to_label)
+            if end is not None and end > start:
+                finally_ranges.append((start, end, stmt.goto_label))
+                exc_ranges.append((start, end, stmt.goto_label))
+        else:
+            end = label_pos.get(stmt.to_label)
+            if end is not None and end > start:
+                exc_ranges.append((start, end, stmt.goto_label))
+
+    exc_at: List[Tuple[Label, ...]] = [() for _ in range(n)]
+    fin_at: List[Tuple[Label, ...]] = [() for _ in range(n)]
+    if exc_ranges or finally_ranges:
+        for i in range(n):
+            if exc_ranges:
+                exc_at[i] = tuple(
+                    dict.fromkeys(tgt for s_pos, e_pos, tgt in exc_ranges if s_pos <= i < e_pos)
+                )
+            if finally_ranges:
+                fin_at[i] = tuple(
+                    dict.fromkeys(tgt for s_pos, e_pos, tgt in finally_ranges if s_pos <= i < e_pos)
+                )
+
+    blocks: List[_SSABlock] = []
+    label_to_block: Dict[Label, _SSABlock] = {}
+
+    def new_block() -> _SSABlock:
+        b = _SSABlock(idx=len(blocks))
+        blocks.append(b)
+        return b
+
+    entry_blk = new_block()
+    cur_blk = new_block()
+    entry_blk.succs.append(cur_blk)
+    cur_blk.preds.append(entry_blk)
+
+    block_end_kind: Dict[int, str] = {}
+    deferred_edges: List[Tuple[_SSABlock, Label]] = []
+
+    def link(src: _SSABlock, tgt: _SSABlock) -> None:
+        if tgt not in src.succs:
+            src.succs.append(tgt)
+            tgt.preds.append(src)
+
+    def start_next_block(fallthrough_from: Optional[_SSABlock]) -> _SSABlock:
+        nxt = new_block()
+        if fallthrough_from is not None:
+            link(fallthrough_from, nxt)
+        return nxt
+
+    for i, stmt in enumerate(statements):
+        if isinstance(stmt, Label):
+            if cur_blk.stmts or cur_blk is entry_blk:
+                no_fallthrough = block_end_kind.get(cur_blk.idx) in {
+                    "goto",
+                    "return",
+                    "raise",
+                    "catch",
+                }
+                cur_blk = start_next_block(None if no_fallthrough else cur_blk)
+            label_to_block[stmt] = cur_blk
+            cur_blk.stmts.append((i, stmt))
+            continue
+
+        handlers = exc_at[i]
+        fin_handlers = fin_at[i]
+        may_raise = handlers and _may_raise_implicitly(stmt)
+        is_ret_in_fin = isinstance(stmt, IRReturn) and bool(fin_handlers)
+
+        if may_raise:
+            # Split before executing a potentially-raising statement inside a try
+            # region so the exception handler observes the exact pre-store state
+            # alongside subsequent post-store exception points.
+            pre_blk = cur_blk
+            for hl in handlers:
+                deferred_edges.append((pre_blk, hl))
+            cur_blk = start_next_block(pre_blk)
+
+        cur_blk.stmts.append((i, stmt))
+
+        if isinstance(stmt, Goto):
+            if stmt.label is not None:
+                deferred_edges.append((cur_blk, stmt.label))
+            block_end_kind[cur_blk.idx] = "goto"
+            cur_blk = start_next_block(None)
+        elif isinstance(stmt, (JumpIfTrue, JumpIfFalse)):
+            if stmt.label is not None:
+                deferred_edges.append((cur_blk, stmt.label))
+            cur_blk = start_next_block(cur_blk)
+        elif isinstance(stmt, IRReturn):
+            cur_blk.is_return_exit = True
+            cur_blk.is_exit = True
+            if is_ret_in_fin:
+                for fl in fin_handlers:
+                    deferred_edges.append((cur_blk, fl))
+            block_end_kind[cur_blk.idx] = "return"
+            cur_blk = start_next_block(None)
+        elif isinstance(stmt, IRRaise):
+            for hl in handlers:
+                deferred_edges.append((cur_blk, hl))
+            block_end_kind[cur_blk.idx] = "raise"
+            cur_blk = start_next_block(None)
+        elif isinstance(stmt, IRCatchException):
+            block_end_kind[cur_blk.idx] = "catch"
+            cur_blk = start_next_block(None)
+
+    if block_end_kind.get(cur_blk.idx) not in {"goto", "return", "raise", "catch"}:
+        cur_blk.is_exit = True
+
+    for src_blk, tgt_label in deferred_edges:
+        tgt_blk = label_to_block.get(tgt_label)
+        if tgt_blk is not None:
+            link(src_blk, tgt_blk)
+
+    # Compute reachability & Reverse Postorder from entry_blk.
+    visited: Set[_SSABlock] = set()
+    postorder: List[_SSABlock] = []
+
+    def dfs(root: _SSABlock) -> None:
+        stack: List[Tuple[_SSABlock, int]] = [(root, 0)]
+        visited.add(root)
+        while stack:
+            blk, idx = stack[-1]
+            if idx < len(blk.succs):
+                stack[-1] = (blk, idx + 1)
+                succ = blk.succs[idx]
+                if succ not in visited:
+                    visited.add(succ)
+                    stack.append((succ, 0))
+            else:
+                stack.pop()
+                postorder.append(blk)
+
+    dfs(entry_blk)
+    rpo_blocks = list(reversed(postorder))
+    for blk in rpo_blocks:
+        blk.reachable = True
+        blk.preds = [p for p in blk.preds if p in visited]
+        blk.succs = [s for s in blk.succs if s in visited]
+
+    return rpo_blocks, entry_blk
+
+
+def build_ssa_scope_plan(
+    scope: Union[IRFunc, IRModule],
+    statements: List[IRStatement],
+    scope_manager,
+    variable_factory: VariableFactory,
+    resolve_kind: Callable[[str], VariableKind],
+) -> Optional[SSAScopePlan]:
+    """Build an exception-aware SSA plan for ``scope``, or return ``None`` if ineligible."""
+    if not statements or not isinstance(scope, (IRFunc, IRModule)):
+        return None
+
+    for stmt in statements:
+        if isinstance(stmt, IRCall) and stmt.func_name in {"exec", "eval", "locals", "globals"}:
+            return None
+
+    is_module = isinstance(scope, IRModule)
+    candidate_names: Set[str] = set()
+    for stmt in statements:
+        candidate_names.update(_statement_stores(stmt, scope, scope_manager))
+    if isinstance(scope, IRFunc):
+        candidate_names.update(scope.get_arg_names())
+        excluded = (
+            set(scope.get_global_vars())
+            | set(scope.get_nonlocal_vars())
+            | set(scope.get_cell_vars())
+            | _collect_func_descendant_captures(scope, scope_manager)
+        )
+        allowed_kinds = (VariableKind.LOCAL, VariableKind.TEMPORARY)
+        mutated_globals: Set[str] = set()
+        globals_read_by_subscopes: Set[str] = set()
+    else:
+        mutated_globals, globals_read_by_subscopes, has_dynamic = _collect_module_subscope_globals(
+            scope, scope_manager
+        )
+        if has_dynamic:
+            return None
+        excluded = mutated_globals
+        allowed_kinds = (VariableKind.GLOBAL, VariableKind.TEMPORARY)
+
+    eligible_vars: Dict[str, VariableKind] = {}
+    for name in sorted(candidate_names):
+        if not _is_eligible_name(name) or name in excluded:
+            continue
+        kind = resolve_kind(name)
+        if kind in allowed_kinds:
+            eligible_vars[name] = kind
+
+    if not eligible_vars:
+        return None
+
+    rpo_blocks, entry_blk = _build_exception_aware_cfg(statements, is_module)
+    if not rpo_blocks:
+        return None
+
+    raw_rpo_stmts_loads: Dict[int, Set[str]] = {}
+    raw_rpo_stmts_stores: Dict[int, Set[str]] = {}
+    def_blocks: Dict[str, Set[_SSABlock]] = defaultdict(set)
+    def_stmts: Dict[str, int] = defaultdict(int)
+    read_blocks: Dict[str, Set[_SSABlock]] = defaultdict(set)
+    read_before_write: Set[str] = set()
+
+    func_arg_names = scope.get_arg_names() if isinstance(scope, IRFunc) else set()
+    for blk in rpo_blocks:
+        defined_in_blk: Set[str] = set()
+        for stmt_idx, stmt in blk.stmts:
+            loads = _statement_loads(stmt, scope, include_exprs=True)
+            stores = _statement_stores(stmt, scope, scope_manager)
+            raw_rpo_stmts_loads[stmt_idx] = loads
+            raw_rpo_stmts_stores[stmt_idx] = stores
+            for name in loads:
+                if name in eligible_vars:
+                    read_blocks[name].add(blk)
+                    if name not in defined_in_blk:
+                        read_before_write.add(name)
+            for name in stores:
+                if name in eligible_vars:
+                    def_blocks[name].add(blk)
+                    def_stmts[name] += 1
+                    defined_in_blk.add(name)
+
+    for name in list(eligible_vars):
+        if name in func_arg_names:
+            continue
+        if is_module and eligible_vars[name] is VariableKind.GLOBAL:
+            continue
+        d_blks = def_blocks.get(name)
+        r_blks = read_blocks.get(name)
+        if (
+            d_blks is not None
+            and len(d_blks) <= 1
+            and def_stmts.get(name, 0) <= 1
+            and name not in read_before_write
+            and (not r_blks or r_blks <= d_blks)
+        ):
+            del eligible_vars[name]
+
+    if not eligible_vars:
+        return None
+
+    entry_value_for: Dict[str, int] = {
+        name: (ENTRY_VER if name in func_arg_names else UNDEF) for name in eligible_vars
+    }
+
+    current_def: Dict[str, Dict[_SSABlock, int]] = defaultdict(dict)
+    incomplete_phis: Dict[_SSABlock, Dict[str, _PhiRec]] = defaultdict(dict)
+    sealed_blocks: Set[_SSABlock] = set()
+    next_version: Dict[str, int] = defaultdict(lambda: 1)
+    phi_by_target: Dict[Tuple[str, int], _PhiRec] = {}
+    all_phis: List[_PhiRec] = []
+    alias_map: Dict[Tuple[str, int], int] = {}
+    def_stmt_of: Dict[Tuple[str, int], IRStatement] = {}
+    written_versions: Dict[str, Set[int]] = defaultdict(set)
+    phi_written_versions: Dict[str, Set[int]] = defaultdict(set)
+
+    def resolve_ver(var_name: str, ver: int) -> int:
+        seen: Set[int] = set()
+        cur = ver
+        while (var_name, cur) in alias_map and cur not in seen:
+            seen.add(cur)
+            nxt = alias_map[(var_name, cur)]
+            if nxt == cur:
+                break
+            cur = nxt
+        if cur != ver and (var_name, ver) in alias_map:
+            alias_map[(var_name, ver)] = cur
+        return cur
+
+    def new_ver(var_name: str) -> int:
+        v = next_version[var_name]
+        next_version[var_name] = v + 1
+        return v
+
+    def write_variable(var_name: str, blk: _SSABlock, ver: int) -> None:
+        current_def[var_name][blk] = ver
+
+    def try_remove_trivial_phi(phi: _PhiRec) -> int:
+        """Collapse phis whose operands all resolve to one value.
+
+        Implements the Braun et al. trivial-phi elimination pass with an
+        explicit worklist so long CFG chains do not recurse.  A phi whose
+        operands are all itself or a single other version is aliased to that
+        version, and its users are reconsidered because they may become
+        trivial in turn.
+        """
+        result = phi.target
+        worklist: List[_PhiRec] = [phi]
+        while worklist:
+            current = worklist.pop()
+            if current.dead:
+                continue
+            same: Optional[int] = None
+            trivial = True
+            for op in current.operands:
+                resolved = resolve_ver(current.var, op)
+                if resolved == current.target:
+                    continue
+                if same is None:
+                    same = resolved
+                elif resolved != same:
+                    trivial = False
+                    break
+            if not trivial:
+                continue
+            if same is None:
+                same = UNDEF
+            current.dead = True
+            alias_map[(current.var, current.target)] = same
+            if current is phi:
+                result = same
+            worklist.extend(current.users)
+        return resolve_ver(phi.var, result)
+
+    def _finish_phi(var_name: str, phi: _PhiRec) -> int:
+        operands: List[int] = []
+        defs = current_def[var_name]
+        for pred in phi.block.preds:
+            op = resolve_ver(var_name, defs[pred])
+            operands.append(op)
+            op_phi = phi_by_target.get((var_name, op))
+            if op_phi is not None and op_phi is not phi:
+                op_phi.users.add(phi)
+        phi.operands = operands
+        res = try_remove_trivial_phi(phi)
+        if defs.get(phi.block) == phi.target:
+            defs[phi.block] = res
+        return res
+
+    def _run_var_stack(var_name: str, initial_frames: List[Tuple]) -> None:
+        defs = current_def[var_name]
+        stack: List[Tuple] = initial_frames
+        while stack:
+            frame = stack.pop()
+            kind = frame[0]
+            if kind == "chain_fill":
+                _, chain, src_blk = frame
+                val = resolve_ver(var_name, defs[src_blk])
+                for step_blk in reversed(chain):
+                    defs[step_blk] = val
+                continue
+            if kind == "finish_phi":
+                _, phi = frame
+                _finish_phi(var_name, phi)
+                continue
+            _, blk = frame
+            if blk in defs:
+                continue
+            chain: List[_SSABlock] = []
+            cur = blk
+            visited_chain: Set[_SSABlock] = set()
+            while True:
+                if cur in defs:
+                    val = defs[cur]
+                    for step_blk in reversed(chain):
+                        defs[step_blk] = val
+                    break
+                if cur not in sealed_blocks:
+                    target = new_ver(var_name)
+                    phi = _PhiRec(var=var_name, block=cur, target=target)
+                    phi_by_target[(var_name, target)] = phi
+                    all_phis.append(phi)
+                    incomplete_phis[cur][var_name] = phi
+                    defs[cur] = target
+                    for step_blk in reversed(chain):
+                        defs[step_blk] = target
+                    break
+                preds = cur.preds
+                if not preds:
+                    val = entry_value_for[var_name]
+                    defs[cur] = val
+                    for step_blk in reversed(chain):
+                        defs[step_blk] = val
+                    break
+                if len(preds) == 1:
+                    chain.append(cur)
+                    visited_chain.add(cur)
+                    nxt = preds[0]
+                    if nxt in visited_chain:
+                        val = entry_value_for[var_name]
+                        for step_blk in reversed(chain):
+                            defs[step_blk] = val
+                        break
+                    cur = nxt
+                    continue
+                target = new_ver(var_name)
+                phi = _PhiRec(var=var_name, block=cur, target=target)
+                phi_by_target[(var_name, target)] = phi
+                all_phis.append(phi)
+                defs[cur] = target
+                if chain:
+                    stack.append(("chain_fill", chain, cur))
+                stack.append(("finish_phi", phi))
+                for pred in reversed(preds):
+                    if pred not in defs:
+                        stack.append(("resolve", pred))
+                break
+
+    def read_variable(var_name: str, blk: _SSABlock) -> int:
+        defs = current_def[var_name]
+        ver = defs.get(blk)
+        if ver is not None:
+            return ver
+        _run_var_stack(var_name, [("resolve", blk)])
+        return defs[blk]
+
+    def seal_block(blk: _SSABlock) -> None:
+        if blk in sealed_blocks:
+            return
+        pending = incomplete_phis.pop(blk, None)
+        sealed_blocks.add(blk)
+        if pending:
+            for var_name, phi in pending.items():
+                defs = current_def[var_name]
+                frames: List[Tuple] = [("finish_phi", phi)]
+                for pred in reversed(phi.block.preds):
+                    if pred not in defs:
+                        frames.append(("resolve", pred))
+                _run_var_stack(var_name, frames)
+
+    processed_blocks: Set[_SSABlock] = set()
+    raw_stmt_reads: Dict[int, Dict[str, int]] = {}
+    raw_stmt_writes: Dict[int, Dict[str, int]] = {}
+    raw_module_escapes: List[Tuple[str, int, IRStatement]] = []
+
+    def _irfunc_reads_scope_on_def(func_stmt: IRFunc) -> bool:
+        if func_stmt.decorator_list:
+            return True
+        args = getattr(func_stmt, "args", None)
+        if args is not None and (
+            any(d is not None for d in getattr(args, "defaults", ()) or ())
+            or any(d is not None for d in getattr(args, "kw_defaults", ()) or ())
+        ):
+            return True
+        if getattr(getattr(func_stmt, "stmt", None), "type_params", ()):
+            return True
+        return False
+
+    for blk in rpo_blocks:
+        if all(p in processed_blocks for p in blk.preds):
+            seal_block(blk)
+        for stmt_idx, stmt in blk.stmts:
+            reads_here: Dict[str, int] = {}
+            for load_name in raw_rpo_stmts_loads[stmt_idx]:
+                if load_name in eligible_vars:
+                    reads_here[load_name] = read_variable(load_name, blk)
+            if reads_here:
+                raw_stmt_reads[stmt_idx] = reads_here
+
+            if is_module:
+                if isinstance(stmt, IRImport):
+                    for g_name, g_kind in eligible_vars.items():
+                        if g_kind is VariableKind.GLOBAL:
+                            g_ver = read_variable(g_name, blk)
+                            raw_module_escapes.append((g_name, g_ver, stmt))
+                elif (
+                    isinstance(
+                        stmt,
+                        (
+                            IRCall,
+                            IRClass,
+                            IRLoadAttr,
+                            IRStoreAttr,
+                            IRLoadSubscr,
+                            IRStoreSubscr,
+                            IRYield,
+                            IRAwait,
+                            IRRaise,
+                            IRDel,
+                        ),
+                    )
+                    or (isinstance(stmt, IRFunc) and _irfunc_reads_scope_on_def(stmt))
+                    or (
+                        isinstance(stmt, IRAssign)
+                        and isinstance(
+                            stmt.get_rval(),
+                            (ast.Attribute, ast.Subscript, ast.BinOp, ast.UnaryOp, ast.Compare),
+                        )
+                    )
+                ):
+                    for g_name in globals_read_by_subscopes:
+                        if eligible_vars.get(g_name) is VariableKind.GLOBAL:
+                            g_ver = read_variable(g_name, blk)
+                            raw_module_escapes.append((g_name, g_ver, stmt))
+
+            stores = raw_rpo_stmts_stores[stmt_idx]
+            writes_here: Dict[str, int] = {}
+            for store_name in sorted(stores):
+                if store_name in eligible_vars:
+                    v = new_ver(store_name)
+                    write_variable(store_name, blk, v)
+                    writes_here[store_name] = v
+                    def_stmt_of[(store_name, v)] = stmt
+                    written_versions[store_name].add(v)
+            if writes_here:
+                raw_stmt_writes[stmt_idx] = writes_here
+
+        processed_blocks.add(blk)
+
+    for blk in rpo_blocks:
+        if blk not in sealed_blocks:
+            seal_block(blk)
+
+    # Record live versions at module exit blocks for globals only.
+    raw_exit_versions: Dict[str, Set[int]] = defaultdict(set)
+    if is_module:
+        exit_global_vars = tuple(
+            var_name for var_name, kind in eligible_vars.items() if kind is VariableKind.GLOBAL
+        )
+        for blk in rpo_blocks:
+            if not blk.is_exit:
+                continue
+            for var_name in exit_global_vars:
+                raw_exit_versions[var_name].add(read_variable(var_name, blk))
+
+    # Build final non-dead Phis, resolving all aliases.
+    live_phis: List[_PhiRec] = []
+    block_site: Dict[_SSABlock, Optional[IRStatement]] = {}
+    for blk in rpo_blocks:
+        site = next((s for _, s in blk.stmts if not isinstance(s, (Label, IRPass))), None)
+        block_site[blk] = site
+
+    for phi in all_phis:
+        if phi.dead:
+            continue
+        var_name = phi.var
+        target = resolve_ver(var_name, phi.target)
+        if target != phi.target or target == UNDEF:
+            continue
+        live_phis.append(phi)
+        phi_written_versions[var_name].add(target)
+
+    # Decide which variables collapse cleanly back to single unversioned binding.
+    # For each variable, compute every version observed anywhere in resolved uses/defs.
+    observed_versions: Dict[str, Set[int]] = defaultdict(set)
+    for stmt_idx, reads in raw_stmt_reads.items():
+        for name, ver in reads.items():
+            observed_versions[name].add(resolve_ver(name, ver))
+    for stmt_idx, writes in raw_stmt_writes.items():
+        for name, ver in writes.items():
+            observed_versions[name].add(resolve_ver(name, ver))
+    for phi in live_phis:
+        observed_versions[phi.var].add(phi.target)
+        for op in phi.operands:
+            observed_versions[phi.var].add(resolve_ver(phi.var, op))
+    for name, vers in raw_exit_versions.items():
+        for ver in vers:
+            observed_versions[name].add(resolve_ver(name, ver))
+    for name, ver, _ in raw_module_escapes:
+        observed_versions[name].add(resolve_ver(name, ver))
+
+    collapse_to_unversioned: Dict[str, bool] = {}
+    for name in eligible_vars:
+        if name in func_arg_names:
+            collapse_to_unversioned[name] = not written_versions.get(name)
+            continue
+        obs = observed_versions.get(name, set())
+        real_obs = {v for v in obs if v > 0}
+        has_undef = UNDEF in obs or ENTRY_VER in obs
+        collapse_to_unversioned[name] = (
+            not has_undef and not phi_written_versions.get(name) and len(real_obs) <= 1
+        )
+
+    def make_ssa_var(var_name: str, resolved_ver: int) -> Variable:
+        kind = eligible_vars[var_name]
+        if resolved_ver in (UNDEF, ENTRY_VER):
+            return variable_factory.make_variable(var_name, kind, ssa_version=None)
+        if collapse_to_unversioned.get(var_name):
+            return variable_factory.make_variable(var_name, kind, ssa_version=None)
+        return variable_factory.make_variable(var_name, kind, ssa_version=resolved_ver)
+
+    stmt_reads: Dict[int, Dict[str, Variable]] = {}
+    for stmt_idx, reads in raw_stmt_reads.items():
+        stmt_reads[stmt_idx] = {
+            name: make_ssa_var(name, resolve_ver(name, ver)) for name, ver in reads.items()
+        }
+
+    stmt_writes: Dict[int, Dict[str, Variable]] = {}
+    for stmt_idx, writes in raw_stmt_writes.items():
+        stmt_writes[stmt_idx] = {
+            name: make_ssa_var(name, resolve_ver(name, ver)) for name, ver in writes.items()
+        }
+
+    phi_copies_list: List[Tuple[Variable, Variable, Optional[IRStatement]]] = []
+    seen_phi_edges: Set[Tuple[Variable, Variable]] = set()
+    phi_def_site: Dict[Tuple[str, int], Optional[IRStatement]] = {}
+    for phi in live_phis:
+        var_name = phi.var
+        if collapse_to_unversioned.get(var_name):
+            continue
+        tgt_var = make_ssa_var(var_name, phi.target)
+        site = block_site.get(phi.block)
+        first_real_site = site
+        for raw_op in phi.operands:
+            op = resolve_ver(var_name, raw_op)
+            if op == UNDEF or op == phi.target:
+                continue
+            src_var = make_ssa_var(var_name, op)
+            if first_real_site is None:
+                first_real_site = def_stmt_of.get((var_name, op)) or phi_def_site.get(
+                    (var_name, op)
+                )
+            edge_key = (src_var, tgt_var)
+            if src_var != tgt_var and edge_key not in seen_phi_edges:
+                seen_phi_edges.add(edge_key)
+                phi_copies_list.append(
+                    (
+                        src_var,
+                        tgt_var,
+                        def_stmt_of.get((var_name, op)) or site,
+                    )
+                )
+        if first_real_site is not None:
+            phi_def_site[(var_name, phi.target)] = first_real_site
+
+    module_publish_list: List[Tuple[Variable, Variable, Optional[IRStatement]]] = []
+    seen_pub_edges: Set[Tuple[Variable, Variable]] = set()
+    live_variables: Dict[str, FrozenSet[Variable]] = {}
+
+    if is_module:
+        for name, kind in eligible_vars.items():
+            if collapse_to_unversioned.get(name):
+                continue
+            canon = variable_factory.make_variable(name, kind, ssa_version=None)
+            live_variables[name] = frozenset((canon,))
+            for raw_ver in raw_exit_versions.get(name, ()):
+                ver = resolve_ver(name, raw_ver)
+                if ver <= 0:
+                    continue
+                src_var = make_ssa_var(name, ver)
+                if src_var != canon and (src_var, canon) not in seen_pub_edges:
+                    seen_pub_edges.add((src_var, canon))
+                    site = def_stmt_of.get((name, ver)) or phi_def_site.get((name, ver))
+                    module_publish_list.append((src_var, canon, site))
+        for g_name, g_ver_raw, esc_stmt in raw_module_escapes:
+            if collapse_to_unversioned.get(g_name):
+                continue
+            ver = resolve_ver(g_name, g_ver_raw)
+            if ver <= 0:
+                continue
+            canon = variable_factory.make_variable(g_name, eligible_vars[g_name], ssa_version=None)
+            src_var = make_ssa_var(g_name, ver)
+            if src_var != canon and (src_var, canon) not in seen_pub_edges:
+                seen_pub_edges.add((src_var, canon))
+                site = def_stmt_of.get((g_name, ver)) or phi_def_site.get((g_name, ver)) or esc_stmt
+                module_publish_list.append((src_var, canon, site))
+    else:
+        for name in eligible_vars:
+            if collapse_to_unversioned.get(name):
+                continue
+            live_set: Set[Variable] = set()
+            for raw_ver in raw_exit_versions.get(name, ()):
+                ver = resolve_ver(name, raw_ver)
+                if ver == UNDEF:
+                    continue
+                live_set.add(make_ssa_var(name, ver))
+            if live_set:
+                live_variables[name] = frozenset(live_set)
+
+    seen_stmt_indices: Set[int] = set()
+    reachable_stmts: List[Tuple[int, IRStatement]] = []
+    for blk in rpo_blocks:
+        for idx, stmt in blk.stmts:
+            if idx not in seen_stmt_indices:
+                seen_stmt_indices.add(idx)
+                reachable_stmts.append((idx, stmt))
+
+    return SSAScopePlan(
+        scope=scope,
+        is_module=is_module,
+        eligible_vars=eligible_vars,
+        reachable_stmts=tuple(reachable_stmts),
+        stmt_reads=stmt_reads,
+        stmt_writes=stmt_writes,
+        phi_copies=tuple(phi_copies_list),
+        module_publish_copies=tuple(module_publish_list),
+        live_variables=live_variables,
+    )

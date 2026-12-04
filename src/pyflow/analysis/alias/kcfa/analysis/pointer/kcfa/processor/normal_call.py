@@ -844,6 +844,18 @@ class PythonCallService(Processor):
             params=argument_source_signature(args, kwargs, receiver=holder_obj),
         )
 
+        if self._try_closed_summary_call(
+            solver=solver,
+            scope=scope,
+            context=context,
+            call=call,
+            callable_obj=method_obj,
+            func_ir=func_ir,
+            call_context=call_context,
+            self_var=self_var,
+        ):
+            return True
+
         logger.debug(f"Handling function call: {call.call_site} -> {method_obj.alloc_site.stmt}")
 
         definition_scope = method_obj.container_scope
@@ -976,6 +988,18 @@ class PythonCallService(Processor):
             params=argument_source_signature(args, kwargs),
         )
 
+        if self._try_closed_summary_call(
+            solver=solver,
+            scope=scope,
+            context=context,
+            call=call,
+            callable_obj=func_obj,
+            func_ir=func_ir,
+            call_context=call_context,
+            self_var=None,
+        ):
+            return True
+
         logger.debug(f"Handling function call: {call.call_site} -> {func_obj.alloc_site.stmt}")
 
         definition_scope = func_obj.container_scope
@@ -1047,6 +1071,166 @@ class PythonCallService(Processor):
                 callee_type="function",
             )
 
+        return True
+
+    @staticmethod
+    def _match_closed_call_args(
+        solver: "PointerSolver",
+        scope: "Scope",
+        context: "AbstractContext",
+        func_ir: IRFunc,
+        call: "CallConstraint",
+        self_var: Optional["Ctx[Variable]"],
+    ):
+        if any(call.starred) or any(name is None for name, _ in call.kwargs):
+            return None
+        func_args = getattr(func_ir, "args", None)
+        if func_args is None:
+            return () if not call.args and not call.kwargs and self_var is None else None
+        if func_args.vararg is not None or func_args.kwarg is not None:
+            return None
+        posonly = tuple(getattr(func_args, "posonlyargs", ()) or ())
+        regular = tuple(getattr(func_args, "args", ()) or ())
+        kwonly = tuple(getattr(func_args, "kwonlyargs", ()) or ())
+        pos_params = posonly + regular
+        total_params = len(pos_params) + len(kwonly)
+
+        pos_supplied = []
+        if self_var is not None:
+            pos_supplied.append(self_var)
+        for arg in call.args:
+            pos_supplied.append(solver.state.get_variable(scope, context, arg))
+        if len(pos_supplied) > len(pos_params):
+            return None
+
+        matched = [None] * total_params
+        for idx, val in enumerate(pos_supplied):
+            matched[idx] = val
+
+        pos_kw_map = {param.arg: len(posonly) + idx for idx, param in enumerate(regular)}
+        kwonly_map = {param.arg: len(pos_params) + idx for idx, param in enumerate(kwonly)}
+        for kw_name, kw_arg in call.kwargs:
+            if kw_name in pos_kw_map:
+                target_idx = pos_kw_map[kw_name]
+                if matched[target_idx] is not None:
+                    return None
+                matched[target_idx] = solver.state.get_variable(scope, context, kw_arg)
+            elif kw_name in kwonly_map:
+                target_idx = kwonly_map[kw_name]
+                if matched[target_idx] is not None:
+                    return None
+                matched[target_idx] = solver.state.get_variable(scope, context, kw_arg)
+            else:
+                return None
+
+        if any(slot is None for slot in matched):
+            return None
+        return tuple(matched)
+
+    def _try_closed_summary_call(
+        self,
+        *,
+        solver: "PointerSolver",
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        callable_obj: "FunctionObject",
+        func_ir: IRFunc,
+        call_context: "AbstractContext",
+        self_var: Optional["Ctx[Variable]"],
+    ) -> bool:
+        if not getattr(solver.config, "modular_summaries", True):
+            return False
+        definition_scope = callable_obj.container_scope
+        def_module_ir = getattr(getattr(definition_scope, "module", None), "stmt", None)
+        if (
+            def_module_ir is None
+            or def_module_ir in solver._active_scc
+            or def_module_ir in solver._non_closable_modules
+            or def_module_ir not in solver._hydrated_summaries
+        ):
+            return False
+
+        matched_vars = self._match_closed_call_args(solver, scope, context, func_ir, call, self_var)
+        if matched_vars is None:
+            return False
+
+        summary = solver._closed_function_summaries.get(func_ir)
+        if summary is None:
+            if solver.ir_translator is None:
+                return False
+            old_scope = solver.ir_translator._current_scope
+            solver.ir_translator._current_scope = func_ir
+            try:
+                body_constraints = solver.ir_translator.translate_function(func_ir)
+            except Exception:
+                return False
+            finally:
+                solver.ir_translator._current_scope = old_scope
+
+            from ..module_analysis import compute_closed_function_summary
+
+            empty_ctx = (
+                solver.context_selector.empty_context() if solver.context_selector else context
+            )
+            summary = compute_closed_function_summary(
+                func_ir,
+                body_constraints,
+                index_sensitive=solver.config.index_sensitive,
+                scope_manager=solver.state.scope_manager,
+                arena=solver.state.arena,
+                empty_context=empty_ctx,
+            )
+            solver._closed_function_summaries[func_ir] = summary
+
+        if not summary.summary_closed:
+            return False
+
+        body_obj = self._body_function(callable_obj) if self_var is not None else callable_obj
+        callee_scope = Scope.new(
+            body_obj,
+            definition_scope.module,
+            call_context,
+            func_ir,
+            definition_scope,
+        )
+        if func_ir.is_static_method:
+            call_kind = CallKind.STATIC
+        elif self_var is not None and func_ir.is_class_method:
+            call_kind = CallKind.CLASS
+        elif self_var is not None:
+            call_kind = CallKind.INSTANCE
+        else:
+            call_kind = CallKind.FUNCTION
+
+        call_edge = CallEdge(
+            kind=call_kind,
+            callsite=Ctx(context, scope, call.call_site),
+            callee=callee_scope,
+        )
+        if call.target is not None:
+            target_var = solver.state.get_variable(scope, context, call.target)
+            for param_idx in summary.param_to_return:
+                solver.state._add_var_points_flow(matched_vars[param_idx], target_var)
+            if summary.return_objects is not None and not summary.return_objects.is_empty():
+                solver.handle_new_points_to(target_var, scope, summary.return_objects)
+
+        solver.state.call_graph.add_edge(call_edge)
+        if solver._debug_monitor and solver._debug_monitor.enabled:
+            caller_name = str(
+                scope.stmt.get_qualname() if hasattr(scope.stmt, "get_qualname") else scope.stmt
+            )
+            callee_name = str(
+                call_edge.callee.stmt.get_qualname()
+                if hasattr(call_edge.callee.stmt, "get_qualname")
+                else call_edge.callee.stmt
+            )
+            solver._debug_monitor.record_call_edge_created(
+                caller=caller_name,
+                callee=callee_name,
+                call_site=str(call.call_site),
+                callee_type="method" if self_var is not None else "function",
+            )
         return True
 
     @staticmethod

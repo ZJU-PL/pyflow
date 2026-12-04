@@ -130,6 +130,17 @@ class PointerAnalysis(AnalysisDriver):
         module_obj = ModuleObject(empty_context, alloc_site, entry_scope)
         ctx_scope = Scope(scope, None, empty_context, None, None)
         self.state.set_internal_scope(module_obj, ctx_scope)
+        self.solver._modules.add(scope)
+        self.solver._module_objects[scope] = module_obj
+        if getattr(self.kcfa_config, "modular_summaries", True):
+            sccs, mod_to_scc = self.solver._get_module_sccs()
+            scc_idx = mod_to_scc.get(scope)
+            entry_scc = set(sccs[scc_idx]) if scc_idx is not None else {scope}
+            self.solver._active_scc = entry_scc
+            self.solver._solving_modules = set(entry_scc)
+        else:
+            self.solver._active_scc = {scope}
+            self.solver._solving_modules = {scope}
 
         truncated_imports = []
         for module, stmt, depth in self.world.truncated_imports:

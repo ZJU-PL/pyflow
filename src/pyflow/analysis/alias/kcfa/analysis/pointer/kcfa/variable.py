@@ -45,6 +45,7 @@ class Variable:
 
     name: str
     kind: VariableKind = VariableKind.LOCAL
+    ssa_version: Optional[int] = None
     _cached_hash: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self):
@@ -54,7 +55,10 @@ class Variable:
         assert isinstance(
             self.kind, VariableKind
         ), f"Variable kind must be a VariableKind, but got {type(self.kind)}"
-        object.__setattr__(self, "_cached_hash", hash((self.name, self.kind)))
+        assert self.ssa_version is None or isinstance(
+            self.ssa_version, int
+        ), f"ssa_version must be an int or None, but got {type(self.ssa_version)}"
+        object.__setattr__(self, "_cached_hash", hash((self.name, self.kind, self.ssa_version)))
 
     def __hash__(self) -> int:
         return self._cached_hash
@@ -66,12 +70,18 @@ class Variable:
             return False
         if self._cached_hash != other._cached_hash:
             return False
-        return self.name == other.name and self.kind == other.kind
+        return (
+            self.name == other.name
+            and self.kind == other.kind
+            and self.ssa_version == other.ssa_version
+        )
 
     def __str__(self) -> str:
-        """String representation: name@kind"""
+        """String representation: [kind]name or [kind]name#ssa"""
         assert self.name is not None, "Variable name is required"
-        return f"[{self.kind.value}]{self.name}"
+        if self.ssa_version is None:
+            return f"[{self.kind.value}]{self.name}"
+        return f"[{self.kind.value}]{self.name}#{self.ssa_version}"
 
     @property
     def is_temporary(self) -> bool:
@@ -143,19 +153,14 @@ class VariableFactory:
         """
         pass
 
-    def make_variable(self, name: str, kind: VariableKind = VariableKind.LOCAL) -> Variable:
-        """Create variable with given attributes.
-
-        Args:
-            name: Variable name
-            scope: Enclosing scope
-            context: Analysis context
-            kind: Variable kind
-
-        Returns:
-            Created variable
-        """
-        return Variable(name=name, kind=kind)
+    def make_variable(
+        self,
+        name: str,
+        kind: VariableKind = VariableKind.LOCAL,
+        ssa_version: Optional[int] = None,
+    ) -> Variable:
+        """Create variable with given attributes."""
+        return Variable(name=name, kind=kind, ssa_version=ssa_version)
 
     def make_field_access(self, obj: "AbstractObject", field: "Field") -> FieldAccess:
         """Create field access for variable.

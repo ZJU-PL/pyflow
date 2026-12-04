@@ -9,8 +9,9 @@ import re
 from typing import Optional, List, Dict
 
 DEFAULT_MAX_ITERATIONS = 500_000
+DEFAULT_SUMMARY_MAX_ITERATIONS = 50_000
 
-__all__ = ["Config", "DEFAULT_MAX_ITERATIONS"]
+__all__ = ["Config", "DEFAULT_MAX_ITERATIONS", "DEFAULT_SUMMARY_MAX_ITERATIONS"]
 
 
 @dataclass(frozen=True)
@@ -62,6 +63,10 @@ class Config:
     native_effects: Optional[List[Dict]] = None
     worklist_policy: str = "fifo"
     worklist_seed: int = 0
+    flow_sensitive_ssa: bool = True
+    modular_summaries: bool = True
+    summary_max_iterations: int = DEFAULT_SUMMARY_MAX_ITERATIONS
+    lazy_builtins: bool = True
 
     # Debug monitoring options
     enable_debug_monitor: bool = False
@@ -117,6 +122,10 @@ class Config:
             "native_effects": self.native_effects,
             "worklist_policy": self.worklist_policy,
             "worklist_seed": self.worklist_seed,
+            "flow_sensitive_ssa": self.flow_sensitive_ssa,
+            "modular_summaries": self.modular_summaries,
+            "summary_max_iterations": self.summary_max_iterations,
+            "lazy_builtins": self.lazy_builtins,
             "enable_debug_monitor": self.enable_debug_monitor,
             "debug_log_interval": self.debug_log_interval,
             "track_object_flow": self.track_object_flow,
@@ -131,6 +140,9 @@ class Config:
         """Validate configuration."""
         if self.max_iterations <= 0:
             raise ValueError("max_iterations must be positive")
+
+        if self.summary_max_iterations <= 0:
+            raise ValueError("summary_max_iterations must be positive")
 
         if self.log_level not in ("DEBUG", "INFO", "WARNING", "ERROR"):
             raise ValueError(f"Invalid log level: {self.log_level}")
