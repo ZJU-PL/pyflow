@@ -157,6 +157,15 @@ pointer-flow deltas converge to a schedule-independent may-analysis result</p></
 and raw-member operations uniformly to user and builtin type references</p></li>
 <li><p><strong>Explicit Class State</strong>: Class construction exposes one of <code class="docutils literal notranslate"><span class="pre">Pending</span></code>,
 <code class="docutils literal notranslate"><span class="pre">Feasible</span></code>, <code class="docutils literal notranslate"><span class="pre">Invalid</span></code>, or <code class="docutils literal notranslate"><span class="pre">Unknown</span></code> to call resolution</p></li>
+<li><p><strong>Flow-Sensitive SSA Strong Updates</strong>: Exception-aware Braun SSA over
+local variables and non-escaped module globals kills dead overwrites before
+branch/loop joins while keeping loops, <code class="docutils literal notranslate"><span class="pre">try</span></code>/<code class="docutils literal notranslate"><span class="pre">except</span></code>/<code class="docutils literal notranslate"><span class="pre">finally</span></code>, and
+closure/<code class="docutils literal notranslate"><span class="pre">global</span></code>/<code class="docutils literal notranslate"><span class="pre">nonlocal</span></code> captures sound (<code class="docutils literal notranslate"><span class="pre">flow_sensitive_ssa</span></code>)</p></li>
+<li><p><strong>Compositional SCC Module Summaries</strong>: Analyzes non-entry strongly
+connected components in the static import graph in isolated per-SCC
+fixpoints (bounded by <code class="docutils literal notranslate"><span class="pre">summary_max_iterations</span></code>) with O(1) closed-function
+fast paths for pure helpers (<code class="docutils literal notranslate"><span class="pre">modular_summaries</span></code>) and AST-driven lazy
+builtin initialization (<code class="docutils literal notranslate"><span class="pre">lazy_builtins</span></code>)</p></li>
 <li><p><strong>Points-To Queries</strong>: Answer what objects a variable or expression may
 reference</p></li>
 <li><p><strong>Read-Only Result Facade</strong>: Fixed-point field queries never allocate heap
