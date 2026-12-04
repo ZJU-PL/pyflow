@@ -754,8 +754,12 @@ def extract_scc_summaries(
             }
         )
 
+    batch_uid = (
+        scc_uid,
+        tuple(m.get_qualname() for m in materialized_mods),
+    )
     payload = SCCSummaryPayload(
-        scc_uid=scc_uid,
+        scc_uid=batch_uid,
         imported_modules=tuple(
             m for m in sub_solver._hydrated_summaries.keys() if m not in materialized_set
         ),

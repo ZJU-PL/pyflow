@@ -478,3 +478,58 @@ y = late_dyn.load_both()
     assert result.complete is True
     assert result.points_to("x")
     assert result.points_to("x") == result.points_to("y")
+
+
+def test_split_scc_trigger_hydrates_subsequent_modules_in_same_scc(tmp_path) -> None:
+    (tmp_path / "scc_a.py").write_text(
+        """
+class Base:
+    def run(self):
+        return "base"
+
+def lazy_use_b():
+    import scc_b
+    return scc_b.make()
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "scc_b.py").write_text(
+        """
+from scc_a import Base
+
+class Token:
+    pass
+
+def make():
+    return Token()
+
+def wrap(base_cls):
+    return Base()
+""",
+        encoding="utf-8",
+    )
+    entry = tmp_path / "main.py"
+    entry.write_text(
+        """
+import scc_a
+import scc_b
+
+made = scc_b.make()
+wrapped = scc_b.wrap(scc_a.Base)
+""",
+        encoding="utf-8",
+    )
+
+    modular = PointerAnalysis.from_project(
+        entry, project_path=tmp_path, k=1, modular_summaries=True
+    ).run()
+    monolithic = PointerAnalysis.from_project(
+        entry, project_path=tmp_path, k=1, modular_summaries=False
+    ).run()
+
+    assert modular.complete is True
+    assert monolithic.complete is True
+    assert modular.points_to("made") == monolithic.points_to("made")
+    assert modular.points_to("wrapped") == monolithic.points_to("wrapped")
+    assert any("Token" in obj for obj in modular.points_to("made"))
+    assert any("Base" in obj for obj in modular.points_to("wrapped"))

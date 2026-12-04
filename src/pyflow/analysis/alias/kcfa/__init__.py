@@ -34,11 +34,29 @@ from pyflow.analysis.alias.kcfa.bridge import (
     PointerAnalysis,
     PointerAnalysisResult,
 )
+from pyflow.analysis.alias.kcfa.evaluation import (
+    ClientComparisonReport,
+    ClientPrecisionReport,
+    DynamicRecallReport,
+    DynamicTrace,
+    compare_client_reports,
+    evaluate_clients,
+    evaluate_dynamic_recall,
+    trace_python_execution,
+)
 
 __all__ = [
     "AliasStatus",
     "BindingId",
+    "ClientComparisonReport",
+    "ClientPrecisionReport",
+    "DynamicRecallReport",
+    "DynamicTrace",
     "PointsToQueryResult",
     "PointerAnalysis",
     "PointerAnalysisResult",
+    "compare_client_reports",
+    "evaluate_clients",
+    "evaluate_dynamic_recall",
+    "trace_python_execution",
 ]
