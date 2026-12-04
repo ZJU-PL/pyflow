@@ -2026,6 +2026,34 @@ class IRTranslator:
             scope = getattr(self.scope_manager, "father", {}).get(scope)
         return scope
 
+    def _collect_star_export_names(
+        self, module_ir: "IRModule", visited: Optional[Set["IRModule"]] = None
+    ) -> Set[str]:
+        """Collect public export names from ``module_ir`` including transitive ``*`` re-exports."""
+        if visited is None:
+            visited = set()
+        if module_ir in visited:
+            return set()
+        visited.add(module_ir)
+        exported: Set[str] = set()
+        graph = self.scope_manager.get_module_graph() if self.scope_manager is not None else None
+        for statement in self.scope_manager.get_ir(module_ir, "ir") or ():
+            if isinstance(statement, (IRClass, IRFunc)):
+                exported.add(statement.name)
+            elif isinstance(statement, IRImport):
+                if getattr(statement, "name", None) == "*":
+                    if graph is not None:
+                        sub_mod = graph.get_succ_module(module_ir, statement)
+                        if sub_mod is not None:
+                            exported.update(self._collect_star_export_names(sub_mod, visited))
+                else:
+                    exported.update(name for name in statement.get_stores() if name and name != "*")
+            else:
+                exported.update(statement.get_stores())
+        return {
+            name for name in exported if name and name.isidentifier() and not name.startswith("_")
+        }
+
     def _translate_import(self, stmt: IRImport) -> List["Constraint"]:
         """Translate import statement with transitive analysis."""
         constraints = []
@@ -2067,15 +2095,7 @@ class IRTranslator:
                     )
                 )
             else:
-                exported = set()
-                for statement in self.scope_manager.get_ir(module_ir, "ir") or ():
-                    if isinstance(statement, (IRClass, IRFunc)):
-                        exported.add(statement.name)
-                    else:
-                        exported.update(statement.get_stores())
-                exported = {
-                    name for name in exported if name.isidentifier() and not name.startswith("_")
-                }
+                exported = self._collect_star_export_names(module_ir)
                 for exported_name in sorted(exported):
                     local_var = self._make_variable(exported_name, for_store=True)
                     constraints.append(

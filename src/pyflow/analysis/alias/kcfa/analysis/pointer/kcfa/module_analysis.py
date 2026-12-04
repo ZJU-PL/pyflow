@@ -31,7 +31,7 @@ from .builtin_api_handler import BuiltinSummaryManager
 from .ir_translator import IRTranslator
 from .module_summary import ClassSummary, FunctionSummary, ModuleSummary, SCCSummaryPayload
 from .object import AllocKind, AllocSite, ConstantObject, ModuleObject
-from .pointer_flow_graph import PointerFlowGraph
+from .pointer_flow_graph import NormalNode, PointerFlowGraph
 from .points_to_set import PointsToSet
 from .state import PointerAnalysisState
 from .unknown_tracker import UnknownKind
@@ -344,6 +344,8 @@ def solve_dependency_scc(
     scc_set = set(scc_modules)
     sub_solver._is_summary_solver = True
     sub_solver._shared_module_summaries = parent_solver._shared_module_summaries
+    sub_solver._unresolved_project_imports = parent_solver._unresolved_project_imports
+    sub_solver._truncated_project_imports = parent_solver._truncated_project_imports
     sub_solver._active_scc = scc_set
     sub_solver._solving_modules = parent_solver._solving_modules | scc_set
 
@@ -353,6 +355,18 @@ def solve_dependency_scc(
     sub_solver._module_objects[trigger_module_ir] = module_obj
     ctx_scope = Scope.new(module_obj, None, empty_context, trigger_module_ir, None)
     sub_state.set_internal_scope(module_obj, ctx_scope)
+    for msg in sub_solver._truncated_project_imports.get(trigger_module_ir, ()):
+        sub_solver.mark_semantic_incomplete(
+            scopes=(ctx_scope,),
+            kind=UnknownKind.IMPORT_DEPTH.value,
+            message=msg,
+        )
+    for msg in sub_solver._unresolved_project_imports.get(trigger_module_ir, ()):
+        sub_solver.mark_semantic_incomplete(
+            scopes=(ctx_scope,),
+            kind=UnknownKind.IMPORT_NOT_FOUND.value,
+            message=msg,
+        )
     sub_solver.initialize_builtins(ctx_scope, empty_context)
 
     try:
@@ -451,6 +465,7 @@ def extract_scc_summaries(
     scope_vars: Dict[Any, PointsToSet] = {}
     query_scope_vars: Dict[Any, PointsToSet] = {}
     heap_fields: Dict[Any, PointsToSet] = {}
+    pfg_node_pts: Dict[Any, PointsToSet] = {}
     var_buckets_map: Dict[Any, Dict[Any, Any]] = defaultdict(dict)
     query_var_buckets_map: Dict[Any, Dict[Any, Any]] = defaultdict(dict)
     super_mask = arena.super_mask
@@ -464,6 +479,12 @@ def extract_scc_summaries(
 
     for key_var, pts in env_entries:
         if type(key_var) is not Ctx:
+            if type(key_var) is not NormalNode:
+                prev_pts = sub_solver._hydrated_pfg_node_pts.get(key_var, empty_pts)
+                if pts is not prev_pts:
+                    delta = pts - prev_pts
+                    if not delta.is_empty():
+                        pfg_node_pts[key_var] = delta
             continue
         content = key_var.content
         if type(content) is Variable:
@@ -631,6 +652,23 @@ def extract_scc_summaries(
         if len(raw_call_edges) > len(sub_solver._hydrated_call_edges)
         else ()
     )
+    raw_pfg_edges = sub_state.pointer_flow_graph.get_edges()
+    pfg_edges = (
+        tuple(edge for edge in raw_pfg_edges if edge not in sub_solver._hydrated_pfg_edges)
+        if len(raw_pfg_edges) > len(sub_solver._hydrated_pfg_edges)
+        else ()
+    )
+    class_inheritance_lookups: Dict[Any, FrozenSet[Tuple[Any, Any]]] = {}
+    for cls_obj, entries in sub_state._class_inheritance_lookups.items():
+        diff = set(entries) - sub_solver._hydrated_class_inheritance_lookups.get(cls_obj, set())
+        if diff:
+            class_inheritance_lookups[cls_obj] = frozenset(diff)
+    dynamic_attr_readers: List[Tuple[Any, Any, Any, Any]] = []
+    for base_obj, reader_list in sub_state._pending_dynamic_attr_readers.items():
+        for r_scope, r_ctx, target_ctx in reader_list:
+            item = (base_obj, r_scope, r_ctx, target_ctx)
+            if item not in sub_solver._hydrated_dynamic_attr_readers:
+                dynamic_attr_readers.append(item)
     semantic_events = tuple(
         event
         for idx, event in enumerate(sub_state._semantic_events)
@@ -782,6 +820,8 @@ def extract_scc_summaries(
         effective_base_sequences=effective_base_sequences,
         class_slots=class_slots,
         class_hierarchy_bases=tuple(hierarchy_bases),
+        class_inheritance_lookups=class_inheritance_lookups,
+        dynamic_attr_readers=tuple(dynamic_attr_readers),
         enum_member_names=enum_member_names,
         enum_members_installed=enum_members_installed,
         enum_bound_classes=enum_bound_classes,
@@ -790,6 +830,8 @@ def extract_scc_summaries(
         ssa_live_bindings=ssa_live_bindings,
         closed_functions=closed_functions,
         call_edges=call_edges,
+        pfg_edges=pfg_edges,
+        pfg_node_pts=pfg_node_pts,
         semantic_events=semantic_events,
         constraint_definitions=constraint_definitions,
         constraints=tuple(new_constraints),

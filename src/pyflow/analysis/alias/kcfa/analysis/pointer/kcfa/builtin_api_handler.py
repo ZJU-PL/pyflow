@@ -61,6 +61,7 @@ from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.object import (
     DictObject,
     SetObject,
     TupleObject,
+    ModuleObject,
     NativeObject,
     ObjectFactory,
 )
@@ -527,7 +528,7 @@ class BuiltinAPIHandler:
             "capitalize": self._handle_string_result,
             "title": self._handle_string_result,
             "swapcase": self._handle_string_result,
-            "join": self._handle_string_result,
+            "join": self._handle_string_join,
             "replace": self._handle_string_result,
             "removeprefix": self._handle_string_result,
             "removesuffix": self._handle_string_result,
@@ -628,6 +629,7 @@ class BuiltinAPIHandler:
             "hasattr": self._handle_hasattr,
             "delattr": self._handle_delattr,
             "vars": self._handle_vars,
+            "dir": self._handle_dir,
             "_namedtuple_init": self._handle_namedtuple_init,
             "globals": self._handle_globals,
             "locals": self._handle_locals,
@@ -3124,6 +3126,81 @@ class BuiltinAPIHandler:
 
         return constraints
 
+    def _handle_dir(
+        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
+    ) -> List["Constraint"]:
+        """Handle dir(obj): expose module/object attribute names as string constants."""
+        if not call.target:
+            return []
+        alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.LIST)
+        constraints: List["Constraint"] = [
+            AllocConstraint(target=call.target, alloc_site=alloc_site)
+        ]
+        elem_var = self._make_temp_var("dir_elem", call)
+        constraints.append(
+            AllocConstraint(
+                target=elem_var,
+                alloc_site=AllocSite(stmt=call.stmt, kind=AllocKind.STRING),
+            )
+        )
+        constraints.append(StoreConstraint(base=call.target, field=elem(), source=elem_var))
+        solver = self._solver
+        if solver is None or not call.args:
+            return constraints
+
+        arg_ctx = self.state.get_variable(scope, context, call.args[0])
+        target_ctx = self.state.get_variable(scope, context, call.target)
+        emitted_names: Set[str] = set()
+
+        def populate_dir() -> None:
+            list_objs = [
+                obj for obj in self.state.get_points_to(target_ctx) if isinstance(obj, ListObject)
+            ]
+            if not list_objs:
+                return
+            discovered: Set[str] = set()
+            for obj in self.state.get_points_to(arg_ctx):
+                if isinstance(obj, ModuleObject):
+                    mod_scope = self.state.get_internal_scope(obj)
+                    if mod_scope is not None:
+                        discovered.update(solver._module_bound_names(mod_scope))
+                        mod_ir = getattr(mod_scope, "stmt", None)
+                        if mod_ir is not None and self.state.scope_manager is not None:
+                            for sub in self.state.scope_manager.get_subscopes(mod_ir):
+                                sub_name = getattr(sub, "name", None)
+                                if sub_name:
+                                    discovered.add(sub_name)
+                elif isinstance(obj, (InstanceObject, ClassObject)):
+                    for owner, fld in list(self.state._field_accesses.keys()):
+                        if owner == obj and fld.kind == FieldKind.ATTRIBUTE and fld.name:
+                            discovered.add(fld.name)
+            new_names = sorted(
+                n for n in discovered if n and n not in emitted_names and not n.startswith("$")
+            )
+            if not new_names:
+                return
+            emitted_names.update(new_names)
+            const_objs = [
+                ConstantObject(
+                    context,
+                    AllocSite(f"<dir-name:{n}>", AllocKind.CONSTANT),
+                    n,
+                )
+                for n in new_names
+            ]
+            pts = PointsToSet.from_objects(const_objs, arena=self.state.arena)
+            for list_obj in list_objs:
+                list_elem = self.state.get_field(scope, context, list_obj, elem())
+                solver.handle_new_points_to(list_elem, scope, pts)
+
+        self.state.dependencies.subscribe(
+            ("dir-names", scope, context, call),
+            (arg_ctx, target_ctx),
+            populate_dir,
+        )
+        populate_dir()
+        return constraints
+
     # ===== Object-Oriented Functions =====
 
     def _handle_super(
@@ -3276,6 +3353,123 @@ class BuiltinAPIHandler:
             alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.OBJECT)
             constraints.append(AllocConstraint(target=call.target, alloc_site=alloc_site))
 
+        return constraints
+
+    def _handle_string_join(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        method_obj: "BuiltinMethodObject",
+    ) -> List["Constraint"]:
+        """Model ``sep.join(iterable)`` producing exact constant strings for short positional sequences."""
+        constraints: List["Constraint"] = []
+        if not call.target:
+            return constraints
+        constraints.append(
+            AllocConstraint(
+                target=call.target,
+                alloc_site=AllocSite(stmt=call.stmt, kind=AllocKind.STRING),
+            )
+        )
+        solver = self._solver
+        if solver is None or not call.args:
+            return constraints
+
+        state = self.state
+        target_ctx = state.get_variable(scope, context, call.target)
+        items_ctx = state.get_variable(scope, context, call.args[0])
+        receiver_ctx = (
+            state.get_variable(scope, context, method_obj.receiver_var)
+            if getattr(method_obj, "receiver_var", None) is not None
+            else None
+        )
+        dep_key = ("str-join", scope, context, call, method_obj)
+        watched: Set[Any] = {items_ctx}
+        if receiver_ctx is not None:
+            watched.add(receiver_ctx)
+        emitted_values: Set[str] = set()
+
+        def emit_joined() -> None:
+            seps: Set[str] = set()
+            recv = getattr(method_obj, "receiver", None)
+            if isinstance(recv, ConstantObject) and isinstance(recv.value, str):
+                seps.add(recv.value)
+            if receiver_ctx is not None:
+                for obj in state.get_points_to(receiver_ctx):
+                    if isinstance(obj, ConstantObject) and isinstance(obj.value, str):
+                        seps.add(obj.value)
+            if not seps:
+                return
+
+            new_watchers: List[Any] = []
+            produced: List[str] = []
+            for seq_obj in state.get_points_to(items_ctx):
+                if not isinstance(seq_obj, (ListObject, TupleObject)):
+                    continue
+                pos_choices: List[List[str]] = []
+                valid_seq = True
+                for idx in range(6):
+                    f_ctx = state._field_ctx_cache.get((seq_obj, key(idx)))
+                    if f_ctx is None:
+                        fa = state._field_accesses.get((seq_obj, key(idx)))
+                        if fa is not None:
+                            f_ctx = state.raw_field(scope, context, seq_obj, key(idx))
+                    if f_ctx is None:
+                        break
+                    if f_ctx not in watched:
+                        watched.add(f_ctx)
+                        new_watchers.append(f_ctx)
+                    consts = sorted(
+                        {
+                            obj.value
+                            for obj in state.get_points_to(f_ctx)
+                            if isinstance(obj, ConstantObject) and isinstance(obj.value, str)
+                        }
+                    )
+                    if not consts:
+                        valid_seq = False
+                        break
+                    pos_choices.append(consts)
+                if not valid_seq or not pos_choices:
+                    continue
+                total = len(seps)
+                for choices in pos_choices:
+                    total *= len(choices)
+                    if total > 128:
+                        break
+                if total > 128:
+                    continue
+                from itertools import product
+
+                for sep in seps:
+                    for combo in product(*pos_choices):
+                        val = sep.join(combo)
+                        if val not in emitted_values:
+                            emitted_values.add(val)
+                            produced.append(val)
+
+            if new_watchers:
+                state.dependencies.subscribe(
+                    ("str-join-fields", scope, context, call, method_obj, len(watched)),
+                    tuple(watched),
+                    emit_joined,
+                )
+            if produced:
+                const_objs = [
+                    ConstantObject(
+                        context,
+                        AllocSite(f"<str-join:{val}>", AllocKind.CONSTANT),
+                        val,
+                    )
+                    for val in produced
+                ]
+                solver.handle_new_points_to(
+                    target_ctx, scope, PointsToSet.from_objects(const_objs, arena=state.arena)
+                )
+
+        state.dependencies.subscribe(dep_key, tuple(watched), emit_joined)
+        emit_joined()
         return constraints
 
     def _handle_string_result(

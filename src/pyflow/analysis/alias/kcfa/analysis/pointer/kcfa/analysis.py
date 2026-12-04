@@ -167,10 +167,17 @@ class PointerAnalysis(AnalysisDriver):
                 f"skipped {count} imports beyond max_import_depth="
                 f"{self.world.config.import_level}"
             )
-            self.solver.mark_semantic_incomplete(
-                kind=UnknownKind.IMPORT_DEPTH.value,
-                message=message,
-            )
+            entry_truncated = any(mod is scope for mod, _, _ in truncated_imports)
+            if entry_truncated:
+                self.solver.mark_semantic_incomplete(
+                    scopes=(ctx_scope,),
+                    kind=UnknownKind.IMPORT_DEPTH.value,
+                    message=message,
+                )
+            for mod, _, _ in truncated_imports:
+                if mod is not scope:
+                    self.solver._truncated_project_imports[mod].append(message)
+                    self.solver._semantic_complete = False
             self.solver._unknown_tracker.record(
                 UnknownKind.IMPORT_DEPTH,
                 scope.get_qualname(),
@@ -184,10 +191,15 @@ class PointerAnalysis(AnalysisDriver):
             column = getattr(statement, "col_offset", 0)
             location = f"{mod.get_qualname()}:{line}:{column}"
             message = f"unresolved project import: {stmt}"
-            self.solver.mark_semantic_incomplete(
-                kind=UnknownKind.IMPORT_NOT_FOUND.value,
-                message=message,
-            )
+            if mod is scope:
+                self.solver.mark_semantic_incomplete(
+                    scopes=(ctx_scope,),
+                    kind=UnknownKind.IMPORT_NOT_FOUND.value,
+                    message=message,
+                )
+            else:
+                self.solver._unresolved_project_imports[mod].append(message)
+                self.solver._semantic_complete = False
             self.solver._unknown_tracker.record(
                 UnknownKind.IMPORT_NOT_FOUND,
                 location,

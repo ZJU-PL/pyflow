@@ -533,3 +533,115 @@ wrapped = scc_b.wrap(scc_a.Base)
     assert modular.points_to("wrapped") == monolithic.points_to("wrapped")
     assert any("Token" in obj for obj in modular.points_to("made"))
     assert any("Base" in obj for obj in modular.points_to("wrapped"))
+
+
+@pytest.mark.parametrize("policy", ["0-cfa", "1-cfa"])
+def test_shared_callee_same_context_preserves_caller_callbacks_across_sccs(
+    tmp_path, policy: str
+) -> None:
+    (tmp_path / "framework.py").write_text(
+        """
+class Command:
+    def __init__(self, cb=None):
+        self.cb = cb
+
+    def run(self):
+        return self.cb()
+
+def command():
+    def decorator(fn):
+        return Command(cb=fn)
+    return decorator
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "plugin.py").write_text(
+        """
+from framework import command
+
+@command()
+def lib_cmd():
+    return "lib"
+""",
+        encoding="utf-8",
+    )
+    entry = tmp_path / "main.py"
+    entry.write_text(
+        """
+import plugin
+from framework import command
+
+@command()
+def user_cmd():
+    return "user"
+
+out_user = user_cmd.run()
+out_lib = plugin.lib_cmd.run()
+""",
+        encoding="utf-8",
+    )
+
+    modular = PointerAnalysis.from_project(
+        entry, project_path=tmp_path, context_policy=policy, modular_summaries=True
+    ).run()
+    monolithic = PointerAnalysis.from_project(
+        entry, project_path=tmp_path, context_policy=policy, modular_summaries=False
+    ).run()
+
+    mod_callees = {callee for _, callee in modular.call_edges()}
+    mono_callees = {callee for _, callee in monolithic.call_edges()}
+    assert any("user_cmd" in c for c in mono_callees)
+    assert any("user_cmd" in c for c in mod_callees)
+    assert any("lib_cmd" in c for c in mod_callees)
+    assert modular.points_to("out_user") == monolithic.points_to("out_user")
+    assert modular.points_to("out_lib") == monolithic.points_to("out_lib")
+
+
+def test_diamond_shared_field_mutation_flows_to_later_hydrated_reader(tmp_path) -> None:
+    (tmp_path / "shared_box.py").write_text(
+        """
+class Holder:
+    item = None
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "writer.py").write_text(
+        """
+import shared_box
+
+class Tag:
+    def ping(self):
+        return "pong"
+
+shared_box.Holder.item = Tag()
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "reader.py").write_text(
+        """
+import shared_box
+
+exported = shared_box.Holder.item
+""",
+        encoding="utf-8",
+    )
+    entry = tmp_path / "main.py"
+    entry.write_text(
+        """
+import writer
+import reader
+
+res = reader.exported.ping()
+""",
+        encoding="utf-8",
+    )
+
+    modular = PointerAnalysis.from_project(
+        entry, project_path=tmp_path, k=1, modular_summaries=True
+    ).run()
+    monolithic = PointerAnalysis.from_project(
+        entry, project_path=tmp_path, k=1, modular_summaries=False
+    ).run()
+
+    assert modular.points_to("res") == monolithic.points_to("res")
+    assert any("ping" in callee for _, callee in modular.call_edges())

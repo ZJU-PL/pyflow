@@ -1198,6 +1198,33 @@ result = box.value
         assert box_objects
         assert all(analysis.state.is_escaped(obj) for obj in box_objects)
 
+    def test_project_import_not_found_and_super_stay_scoped(self, tmp_path) -> None:
+        (tmp_path / "clean_mod.py").write_text(
+            "left = object()\nright = []\n",
+            encoding="utf-8",
+        )
+        (tmp_path / "broken_mod.py").write_text(
+            "from .does_not_exist import missing_sym\n"
+            "import missing_native\n"
+            "class Derived(missing_native.Base):\n"
+            "    def f(self):\n"
+            "        return super().f()\n"
+            "broken_val = Derived().f()\n",
+            encoding="utf-8",
+        )
+        entry = tmp_path / "main.py"
+        entry.write_text(
+            "import clean_mod\nimport broken_mod\nlocal_safe = object()\n",
+            encoding="utf-8",
+        )
+
+        result = PointerAnalysis.from_project(entry, project_path=tmp_path, k=1).run()
+
+        assert result.complete is False
+        assert any(r["kind"] == "import_not_found" for r in result.incomplete_reasons())
+        assert result.points_to_query("local_safe").complete is True
+        assert result.alias_status("left", "right") is AliasStatus.DOES_NOT_ALIAS
+
     def test_return_values_remain_separate_across_call_contexts(self) -> None:
         source = """
 def ident(value):

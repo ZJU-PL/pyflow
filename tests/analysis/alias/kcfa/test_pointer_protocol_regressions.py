@@ -479,3 +479,87 @@ r = module.thing
     assert result.fixpoint_complete
     assert result.stop_reason == "fixpoint"
     assert result.incomplete_reason == "semantic_incomplete"
+
+
+def test_pkgutil_iter_modules_dir_getattr_plugin_discovery(tmp_path):
+    pkg = tmp_path / "plugpkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "alpha.py").write_text(
+        "def run_alpha():\n    return 'alpha'\nrun_alpha._checks = True\n",
+        encoding="utf-8",
+    )
+    (pkg / "beta.py").write_text(
+        "def run_beta():\n    return 'beta'\nrun_beta._checks = True\n",
+        encoding="utf-8",
+    )
+    entry = tmp_path / "main.py"
+    entry.write_text(
+        """
+import importlib
+import pkgutil
+
+pkg = importlib.import_module("plugpkg")
+found = []
+for _imp, modname, _ispkg in pkgutil.iter_modules(pkg.__path__, "plugpkg."):
+    mod = importlib.import_module(modname)
+    for name in dir(mod):
+        obj = getattr(mod, name)
+        if callable(obj) and hasattr(obj, "_checks"):
+            found.append(obj)
+
+out = found[0]()
+""",
+        encoding="utf-8",
+    )
+
+    result = PointerAnalysis.from_project(entry, project_path=tmp_path, k=1).run()
+    callees = {callee for _, callee in result.call_edges()}
+    assert any("run_alpha" in c for c in callees)
+    assert any("run_beta" in c for c in callees)
+    assert result.points_to("out")
+
+
+def test_reactive_str_join_dynamic_import_star_reexport_and_dunder_import(tmp_path):
+    ext = tmp_path / "ext"
+    ext.mkdir()
+    (ext / "__init__.py").write_text("from .sub import *\n", encoding="utf-8")
+    sub = ext / "sub"
+    sub.mkdir()
+    (sub / "__init__.py").write_text("from .leaf import *\n", encoding="utf-8")
+    (sub / "leaf.py").write_text("def leaf_fn(x):\n    return x\n", encoding="utf-8")
+    (ext / "dep_deep.py").write_text("def deep_helper():\n    return 'deep'\n", encoding="utf-8")
+    (ext / "dep_mid.py").write_text(
+        "from .dep_deep import deep_helper\ndef mid_helper():\n    return deep_helper()\n",
+        encoding="utf-8",
+    )
+    (ext / "bil.py").write_text(
+        "from .dep_mid import mid_helper\ndef dl_bil():\n    return mid_helper()\n",
+        encoding="utf-8",
+    )
+    entry = tmp_path / "main.py"
+    entry.write_text(
+        """
+import importlib
+from ext import *
+
+SITES = {"b": "bil"}
+def dispatch(k):
+    mod = importlib.import_module(".".join(["ext", SITES[k]]))
+    return mod.dl_bil()
+
+r1 = leaf_fn("ok")
+r2 = dispatch("b")
+mod2 = __import__("ext.bil", fromlist=["dl_bil"])
+r3 = mod2.dl_bil()
+""",
+        encoding="utf-8",
+    )
+
+    result = PointerAnalysis.from_project(entry, project_path=tmp_path, k=1).run()
+    callees = {callee for _, callee in result.call_edges()}
+    assert any("leaf_fn" in c for c in callees)
+    assert any("dl_bil" in c for c in callees)
+    assert any("deep_helper" in c for c in callees)
+    assert result.points_to("r2")
+    assert result.points_to("r3")

@@ -192,3 +192,21 @@ def test_dynamic_trace_oracle_recall_on_project(tmp_path):
     assert comp_dict["candidate_label"] == "1-cfa"
     assert comp_dict["common_user_vars"] >= 1
     assert comp_dict["common_attr_sites"] >= 1
+
+
+def test_trace_python_execution_excludes_evaluation_harness_caller(tmp_path):
+    from pathlib import Path
+    import pyflow.analysis.alias.kcfa.evaluation as eval_mod
+
+    entry = tmp_path / "target_app.py"
+    entry.write_text(
+        "def callee():\n    return 1\n\ndef main():\n    return callee()\n\nmain()\n",
+        encoding="utf-8",
+    )
+    eval_root = str(Path(eval_mod.__file__).resolve().parent)
+    trace = trace_python_execution(entry, project_roots=[tmp_path, eval_root])
+    assert not any(
+        edge.caller_qualname in {"_invoke_trace_target", "trace_python_execution"}
+        for edge in trace.edges
+    )
+    assert any(edge.callee_qualname == "callee" for edge in trace.edges)

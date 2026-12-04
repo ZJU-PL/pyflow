@@ -9,6 +9,7 @@ import logging
 import random
 from collections import defaultdict, deque
 from fnmatch import fnmatchcase
+from pathlib import Path
 from typing import Set, Dict, Any, TYPE_CHECKING, Optional, List, Tuple
 
 from pyflow.analysis.alias.kcfa.ir.ir_statements import (
@@ -163,6 +164,10 @@ class PointerSolver:
         self._incomplete_variable_keys = defaultdict(set)
         self._incomplete_scope_keys = defaultdict(set)
         self._global_incomplete_reasons = []
+        self._unresolved_project_imports: Dict[Any, List[str]] = defaultdict(list)
+        self._truncated_project_imports: Dict[Any, List[str]] = defaultdict(list)
+        self._module_path_lists: Dict[Any, ListObject] = {}
+        self._module_for_path_list: Dict[Any, ModuleObject] = {}
 
         # Initialize builtin handler with state
         if self.builtin_manager:
@@ -203,6 +208,7 @@ class PointerSolver:
         "getattr",
         "setattr",
         "delattr",
+        "dir",
         "vars",
         "globals",
         "locals",
@@ -421,6 +427,10 @@ class PointerSolver:
         self._hydrated_ssa_live_keys: Set[Any] = set()
         self._hydrated_escaped: Set[Any] = set()
         self._hydrated_call_edges: Set[Any] = set()
+        self._hydrated_pfg_edges: Set[Any] = set()
+        self._hydrated_pfg_node_pts: Dict[Any, PointsToSet] = {}
+        self._hydrated_class_inheritance_lookups: Dict[Any, Set[Any]] = defaultdict(set)
+        self._hydrated_dynamic_attr_readers: Set[Tuple[Any, Any, Any, Any]] = set()
         self._hydrated_event_indices: Set[int] = set()
         self._hydrated_def_indices: Set[int] = set()
         self._hydrated_constraint_pairs: Set[Tuple[Any, Any]] = set()
@@ -1031,7 +1041,23 @@ class PointerSolver:
                     message=reason,
                 )
             else:
+                downstream_vars = []
+                visited_nodes = {node}
+                queue_nodes = deque([node])
+                graph = self.state.pointer_flow_graph
+                while queue_nodes and len(downstream_vars) < 32:
+                    cur = queue_nodes.popleft()
+                    for edge in graph.get_succs(cur):
+                        tgt = edge.target
+                        if tgt in visited_nodes:
+                            continue
+                        visited_nodes.add(tgt)
+                        if isinstance(tgt, NormalNode):
+                            downstream_vars.append(tgt.var)
+                        else:
+                            queue_nodes.append(tgt)
                 self.mark_semantic_incomplete(
+                    variables=tuple(downstream_vars),
                     kind=UnknownKind.POINTS_TO_WIDENING.value,
                     message=reason,
                 )
@@ -2525,7 +2551,7 @@ class PointerSolver:
         return self._lazy_load_module(name)
 
     #: Upper bound on modules loaded on demand for dynamic imports.
-    MAX_LAZY_MODULES = 100
+    MAX_LAZY_MODULES = 150
 
     def _lower_lazy_module(self, module: IRModule) -> None:
         """Run the prerequisite lowering passes for an on-demand module."""
@@ -2545,14 +2571,16 @@ class PointerSolver:
     def _lazy_load_module(self, name: str):
         """Best-effort load of a module reached only through a dynamic import.
 
-        ``importlib.import_module("pkg.mod")`` is not visible to the static
-        import walk, so the module and its direct imports are parsed and
-        lowered here before the module object is materialized.
+        Resolves the requested module, performs a bounded transitive BFS over its
+        dependencies (and lightweight ancestor package ``__init__.py`` modules)
+        so dynamic imports such as plugin packages or fallback extractors carry
+        complete module graphs and IR.
         """
         if getattr(self, "_lazy_modules_loaded", 0) >= self.MAX_LAZY_MODULES:
             return None
         try:
             from pyflow.analysis.alias.kcfa.world.world import World
+            from pyflow.analysis.alias.kcfa.world.namespace import Namespace
 
             world = World()
             resolved = world.namespace_manager.resolve_import(name)
@@ -2563,49 +2591,106 @@ class PointerSolver:
         namespace, path = resolved
         scope_manager = self.state.scope_manager
         try:
-            module = scope_manager.add_module(namespace, path)
+            target_module = scope_manager.add_module(namespace, path)
         except Exception:
             return None
-        if not isinstance(module, IRModule):
+        if not isinstance(target_module, IRModule):
             return None
-        self._lazy_modules_loaded = getattr(self, "_lazy_modules_loaded", 0) + 1
-        try:
-            self._lower_lazy_module(module)
-        except Exception:
-            return None
+
         graph = scope_manager.module_graph
-        if module not in graph.nodes:
-            graph.add_node(module)
+        already_graphed = target_module in graph.nodes
+        if not already_graphed:
+            self._lazy_modules_loaded = getattr(self, "_lazy_modules_loaded", 0) + 1
+            graph.add_node(target_module)
         try:
-            imports = scope_manager.get_ir(module, "imports") or ()
+            self._lower_lazy_module(target_module)
         except Exception:
-            imports = ()
-        for stmt in imports:
+            return None
+
+        max_depth = getattr(getattr(world, "config", None), "import_level", -1)
+        bfs_queue = deque([(namespace, target_module, 0)])
+        visited = {target_module}
+
+        # Register ancestor packages (e.g. ``pkg``, ``pkg.sub``) in the module
+        # graph; enqueue only compact packages so star-reexport barrels don't
+        # exhaust MAX_LAZY_MODULES for unrelated submodules.
+        parts = name.split(".")
+        for end_idx in range(1, len(parts)):
+            if getattr(self, "_lazy_modules_loaded", 0) >= self.MAX_LAZY_MODULES:
+                break
+            pkg_name = ".".join(parts[:end_idx])
             try:
-                dependency = world.namespace_manager.get_import(namespace, stmt)
+                pkg_res = world.namespace_manager.resolve_import(pkg_name)
+            except Exception:
+                pkg_res = None
+            if pkg_res is None:
+                continue
+            pkg_ns, pkg_path = pkg_res
+            try:
+                pkg_mod = scope_manager.add_module(pkg_ns, pkg_path)
             except Exception:
                 continue
-            if dependency is None:
+            if not isinstance(pkg_mod, IRModule):
                 continue
-            dep_ns, dep_path = dependency
+            if pkg_mod not in graph.nodes:
+                self._lazy_modules_loaded = getattr(self, "_lazy_modules_loaded", 0) + 1
+                graph.add_node(pkg_mod)
             try:
-                dep_module = scope_manager.add_module(dep_ns, dep_path)
+                self._lower_lazy_module(pkg_mod)
             except Exception:
                 continue
-            if not isinstance(dep_module, IRModule):
+            if pkg_mod not in visited:
+                pkg_imports = scope_manager.get_ir(pkg_mod, "imports") or ()
+                if len(pkg_imports) <= 24:
+                    visited.add(pkg_mod)
+                    bfs_queue.append((pkg_ns, pkg_mod, 0))
+
+        while bfs_queue:
+            cur_ns, cur_mod, depth = bfs_queue.popleft()
+            if max_depth >= 0 and depth >= max_depth:
                 continue
-            if dep_module not in graph.nodes:
-                graph.add_node(dep_module)
-            if scope_manager.get_ir(dep_module, "ir") is None:
+            try:
+                imports = scope_manager.get_ir(cur_mod, "imports") or ()
+            except Exception:
+                imports = ()
+            for stmt in imports:
                 try:
-                    self._lower_lazy_module(dep_module)
+                    dependency = world.namespace_manager.get_import(cur_ns, stmt)
                 except Exception:
                     continue
-            try:
-                graph.add_edge(module, stmt, dep_module)
-            except Exception:
-                continue
-        return module
+                if dependency is None:
+                    continue
+                dep_ns, dep_path = dependency
+                dep_known = scope_manager.get_module(dep_ns.to_str())
+                if (
+                    dep_known is None
+                    and getattr(self, "_lazy_modules_loaded", 0) >= self.MAX_LAZY_MODULES
+                ):
+                    continue
+                try:
+                    dep_module = scope_manager.add_module(dep_ns, dep_path)
+                except Exception:
+                    continue
+                if not isinstance(dep_module, IRModule):
+                    continue
+                if dep_module not in graph.nodes:
+                    self._lazy_modules_loaded = getattr(self, "_lazy_modules_loaded", 0) + 1
+                    graph.add_node(dep_module)
+                if scope_manager.get_ir(dep_module, "ir") is None:
+                    try:
+                        self._lower_lazy_module(dep_module)
+                    except Exception:
+                        continue
+                try:
+                    graph.add_edge(cur_mod, stmt, dep_module)
+                except Exception:
+                    continue
+                if dep_module not in visited:
+                    visited.add(dep_module)
+                    bfs_queue.append((dep_ns, dep_module, depth + 1))
+
+        self._cached_module_sccs = None
+        return target_module
 
     def _get_module_sccs(self):
         graph = self.state.scope_manager.module_graph
@@ -2970,6 +3055,30 @@ class PointerSolver:
                     state._worklist.add((getattr(cvar, "scope", None), node, diff))
 
         if not is_summary_solver:
+            if payload.pfg_node_pts:
+                for node, pts in payload.pfg_node_pts.items():
+                    if not arena_matches and pts.arena is not arena:
+                        pts = pts.rebase(arena)
+                    old_pts = env.get(node, empty_pts)
+                    if old_pts is pts:
+                        continue
+                    diff = pts if old_pts is empty_pts else (pts - old_pts)
+                    if diff.is_empty():
+                        continue
+                    has_listeners = bool(pfg_succs.get(node)) or bool(deps_by_source.get(node))
+                    if not has_listeners and old_pts is empty_pts:
+                        env[node] = pts
+                    elif not has_listeners:
+                        state.set_points_to(node, diff)
+                    else:
+                        state._worklist.add((None, node, diff))
+
+            for cls_obj, entries in payload.class_inheritance_lookups.items():
+                state._class_inheritance_lookups[cls_obj].update(entries)
+
+            for base_obj, r_scope, r_ctx, target_ctx in payload.dynamic_attr_readers:
+                state.register_dynamic_attr_reader(r_scope, r_ctx, base_obj, target_ctx)
+
             for edge in payload.call_edges:
                 state.call_graph.add_edge(edge)
                 self._hydrated_call_edges.add(edge)
@@ -2989,6 +3098,13 @@ class PointerSolver:
             for c_scope, trigger_var, constraint in payload.constraints:
                 state.constraints.add(c_scope, trigger_var, constraint)
                 self._summarized_constraints.add((c_scope, constraint))
+
+            for edge in payload.pfg_edges:
+                self._hydrated_pfg_edges.add(edge)
+                if payload.fixpoint_complete or (
+                    isinstance(edge.source, NormalNode) and isinstance(edge.target, NormalNode)
+                ):
+                    state._add_points_flow_edge(edge)
 
             for kind, loc, msg, ctx_str in payload.unknown_records:
                 self._unknown_tracker.record(kind, loc, msg, context=ctx_str)
@@ -3104,6 +3220,18 @@ class PointerSolver:
         ctx_scope = Scope.new(module_obj, None, module_ctx, module_ir, None)
 
         self.state.set_internal_scope(module_obj, ctx_scope)
+        for msg in self._truncated_project_imports.get(module_ir, ()):
+            self.mark_semantic_incomplete(
+                scopes=(ctx_scope,),
+                kind=UnknownKind.IMPORT_DEPTH.value,
+                message=msg,
+            )
+        for msg in self._unresolved_project_imports.get(module_ir, ()):
+            self.mark_semantic_incomplete(
+                scopes=(ctx_scope,),
+                kind=UnknownKind.IMPORT_NOT_FOUND.value,
+                message=msg,
+            )
         self.initialize_builtins(ctx_scope, module_ctx)
 
         # translate the IRs in the imported module
@@ -3302,8 +3430,67 @@ class PointerSolver:
                 # Get the module's internal scope
                 module_scope = self.state.get_internal_scope(base_obj)
                 if module_scope:
-                    # Create variable in module scope for the imported name
                     imported_var_name = c.field.name  # e.g., "foo" from module.foo
+                    if imported_var_name == "__path__":
+                        mod_file = getattr(getattr(base_obj, "ir", None), "filename", None)
+                        if isinstance(mod_file, str) and mod_file.endswith("__init__.py"):
+                            path_list = self._module_path_lists.get(base_obj)
+                            if path_list is None:
+                                pkg_dir = str(Path(mod_file).parent)
+                                path_list = ListObject(
+                                    module_scope.context,
+                                    AllocSite(
+                                        f"<module-path:{base_obj.ir.get_qualname()}>",
+                                        AllocKind.LIST,
+                                    ),
+                                )
+                                path_const = ConstantObject(
+                                    module_scope.context,
+                                    AllocSite(
+                                        f"<module-path-str:{base_obj.ir.get_qualname()}>",
+                                        AllocKind.CONSTANT,
+                                    ),
+                                    pkg_dir,
+                                )
+                                pkg_pts = PointsToSet.singleton(path_const, arena=self.state.arena)
+                                path_k0 = self.state.get_field(
+                                    module_scope, module_scope.context, path_list, key(0)
+                                )
+                                path_elem = self.state.get_field(
+                                    module_scope, module_scope.context, path_list, elem()
+                                )
+                                self.handle_new_points_to(path_k0, module_scope, pkg_pts)
+                                self.handle_new_points_to(path_elem, module_scope, pkg_pts)
+                                self._module_path_lists[base_obj] = path_list
+                                self._module_for_path_list[path_list] = base_obj
+                            self.handle_new_points_to(
+                                target_var,
+                                scope,
+                                PointsToSet.singleton(path_list, arena=self.state.arena),
+                            )
+                            continue
+                    if imported_var_name == "*":
+                        # Reflective ``getattr(module, dynamic_name)`` reads
+                        # from the module's exported globals/subscopes instead
+                        # of failing on the literal synthetic name ``"*"``.
+                        mod_ir = getattr(module_scope, "stmt", None)
+                        bound_names = set(self._module_bound_names(module_scope))
+                        if mod_ir is not None and self.state.scope_manager is not None:
+                            for sub in self.state.scope_manager.get_subscopes(mod_ir):
+                                sub_name = getattr(sub, "name", None)
+                                if sub_name:
+                                    bound_names.add(sub_name)
+                        for export_name in sorted(bound_names):
+                            if export_name.startswith("__") and export_name.endswith("__"):
+                                continue
+                            mod_global = self.state.get_variable(
+                                module_scope,
+                                module_scope.context,
+                                Variable(name=export_name, kind=VariableKind.GLOBAL),
+                            )
+                            self.state._add_var_points_flow(mod_global, target_var)
+                        continue
+                    # Create variable in module scope for the imported name
                     imported_var = Variable(name=imported_var_name, kind=VariableKind.GLOBAL)
                     # Get the contextualized variable from module scope
                     module_var = self.state.get_variable(
@@ -4209,6 +4396,8 @@ class PointerSolver:
         name: str,
         spec: dict,
         instance_ctx: AbstractContext,
+        target_vars: Tuple[Any, ...] = (),
+        target_scope: Optional[Scope] = None,
     ) -> Optional[PointsToSet]:
         """Read a dataclass field default from the analyzed class namespace.
 
@@ -4304,7 +4493,16 @@ class PointerSolver:
                                     )
                                 )
                             else:
+                                fallback_scope = target_scope or class_scope
                                 self.mark_semantic_incomplete(
+                                    variables=target_vars,
+                                    scopes=(
+                                        ()
+                                        if target_vars
+                                        else (
+                                            (fallback_scope,) if fallback_scope is not None else ()
+                                        )
+                                    ),
                                     kind="dataclass_default",
                                     message=(
                                         f"dataclass field {name} default_factory " "was not modeled"
@@ -4451,7 +4649,14 @@ class PointerSolver:
                     )
                     temp_ctx = self.state.get_variable(instance_scope, instance_ctx, temp)
                     initvar_vars.append(temp)
-                    defaults = self._dataclass_state_defaults(class_obj, name, spec, instance_ctx)
+                    defaults = self._dataclass_state_defaults(
+                        class_obj,
+                        name,
+                        spec,
+                        instance_ctx,
+                        target_vars=(temp_ctx,),
+                        target_scope=instance_scope,
+                    )
                     if defaults is not None:
                         self.handle_new_points_to(temp_ctx, instance_scope, defaults)
                     else:
@@ -4486,7 +4691,12 @@ class PointerSolver:
                             temp_ctx=temp_ctx,
                         ) -> None:
                             values = self._dataclass_state_defaults(
-                                class_obj, name, spec, instance_ctx
+                                class_obj,
+                                name,
+                                spec,
+                                instance_ctx,
+                                target_vars=(temp_ctx,),
+                                target_scope=instance_scope,
                             )
                             if values is not None:
                                 self.handle_new_points_to(temp_ctx, instance_scope, values)
@@ -4531,7 +4741,14 @@ class PointerSolver:
                 spec=spec,
                 field_ctx=field_ctx,
             ) -> None:
-                defaults = self._dataclass_state_defaults(class_obj, name, spec, instance_ctx)
+                defaults = self._dataclass_state_defaults(
+                    class_obj,
+                    name,
+                    spec,
+                    instance_ctx,
+                    target_vars=(field_ctx,),
+                    target_scope=instance_scope,
+                )
                 if defaults is None:
                     return
                 temp = Variable(

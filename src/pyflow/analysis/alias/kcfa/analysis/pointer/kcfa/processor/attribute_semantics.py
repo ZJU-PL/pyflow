@@ -848,7 +848,7 @@ class AttributeResolver(Processor):
                     # Builtin/native member summaries are not yet expressible
                     # as PFG cells. Preserve completeness metadata instead of
                     # silently treating them as absent.
-                    solver.mark_semantic_incomplete()
+                    solver.mark_semantic_incomplete(scopes=(scope,))
                     continue
                 candidate = type_ref.target
                 state._add_inherited_field_candidate(candidate, field, selector, candidate_index)

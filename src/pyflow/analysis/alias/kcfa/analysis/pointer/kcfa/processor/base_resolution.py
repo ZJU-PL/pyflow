@@ -362,7 +362,10 @@ class BaseResolutionProcessor(Processor):
         owner: ClassObject,
         message: str,
     ) -> None:
-        solver.mark_semantic_incomplete()
+        container_scope = getattr(owner, "container_scope", None)
+        solver.mark_semantic_incomplete(
+            scopes=(container_scope,) if container_scope is not None else ()
+        )
         solver._unknown_tracker.record(
             UnknownKind.BASE_RESOLUTION,
             owner.ir.get_qualname(),

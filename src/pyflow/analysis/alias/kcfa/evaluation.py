@@ -17,6 +17,8 @@ import statistics
 import sys
 from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
 
+_EVALUATION_MODULE_FILE = str(Path(__file__).resolve())
+
 from .analysis.pointer.kcfa.call_binding import BindingStatus, bind_arguments
 from .analysis.pointer.kcfa.constraints import (
     AttrReadConstraint,
@@ -1438,6 +1440,12 @@ def trace_python_execution(
                 caller_file = _resolved_in_roots(caller_code.co_filename)
                 if caller_file is None:
                     return monitoring.DISABLE
+                caller_qual = str(getattr(caller_code, "co_qualname", caller_code.co_name))
+                if caller_file == _EVALUATION_MODULE_FILE and caller_qual in {
+                    "_invoke_trace_target",
+                    "trace_python_execution",
+                }:
+                    return None
                 callee_info = _resolve_callee(callable_obj)
                 if callee_info is None:
                     return None
@@ -1489,6 +1497,12 @@ def trace_python_execution(
         caller_code = caller_frame.f_code
         caller_file = _resolved_in_roots(caller_code.co_filename)
         if caller_file is None:
+            return
+        caller_qual = str(getattr(caller_code, "co_qualname", caller_code.co_name))
+        if caller_file == _EVALUATION_MODULE_FILE and caller_qual in {
+            "_invoke_trace_target",
+            "trace_python_execution",
+        }:
             return
         if (
             callee_file == caller_file

@@ -379,7 +379,7 @@ class GeneratorProcessor(Processor):
         try:
             body_constraints = solver.ir_translator.translate_function(func_ir)
         except Exception as e:
-            solver.mark_semantic_incomplete()
+            solver.mark_semantic_incomplete(scopes=(callee_scope,))
             solver._unknown_tracker.record(
                 UnknownKind.TRANSLATION_ERROR,
                 func_ir.get_qualname(),

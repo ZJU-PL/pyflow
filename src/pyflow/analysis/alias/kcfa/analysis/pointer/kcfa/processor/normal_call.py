@@ -4,6 +4,7 @@ from abc import ABC, abstractmethod
 import ast
 import logging
 from itertools import product
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional, Dict, Tuple
 
 from .processor import Processor
@@ -29,6 +30,7 @@ from ..object import (
     BuiltinInstanceObject,
     AllocSite,
     ConstantObject,
+    ListObject,
     TupleObject,
     DictObject,
 )
@@ -145,6 +147,10 @@ class PythonCallService(Processor):
             or getattr(builtin_obj, "name", None)
             or str(builtin_obj)
         )
+        if builtin_name == "__import__" and self._handle_builtin_import_call(
+            solver, scope, context, call
+        ):
+            return True
         if isinstance(builtin_obj, BuiltinFunctionObject):
             precise = handler is not None and builtin_name in handler._function_handlers
         elif isinstance(builtin_obj, BuiltinClassObject):
@@ -209,7 +215,7 @@ class PythonCallService(Processor):
         try:
             body_constraints = solver.ir_translator.translate_function(func_ir)
         except Exception as e:
-            solver.mark_semantic_incomplete()
+            solver.mark_semantic_incomplete(scopes=(callee_scope,))
             solver._unknown_tracker.record(
                 UnknownKind.TRANSLATION_ERROR,
                 str(call.call_site),
@@ -277,7 +283,14 @@ class PythonCallService(Processor):
             )
             return True
         if construction.kind is ClassConstructionKind.UNKNOWN:
-            solver.mark_semantic_incomplete(message="; ".join(construction.reasons))
+            affected = (
+                (solver.state.get_variable(scope, context, call.target),) if call.target else ()
+            )
+            solver.mark_semantic_incomplete(
+                variables=affected,
+                scopes=() if affected else (scope,),
+                message="; ".join(construction.reasons),
+            )
             self._store_exception_args(
                 solver, scope, context, call, class_obj, construction.variants
             )
@@ -300,7 +313,15 @@ class PythonCallService(Processor):
                 elif metaclass.kind is TypeRefKind.BUILTIN:
                     self._apply_default_metaclass_call(solver, scope, call, class_obj)
                 else:
-                    solver.mark_semantic_incomplete()
+                    affected = (
+                        (solver.state.get_variable(scope, context, call.target),)
+                        if call.target
+                        else ()
+                    )
+                    solver.mark_semantic_incomplete(
+                        variables=affected,
+                        scopes=() if affected else (scope,),
+                    )
                     self._apply_default_metaclass_call(solver, scope, call, class_obj)
             return True
         raise AssertionError(f"unknown class construction state: {construction.kind}")
@@ -355,7 +376,13 @@ class PythonCallService(Processor):
     ) -> None:
         context = scope.context
         if not isinstance(meta_obj, ClassObject):
-            solver.mark_semantic_incomplete()
+            affected = (
+                (solver.state.get_variable(scope, context, call.target),) if call.target else ()
+            )
+            solver.mark_semantic_incomplete(
+                variables=affected,
+                scopes=() if affected else (scope,),
+            )
             self._apply_default_metaclass_call(solver, scope, call, class_obj)
             return
 
@@ -373,7 +400,13 @@ class PythonCallService(Processor):
             self._installed_metaclass_call_edges.add(edge_key)
             meta_scope = solver.state.get_internal_scope(meta_obj)
             if meta_scope is None:
-                solver.mark_semantic_incomplete()
+                affected = (
+                    (solver.state.get_variable(scope, context, call.target),) if call.target else ()
+                )
+                solver.mark_semantic_incomplete(
+                    variables=affected,
+                    scopes=() if affected else (scope,),
+                )
                 self._apply_default_metaclass_call(solver, scope, call, class_obj)
             else:
                 call_var = Variable(
@@ -657,8 +690,9 @@ class PythonCallService(Processor):
         )
 
     #: Runtime module-import helper modelled by resolving the named module IR.
-    _DYNAMIC_IMPORT_QUALNAME = "importlib"
+    _DYNAMIC_IMPORT_QUALNAMES = frozenset({"importlib", "importlib.__init__"})
     _DYNAMIC_IMPORT_FUNCTION = "import_module"
+    _PKGUTIL_QUALNAMES = frozenset({"pkgutil", "pkgutil.__init__"})
 
     def _handle_dynamic_import_call(
         self,
@@ -668,66 +702,395 @@ class PythonCallService(Processor):
         call: "CallConstraint",
         func_obj: "AbstractObject",
     ) -> bool:
-        """Resolve ``importlib.import_module("pkg.mod")`` statically.
+        """Resolve ``importlib.import_module(...)`` statically and reactively.
 
         The vendored stub returns an opaque ``_Module`` placeholder, so every
-        attribute read on the result was lost.  When the target module is
-        already loaded, bind the real ``ModuleObject`` instead.
+        attribute read on the result was lost.  Subscribe to the module-name
+        variable so string values arriving through helpers, dicts, or
+        ``str.join`` still trigger module loading and binding.
         """
-        if not call.args or call.target is None:
+        kw_map = {k: v for k, v in call.kwargs if k is not None}
+        name_arg = call.args[0] if call.args else kw_map.get("name")
+        if name_arg is None or call.target is None:
             return False
         module_scope = getattr(func_obj.container_scope, "module", None)
-        if _module_qualname(module_scope) != self._DYNAMIC_IMPORT_QUALNAME:
+        if _module_qualname(module_scope) not in self._DYNAMIC_IMPORT_QUALNAMES:
             return False
         func_ir = func_obj.alloc_site.stmt
         if getattr(func_ir, "name", None) != self._DYNAMIC_IMPORT_FUNCTION:
             return False
 
         state = solver.state
-        name_ctx = state.get_variable(scope, context, call.args[0])
-        requested = [
-            obj.value
-            for obj in state.get_points_to(name_ctx)
-            if isinstance(obj, ConstantObject) and isinstance(obj.value, str)
-        ]
-        if not requested:
-            return False
-
-        package = None
-        if len(call.args) > 1:
-            package_ctx = state.get_variable(scope, context, call.args[1])
-            packages = [
-                obj.value
-                for obj in state.get_points_to(package_ctx)
-                if isinstance(obj, ConstantObject) and isinstance(obj.value, str)
-            ]
-            if packages:
-                package = packages[0]
-
+        name_ctx = state.get_variable(scope, context, name_arg)
+        package_arg = call.args[1] if len(call.args) > 1 else kw_map.get("package")
+        package_ctx = (
+            state.get_variable(scope, context, package_arg) if package_arg is not None else None
+        )
         alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.MODULE)
         target_var = state.get_variable(scope, context, call.target)
-        resolved = False
-        for name in requested:
-            qualified = self._qualify_dynamic_import(name, package, scope)
-            if qualified is None:
-                continue
-            module_ir = solver.resolve_module_by_name(qualified)
-            if module_ir is None:
-                continue
-            module_obj = solver.materialize_module(scope, context, module_ir, alloc_site)
-            solver.handle_new_points_to(
-                target_var, scope, PointsToSet.singleton(module_obj, arena=state.arena)
-            )
-            resolved = True
+        resolved_names: set = set()
+        reported_unresolved = False
 
-        if resolved:
-            return True
-        solver.mark_semantic_incomplete(
-            variables=(target_var,),
-            kind=UnknownKind.UNKNOWN_BUILTIN.value,
-            message="dynamic import target is not loaded; import_module result is unresolved",
+        def resolve_dynamic() -> bool:
+            nonlocal reported_unresolved
+            name_pts = state.get_points_to(name_ctx)
+            if name_pts.is_empty():
+                return False
+            requested = sorted(
+                {
+                    obj.value
+                    for obj in name_pts
+                    if isinstance(obj, ConstantObject) and isinstance(obj.value, str) and obj.value
+                }
+            )
+            package_candidates = [None]
+            if package_ctx is not None:
+                pkgs = sorted(
+                    {
+                        obj.value
+                        for obj in state.get_points_to(package_ctx)
+                        if isinstance(obj, ConstantObject) and isinstance(obj.value, str)
+                    }
+                )
+                if pkgs:
+                    package_candidates = pkgs
+
+            resolved_any = bool(resolved_names)
+            for req_name in requested:
+                for pkg in package_candidates:
+                    qualified = self._qualify_dynamic_import(req_name, pkg, scope)
+                    if qualified is None:
+                        continue
+                    key_entry = (qualified,)
+                    if key_entry in resolved_names:
+                        resolved_any = True
+                        continue
+                    module_ir = solver.resolve_module_by_name(qualified)
+                    if module_ir is None:
+                        continue
+                    module_obj = solver.materialize_module(scope, context, module_ir, alloc_site)
+                    resolved_names.add(key_entry)
+                    solver.handle_new_points_to(
+                        target_var, scope, PointsToSet.singleton(module_obj, arena=state.arena)
+                    )
+                    resolved_any = True
+
+            if not resolved_any and not reported_unresolved:
+                reported_unresolved = True
+                solver.mark_semantic_incomplete(
+                    variables=(target_var,),
+                    kind=UnknownKind.UNKNOWN_BUILTIN.value,
+                    message="dynamic import target is not loaded; import_module result is unresolved",
+                )
+            return resolved_any
+
+        watch_vars = (name_ctx, package_ctx) if package_ctx is not None else (name_ctx,)
+        state.dependencies.subscribe(
+            ("dynamic-import", scope, context, call, func_obj),
+            watch_vars,
+            resolve_dynamic,
         )
-        return False
+        return resolve_dynamic()
+
+    def _handle_builtin_import_call(
+        self,
+        solver: "PointerSolver",
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+    ) -> bool:
+        """Resolve ``__import__(name, globals=..., locals=..., fromlist=..., level=...)``."""
+        kw_map = {k: v for k, v in call.kwargs if k is not None}
+        name_arg = call.args[0] if call.args else kw_map.get("name")
+        if name_arg is None or call.target is None:
+            return False
+
+        state = solver.state
+        name_ctx = state.get_variable(scope, context, name_arg)
+        fromlist_arg = call.args[3] if len(call.args) > 3 else kw_map.get("fromlist")
+        fromlist_ctx = (
+            state.get_variable(scope, context, fromlist_arg) if fromlist_arg is not None else None
+        )
+        level_arg = call.args[4] if len(call.args) > 4 else kw_map.get("level")
+        level_ctx = state.get_variable(scope, context, level_arg) if level_arg is not None else None
+        alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.MODULE)
+        target_var = state.get_variable(scope, context, call.target)
+        bound_modules: set = set()
+        reported_unresolved = False
+
+        def resolve_builtin_import() -> bool:
+            nonlocal reported_unresolved
+            name_pts = state.get_points_to(name_ctx)
+            if name_pts.is_empty():
+                return False
+            requested = sorted(
+                {
+                    obj.value
+                    for obj in name_pts
+                    if isinstance(obj, ConstantObject) and isinstance(obj.value, str) and obj.value
+                }
+            )
+            level = 0
+            if level_ctx is not None:
+                for obj in state.get_points_to(level_ctx):
+                    if isinstance(obj, ConstantObject) and isinstance(obj.value, int):
+                        level = max(0, obj.value)
+                        break
+
+            has_fromlist = False
+            if fromlist_ctx is not None:
+                for fl_obj in state.get_points_to(fromlist_ctx):
+                    if isinstance(fl_obj, ConstantObject):
+                        if fl_obj.value:
+                            has_fromlist = True
+                    elif isinstance(fl_obj, (ListObject, TupleObject)):
+                        if not state.raw_field_points_to(fl_obj, elem()).is_empty():
+                            has_fromlist = True
+                        elif state.has_field(scope, context, fl_obj, key(0)) is not None:
+                            has_fromlist = True
+
+            resolved_any = bool(bound_modules)
+            for req_name in requested:
+                rel_name = ("." * level + req_name) if level > 0 else req_name
+                qualified = self._qualify_dynamic_import(rel_name, None, scope)
+                if qualified is None:
+                    continue
+                target_name = qualified if has_fromlist else qualified.split(".", 1)[0]
+                leaf_ir = solver.resolve_module_by_name(qualified)
+                if leaf_ir is None and target_name == qualified:
+                    continue
+                if leaf_ir is not None:
+                    leaf_mod = solver.materialize_module(scope, context, leaf_ir, alloc_site)
+                    if has_fromlist:
+                        if leaf_mod not in bound_modules:
+                            bound_modules.add(leaf_mod)
+                            solver.handle_new_points_to(
+                                target_var,
+                                scope,
+                                PointsToSet.singleton(leaf_mod, arena=state.arena),
+                            )
+                        resolved_any = True
+                        continue
+                top_ir = solver.resolve_module_by_name(target_name)
+                if top_ir is None:
+                    continue
+                top_mod = solver.materialize_module(scope, context, top_ir, alloc_site)
+                if top_mod not in bound_modules:
+                    bound_modules.add(top_mod)
+                    solver.handle_new_points_to(
+                        target_var, scope, PointsToSet.singleton(top_mod, arena=state.arena)
+                    )
+                resolved_any = True
+
+            if resolved_any:
+                return True
+            if not reported_unresolved:
+                reported_unresolved = True
+                solver.mark_semantic_incomplete(
+                    variables=(target_var,),
+                    kind=UnknownKind.UNKNOWN_BUILTIN.value,
+                    message="dynamic __import__ target could not be resolved",
+                )
+            return False
+
+        watch = [name_ctx]
+        if fromlist_ctx is not None:
+            watch.append(fromlist_ctx)
+        if level_ctx is not None:
+            watch.append(level_ctx)
+        state.dependencies.subscribe(
+            ("builtin-import", scope, context, call),
+            tuple(watch),
+            resolve_builtin_import,
+        )
+        return resolve_builtin_import()
+
+    def _handle_pkgutil_iter_modules(
+        self,
+        solver: "PointerSolver",
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        func_obj: "AbstractObject",
+    ) -> bool:
+        """Enumerate direct submodules for ``pkgutil.iter_modules(path, prefix)``."""
+        if call.target is None:
+            return False
+        module_scope = getattr(func_obj.container_scope, "module", None)
+        if _module_qualname(module_scope) not in self._PKGUTIL_QUALNAMES:
+            return False
+        func_ir = func_obj.alloc_site.stmt
+        func_name = getattr(func_ir, "name", None)
+        if func_name not in {"iter_modules", "walk_packages"}:
+            return False
+
+        state = solver.state
+        kw_map = {k: v for k, v in call.kwargs if k is not None}
+        path_arg = call.args[0] if call.args else kw_map.get("path")
+        prefix_arg = call.args[1] if len(call.args) > 1 else kw_map.get("prefix")
+        path_ctx = state.get_variable(scope, context, path_arg) if path_arg is not None else None
+        prefix_ctx = (
+            state.get_variable(scope, context, prefix_arg) if prefix_arg is not None else None
+        )
+
+        target_var = state.get_variable(scope, context, call.target)
+        list_alloc = AllocSite(stmt=call.stmt, kind=AllocKind.LIST)
+        result_list = ListObject(context, list_alloc)
+        state._precise_container_objects.add(result_list)
+        solver.handle_new_points_to(
+            target_var, scope, PointsToSet.singleton(result_list, arena=state.arena)
+        )
+        emitted_entries: set = set()
+        elem_field = state.get_field(scope, context, result_list, elem())
+        idx_counter = [0]
+
+        def resolve_iter_modules() -> bool:
+            prefixes = [""]
+            if prefix_ctx is not None:
+                found_prefixes = sorted(
+                    {
+                        obj.value
+                        for obj in state.get_points_to(prefix_ctx)
+                        if isinstance(obj, ConstantObject) and isinstance(obj.value, str)
+                    }
+                )
+                if found_prefixes:
+                    prefixes = found_prefixes
+
+            search_dirs: list = []
+            if path_ctx is not None:
+                for path_obj in state.get_points_to(path_ctx):
+                    if path_obj in solver._module_for_path_list:
+                        mod_obj = solver._module_for_path_list[path_obj]
+                        mod_file = getattr(getattr(mod_obj, "ir", None), "filename", None)
+                        if isinstance(mod_file, str):
+                            search_dirs.append(Path(mod_file).parent)
+                    if isinstance(path_obj, (ListObject, TupleObject)):
+                        for f in (elem(), key(0)):
+                            for p_const in state.raw_field_points_to(path_obj, f):
+                                if isinstance(p_const, ConstantObject) and isinstance(
+                                    p_const.value, str
+                                ):
+                                    p = Path(p_const.value)
+                                    if p.is_dir():
+                                        search_dirs.append(p)
+
+            if not search_dirs:
+                try:
+                    from pyflow.analysis.alias.kcfa.world.world import World
+
+                    ns_mgr = World().namespace_manager
+                except Exception:
+                    ns_mgr = None
+                if ns_mgr is not None:
+                    for pfx in prefixes:
+                        pkg_name = pfx.rstrip(".")
+                        if not pkg_name:
+                            continue
+                        res = ns_mgr.resolve_import(pkg_name)
+                        if res is not None:
+                            _, pkg_file = res
+                            p = Path(pkg_file)
+                            if p.name == "__init__.py" and p.parent.is_dir():
+                                search_dirs.append(p.parent)
+
+            seen_dirs = []
+            for d in search_dirs:
+                if d not in seen_dirs and d.is_dir():
+                    seen_dirs.append(d)
+
+            recursive = func_name == "walk_packages"
+            discovered: list = []
+            for pkg_dir in seen_dirs:
+                for pfx in prefixes:
+                    queue_dirs = [(pkg_dir, pfx)]
+                    while queue_dirs and len(discovered) < 64:
+                        cur_dir, cur_pfx = queue_dirs.pop(0)
+                        try:
+                            children = sorted(cur_dir.iterdir(), key=lambda x: x.name)
+                        except OSError:
+                            continue
+                        for child in children:
+                            if len(discovered) >= 64:
+                                break
+                            if (
+                                child.is_file()
+                                and child.suffix == ".py"
+                                and child.name != "__init__.py"
+                            ):
+                                mod_stem = child.stem
+                                if mod_stem.isidentifier():
+                                    discovered.append((f"{cur_pfx}{mod_stem}", False))
+                            elif (
+                                child.is_dir()
+                                and (child / "__init__.py").is_file()
+                                and child.name.isidentifier()
+                            ):
+                                full_pkg = f"{cur_pfx}{child.name}"
+                                discovered.append((full_pkg, True))
+                                if recursive:
+                                    queue_dirs.append((child, f"{full_pkg}."))
+
+            for full_name, is_pkg in discovered:
+                if (full_name, is_pkg) in emitted_entries:
+                    continue
+                emitted_entries.add((full_name, is_pkg))
+                entry_idx = idx_counter[0]
+                idx_counter[0] += 1
+                tuple_obj = TupleObject(
+                    context,
+                    AllocSite(f"<pkgutil-entry:{full_name}:{entry_idx}>", AllocKind.TUPLE),
+                )
+                state._precise_container_objects.add(tuple_obj)
+                finder_const = ConstantObject(
+                    context,
+                    AllocSite(f"<pkgutil-finder:{full_name}>", AllocKind.CONSTANT),
+                    None,
+                )
+                name_const = ConstantObject(
+                    context,
+                    AllocSite(f"<pkgutil-modname:{full_name}>", AllocKind.CONSTANT),
+                    full_name,
+                )
+                ispkg_const = ConstantObject(
+                    context,
+                    AllocSite(f"<pkgutil-ispkg:{full_name}>", AllocKind.CONSTANT),
+                    is_pkg,
+                )
+                finder_pts = PointsToSet.singleton(finder_const, arena=state.arena)
+                name_pts = PointsToSet.singleton(name_const, arena=state.arena)
+                ispkg_pts = PointsToSet.singleton(ispkg_const, arena=state.arena)
+                solver.handle_new_points_to(
+                    state.get_field(scope, context, tuple_obj, key(0)), scope, finder_pts
+                )
+                solver.handle_new_points_to(
+                    state.get_field(scope, context, tuple_obj, key(1)), scope, name_pts
+                )
+                solver.handle_new_points_to(
+                    state.get_field(scope, context, tuple_obj, key(2)), scope, ispkg_pts
+                )
+                solver.handle_new_points_to(
+                    state.get_field(scope, context, tuple_obj, elem()),
+                    scope,
+                    finder_pts.union(name_pts).union(ispkg_pts),
+                )
+                entry_pts = PointsToSet.singleton(tuple_obj, arena=state.arena)
+                solver.handle_new_points_to(
+                    state.get_field(scope, context, result_list, key(entry_idx)),
+                    scope,
+                    entry_pts,
+                )
+                solver.handle_new_points_to(elem_field, scope, entry_pts)
+            return True
+
+        watch = [c for c in (path_ctx, prefix_ctx) if c is not None]
+        if watch:
+            state.dependencies.subscribe(
+                ("pkgutil-iter", scope, context, call, func_obj),
+                tuple(watch),
+                resolve_iter_modules,
+            )
+        return resolve_iter_modules()
 
     @staticmethod
     def _qualify_dynamic_import(name: str, package: Optional[str], scope: "Scope") -> Optional[str]:
@@ -956,6 +1319,9 @@ class PythonCallService(Processor):
             return False
 
         if self._handle_dynamic_import_call(solver, scope, context, call, func_obj):
+            return True
+
+        if self._handle_pkgutil_iter_modules(solver, scope, context, call, func_obj):
             return True
 
         if self._defer_unpack_dependent_call(
