@@ -547,7 +547,7 @@ only code reachable from the entry module</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">--project-root</span> <span class="pre">PATH</span></code>: kcfa only; project source root for imports
 (default: inferred from the entry file)</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">--max-iterations</span> <span class="pre">N</span></code>: kcfa only; solver work-item budget
-(default: 100000)</p></li>
+(default: 500000)</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">--max-points-to-size</span> <span class="pre">N</span></code>: kcfa only; widen points-to sets at this size
 (default: 200; widened queries are reported incomplete)</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">--max-seconds</span> <span class="pre">N</span></code>: Time budget across all files (default: 30); exhaustion
@@ -556,9 +556,9 @@ reports partial coverage and retains completed files</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">--json</span></code>: Output machine-readable JSON instead of human-friendly text</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">--verbose,</span> <span class="pre">-v</span></code>: Include per-entry details</p></li>
 </ul>
-<p>The kcfa report includes solver coverage (<code class="docutils literal notranslate"><span class="pre">complete</span></code>/<code class="docutils literal notranslate"><span class="pre">stop_reason</span></code>), both
-in text and JSON form. Files skipped after a budget expiry appear in JSON with
-<code class="docutils literal notranslate"><span class="pre">&quot;status&quot;:</span> <span class="pre">&quot;skipped&quot;</span></code>.</p>
+<p>The kcfa report includes solver coverage (<code class="docutils literal notranslate"><span class="pre">complete</span></code>, <code class="docutils literal notranslate"><span class="pre">fixpoint_complete</span></code>,
+<code class="docutils literal notranslate"><span class="pre">stop_reason</span></code>, and <code class="docutils literal notranslate"><span class="pre">incomplete_reason</span></code>), both in text and JSON form. Files
+skipped after a budget expiry appear in JSON with <code class="docutils literal notranslate"><span class="pre">&quot;status&quot;:</span> <span class="pre">&quot;skipped&quot;</span></code>.</p>
 </section>
 </section>
 <section id="capability-commands">

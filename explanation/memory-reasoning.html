@@ -336,8 +336,7 @@ or proof that a write can overwrite previous facts.</p>
 <dd class="field-even"><p><a class="reference internal" href="../analysis/alias/kcfa.html"><span class="doc">k-CFA Alias Analysis</span></a></p>
 </dd>
 </dl>
-<p>Textbook k-CFA (Shivers ‘88), ported from PythonStAn.  Flow-insensitive,
-context-sensitive — solves points-to constraints to a monotone union fixpoint.</p>
+<p>Flow-insensitive, context-sensitive — solves points-to constraints to a monotone union fixpoint.</p>
 <p><strong>Context policies</strong>: <code class="docutils literal notranslate"><span class="pre">k-cfa</span></code> (call-string), <code class="docutils literal notranslate"><span class="pre">k-obj</span></code> (allocation site),
 <code class="docutils literal notranslate"><span class="pre">k-type</span></code>, <code class="docutils literal notranslate"><span class="pre">k-rcv</span></code> (receiver), <code class="docutils literal notranslate"><span class="pre">k-param</span></code>, and hybrids (e.g., <code class="docutils literal notranslate"><span class="pre">2c1o</span></code>).</p>
 <p><strong>Use k-CFA when</strong>: you need source-level, context-sensitive points-to or
@@ -399,7 +398,7 @@ call graph</p></td>
 </tr>
 </tbody>
 </table>
-<p>StoreGraph itself is <strong>infrastructure</strong>, not an analysis — it has no solver,
+<p>StoreGraph itself is <strong>infrastructure</strong> — it has no solver,
 no fixpoint loop, and is never invoked directly.  It is the shared heap model
 for IPA, CPA, and Shape.</p>
 <p>Bridging between the StoreGraph-based and standalone analyses requires manual

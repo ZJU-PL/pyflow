@@ -146,8 +146,6 @@
 (k-Context-Free Analysis) alias analysis for Python programs. It tracks how
 object references flow through
 a program, answering questions like “what objects can this variable point to?”</p>
-<p>The implementation is migrated from PythonStAn as a self-contained module
-under <code class="docutils literal notranslate"><span class="pre">_pythonstan</span></code> to avoid interference with other pyflow subsystems.</p>
 <section id="key-features">
 <h2>Key Features<a class="headerlink" href="#key-features" title="Link to this heading"></a></h2>
 <ul class="simple">
@@ -184,12 +182,16 @@ completion is explicit on the returned result:</p>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="n">analysis</span> <span class="o">=</span> <span class="n">PointerAnalysis</span><span class="o">.</span><span class="n">from_project</span><span class="p">(</span>
     <span class="s2">"package/__main__.py"</span><span class="p">,</span>
     <span class="n">k</span><span class="o">=</span><span class="mi">1</span><span class="p">,</span>
-    <span class="n">max_iterations</span><span class="o">=</span><span class="mi">100_000</span><span class="p">,</span>
+    <span class="n">max_iterations</span><span class="o">=</span><span class="mi">500_000</span><span class="p">,</span>
     <span class="n">max_import_depth</span><span class="o">=</span><span class="mi">3</span><span class="p">,</span>
 <span class="p">)</span>
 <span class="n">results</span> <span class="o">=</span> <span class="n">analysis</span><span class="o">.</span><span class="n">run</span><span class="p">()</span>
 <span class="k">if</span> <span class="ow">not</span> <span class="n">results</span><span class="o">.</span><span class="n">complete</span><span class="p">:</span>
-    <span class="nb">print</span><span class="p">(</span><span class="n">results</span><span class="o">.</span><span class="n">stop_reason</span><span class="p">,</span> <span class="n">results</span><span class="o">.</span><span class="n">statistics</span><span class="p">())</span>
+    <span class="nb">print</span><span class="p">(</span>
+        <span class="n">results</span><span class="o">.</span><span class="n">stop_reason</span><span class="p">,</span>
+        <span class="n">results</span><span class="o">.</span><span class="n">incomplete_reason</span><span class="p">,</span>
+        <span class="n">results</span><span class="o">.</span><span class="n">statistics</span><span class="p">(),</span>
+    <span class="p">)</span>
 </pre></div>
 </div>
 </section>
