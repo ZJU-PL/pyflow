@@ -3,18 +3,18 @@
 import ast
 import pytest
 
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.class_hierarchy import (
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.class_hierarchy import (
     ClassHierarchyManager,
     MROError,
     compute_c3_mro,
 )
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.context import CallStringContext
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.object import (
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.context import CallStringContext
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.object import (
     AbstractObject,
     AllocKind,
     AllocSite,
 )
-from pyflow.analysis.alias.kcfa._pythonstan.ir.ir_statements import IRClass
+from pyflow.analysis.alias.kcfa.ir.ir_statements import IRClass
 
 
 def _class_obj(name: str, bases: list[str] | None = None) -> AbstractObject:

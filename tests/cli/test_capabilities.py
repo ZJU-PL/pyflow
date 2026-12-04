@@ -65,7 +65,10 @@ def test_capabilities_does_not_report_bundled_stub_locations(tmp_path, capsys) -
 
     assert run_capabilities(args) == 0
     payload = json.loads(capsys.readouterr().out)
-    assert all("_pythonstan" not in finding["location"]["file"] for finding in payload["findings"])
+    assert all(
+        "alias/kcfa/stubs" not in finding["location"]["file"].replace("\\", "/")
+        for finding in payload["findings"]
+    )
     assert payload["findings"] == []
 
 
@@ -400,7 +403,7 @@ def test_default_text_summarizes_internal_diagnostics_but_verbose_expands():
 
 
 def test_capabilities_root_init_py_handles_empty_namespace(tmp_path, capsys):
-    from pyflow.analysis.alias.kcfa._pythonstan.world.namespace import Namespace as KcfaNamespace
+    from pyflow.analysis.alias.kcfa.world.namespace import Namespace as KcfaNamespace
 
     ns1 = KcfaNamespace.from_path("__init__.py")
     assert ns1.names == ["__init__"]
@@ -452,3 +455,23 @@ def test_text_output_distinguishes_operation_and_boundary(tmp_path, capsys):
     assert run_capabilities(args) == 0
     output = capsys.readouterr().out
     assert "direct call process.execute (subprocess.run)" in output
+
+
+def test_recursive_capabilities_splits_stop_reason_and_incomplete_reason(tmp_path, capsys):
+    (tmp_path / "clean.py").write_text("import os\nos.getcwd()\n", encoding="utf-8")
+    (tmp_path / "missing_mod.py").write_text(
+        "import unknown_ext\nunknown_ext.call()\n", encoding="utf-8"
+    )
+    parser = ArgumentParser()
+    add_capabilities_parser(parser.add_subparsers())
+    text_args = parser.parse_args(["capabilities", str(tmp_path), "-r"])
+    assert run_capabilities(text_args) == 0
+    text_out = capsys.readouterr().out
+    assert "stop=fixpoint incomplete=semantic_incomplete" in text_out
+
+    json_args = parser.parse_args(["capabilities", str(tmp_path), "-r", "--format", "json"])
+    assert run_capabilities(json_args) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["coverage"]["fixpoint_complete"] is True
+    assert payload["coverage"]["stop_reason"] == "fixpoint"
+    assert payload["coverage"]["incomplete_reason"] == "semantic_incomplete"

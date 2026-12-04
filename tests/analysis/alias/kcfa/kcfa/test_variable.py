@@ -1,6 +1,6 @@
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.context import Ctx
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.heap_model import attr
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.variable import (
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.context import Ctx
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.heap_model import attr
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.variable import (
     FieldAccess,
     Variable,
     VariableFactory,

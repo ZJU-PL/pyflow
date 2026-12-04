@@ -62,9 +62,6 @@ def test_imports_respect_layer_boundaries():
     violations = set()
     for path in SOURCE.rglob("*.py"):
         relative = path.relative_to(SOURCE)
-        # Vendored PythonStan is maintained upstream, outside these contracts.
-        if "_pythonstan" in relative.parts:
-            continue
         forbidden = CONTRACTS.get(relative.parts[0], set())
         for line, dependency in _imports(path):
             parts = dependency.split(".")

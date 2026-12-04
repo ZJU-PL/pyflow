@@ -61,9 +61,23 @@ def test_json_report_exposes_completeness(tmp_path, capsys):
     payload = json.loads(capsys.readouterr().out)
     report = payload[0]
     assert report["complete"] is True
+    assert report["fixpoint_complete"] is True
     assert report["stop_reason"] == "fixpoint"
+    assert report["incomplete_reason"] is None
     assert "statistics" in report
     assert "incomplete_reasons" in report
+
+    incomplete_entry = tmp_path / "incomplete.py"
+    incomplete_entry.write_text(
+        "import missing_native\nr = missing_native.call()\n", encoding="utf-8"
+    )
+    inc_args = _args(incomplete_entry, "--engine", "kcfa", "--json", "--max-seconds", "30")
+    assert alias.run_alias_analysis(str(incomplete_entry), inc_args) == 0
+    inc_report = json.loads(capsys.readouterr().out)[0]
+    assert inc_report["complete"] is False
+    assert inc_report["fixpoint_complete"] is True
+    assert inc_report["stop_reason"] == "fixpoint"
+    assert inc_report["incomplete_reason"] == "semantic_incomplete"
 
 
 def test_json_report_counts_native_effect_scope_summaries(tmp_path, capsys):
@@ -97,8 +111,20 @@ def test_text_report_prints_solver_status(tmp_path, capsys):
     assert alias.run_alias_analysis(str(entry), args) == 0
 
     out = capsys.readouterr().out
-    assert "solver: complete=yes" in out or "solver: complete=no" in out
-    assert "stop_reason=" in out
+    assert "solver: complete=yes" in out
+    assert "stop_reason=fixpoint" in out
+    assert "incomplete_reason=" not in out
+
+    incomplete_entry = tmp_path / "incomplete_text.py"
+    incomplete_entry.write_text(
+        "import missing_native\nr = missing_native.call()\n", encoding="utf-8"
+    )
+    inc_args = _args(incomplete_entry, "--engine", "kcfa")
+    assert alias.run_alias_analysis(str(incomplete_entry), inc_args) == 0
+    inc_out = capsys.readouterr().out
+    assert (
+        "solver: complete=no stop_reason=fixpoint incomplete_reason=semantic_incomplete" in inc_out
+    )
 
 
 def test_package_directory_is_accepted_as_project_root(tmp_path, capsys):

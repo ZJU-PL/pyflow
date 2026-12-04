@@ -2,7 +2,7 @@
 
 import ast
 
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.context import (
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.context import (
     CallSite,
     CallStringContext,
     HybridContext,
@@ -11,17 +11,17 @@ from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.context import
     ReceiverContext,
     TypeContext,
 )
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.context_selector import (
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.context_selector import (
     ContextPolicy,
     ContextSelector,
     parse_policy,
 )
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.object import (
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.object import (
     AbstractObject,
     AllocKind,
     AllocSite,
 )
-from pyflow.analysis.alias.kcfa._pythonstan.ir.ir_statements import IRAstStmt
+from pyflow.analysis.alias.kcfa.ir.ir_statements import IRAstStmt
 
 
 def _stmt(source: str):

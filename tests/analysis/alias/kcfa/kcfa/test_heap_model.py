@@ -1,11 +1,11 @@
 """Tests for heap model: Field and FieldKind."""
 
 import pytest
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa import (
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa import (
     Field,
     FieldKind,
 )
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.heap_model import (
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.heap_model import (
     attr,
     elem,
     value,
@@ -266,7 +266,7 @@ class TestFieldInConstraints:
 
     def test_load_constraint_field(self, variable_factory):
         """Test field in load constraint: target = base.field."""
-        from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa import LoadConstraint
+        from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa import LoadConstraint
 
         base = variable_factory("obj")
         target = variable_factory("result")
@@ -277,7 +277,7 @@ class TestFieldInConstraints:
 
     def test_store_constraint_field(self, variable_factory):
         """Test field in store constraint: base.field = source."""
-        from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa import StoreConstraint
+        from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa import StoreConstraint
 
         base = variable_factory("obj")
         source = variable_factory("value")
@@ -288,7 +288,7 @@ class TestFieldInConstraints:
 
     def test_different_fields_in_constraints(self, variable_factory):
         """Test that different fields create different constraints."""
-        from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa import LoadConstraint
+        from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa import LoadConstraint
 
         base = variable_factory("obj")
         target = variable_factory("result")

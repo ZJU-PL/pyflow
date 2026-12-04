@@ -1,4 +1,4 @@
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.constraints import (
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.constraints import (
     AllocConstraint,
     CallConstraint,
     ConstraintManager,
@@ -7,9 +7,9 @@ from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.constraints im
     ReturnConstraint,
     StoreConstraint,
 )
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.heap_model import attr
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.object import AllocKind
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.variable import Variable
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.heap_model import attr
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.object import AllocKind
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.variable import Variable
 
 
 def test_copy_load_store_and_return_variable_sets():

@@ -5,15 +5,15 @@ from dataclasses import replace
 
 import pytest
 
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.config import Config
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.config import Config
 from pyflow.analysis.alias.kcfa import PointerAnalysis
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.constraints import (
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.constraints import (
     AllocConstraint,
     CallConstraint,
     CopyConstraint,
 )
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.heap_model import attr
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.object import (
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.heap_model import attr
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.object import (
     AbstractObject,
     AllocKind,
     AllocSite,
@@ -23,20 +23,20 @@ from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.object import 
     MethodObject,
     ObjectFactory,
 )
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.points_to_set import PointsToSet
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.processor import Processor
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.processor.attribute_semantics import (
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.points_to_set import PointsToSet
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.processor import Processor
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.processor.attribute_semantics import (
     AttributeResolver,
 )
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.solver import PointerSolver
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.state import PointerAnalysisState
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.variable import Variable
-from pyflow.analysis.alias.kcfa._pythonstan.graph.call_graph import (
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.solver import PointerSolver
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.state import PointerAnalysisState
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.variable import Variable
+from pyflow.analysis.alias.kcfa.graph.call_graph import (
     AbstractCallGraph,
     CallEdge,
     CallKind,
 )
-from pyflow.analysis.alias.kcfa._pythonstan.ir.ir_statements import IRClass, IRFunc
+from pyflow.analysis.alias.kcfa.ir.ir_statements import IRClass, IRFunc
 
 
 @pytest.fixture
@@ -336,7 +336,7 @@ dyn_loaded = h.missing_name
 
 
 def test_fstring_format_spec_three_address_lowering_preserves_unparse():
-    from pyflow.analysis.alias.kcfa._pythonstan.analysis.transform.three_address import (
+    from pyflow.analysis.alias.kcfa.analysis.transform.three_address import (
         ThreeAddressTransformer,
     )
 
@@ -359,15 +359,15 @@ def test_fstring_format_spec_three_address_lowering_preserves_unparse():
 
 
 def test_analysis_arena_summarize_caches_and_preserves_masks(module_scope, alloc_site_factory):
-    from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.context import (
+    from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.context import (
         CallStringContext,
         CallSite,
     )
-    from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.object import (
+    from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.object import (
         SuperObject,
         summarize_object,
     )
-    from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.points_to_set import (
+    from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.points_to_set import (
         AnalysisArena,
     )
 

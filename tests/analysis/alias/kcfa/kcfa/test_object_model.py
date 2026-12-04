@@ -1,4 +1,4 @@
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.object import (
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.object import (
     AbstractObject,
     AllocKind,
     AllocSite,

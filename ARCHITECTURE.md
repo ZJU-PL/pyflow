@@ -3,8 +3,7 @@
 PyFlow uses one pass-based execution model. The boundaries below are enforced
 by `tests/tooling/test_architecture.py`, which runs in the existing CI tooling
 job and the normal test suite. The check resolves absolute and relative imports,
-including imports inside functions and literal dynamic imports. It applies to
-first-party source; vendored PythonStan is excluded.
+including imports inside functions and literal dynamic imports.
 
 ## Responsibilities and dependencies
 

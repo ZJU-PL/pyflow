@@ -1,16 +1,16 @@
 # SPDX-FileCopyrightText: 2026 PyFlow Contributors
 # SPDX-License-Identifier: MIT
-"""Bridge between pyflow and the migrated PythonStAn pointer analysis.
+"""Bridge between pyflow and the k-CFA pointer analysis engine.
 
-This module provides a clean pyflow-facing API that wraps PythonStAn's
-k-CFA pointer analysis, hiding the internal ``_pythonstan`` package and
-adapting its interfaces to pyflow conventions.
+This module provides a clean pyflow-facing API that wraps PyFlow's
+k-CFA pointer analysis and adapts its internal solver interfaces to pyflow conventions.
 """
 
 from __future__ import annotations
 
 import ast
 import logging
+import os
 import re
 import tempfile
 import tokenize
@@ -19,16 +19,16 @@ from enum import Enum
 from pathlib import Path
 from typing import Sequence
 
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.analysis import (
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.analysis import (
     AnalysisResult,
 )
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.config import (
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.config import (
     DEFAULT_MAX_ITERATIONS,
 )
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.object import (
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.object import (
     TypeNewObject,
 )
-from pyflow.analysis.alias.kcfa._pythonstan.world.pipeline import Pipeline
+from pyflow.analysis.alias.kcfa.world.pipeline import Pipeline
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -470,15 +470,14 @@ class PointerAnalysisResult:
 
     @property
     def stop_reason(self) -> str:
-        """Return the primary reason analysis stopped or remained incomplete."""
-        stats = self._query.get_statistics()
-        if not stats["fixpoint_complete"]:
-            return "solver_budget"
-        if not stats["frontend_complete"]:
-            return "frontend_incomplete"
-        if not stats["semantic_complete"]:
-            return "semantic_incomplete"
-        return "fixpoint"
+        """Why the fixpoint solver loop terminated (``fixpoint`` or ``solver_budget``)."""
+        return str(self._query.get_statistics()["stop_reason"])
+
+    @property
+    def incomplete_reason(self) -> str | None:
+        """Primary reason the result is incomplete, or ``None`` when complete."""
+        reason = self._query.get_statistics()["incomplete_reason"]
+        return str(reason) if reason is not None else None
 
     @property
     def raw(self) -> AnalysisResult:
@@ -488,10 +487,6 @@ class PointerAnalysisResult:
 
 class PointerAnalysis:
     """Run k-CFA pointer analysis on Python source code.
-
-    This is the primary pyflow-facing entry point. It orchestrates the
-    full PythonStAn lowering pipeline to produce pointer information
-    from source text.
 
     Parameters
     ----------
@@ -503,7 +498,7 @@ class PointerAnalysis:
         Explicit context policy. For ``N-cfa`` policies, its depth must agree
         with ``k``; non-call-string policies replace ``k``.
     max_iterations : int
-        Solver work-item budget (default 100,000).
+        Solver work-item budget (default 500,000).
     max_points_to_size : int or None
         Optional threshold that widens growing points-to sets to summary
         objects. Widened queries are reported as incomplete.
@@ -611,12 +606,60 @@ class PointerAnalysis:
             worklist_seed=worklist_seed,
         )
         analysis._entry_file = entry
-        analysis._project_path = (
-            Path(project_path).resolve() if project_path else cls._infer_project_path(entry)
+        resolved_project, discovered_libs = cls._resolve_project_roots(
+            entry,
+            entry_source,
+            Path(project_path) if project_path is not None else None,
+            library_paths,
         )
-        analysis._library_paths = tuple(Path(path).resolve() for path in library_paths)
+        analysis._project_path = resolved_project
+        analysis._library_paths = discovered_libs
         analysis._import_level = import_level
         return analysis
+
+    _NON_LIBRARY_DIRS = frozenset(
+        {
+            "__pycache__",
+            ".git",
+            ".hg",
+            ".svn",
+            ".venv",
+            "venv",
+            "env",
+            ".mypy_cache",
+            ".pytest_cache",
+            ".ruff_cache",
+            ".tox",
+            "node_modules",
+            "build",
+            "dist",
+            "site-packages",
+            "dist-packages",
+            "tests",
+            "test",
+            "testing",
+            "docs",
+            "doc",
+            "examples",
+            "example",
+            "benchmarks",
+            "benchmark",
+            "notebooks",
+            "third_party",
+            "vendor",
+            "fixtures",
+            "ci",
+            "deploy",
+            "docker",
+            "scripts",
+            "tools",
+            "changelogs",
+            "licenses",
+            "rootfs",
+        }
+    )
+
+    _SOURCE_ROOT_NAMES = frozenset({"src", "lib", "libs", "python"})
 
     @staticmethod
     def _infer_project_path(entry: Path) -> Path:
@@ -631,13 +674,137 @@ class PointerAnalysis:
             root = root.parent
         return root
 
+    @staticmethod
+    def _entry_has_relative_imports(entry_source: str, entry: Path) -> bool:
+        """Return True when ``entry_source`` contains relative imports."""
+        from pyflow.language.source_compat import parse_python_source
+
+        try:
+            tree = parse_python_source(entry_source, filename=str(entry))
+        except SyntaxError:
+            return False
+        return any(isinstance(node, ast.ImportFrom) and node.level > 0 for node in ast.walk(tree))
+
+    @classmethod
+    def _discover_project_library_paths(
+        cls, base_project: Path, *, max_depth: int = 4
+    ) -> list[Path]:
+        """Discover Python package roots inside ``base_project`` without parsing files.
+
+        Supports ``src/``, ``lib/``, ``python/``, and monorepo multi-package
+        layouts (e.g., ``libs/<pkg>/src`` or ``src/<pkg>/base``) while skipping
+        tests, docs, examples, and virtual environments so fixtures never shadow
+        real modules.
+        """
+        package_roots: list[Path] = []
+        queue: list[tuple[Path, int]] = [(base_project, 0)]
+        while queue:
+            current, depth = queue.pop(0)
+            try:
+                dir_entries = sorted(os.scandir(current), key=lambda item: item.name)
+            except OSError:
+                continue
+            has_pkg_child = False
+            has_py_child = False
+            subdirs: list[Path] = []
+            for item in dir_entries:
+                name = item.name
+                if (
+                    name.startswith(".")
+                    or name.lower() in cls._NON_LIBRARY_DIRS
+                    or name.endswith(".egg-info")
+                ):
+                    continue
+                try:
+                    is_dir = item.is_dir(follow_symlinks=False)
+                except OSError:
+                    continue
+                if not is_dir:
+                    if name.endswith(".py"):
+                        has_py_child = True
+                    continue
+                child = Path(item.path)
+                if (child / "__init__.py").is_file():
+                    has_pkg_child = True
+                    continue
+                if depth < max_depth:
+                    subdirs.append(child)
+            if has_pkg_child or (
+                current != base_project
+                and current.name.lower() in cls._SOURCE_ROOT_NAMES
+                and (has_py_child or bool(subdirs))
+            ):
+                package_roots.append(current)
+            for child in subdirs:
+                queue.append((child, depth + 1))
+
+        def _sort_key(root: Path) -> tuple[int, int, str]:
+            if root.name.lower() in cls._SOURCE_ROOT_NAMES:
+                tier = 0
+            elif root != base_project:
+                tier = 1
+            else:
+                tier = 2
+            return (tier, len(root.parts), str(root))
+
+        ordered = sorted(set(package_roots), key=_sort_key)
+        if base_project not in ordered:
+            ordered.append(base_project)
+        return ordered
+
+    @classmethod
+    def _resolve_project_roots(
+        cls,
+        entry: Path,
+        entry_source: str,
+        project_path: Path | None,
+        library_paths: Sequence[str | Path],
+    ) -> tuple[Path, tuple[Path, ...]]:
+        """Determine the entry import root and ordered search library paths."""
+        inferred_root = cls._infer_project_path(entry)
+        user_libs = [Path(path).resolve() for path in library_paths]
+
+        if project_path is None:
+            resolved_home = inferred_root
+            candidates = user_libs
+        else:
+            base_project = project_path.resolve()
+            while (base_project / "__init__.py").is_file() and base_project.parent != base_project:
+                base_project = base_project.parent
+
+            if inferred_root == base_project:
+                resolved_home = base_project
+            elif inferred_root.is_relative_to(base_project):
+                in_regular_pkg = (entry.parent / "__init__.py").is_file()
+                in_source_root = inferred_root.name.lower() in cls._SOURCE_ROOT_NAMES
+                if (
+                    in_regular_pkg
+                    or in_source_root
+                    or not cls._entry_has_relative_imports(entry_source, entry)
+                ):
+                    resolved_home = inferred_root
+                else:
+                    # Non-regular (PEP 420) package with relative imports: anchor
+                    # the entry module under the project root so relative
+                    # package levels resolve cleanly, while keeping entry's
+                    # directory on library_paths.
+                    resolved_home = base_project
+            else:
+                resolved_home = inferred_root
+
+            discovered = cls._discover_project_library_paths(base_project)
+            candidates = [*user_libs, *discovered, base_project, inferred_root]
+
+        seen: set[Path] = {resolved_home}
+        deduped_libs: list[Path] = []
+        for path in candidates:
+            if path not in seen:
+                seen.add(path)
+                deduped_libs.append(path)
+        return resolved_home, tuple(deduped_libs)
+
     def run(self) -> PointerAnalysisResult:
         """Execute the pointer analysis and return results.
-
-        Source-string inputs are written to a temporary entry module and then
-        analyzed through PythonStAn's migrated Pipeline so import resolution,
-        mock stdlib stubs, module graph construction, and transform ordering
-        stay aligned with the original backend.
 
         Returns
         -------

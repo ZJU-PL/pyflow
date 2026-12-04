@@ -9,10 +9,10 @@ from pathlib import Path
 from typing import Iterable
 
 from pyflow.analysis.alias.kcfa import PointerAnalysis, PointerAnalysisResult
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.config import (
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.config import (
     DEFAULT_MAX_ITERATIONS,
 )
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.constraints import (
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.constraints import (
     AttrReadConstraint,
     CallConstraint,
     CopyConstraint,
@@ -22,14 +22,14 @@ from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.constraints im
     SuperResolveConstraint,
     YieldConstraint,
 )
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.events import (
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.events import (
     PointerEvent,
     PointerEventKind,
 )
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.heap_model import (
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.heap_model import (
     FieldKind,
 )
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.object import (
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.object import (
     BuiltinFunctionObject,
     BuiltinInstanceObject,
     BuiltinMethodObject,
@@ -46,7 +46,7 @@ from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.object import 
     SuperObject,
     TupleObject,
 )
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.variable import (
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.variable import (
     FieldAccess,
     VariableKind,
 )
@@ -67,9 +67,7 @@ from .registry import CapabilityPattern, CapabilityRegistry
 # Bundled stdlib models are analysed so that calls into them can be summarised,
 # but their source lines are not part of the user's program.  Findings located
 # in these files must never be reported as if the user had written them.
-_BUNDLED_STUB_ROOT = (
-    Path(__file__).resolve().parents[2] / "analysis" / "alias" / "kcfa" / "_pythonstan" / "stubs"
-)
+_BUNDLED_STUB_ROOT = Path(__file__).resolve().parents[2] / "analysis" / "alias" / "kcfa" / "stubs"
 
 
 @lru_cache(maxsize=None)
@@ -1208,6 +1206,7 @@ class DefensiveCapabilityAnalysis:
             "frontend_complete": bool(stats.get("frontend_complete", False)),
             "semantic_complete": bool(stats.get("semantic_complete", False)),
             "stop_reason": pointer_result.stop_reason,
+            "incomplete_reason": pointer_result.incomplete_reason,
             "incomplete_kinds": sorted(
                 {reason.get("kind") for reason in self._user_incomplete_reasons(pointer_result)}
             ),

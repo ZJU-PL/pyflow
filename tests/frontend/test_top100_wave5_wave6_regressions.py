@@ -476,7 +476,7 @@ def test_kcfa_context_cached_hash_and_replace():
     """Cached hashes on frozen k-CFA contexts stay consistent under equality and dataclasses.replace."""
     from dataclasses import replace
 
-    from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.context import (
+    from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.context import (
         CallStringContext,
         HybridContext,
         ObjectContext,

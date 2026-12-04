@@ -1,12 +1,11 @@
 # SPDX-FileCopyrightText: 2026 PyFlow Contributors
 # SPDX-License-Identifier: MIT
 #
-"""Pointer analysis for Python — migrated from PythonStAn.
+"""Pointer analysis for Python
 
 This package provides k-CFA pointer analysis with configurable context
-sensitivity. The implementation is based on PythonStAn's constraint-based
-k-CFA solver and is migrated as a self-contained module under
-``_pythonstan`` to avoid interference with other pyflow subsystems.
+sensitivity, based on a constraint-based k-CFA solver integrated directly under
+``pyflow.analysis.alias.kcfa``.
 
 Quick start::
 

@@ -1,4 +1,4 @@
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.unknown_tracker import (
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.unknown_tracker import (
     UnknownKind,
     UnknownTracker,
 )

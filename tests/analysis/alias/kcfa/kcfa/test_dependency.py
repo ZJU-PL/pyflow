@@ -1,4 +1,4 @@
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.dependency import (
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.dependency import (
     DependencyManager,
 )
 

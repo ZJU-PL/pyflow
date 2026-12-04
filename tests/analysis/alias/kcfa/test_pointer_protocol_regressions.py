@@ -240,7 +240,9 @@ for ch in text:
 """)
 
     assert not result.complete
-    assert result.stop_reason == "semantic_incomplete"
+    assert result.fixpoint_complete
+    assert result.stop_reason == "fixpoint"
+    assert result.incomplete_reason == "semantic_incomplete"
 
 
 def test_iteration_is_schedule_independent():
@@ -474,4 +476,6 @@ r = module.thing
 """)
 
     assert not result.complete
-    assert result.stop_reason == "semantic_incomplete"
+    assert result.fixpoint_complete
+    assert result.stop_reason == "fixpoint"
+    assert result.incomplete_reason == "semantic_incomplete"

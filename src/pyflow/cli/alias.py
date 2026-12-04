@@ -91,7 +91,7 @@ def add_alias_parser(subparsers):
         "--max-iterations",
         type=_positive_int,
         default=None,
-        help=("kcfa engine only: solver work-item budget " "(default: backend default, 100000)"),
+        help=("kcfa engine only: solver work-item budget " "(default: backend default, 500000)"),
     )
     parser.add_argument(
         "--max-points-to-size",
@@ -417,11 +417,14 @@ def _analyze_file_kcfa(
 
     call_edges = result.call_edges()
     print(f"  call edges: {len(call_edges)}")
-    print(
+    solver_line = (
         "  solver: "
         f"complete={'yes' if result.complete else 'no'} "
         f"stop_reason={result.stop_reason}"
     )
+    if result.incomplete_reason is not None:
+        solver_line += f" incomplete_reason={result.incomplete_reason}"
+    print(solver_line)
     if not result.complete and verbose:
         for reason in result.incomplete_reasons()[:10]:
             kind = reason.get("kind", "unknown")
@@ -521,7 +524,9 @@ def _analyze_file_kcfa_json(
     # Partial analyses must be distinguishable from complete ones; without
     # these fields a consumer cannot tell "no targets" from "gave up".
     result_data["complete"] = result.complete
+    result_data["fixpoint_complete"] = result.fixpoint_complete
     result_data["stop_reason"] = result.stop_reason
+    result_data["incomplete_reason"] = result.incomplete_reason
     result_data["statistics"] = result.statistics()
     reasons = result.incomplete_reasons()
     result_data["incomplete_reasons"] = reasons[: int(50)]

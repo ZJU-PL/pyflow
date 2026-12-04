@@ -68,12 +68,12 @@ questions, but they target different consumers.
 
 | Area | `analysis.alias.flow_sensitive` | `analysis.alias.kcfa` |
 | --- | --- | --- |
-| Primary goal | Heap effects, aliases, escapes, and strong/weak update safety for PyFlow passes | General k-CFA pointer/call-graph analysis migrated from PythonStAn |
+| Primary goal | Heap effects, aliases, escapes, and strong/weak update safety for PyFlow passes | General k-CFA pointer/call-graph analysis |
 | Flow model | Flow-sensitive over PyFlow IR, path-insensitive at joins | Effectively flow-insensitive points-to solving: constraints and pointer-flow edges are solved to a monotone union fixpoint |
 | Context model | Optional allocation/context sensitivity through `HeapPolicy` | k-CFA context sensitivity, configured by `k` / `context_policy` |
 | Updates | Tracks strong vs weak writes, deletes, local unaliasing, and wildcard contamination | Points-to sets only grow; stores add flow edges from source variables to fields |
-| Query surface | `PointsToGraph` with `may_alias`, `must_alias`, escape, cardinality, and update-policy queries | `PointerAnalysisResult.points_to(name)` and call edges, with raw PythonStAn result access |
-| Integration | Uses PyFlow program/code objects and feeds optimization/query APIs | Starts from source text and runs the PythonStAn lowering pipeline |
+| Query surface | `PointsToGraph` with `may_alias`, `must_alias`, escape, cardinality, and update-policy queries | `PointerAnalysisResult.points_to(name)` and call edges, with raw result access |
+| Integration | Uses PyFlow program/code objects and feeds optimization/query APIs | Starts from source text and runs the lowering pipeline |
 
 Use the analysis when a PyFlow pass needs order-aware heap state, escape facts,
 or proof that a write can overwrite previous facts. Use pointer analysis when

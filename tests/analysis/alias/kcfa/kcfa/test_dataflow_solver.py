@@ -1,11 +1,11 @@
-from pyflow.analysis.alias.kcfa._pythonstan.analysis import AnalysisConfig
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.dataflow.liveness import (
+from pyflow.analysis.alias.kcfa.analysis import AnalysisConfig
+from pyflow.analysis.alias.kcfa.analysis.dataflow.liveness import (
     LivenessAnalysis,
 )
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.dataflow.solver import (
+from pyflow.analysis.alias.kcfa.analysis.dataflow.solver import (
     WorklistSolver,
 )
-from pyflow.analysis.alias.kcfa._pythonstan.graph.cfg import (
+from pyflow.analysis.alias.kcfa.graph.cfg import (
     BaseBlock,
     ControlFlowGraph,
     NormalEdge,

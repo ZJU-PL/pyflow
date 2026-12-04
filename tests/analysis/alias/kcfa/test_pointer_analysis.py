@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: 2026 PyFlow Contributors
 # SPDX-License-Identifier: MIT
-"""Tests for the migrated PythonStAn pointer analysis module."""
 
 from __future__ import annotations
 
@@ -11,23 +10,23 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 from pyflow.analysis.alias.kcfa import AliasStatus, PointerAnalysis
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.context import ParamContext
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.object import InstanceObject
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.object import ClassObject
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.type_ref import TypeRefKind
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.config import (
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.context import ParamContext
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.object import InstanceObject
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.object import ClassObject
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.type_ref import TypeRefKind
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.config import (
     Config,
     DEFAULT_MAX_ITERATIONS,
 )
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.dataflow.driver import (
+from pyflow.analysis.alias.kcfa.analysis.dataflow.driver import (
     DataflowAnalysisDriver,
 )
-from pyflow.analysis.alias.kcfa._pythonstan.world.pipeline import Pipeline
-from pyflow.analysis.alias.kcfa._pythonstan.world.namespace import (
+from pyflow.analysis.alias.kcfa.world.pipeline import Pipeline
+from pyflow.analysis.alias.kcfa.world.namespace import (
     Namespace,
     NamespaceManager,
 )
-from pyflow.analysis.alias.kcfa._pythonstan.world.scope_manager import ScopeManager
+from pyflow.analysis.alias.kcfa.world.scope_manager import ScopeManager
 
 
 def _module_points_to(result, name: str) -> set[str]:
@@ -324,7 +323,7 @@ first = error.args[0]
 
     def test_config_from_empty_dict_uses_dataclass_defaults(self) -> None:
         assert Config.from_dict({}) == Config()
-        assert Config().max_iterations == DEFAULT_MAX_ITERATIONS == 100_000
+        assert Config().max_iterations == DEFAULT_MAX_ITERATIONS == 500_000
         assert Config().max_import_depth == -1
 
     def test_public_pointer_analysis_uses_shared_default_solver_budget(self) -> None:
@@ -341,6 +340,9 @@ first = error.args[0]
             "a = object()\nb = []\nx = a\nx = b\n",
             max_points_to_size=1,
         ).run()
+        assert widened.fixpoint_complete is True
+        assert widened.stop_reason == "fixpoint"
+        assert widened.incomplete_reason == "semantic_incomplete"
         assert widened.points_to_query("x").complete is False
         assert any(detail["kind"] == "points_to_widening" for detail in widened.unknown_details())
 
@@ -348,6 +350,7 @@ first = error.args[0]
         assert budgeted.complete is False
         assert budgeted.fixpoint_complete is False
         assert budgeted.stop_reason == "solver_budget"
+        assert budgeted.incomplete_reason == "solver_budget"
         assert budgeted.statistics()["iterations"] == 1
         assert any(detail["kind"] == "solver_budget" for detail in budgeted.unknown_details())
 
@@ -357,6 +360,7 @@ first = error.args[0]
         assert result.complete is True
         assert result.fixpoint_complete is True
         assert result.stop_reason == "fixpoint"
+        assert result.incomplete_reason is None
 
     def test_project_import_depth_has_a_public_name(self, tmp_path) -> None:
         (tmp_path / "grandchild.py").write_text("value = object()\n", encoding="utf-8")
@@ -373,6 +377,9 @@ first = error.args[0]
         assert str(tmp_path / "child.py") not in depth_zero.state.scope_manager.file2mod
         assert depth_zero.statistics()["frontend_complete"] is True
         assert depth_zero.statistics()["semantic_complete"] is False
+        assert depth_zero.fixpoint_complete is True
+        assert depth_zero.stop_reason == "fixpoint"
+        assert depth_zero.incomplete_reason == "semantic_incomplete"
         assert any(detail["kind"] == "import_depth" for detail in depth_zero.unknown_details())
 
         depth_one = PointerAnalysis.from_project(entry, max_import_depth=1).run()
@@ -515,6 +522,64 @@ first = error.args[0]
 
         assert str(type_only) not in filenames
         assert str(runtime) in filenames
+
+    def test_from_project_resolves_src_layout_when_repo_root_is_passed(self, tmp_path) -> None:
+        src_pkg = tmp_path / "src" / "pkg"
+        sub = src_pkg / "sub"
+        sub.mkdir(parents=True)
+        (src_pkg / "__init__.py").write_text("", encoding="utf-8")
+        (sub / "__init__.py").write_text("", encoding="utf-8")
+        model = src_pkg / "model.py"
+        model.write_text("class Item: pass\ndef make():\n    return Item()\n", encoding="utf-8")
+        extra = src_pkg / "extra.py"
+        extra.write_text("class Extra: pass\n", encoding="utf-8")
+        entry = sub / "cli.py"
+        entry.write_text(
+            "from ..model import make\n"
+            "from pkg.extra import Extra\n"
+            "built = make()\n"
+            "extra_obj = Extra()\n",
+            encoding="utf-8",
+        )
+
+        result = PointerAnalysis.from_project(entry, project_path=tmp_path).run()
+
+        assert result.complete
+        assert result.points_to("built")
+        assert result.points_to("extra_obj")
+        qualnames = {
+            mod.get_qualname() for mod in result.state.scope_manager.module_graph.get_modules()
+        }
+        assert "pkg.sub.cli" in qualnames
+        assert "pkg.model" in qualnames
+        assert "pkg.extra" in qualnames
+        assert all(not name.startswith("src.") for name in qualnames)
+
+    def test_from_project_discovers_monorepo_and_pep420_source_roots(self, tmp_path) -> None:
+        core_pkg = tmp_path / "lib" / "core" / "src" / "core_pkg"
+        cli_pkg = tmp_path / "lib" / "cli" / "src" / "app_cli"
+        ns_pkg = tmp_path / "ns_pkg"
+        core_pkg.mkdir(parents=True)
+        cli_pkg.mkdir(parents=True)
+        ns_pkg.mkdir(parents=True)
+        (core_pkg / "__init__.py").write_text("", encoding="utf-8")
+        (core_pkg / "api.py").write_text(
+            "class Token: pass\ndef create():\n    return Token()\n", encoding="utf-8"
+        )
+        (cli_pkg / "__init__.py").write_text("", encoding="utf-8")
+        cli_entry = cli_pkg / "main.py"
+        cli_entry.write_text("from core_pkg.api import create\nout = create()\n", encoding="utf-8")
+
+        mono_result = PointerAnalysis.from_project(cli_entry, project_path=tmp_path).run()
+        assert mono_result.complete
+        assert mono_result.points_to("out")
+
+        (ns_pkg / "helper.py").write_text("class Helper: pass\n", encoding="utf-8")
+        ns_entry = ns_pkg / "entry.py"
+        ns_entry.write_text("from . import helper\ncreated = helper.Helper()\n", encoding="utf-8")
+        ns_result = PointerAnalysis.from_project(ns_entry, project_path=tmp_path).run()
+        assert ns_result.complete
+        assert ns_result.points_to("created")
 
     def test_analysis_results_are_independent_of_worklist_schedule(self) -> None:
         source = """
@@ -1213,7 +1278,7 @@ r2 = first(y, x)
         assert len(set(callees)) == 2
 
     def test_pointer_stdlib_stubs_are_resolved_from_vendor_tree(self, monkeypatch) -> None:
-        from pyflow.analysis.alias.kcfa._pythonstan.world import namespace
+        from pyflow.analysis.alias.kcfa.world import namespace
 
         monkeypatch.setattr(namespace, "builtin_module_names", lambda: {"math"})
         manager = NamespaceManager()
@@ -1550,7 +1615,7 @@ x = C()
 
     def test_fast_ir_collectors_and_rename_match_semantics(self) -> None:
         import ast as _ast
-        from pyflow.analysis.alias.kcfa._pythonstan.ir.ir_statements import (
+        from pyflow.analysis.alias.kcfa.ir.ir_statements import (
             IRAssign,
             IRCall,
             IRCopy,
@@ -1559,7 +1624,7 @@ x = C()
             IRStoreAttr,
             JumpIfFalse,
         )
-        from pyflow.analysis.alias.kcfa._pythonstan.utils.temp_var_generator import update_ctx
+        from pyflow.analysis.alias.kcfa.utils.temp_var_generator import update_ctx
 
         copy_node = _ast.parse("x = y\n").body[0]
         ir_copy = IRCopy(copy_node)

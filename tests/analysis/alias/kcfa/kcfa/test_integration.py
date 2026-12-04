@@ -1,7 +1,7 @@
-from pyflow.analysis.alias.kcfa._pythonstan.analysis import AnalysisConfig
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.analysis import PointerAnalysis
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.config import Config
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.context_selector import (
+from pyflow.analysis.alias.kcfa.analysis import AnalysisConfig
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.analysis import PointerAnalysis
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.config import Config
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.context_selector import (
     ContextPolicy,
     parse_policy,
 )

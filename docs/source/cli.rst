@@ -413,7 +413,7 @@ Options:
 - ``--project-root PATH``: kcfa only; project source root for imports
   (default: inferred from the entry file)
 - ``--max-iterations N``: kcfa only; solver work-item budget
-  (default: 100000)
+  (default: 500000)
 - ``--max-points-to-size N``: kcfa only; widen points-to sets at this size
   (default: 200; widened queries are reported incomplete)
 - ``--max-seconds N``: Time budget across all files (default: 30); exhaustion
@@ -422,9 +422,9 @@ Options:
 - ``--json``: Output machine-readable JSON instead of human-friendly text
 - ``--verbose, -v``: Include per-entry details
 
-The kcfa report includes solver coverage (``complete``/``stop_reason``), both
-in text and JSON form. Files skipped after a budget expiry appear in JSON with
-``"status": "skipped"``.
+The kcfa report includes solver coverage (``complete``, ``fixpoint_complete``,
+``stop_reason``, and ``incomplete_reason``), both in text and JSON form. Files
+skipped after a budget expiry appear in JSON with ``"status": "skipped"``.
 
 Capability Commands
 -------------------

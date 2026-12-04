@@ -1,9 +1,9 @@
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.context import (
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.context import (
     CallStringContext,
     HybridContext,
     ObjectContext,
 )
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.context_selector import (
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.context_selector import (
     CallStringPolicy,
     ContextPolicy,
     ContextSelector,

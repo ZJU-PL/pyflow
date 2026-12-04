@@ -462,7 +462,7 @@ a = A()
 
 
 def test_native_access_paths_are_bounded_and_idempotent():
-    from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.object import (
+    from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.object import (
         MAX_NATIVE_ACCESS_PATH_DEPTH,
         canonicalize_native_access_path,
     )

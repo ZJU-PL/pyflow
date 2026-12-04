@@ -1,6 +1,6 @@
 from tests.analysis.alias.kcfa.test_mro_hierarchy import _class_obj
 
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.class_hierarchy import (
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.class_hierarchy import (
     ClassHierarchyManager,
 )
 

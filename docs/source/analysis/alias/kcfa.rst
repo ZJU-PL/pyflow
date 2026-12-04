@@ -6,9 +6,6 @@ The ``pyflow.analysis.alias.kcfa`` package provides k-CFA
 object references flow through
 a program, answering questions like "what objects can this variable point to?"
 
-The implementation is migrated from PythonStAn as a self-contained module
-under ``_pythonstan`` to avoid interference with other pyflow subsystems.
-
 Key Features
 ------------
 
@@ -49,12 +46,16 @@ completion is explicit on the returned result:
    analysis = PointerAnalysis.from_project(
        "package/__main__.py",
        k=1,
-       max_iterations=100_000,
+       max_iterations=500_000,
        max_import_depth=3,
    )
    results = analysis.run()
    if not results.complete:
-       print(results.stop_reason, results.statistics())
+       print(
+           results.stop_reason,
+           results.incomplete_reason,
+           results.statistics(),
+       )
 
 Modelled patterns
 -----------------

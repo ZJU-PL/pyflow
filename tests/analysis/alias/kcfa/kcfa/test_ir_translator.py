@@ -7,18 +7,18 @@ These tests verify translator initialization only.
 import ast
 
 import pytest
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.constraints import (
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.constraints import (
     AllocConstraint,
     CallConstraint,
 )
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.ir_translator import IRTranslator
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa import Config
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.variable import (
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.ir_translator import IRTranslator
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa import Config
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.variable import (
     Variable,
     VariableFactory,
     VariableKind,
 )
-from pyflow.analysis.alias.kcfa._pythonstan.ir.ir_statements import IRAssign, IRModule
+from pyflow.analysis.alias.kcfa.ir.ir_statements import IRAssign, IRModule
 
 
 class TestIRTranslatorInitialization:

@@ -40,8 +40,9 @@ fixpoint budgets make the result `partial` and are emitted as diagnostics.
 
 Every result carries a `coverage` block with the solver's own completeness
 flags (`solver_complete`, `fixpoint_complete`, `frontend_complete`,
-`semantic_complete`, `stop_reason`, `incomplete_kinds`) plus, for multi-entry
-runs, `entries_total`/`entries_analyzed`/`entries_failed`/`entries_skipped`.
+`semantic_complete`, `stop_reason`, `incomplete_reason`, `incomplete_kinds`)
+plus, for multi-entry runs,
+`entries_total`/`entries_analyzed`/`entries_failed`/`entries_skipped`.
 Calls into unmodelled native code are reported as a `note` diagnostic instead
 of flipping the status: their arguments are already reported conservatively and
 their return values receive an opaque `<callee>.<return>` identity.

@@ -1,9 +1,9 @@
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.builtin_api_handler import (
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.builtin_api_handler import (
     BuiltinAPIHandler,
     BuiltinSummaryManager,
 )
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.config import Config
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.state import PointerAnalysisState
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.config import Config
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.state import PointerAnalysisState
 
 
 def test_builtin_summary_manager_requires_state_before_lookup():

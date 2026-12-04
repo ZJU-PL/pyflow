@@ -1,10 +1,10 @@
-"""Fixtures for the migrated PythonStAn k-CFA pointer analysis tests."""
+"""Fixtures for the k-CFA pointer analysis tests."""
 
 import ast
 
 import pytest
 
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa import (
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa import (
     AbstractContext,
     AbstractObject,
     AllocKind,
@@ -21,8 +21,8 @@ from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa import (
     Variable,
     VariableKind,
 )
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.object import ModuleObject
-from pyflow.analysis.alias.kcfa._pythonstan.ir.ir_statements import IRAssign, IRModule, IRAstStmt
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.object import ModuleObject
+from pyflow.analysis.alias.kcfa.ir.ir_statements import IRAssign, IRModule, IRAstStmt
 
 
 @pytest.fixture

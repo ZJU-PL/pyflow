@@ -7,7 +7,7 @@ import re
 import pytest
 
 from pyflow.analysis.alias.kcfa import PointerAnalysis
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.object import (
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.object import (
     ClassObject,
 )
 

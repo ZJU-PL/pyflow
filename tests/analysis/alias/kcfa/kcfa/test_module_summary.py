@@ -1,12 +1,12 @@
 import pytest
 
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.module_summary import (
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.module_summary import (
     ClassSummary,
     FunctionSummary,
     ModuleSummary,
 )
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.object import AllocKind
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.points_to_set import PointsToSet
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.object import AllocKind
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.points_to_set import PointsToSet
 
 
 def test_empty_module_summary():

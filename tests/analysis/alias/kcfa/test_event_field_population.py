@@ -2,16 +2,16 @@
 
 import ast
 
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.config import Config
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.constraints import (
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.config import Config
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.constraints import (
     AllocConstraint,
     CopyConstraint,
     StoreConstraint,
 )
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.heap_model import FieldKind
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.ir_translator import IRTranslator
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.object import AllocKind
-from pyflow.analysis.alias.kcfa._pythonstan.ir.ir_statements import IRAssign, IRModule
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.heap_model import FieldKind
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.ir_translator import IRTranslator
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.object import AllocKind
+from pyflow.analysis.alias.kcfa.ir.ir_statements import IRAssign, IRModule
 
 
 def _translate_assignment(source: str):

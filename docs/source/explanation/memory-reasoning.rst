@@ -176,8 +176,7 @@ k-CFA Pointer Analysis
 :Location: ``src/pyflow/analysis/alias/kcfa/``
 :Docs:    :doc:`/analysis/alias/kcfa`
 
-Textbook k-CFA (Shivers '88), ported from PythonStAn.  Flow-insensitive,
-context-sensitive — solves points-to constraints to a monotone union fixpoint.
+Flow-insensitive, context-sensitive — solves points-to constraints to a monotone union fixpoint.
 
 **Context policies**: ``k-cfa`` (call-string), ``k-obj`` (allocation site),
 ``k-type``, ``k-rcv`` (receiver), ``k-param``, and hybrids (e.g., ``2c1o``).
@@ -208,7 +207,7 @@ Summary
 |                 |             |                           | / hybrid         | call graph                |
 +-----------------+-------------+---------------------------+------------------+---------------------------+
 
-StoreGraph itself is **infrastructure**, not an analysis — it has no solver,
+StoreGraph itself is **infrastructure** — it has no solver,
 no fixpoint loop, and is never invoked directly.  It is the shared heap model
 for IPA, CPA, and Shape.
 

@@ -719,7 +719,7 @@ def test_class_and_function_metadata_are_constants() -> None:
 
 
 def test_class_instantiation_without_internal_scope_does_not_crash(monkeypatch) -> None:
-    from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.state import (
+    from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.state import (
         PointerAnalysisState,
     )
 

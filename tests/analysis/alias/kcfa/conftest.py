@@ -34,14 +34,14 @@ def pytest_collection_modifyitems(config, items):
 # Fixture for creating basic module and function infrastructure
 @pytest.fixture
 def mock_module():
-    from pyflow.analysis.alias.kcfa._pythonstan.ir.ir_statements import IRModule
+    from pyflow.analysis.alias.kcfa.ir.ir_statements import IRModule
 
     return IRModule("test_module")
 
 
 @pytest.fixture
 def abstract_state():
-    from pyflow.analysis.alias.kcfa._pythonstan.analysis.ai import (
+    from pyflow.analysis.alias.kcfa.analysis.ai import (
         AbstractState,
         ContextType,
         FlowSensitivity,
@@ -52,14 +52,14 @@ def abstract_state():
 
 @pytest.fixture
 def abstract_interpreter(abstract_state):
-    from pyflow.analysis.alias.kcfa._pythonstan.analysis.ai import AbstractInterpreter
+    from pyflow.analysis.alias.kcfa.analysis.ai import AbstractInterpreter
 
     return AbstractInterpreter(abstract_state)
 
 
 @pytest.fixture
 def abstract_solver():
-    from pyflow.analysis.alias.kcfa._pythonstan.analysis.ai import (
+    from pyflow.analysis.alias.kcfa.analysis.ai import (
         create_solver,
         ContextType,
         FlowSensitivity,
@@ -80,7 +80,7 @@ def abstract_solver():
 @pytest.fixture
 def make_pointer_results():
     """Factory fixture for creating pointer analysis results with different configurations."""
-    from pyflow.analysis.alias.kcfa._pythonstan.analysis.ai.pointer_adapter import (
+    from pyflow.analysis.alias.kcfa.analysis.ai.pointer_adapter import (
         MockPointerResults,
     )
 
@@ -156,7 +156,7 @@ def moderate_pointer_results(make_pointer_results):
 @pytest.fixture
 def mock_call_sites():
     """Factory for creating mock call sites."""
-    from pyflow.analysis.alias.kcfa._pythonstan.analysis.ai.pointer_adapter import MockCallSite
+    from pyflow.analysis.alias.kcfa.analysis.ai.pointer_adapter import MockCallSite
 
     def _create_call_sites(count: int = 3, prefix: str = "call") -> List[MockCallSite]:
         """Create a list of mock call sites for testing."""
@@ -168,7 +168,7 @@ def mock_call_sites():
 @pytest.fixture
 def mock_abstract_objects():
     """Factory for creating mock abstract objects."""
-    from pyflow.analysis.alias.kcfa._pythonstan.analysis.ai.pointer_adapter import (
+    from pyflow.analysis.alias.kcfa.analysis.ai.pointer_adapter import (
         MockAbstractObject,
     )
 
@@ -182,7 +182,7 @@ def mock_abstract_objects():
 @pytest.fixture
 def field_keys():
     """Factory for creating different types of field keys."""
-    from pyflow.analysis.alias.kcfa._pythonstan.analysis.ai.pointer_adapter import (
+    from pyflow.analysis.alias.kcfa.analysis.ai.pointer_adapter import (
         AttrFieldKey,
         ElemFieldKey,
         ValueFieldKey,
@@ -206,7 +206,7 @@ def field_keys():
 @pytest.fixture
 def mock_contexts():
     """Factory for creating mock analysis contexts."""
-    from pyflow.analysis.alias.kcfa._pythonstan.analysis.ai.pointer_adapter import (
+    from pyflow.analysis.alias.kcfa.analysis.ai.pointer_adapter import (
         MockContext,
         MockCallSite,
     )
@@ -230,7 +230,7 @@ def mock_contexts():
 @pytest.fixture
 def pointer_enabled_ai_solver():
     """AI solver configured to work with pointer analysis results."""
-    from pyflow.analysis.alias.kcfa._pythonstan.analysis.ai import (
+    from pyflow.analysis.alias.kcfa.analysis.ai import (
         create_solver,
         ContextType,
         FlowSensitivity,
@@ -248,7 +248,7 @@ def pointer_enabled_ai_solver():
 @pytest.fixture
 def legacy_ai_solver():
     """Legacy AI solver without pointer analysis (for comparison)."""
-    from pyflow.analysis.alias.kcfa._pythonstan.analysis.ai import (
+    from pyflow.analysis.alias.kcfa.analysis.ai import (
         create_solver,
         ContextType,
         FlowSensitivity,

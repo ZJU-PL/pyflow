@@ -1,31 +1,31 @@
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.config import Config
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.constraints import (
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.config import Config
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.constraints import (
     AllocConstraint,
     CallConstraint,
     CopyConstraint,
 )
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.heap_model import attr
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.object import (
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.heap_model import attr
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.object import (
     AbstractObject,
     AllocKind,
     AllocSite,
     NativeObject,
     ObjectFactory,
 )
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.context import (
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.context import (
     CallStringContext,
 )
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.points_to_set import PointsToSet
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.pointer_flow_graph import (
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.points_to_set import PointsToSet
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.pointer_flow_graph import (
     NormalNode,
 )
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.processor import Processor
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.processor.normal_call import (
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.processor import Processor
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.processor.normal_call import (
     NormalCallProcessor,
 )
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.solver import PointerSolver
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.state import PointerAnalysisState
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.variable import Variable
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.solver import PointerSolver
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.state import PointerAnalysisState
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.variable import Variable
 
 
 class RecordingProcessor:
@@ -116,6 +116,8 @@ def test_frontend_failure_is_distinct_from_fixpoint_completion(module_scope):
     assert stats["frontend_complete"] is False
     assert stats["semantic_complete"] is True
     assert stats["complete"] is False
+    assert stats["stop_reason"] == "fixpoint"
+    assert stats["incomplete_reason"] == "frontend_incomplete"
 
 
 def test_budget_exhaustion_makes_negative_alias_answer_conservative(module_scope, simple_context):
@@ -137,6 +139,8 @@ def test_budget_exhaustion_makes_negative_alias_answer_conservative(module_scope
     c = state.get_variable(module_scope, simple_context, Variable("c"))
 
     assert solver.query().get_statistics()["complete"] is False
+    assert solver.query().get_statistics()["stop_reason"] == "solver_budget"
+    assert solver.query().get_statistics()["incomplete_reason"] == "solver_budget"
     assert solver.query().may_alias(a, c) is True
 
 

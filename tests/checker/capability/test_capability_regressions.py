@@ -207,7 +207,10 @@ def test_coverage_reports_solver_completeness() -> None:
     result = _result("import plugin_api\nplugin_api.register(1)\n")
 
     assert result.coverage["solver_complete"] is False
+    assert result.coverage["fixpoint_complete"] is True
     assert result.coverage["semantic_complete"] is False
+    assert result.coverage["stop_reason"] == "fixpoint"
+    assert result.coverage["incomplete_reason"] == "semantic_incomplete"
     # Unmodelled native calls do not hide a transfer by themselves.
     assert result.status == "complete"
     assert any(diagnostic.kind == "note" for diagnostic in result.diagnostics)
@@ -218,6 +221,7 @@ def test_coverage_is_serialized() -> None:
 
     assert payload["coverage"]["fixpoint_complete"] is True
     assert payload["coverage"]["stop_reason"] == "fixpoint"
+    assert payload["coverage"]["incomplete_reason"] is None
     assert payload["statistics"]["coverage"]["solver_complete"] is True
 
 

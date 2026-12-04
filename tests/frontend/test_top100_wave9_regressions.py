@@ -55,7 +55,7 @@ def test_source_compat_supports_pep758_pep810_py2_and_bytes():
 
 def test_pep758_and_pep810_supported_across_subsystems(tmp_path: Path):
     """Optimizer, ast_based CG, LSP, ast_rules, supply_chain, concolic, typeinfo, kcfa parse PEP 758/810."""
-    from pyflow.analysis.alias.kcfa._pythonstan.ir.ir_statements import IRModule
+    from pyflow.analysis.alias.kcfa.ir.ir_statements import IRModule
     from pyflow.analysis.callgraph.ast_based import extract_call_graph
     from pyflow.analysis.typeinfo.inference.engine import _cached_parse
     from pyflow.analysis.typeinfo.query.evidence import collect_python_type_info

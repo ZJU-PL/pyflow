@@ -546,19 +546,34 @@ def run_capabilities(args) -> int:
         deduped.setdefault(key, diagnostic)
     result.diagnostics = list(deduped.values())
     if solver_coverages:
+        incomplete_priority = {
+            "solver_budget": 0,
+            "frontend_incomplete": 1,
+            "semantic_incomplete": 2,
+        }
+        incomplete_candidates = [
+            str(reason)
+            for c in solver_coverages
+            if (reason := c.get("incomplete_reason")) is not None
+        ]
         result.coverage.update(
             {
                 "solver_complete": all(c.get("solver_complete") for c in solver_coverages),
                 "fixpoint_complete": all(c.get("fixpoint_complete") for c in solver_coverages),
                 "frontend_complete": all(c.get("frontend_complete") for c in solver_coverages),
                 "semantic_complete": all(c.get("semantic_complete") for c in solver_coverages),
-                "stop_reason": next(
-                    (
-                        c.get("stop_reason")
-                        for c in solver_coverages
-                        if c.get("stop_reason") != "fixpoint"
-                    ),
-                    "fixpoint",
+                "stop_reason": (
+                    "solver_budget"
+                    if any(c.get("stop_reason") == "solver_budget" for c in solver_coverages)
+                    else "fixpoint"
+                ),
+                "incomplete_reason": (
+                    min(
+                        incomplete_candidates,
+                        key=lambda reason: incomplete_priority.get(reason, 99),
+                    )
+                    if incomplete_candidates
+                    else None
                 ),
                 "incomplete_kinds": sorted(
                     {
@@ -615,12 +630,15 @@ def _to_text(result, *, verbose=False) -> str:
             f"{coverage.get('entries_skipped', 0)} skipped"
         )
     if coverage and not coverage.get("solver_complete", True):
+        incomplete = coverage.get("incomplete_reason")
+        extra = f" incomplete={incomplete}" if incomplete else ""
         lines.append(
             "solver coverage: "
             f"fixpoint={coverage.get('fixpoint_complete')} "
             f"frontend={coverage.get('frontend_complete')} "
             f"semantic={coverage.get('semantic_complete')} "
             f"stop={coverage.get('stop_reason')}"
+            f"{extra}"
         )
     for finding in result.findings:
         loc = finding.location

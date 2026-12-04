@@ -205,26 +205,26 @@ def test_constraint_callgraph_follow_imports_false_and_trystar_directives(tmp_pa
 
 def test_kcfa_stable_token_alloc_site_hash_and_worklist_arena_rebase():
     """k-CFA stable_token folds deep contexts; AllocSite caches hash; Worklist rebases to arena."""
-    from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.context import (
+    from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.context import (
         CallStringContext,
         Ctx,
         ParamContext,
         Scope,
     )
-    from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.object import (
+    from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.object import (
         AbstractObject,
         AllocKind,
         AllocSite,
     )
-    from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.points_to_set import (
+    from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.points_to_set import (
         AnalysisArena,
         PointsToSet,
     )
-    from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.stable_key import (
+    from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.stable_key import (
         stable_token,
     )
-    from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.state import Worklist
-    from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.variable import (
+    from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.state import Worklist
+    from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.variable import (
         Variable,
         VariableKind,
     )
@@ -245,7 +245,7 @@ def test_kcfa_stable_token_alloc_site_hash_and_worklist_arena_rebase():
     assert tok1 == tok2
     assert len(tok1) == 16
 
-    from pyflow.analysis.alias.kcfa._pythonstan.ir.ir_statements import IRModule
+    from pyflow.analysis.alias.kcfa.ir.ir_statements import IRModule
 
     # Scope + Ctx structural description works without to_string blowup
     ir_mod = IRModule("mod", ast.parse("x = 1"))
@@ -269,7 +269,7 @@ def test_kcfa_stable_token_alloc_site_hash_and_worklist_arena_rebase():
     r2 = pts_two.rebase(arena_b)
     assert r2.arena is arena_b and set(r2) == {o1, o2}
 
-    from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.pointer_flow_graph import (
+    from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.pointer_flow_graph import (
         NormalNode,
     )
 

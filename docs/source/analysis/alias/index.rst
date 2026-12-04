@@ -6,8 +6,7 @@ and integration requirements:
 
 * :doc:`flow_sensitive` models order-aware heap effects, escape state, and
   strong versus weak updates over PyFlow IR.
-* :doc:`kcfa` computes a context-sensitive, monotone points-to solution from
-  Python source using the migrated PythonStAn solver.
+* :doc:`kcfa` computes a context-sensitive, monotone points-to solution
 
 .. toctree::
    :maxdepth: 2

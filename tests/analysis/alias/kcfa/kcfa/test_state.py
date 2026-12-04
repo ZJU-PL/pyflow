@@ -1,17 +1,17 @@
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.context import Ctx
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.heap_model import attr, elem
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.object import AllocKind
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.points_to_set import (
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.context import Ctx
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.heap_model import attr, elem
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.object import AllocKind
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.points_to_set import (
     AnalysisArena,
     PointsToSet,
 )
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.pointer_flow_graph import (
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.pointer_flow_graph import (
     NormalNode,
     PointerFlowEdge,
     PointerFlowKind,
     SelectorNode,
 )
-from pyflow.analysis.alias.kcfa._pythonstan.analysis.pointer.kcfa.variable import (
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.variable import (
     Variable,
     VariableKind,
 )
