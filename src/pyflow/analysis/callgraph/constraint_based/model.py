@@ -192,6 +192,7 @@ class ScopeInfo:
     kwonly_set: FrozenSet[str] = frozenset()
     posonly_set: FrozenSet[str] = frozenset()
     referenced_names: Optional[FrozenSet[str]] = None
+    referenced_names_computed: bool = True
 
     def __post_init__(self) -> None:
         if not self.positional_params and (self.posonly_params or self.pos_or_kw_params):

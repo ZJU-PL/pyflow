@@ -195,7 +195,12 @@ class _TypeLookupMixin:
         if cache_key is not None:
             if len(self._stub_annotation_cache) >= 16384:
                 self._stub_annotation_cache.clear()
+                self._stub_annotation_keys_by_mod.clear()
+                self._stub_annotation_indexed_count = 0
+            if cache_key not in self._stub_annotation_cache:
+                self._stub_annotation_indexed_count += 1
             self._stub_annotation_cache[cache_key] = resolved
+            self._stub_annotation_keys_by_mod[cache_key[0]].add(cache_key)
         return resolved
 
     def _lookup_type(
@@ -488,7 +493,15 @@ class _TypeLookupMixin:
         if module_stable and (resolved is not None or not self._active_project_lookups):
             if len(self._external_project_type_cache) >= 16384:
                 self._external_project_type_cache.clear()
+                self._external_project_keys_by_root.clear()
+                self._external_project_miss_keys.clear()
+                self._external_project_indexed_count = 0
+            if cache_key not in self._external_project_type_cache:
+                self._external_project_indexed_count += 1
             self._external_project_type_cache[cache_key] = resolved
+            self._external_project_keys_by_root[qualified_name.split(".", 1)[0]].add(cache_key)
+            if resolved is None and module_name and self._module_may_be_project(module_name):
+                self._external_project_miss_keys.add(cache_key)
         return resolved
 
     def _lookup_project_type_impl(
@@ -767,6 +780,7 @@ class _TypeLookupMixin:
         if self._may_be_project_cache_key != cache_key:
             self._may_be_project_cache.clear()
             self._may_be_project_cache_key = cache_key
+            self._rebuild_source_file_rel_candidates()
         cached = self._may_be_project_cache.get(module_name)
         if cached is not None:
             return cached
@@ -776,44 +790,69 @@ class _TypeLookupMixin:
         self._may_be_project_cache[module_name] = result
         return result
 
+    def _rebuild_source_file_rel_candidates(self) -> None:
+        rel_candidates: set[str] = set()
+        for source_path in self.project_context.source_files:
+            normalized = source_path.replace("\\", "/")
+            if normalized.endswith(".pyi"):
+                stem = normalized[:-4]
+            elif normalized.endswith(".py"):
+                stem = normalized[:-3]
+            else:
+                continue
+            segs = [seg for seg in stem.split("/") if seg]
+            if segs and segs[-1] == "__init__":
+                segs.pop()
+            for idx in range(len(segs)):
+                rel_candidates.add("/".join(segs[idx:]))
+        self._source_file_rel_candidates = rel_candidates
+
     def _compute_module_may_be_project(self, parts: list[str]) -> bool:
-        if self.project_context.source_files:
-            rel = "/".join(parts)
-            suffixes = (f"/{rel}.py", f"/{rel}.pyi", f"/{rel}/__init__.py", f"/{rel}/__init__.pyi")
-            for source_path in self.project_context.source_files:
-                normalized = source_path.replace("\\", "/")
-                if normalized.endswith(suffixes) or normalized in {
-                    f"{rel}.py",
-                    f"{rel}.pyi",
-                    f"{rel}/__init__.py",
-                    f"{rel}/__init__.pyi",
-                }:
-                    return True
+        import os
+
+        if self._source_file_rel_candidates and "/".join(parts) in self._source_file_rel_candidates:
+            return True
+        dir_has = self.project_context._dir_has_entry
+        first = parts[0]
+        single = len(parts) == 1
+        leaf = parts[-1]
         roots = (
             self.project_context.path,
             *self.project_context.module_identity.workspace_roots,
             *(Path(item) for item in self.project_context.added_sys_path),
         )
         for root in roots:
-            root_path = Path(root)
-            for base in (root_path, root_path / "src"):
-                if len(parts) == 1:
-                    first = parts[0]
+            root_str = str(root)
+            for base_str in (root_str, os.path.join(root_str, "src")):
+                if single:
+                    if not (
+                        dir_has(base_str, first)
+                        or dir_has(base_str, f"{first}.py")
+                        or dir_has(base_str, f"{first}.pyi")
+                    ):
+                        continue
                     if (
-                        (base / first).is_dir()
-                        or (base / f"{first}.py").is_file()
-                        or (base / f"{first}.pyi").is_file()
+                        os.path.isdir(os.path.join(base_str, first))
+                        or os.path.isfile(os.path.join(base_str, f"{first}.py"))
+                        or os.path.isfile(os.path.join(base_str, f"{first}.pyi"))
                     ):
                         return True
                 else:
-                    parent = base.joinpath(*parts[:-1])
-                    if not parent.is_dir():
+                    if not dir_has(base_str, first):
                         continue
-                    leaf = parts[-1]
+                    parent = os.path.join(base_str, *parts[:-1])
+                    if not os.path.isdir(parent):
+                        continue
                     if (
-                        (parent / leaf).is_dir()
-                        or (parent / f"{leaf}.py").is_file()
-                        or (parent / f"{leaf}.pyi").is_file()
+                        (dir_has(parent, leaf) and os.path.isdir(os.path.join(parent, leaf)))
+                        or (
+                            dir_has(parent, f"{leaf}.py")
+                            and os.path.isfile(os.path.join(parent, f"{leaf}.py"))
+                        )
+                        or (
+                            dir_has(parent, f"{leaf}.pyi")
+                            and os.path.isfile(os.path.join(parent, f"{leaf}.pyi"))
+                        )
                     ):
                         return True
         return False

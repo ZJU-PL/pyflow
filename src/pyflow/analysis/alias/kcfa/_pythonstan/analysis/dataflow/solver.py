@@ -94,21 +94,23 @@ class WorklistSolver(Generic[Fact], Solver[Fact]):
         """Return a successor DFS postorder covering every CFG block."""
         postorder = []
         visited = set()
+        out_edges_map = cfg.out_edges
 
         def visit(root):
             visited.add(root)
-            stack = [(root, iter(cfg.succs_of(root)))]
+            stack = [[root, iter(out_edges_map[root])]]
             while stack:
-                node, successors = stack[-1]
+                frame = stack[-1]
                 try:
-                    successor = next(successors)
+                    edge = next(frame[1])
                 except StopIteration:
-                    postorder.append(node)
+                    postorder.append(frame[0])
                     stack.pop()
                     continue
+                successor = edge.tgt
                 if successor not in visited:
                     visited.add(successor)
-                    stack.append((successor, iter(cfg.succs_of(successor))))
+                    stack.append([successor, iter(out_edges_map[successor])])
 
         visit(cfg.entry_blk)
         for block in cfg.blks:
@@ -122,22 +124,27 @@ class WorklistSolver(Generic[Fact], Solver[Fact]):
     ) -> Tuple[Dict[BaseBlock, Fact], Dict[BaseBlock, Fact]]:
         in_facts, out_facts = {}, {}
         cfg = analysis.get_cfg()
+        entry_blk = cfg.entry_blk
+        in_edges_map = cfg.in_edges
+        need_transfer_edge = analysis.need_transfer_edge
+        new_init_fact = analysis.new_init_fact
         for node in cfg.blks:
-            if node == cfg.entry_blk:
+            if node == entry_blk:
                 in_facts[node] = analysis.new_boundary_fact()
                 out_facts[node] = analysis.new_boundary_fact()
             else:
-                if cfg.in_degree_of(node) == 1:
-                    e = cfg.in_edges_of(node)[0]
-                    if not analysis.need_transfer_edge(e):
+                in_edges = in_edges_map[node]
+                if len(in_edges) == 1:
+                    e = in_edges[0]
+                    if not need_transfer_edge(e):
                         src = e.src
                         if src not in out_facts:
-                            out_facts[src] = analysis.new_init_fact()
+                            out_facts[src] = new_init_fact()
                         in_facts[node] = out_facts[src]
                 else:
-                    in_facts[node] = analysis.new_init_fact()
+                    in_facts[node] = new_init_fact()
                 if node not in out_facts:
-                    out_facts[node] = analysis.new_init_fact()
+                    out_facts[node] = new_init_fact()
         return in_facts, out_facts
 
     @classmethod
@@ -151,21 +158,31 @@ class WorklistSolver(Generic[Fact], Solver[Fact]):
         postorder = cls._cfg_postorder(cfg)
         work_list = deque(blk for blk in reversed(postorder) if blk != cfg.entry_blk)
         queued = set(work_list)
+        in_edges_map = cfg.in_edges
+        need_transfer_edge = analysis.need_transfer_edge
+        meet = analysis.meet
+        transfer_node = analysis.transfer_node
+        in_edges_map = cfg.in_edges
         while work_list:
             cur = work_list.popleft()
             queued.remove(cur)
-            fact_in = in_facts[cur]
-            if cfg.in_degree_of(cur) > 0:
-                for e in cfg.in_edges_of(cur):
-                    fact = out_facts[e.src]
-                    if analysis.need_transfer_edge(e):
-                        fact = analysis.transfer_edge(e, fact)
-                    fact_in = analysis.meet(fact, fact_in)
+            in_edges = in_edges_map[cur]
+            if len(in_edges) == 1 and not need_transfer_edge(in_edges[0]):
+                fact_in = out_facts[in_edges[0].src]
+            else:
+                fact_in = in_facts[cur]
+                if in_edges:
+                    for e in in_edges:
+                        fact = out_facts[e.src]
+                        if need_transfer_edge(e):
+                            fact = analysis.transfer_edge(e, fact)
+                        fact_in = meet(fact, fact_in)
             in_facts[cur] = fact_in
-            fact_out = analysis.transfer_node(cur, fact_in)
+            fact_out = transfer_node(cur, fact_in)
             if fact_out != out_facts[cur]:
                 out_facts[cur] = fact_out
-                for succ in cfg.succs_of(cur):
+                for e in out_edges_map[cur]:
+                    succ = e.tgt
                     if succ not in queued:
                         queued.add(succ)
                         work_list.append(succ)
@@ -176,22 +193,27 @@ class WorklistSolver(Generic[Fact], Solver[Fact]):
     ) -> Tuple[Dict[BaseBlock, Fact], Dict[BaseBlock, Fact]]:
         in_facts, out_facts = {}, {}
         cfg = analysis.get_cfg()
+        super_exit_blk = cfg.super_exit_blk
+        out_edges_map = cfg.out_edges
+        need_transfer_edge = analysis.need_transfer_edge
+        new_init_fact = analysis.new_init_fact
         for node in cfg.blks:
-            if node == cfg.super_exit_blk:
+            if node == super_exit_blk:
                 in_facts[node] = analysis.new_boundary_fact()
                 out_facts[node] = analysis.new_boundary_fact()
             else:
-                if cfg.out_degree_of(node) == 1:
-                    e = cfg.out_edges_of(node)[0]
-                    if not analysis.need_transfer_edge(e):
-                        tgt = e.get_tgt()
+                out_edges = out_edges_map[node]
+                if len(out_edges) == 1:
+                    e = out_edges[0]
+                    if not need_transfer_edge(e):
+                        tgt = e.tgt
                         if tgt not in in_facts:
-                            in_facts[tgt] = analysis.new_init_fact()
+                            in_facts[tgt] = new_init_fact()
                         out_facts[node] = in_facts[tgt]
                 else:
-                    out_facts[node] = analysis.new_init_fact()
+                    out_facts[node] = new_init_fact()
                 if node not in in_facts:
-                    in_facts[node] = analysis.new_init_fact()
+                    in_facts[node] = new_init_fact()
         return in_facts, out_facts
 
     @classmethod
@@ -205,21 +227,31 @@ class WorklistSolver(Generic[Fact], Solver[Fact]):
         postorder = cls._cfg_postorder(cfg)
         work_list = deque(blk for blk in postorder if blk != cfg.super_exit_blk)
         queued = set(work_list)
+        out_edges_map = cfg.out_edges
+        need_transfer_edge = analysis.need_transfer_edge
+        meet = analysis.meet
+        transfer_node = analysis.transfer_node
+        in_edges_map = cfg.in_edges
         while work_list:
             cur = work_list.popleft()
             queued.remove(cur)
-            fact_out = out_facts[cur]
-            if cfg.out_degree_of(cur) > 0:
-                for e in cfg.out_edges_of(cur):
-                    fact = in_facts[e.tgt]
-                    if analysis.need_transfer_edge(e):
-                        fact = analysis.transfer_edge(e, fact)
-                    fact_out = analysis.meet(fact, fact_out)
+            out_edges = out_edges_map[cur]
+            if len(out_edges) == 1 and not need_transfer_edge(out_edges[0]):
+                fact_out = in_facts[out_edges[0].tgt]
+            else:
+                fact_out = out_facts[cur]
+                if out_edges:
+                    for e in out_edges:
+                        fact = in_facts[e.tgt]
+                        if need_transfer_edge(e):
+                            fact = analysis.transfer_edge(e, fact)
+                        fact_out = meet(fact, fact_out)
             out_facts[cur] = fact_out
-            fact_in = analysis.transfer_node(cur, fact_out)
+            fact_in = transfer_node(cur, fact_out)
             if fact_in != in_facts[cur]:
                 in_facts[cur] = fact_in
-                for pred in cfg.preds_of(cur):
+                for e in in_edges_map[cur]:
+                    pred = e.src
                     if pred not in queued:
                         queued.add(pred)
                         work_list.append(pred)

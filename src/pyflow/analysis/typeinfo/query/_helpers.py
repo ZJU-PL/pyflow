@@ -133,6 +133,23 @@ def _strip_annotation_wrapper(annotation: str, wrapper: str) -> str | None:
     return rest[:-1].strip() or None
 
 
+_UNSAFE_STDLIB_IMPORT_ROOTS = frozenset(
+    {
+        "antigravity",
+        "ensurepip",
+        "idlelib",
+        "lib2to3",
+        "pip",
+        "test",
+        "this",
+        "tkinter",
+        "turtle",
+        "turtledemo",
+        "venv",
+    }
+)
+
+
 def _runtime_stdlib_class(full_name: str) -> type | None:
     """Return the real stdlib class named by *full_name*, when safely available.
 
@@ -144,12 +161,21 @@ def _runtime_stdlib_class(full_name: str) -> type | None:
     module_name, _, class_name = full_name.rpartition(".")
     if not module_name or not class_name:
         return None
-    if module_name.split(".", 1)[0] not in sys.stdlib_module_names:
+    root_name = module_name.split(".", 1)[0]
+    if root_name not in sys.stdlib_module_names:
         return None
-    try:
-        module = importlib.import_module(module_name)
-    except Exception:
-        return None
+    module = sys.modules.get(module_name)
+    if module is None:
+        if (
+            root_name in _UNSAFE_STDLIB_IMPORT_ROOTS
+            or module_name == "__main__"
+            or module_name.endswith(".__main__")
+        ):
+            return None
+        try:
+            module = importlib.import_module(module_name)
+        except (Exception, SystemExit):
+            return None
     candidate = vars(module).get(class_name)
     if not isinstance(candidate, type):
         return None

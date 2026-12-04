@@ -295,3 +295,33 @@ pi = math.pi
     assert str(result.type_of("platform")) == "str"
     assert str(result.type_of("environment")) == "dict[str, str]"
     assert str(result.type_of("pi")) == "float"
+
+
+def test_runtime_stdlib_class_skips_unsafe_modules_and_catches_system_exit(monkeypatch) -> None:
+    import importlib
+
+    from pyflow.analysis.typeinfo.query._helpers import _runtime_stdlib_class
+
+    imported: list[str] = []
+
+    def fake_import(name: str):
+        imported.append(name)
+        if name == "ftplib":
+            raise SystemExit(1)
+        raise AssertionError(f"unexpected dynamic import of {name}")
+
+    monkeypatch.setattr(importlib, "import_module", fake_import)
+
+    assert _runtime_stdlib_class("idlelib.pyshell.PyShell") is None
+    assert _runtime_stdlib_class("antigravity.webbrowser") is None
+    assert _runtime_stdlib_class("this.s") is None
+    assert _runtime_stdlib_class("test.support.TestCase") is None
+    assert _runtime_stdlib_class("asyncio.__main__.Console") is None
+    assert imported == []
+
+    # Even if an allowed stdlib module raises SystemExit, analysis must not exit.
+    import sys
+
+    monkeypatch.delitem(sys.modules, "ftplib", raising=False)
+    assert _runtime_stdlib_class("ftplib.FTP") is None
+    assert imported == ["ftplib"]

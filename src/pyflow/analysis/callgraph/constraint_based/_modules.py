@@ -191,6 +191,7 @@ class _ModuleAnalysisMixin:
             entry_direct_imports = set()
             self._entry_direct_import_modules = entry_direct_imports
         stub_path_cache: Dict[tuple[str, Optional[str]], Optional[str]] = {}
+        find_res_cache: Dict[tuple[str, Optional[str]], object] = {}
 
         while queue:
             module_name = queue.popleft()
@@ -232,10 +233,13 @@ class _ModuleAnalysisMixin:
                     continue
                 if is_entry_module:
                     entry_direct_imports.add(imported)
-                resolution = self.project_context.find_module(
-                    imported,
-                    script_path=module_info.path,
-                )
+                res_key = (imported, script_dir)
+                if res_key not in find_res_cache:
+                    find_res_cache[res_key] = self.project_context.find_module(
+                        imported,
+                        script_path=module_info.path,
+                    )
+                resolution = find_res_cache[res_key]
                 resolved_source_path = (
                     str(resolution.path)
                     if resolution is not None and resolution.path is not None
@@ -355,14 +359,22 @@ class _ModuleAnalysisMixin:
         if not module_name:
             return None
 
+        cache = getattr(self, "_module_file_cache", None)
+        if cache is None:
+            cache = {}
+            self._module_file_cache = cache
+        if module_name in cache:
+            return cache[module_name]
+
         stub_path = self.stub_resolver.resolve_path(module_name)
         if stub_path is not None:
+            cache[module_name] = stub_path
             return stub_path
 
         resolution = self.project_context.find_module(module_name)
-        if resolution is None:
-            return None
-        return resolution.path
+        resolved = resolution.path if resolution is not None else None
+        cache[module_name] = resolved
+        return resolved
 
     def _eval_expr_static(
         self, expr: ast.expr, env: Mapping[str, Set[AbstractValue]]

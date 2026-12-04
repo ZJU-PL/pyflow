@@ -294,13 +294,31 @@ class JumpIfFalse(IRAbstractStmt):
         """Captures guard metadata for control-flow reconstruction."""
         self.test = test
         _ensure_locations(self.test)
-        self.load_collector = VarCollector("load")
-        self.load_collector.visit(self.test)
+        if type(test) is Name and type(test.ctx) is ast.Load:
+            self._fast_loads = frozenset((test.id,))
+            self._load_collector = None
+        else:
+            self._fast_loads = None
+            self._load_collector = VarCollector("load")
+            self._load_collector.visit(self.test)
         if label is None:
             self.label = Label(-1)
         else:
             self.label = label
         self.stmt_ast = stmt_ast
+
+    @property
+    def load_collector(self) -> VarCollector:
+        if self._load_collector is None:
+            vc = VarCollector("load")
+            vc.visit(self.test)
+            self._load_collector = vc
+        return self._load_collector
+
+    @load_collector.setter
+    def load_collector(self, value: VarCollector) -> None:
+        self._load_collector = value
+        self._fast_loads = None
 
     def set_label(self, label: Label) -> None:
         """Updates the false successor once the label exists."""
@@ -313,7 +331,12 @@ class JumpIfFalse(IRAbstractStmt):
 
     def get_loads(self) -> Set[str]:
         """Returns variables read solely by the guard expression."""
+        if self._fast_loads is not None:
+            return set(self._fast_loads)
         return self.load_collector.get_vars()
+
+    def get_nostores(self) -> Set[str]:
+        return self.get_loads()
 
     def rename(
         self,
@@ -324,6 +347,8 @@ class JumpIfFalse(IRAbstractStmt):
         """Renames symbols referenced by ``test``."""
         renamer = RenameTransformer(old_name, new_name, ctxs)
         self.test = renamer.visit(self.test)
+        self._fast_loads = None
+        self._load_collector = None
 
     def get_ast(self):
         """Provides the AST node that originated this conditional."""
@@ -348,10 +373,28 @@ class JumpIfTrue(IRAbstractStmt):
         """Captures jump metadata for short-circuiting ``if`` constructs."""
         self.test = test
         _ensure_locations(self.test)
-        self.load_collector = VarCollector("load")
-        self.load_collector.visit(self.test)
+        if type(test) is Name and type(test.ctx) is ast.Load:
+            self._fast_loads = frozenset((test.id,))
+            self._load_collector = None
+        else:
+            self._fast_loads = None
+            self._load_collector = VarCollector("load")
+            self._load_collector.visit(self.test)
         self.label = label
         self.stmt_ast = stmt_ast
+
+    @property
+    def load_collector(self) -> VarCollector:
+        if self._load_collector is None:
+            vc = VarCollector("load")
+            vc.visit(self.test)
+            self._load_collector = vc
+        return self._load_collector
+
+    @load_collector.setter
+    def load_collector(self, value: VarCollector) -> None:
+        self._load_collector = value
+        self._fast_loads = None
 
     def __str__(self):
         """Human-readable ``if test goto label`` form (true edge)."""
@@ -364,7 +407,12 @@ class JumpIfTrue(IRAbstractStmt):
 
     def get_loads(self) -> Set[str]:
         """Returns guard dependencies for use-def chains."""
+        if self._fast_loads is not None:
+            return set(self._fast_loads)
         return self.load_collector.get_vars()
+
+    def get_nostores(self) -> Set[str]:
+        return self.get_loads()
 
     def rename(
         self,
@@ -375,6 +423,8 @@ class JumpIfTrue(IRAbstractStmt):
         """Renames identifiers referenced by the guard expression."""
         renamer = RenameTransformer(old_name, new_name, ctxs)
         self.test = renamer.visit(self.test)
+        self._fast_loads = None
+        self._load_collector = None
 
     def get_ast(self):
         """Returns the AST node that produced this positive jump."""
@@ -467,11 +517,31 @@ class IRReturn(IRAbstractStmt):
                 stmt.value, ast.Name
             ), "Return value of IR should be ast.Name or None!"
             self.value = stmt.value.id
+            if type(stmt.value.ctx) is ast.Load:
+                self._fast_loads = frozenset((self.value,))
+                self._load_collector = None
+            else:
+                self._fast_loads = None
+                self._load_collector = VarCollector("load")
+                self._load_collector.visit(stmt)
         else:
             self.value = None
+            self._fast_loads = frozenset()
+            self._load_collector = None
         self.stmt = stmt
-        self.load_collector = VarCollector("load")
-        self.load_collector.visit(self.stmt)
+
+    @property
+    def load_collector(self) -> VarCollector:
+        if self._load_collector is None:
+            vc = VarCollector("load")
+            vc.visit(self.stmt)
+            self._load_collector = vc
+        return self._load_collector
+
+    @load_collector.setter
+    def load_collector(self, value: VarCollector) -> None:
+        self._load_collector = value
+        self._fast_loads = None
 
     def __str__(self):
         """Pretty-prints the ``return`` statement."""
@@ -479,7 +549,12 @@ class IRReturn(IRAbstractStmt):
 
     def get_loads(self) -> Set[str]:
         """Returns identifiers whose value feeds into the return."""
+        if self._fast_loads is not None:
+            return set(self._fast_loads)
         return self.load_collector.get_vars()
+
+    def get_nostores(self) -> Set[str]:
+        return self.get_loads()
 
     def get_value(self) -> Optional[str]:
         """Returns the symbolic name returned to the caller."""
@@ -494,6 +569,8 @@ class IRReturn(IRAbstractStmt):
         """Renames the returned identifier if it matches ``old_name``."""
         renamer = RenameTransformer(old_name, new_name, ctxs)
         self.value = renamer.visit(self.stmt)
+        self._fast_loads = None
+        self._load_collector = None
 
     def get_ast(self):
         """Returns the AST representation of this return statement."""
@@ -785,12 +862,21 @@ class IRCall(IRAbstractStmt):
         assert isinstance(self.call.func, ast.Name), ast.dump(self.call, indent=4)
 
         self.func_name = self.call.func.id
+        load_names: Set[str] = set()
+        if type(self.call.func.ctx) is ast.Load:
+            load_names.add(self.func_name)
+        else:
+            load_names = None  # fallback
         self.args = []
         for arg in self.call.args:
             if isinstance(arg, ast.Name):
                 self.args.append((arg.id, False))
+                if load_names is not None and type(arg.ctx) is ast.Load:
+                    load_names.add(arg.id)
             elif isinstance(arg, ast.Starred) and isinstance(arg.value, ast.Name):
                 self.args.append((arg.value.id, True))
+                if load_names is not None and type(arg.value.ctx) is ast.Load:
+                    load_names.add(arg.value.id)
             elif isinstance(arg, ast.Constant):
                 self.args.append((f"<Constant: {str(arg.value)}>", False))
             else:
@@ -802,8 +888,28 @@ class IRCall(IRAbstractStmt):
                 self.keywords.append((None, kw.value.id))
             else:
                 self.keywords.append((kw.arg, kw.value.id))
-        self.load_collector = VarCollector("load")
-        self.load_collector.visit(self.stmt)
+            if load_names is not None and type(kw.value.ctx) is ast.Load:
+                load_names.add(kw.value.id)
+        if load_names is not None:
+            self._fast_loads = frozenset(load_names)
+            self._load_collector = None
+        else:
+            self._fast_loads = None
+            self._load_collector = VarCollector("load")
+            self._load_collector.visit(self.stmt)
+
+    @property
+    def load_collector(self) -> VarCollector:
+        if self._load_collector is None:
+            vc = VarCollector("load")
+            vc.visit(self.stmt)
+            self._load_collector = vc
+        return self._load_collector
+
+    @load_collector.setter
+    def load_collector(self, value: VarCollector) -> None:
+        self._load_collector = value
+        self._fast_loads = None
 
     def __str__(self):
         """Returns the reconstructed call text."""
@@ -823,7 +929,12 @@ class IRCall(IRAbstractStmt):
 
     def get_loads(self) -> Set[str]:
         """Returns all symbols referenced by the call expression."""
+        if self._fast_loads is not None:
+            return set(self._fast_loads)
         return self.load_collector.get_vars()
+
+    def get_nostores(self) -> Set[str]:
+        return self.get_loads()
 
     def get_target(self) -> Optional[str]:
         """Returns the SSA target receiving the call result, if any."""
@@ -845,6 +956,8 @@ class IRCall(IRAbstractStmt):
         """Renames operands across the full call expression."""
         renamer = RenameTransformer(old_name, new_name, ctxs)
         self.stmt = renamer.visit(self.stmt)
+        self._fast_loads = None
+        self._load_collector = None
 
     def get_ast(self) -> ast.Call:
         """Returns the ``ast`` node representing the call."""
@@ -962,8 +1075,69 @@ class AbstractIRAssign(IRAbstractStmt):
         self.rval = stmt.value
         self.stmt = stmt
         _ensure_locations(self.stmt)
-        self.collector_reset()
-        self.collect_from_stmt(stmt)
+        lval = self.lval
+        rval = self.rval
+        lval_type = type(lval)
+        if lval_type is Name and type(lval.ctx) is ast.Store:
+            self._fast_stores = frozenset((lval.id,))
+            self._store_collector = None
+        elif (
+            lval_type is ast.Attribute
+            and type(lval.value) is Name
+            and type(lval.value.ctx) is ast.Load
+        ):
+            self._fast_stores = frozenset()
+            self._store_collector = None
+        else:
+            self._fast_stores = None
+            sc = VarCollector("store")
+            sc.visit(lval)
+            self._store_collector = sc
+        rval_type = type(rval)
+        if rval_type is Name and type(rval.ctx) is ast.Load:
+            self._fast_loads = frozenset((rval.id,))
+            self._load_collector = None
+        elif rval_type is ast.Constant:
+            self._fast_loads = frozenset()
+            self._load_collector = None
+        elif (
+            rval_type is ast.Attribute
+            and type(rval.value) is Name
+            and type(rval.value.ctx) is ast.Load
+        ):
+            self._fast_loads = frozenset((rval.value.id,))
+            self._load_collector = None
+        else:
+            self._fast_loads = None
+            lc = VarCollector("load")
+            lc.visit(rval)
+            self._load_collector = lc
+
+    @property
+    def store_collector(self) -> VarCollector:
+        if self._store_collector is None:
+            sc = VarCollector("store")
+            sc.visit(self.lval)
+            self._store_collector = sc
+        return self._store_collector
+
+    @store_collector.setter
+    def store_collector(self, value: VarCollector) -> None:
+        self._store_collector = value
+        self._fast_stores = None
+
+    @property
+    def load_collector(self) -> VarCollector:
+        if self._load_collector is None:
+            lc = VarCollector("load")
+            lc.visit(self.rval)
+            self._load_collector = lc
+        return self._load_collector
+
+    @load_collector.setter
+    def load_collector(self, value: VarCollector) -> None:
+        self._load_collector = value
+        self._fast_loads = None
 
     def get_ast(self) -> Statement:
         """Returns the ``ast.Assign`` associated with this IR node."""
@@ -979,21 +1153,32 @@ class AbstractIRAssign(IRAbstractStmt):
 
     def collector_reset(self):
         """Initialises collectors before rescanning operands."""
-        self.store_collector = VarCollector("store")
-        self.load_collector = VarCollector("load")
+        self._fast_stores = None
+        self._fast_loads = None
+        self._store_collector = VarCollector("store")
+        self._load_collector = VarCollector("load")
 
     def collect_from_stmt(self, stmt: Statement):
         """Recomputes the store/load sets."""
+        self._fast_stores = None
+        self._fast_loads = None
         self.store_collector.visit(self.lval)
         self.load_collector.visit(self.rval)
 
     def get_stores(self) -> Set[str]:
         """Returns identifiers defined by the assignment."""
+        if self._fast_stores is not None:
+            return set(self._fast_stores)
         return self.store_collector.get_vars()
 
     def get_loads(self) -> Set[str]:
         """Returns identifiers referenced by the RHS."""
+        if self._fast_loads is not None:
+            return set(self._fast_loads)
         return self.load_collector.get_vars()
+
+    def get_nostores(self) -> Set[str]:
+        return self.get_loads()
 
     def rename(
         self,
@@ -1006,8 +1191,12 @@ class AbstractIRAssign(IRAbstractStmt):
         self.stmt = renamer.visit(self.stmt)
         if isinstance(ast.Load(), ctxs):
             self.rval = renamer.visit(self.rval)
+            self._fast_loads = None
+            self._load_collector = None
         if isinstance(ast.Store(), ctxs):
             self.lval = renamer.visit(self.lval)
+            self._fast_stores = None
+            self._store_collector = None
 
 
 # lval = ...
@@ -1272,6 +1461,8 @@ class IRPhi(AbstractIRAssign):
 
 class IRScope(ABC):
     """Base scope metadata shared by modules, classes, and functions."""
+
+    _is_ir_scope = True
 
     qualname: str
     #: Dotted path identifying the scope (e.g. ``pkg.mod.Class.fn``).

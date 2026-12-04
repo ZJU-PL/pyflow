@@ -7,6 +7,7 @@ facade backed by the shared :class:`TypeSystem`.
 
 from __future__ import annotations
 
+from collections import defaultdict
 from dataclasses import replace
 from pathlib import Path
 import time
@@ -129,16 +130,33 @@ class TypeInfoService(_SourceCollectionMixin, _StubCollectionMixin, _TypeLookupM
         self._summary_type_cache: dict[str, tuple[object, CallableType]] = {}
         self._reexport_cache: dict[tuple[str, str], tuple[str, str] | None] = {}
         self._stub_annotation_cache: dict[tuple[str, str, bool], ProperType | None] = {}
+        self._stub_annotation_keys_by_mod: defaultdict[str, set[tuple[str, str, bool]]] = (
+            defaultdict(set)
+        )
         self._external_project_type_cache: dict[tuple[str, bool, bool], ProperType | None] = {}
+        self._external_project_keys_by_root: defaultdict[str, set[tuple[str, bool, bool]]] = (
+            defaultdict(set)
+        )
+        self._external_project_miss_keys: set[tuple[str, bool, bool]] = set()
+        self._external_project_indexed_count = 0
+        self._stub_annotation_indexed_count = 0
         self._failed_modules: set[str] = set()
         self._third_party_kind: dict[str, str | None] = {}
         self._should_collect_cache: dict[str, bool] = {}
         self._known_class_cache: dict[str, bool] = {}
         self._external_symbol_cache: dict[str, ProperType | None] = {}
+        self._external_symbol_keys_by_root: defaultdict[str, set[str]] = defaultdict(set)
+        self._external_symbol_miss_keys: set[str] = set()
+        self._external_symbol_indexed_count = 0
         self._may_be_project_cache: dict[str, bool] = {}
         self._may_be_project_cache_key: tuple[object, ...] | None = None
+        self._source_file_rel_candidates: set[str] = set()
         self._find_module_cache: dict[str, object] = {}
         self._find_module_cache_key: tuple[object, ...] | None = None
+        self._dirty_import_refresh_sources: set[str] = set()
+        self._dirty_import_refresh_targets: set[str] = set()
+        self._import_dependents_by_target: defaultdict[str, set[tuple[str, str]]] = defaultdict(set)
+        self._import_indexed_modules: set[str] = set()
         self._lazy_stub_imports: set[tuple[str, str]] = set()
         self._documented_parameters: dict[tuple[str, str], set[str]] = {}
         self._documented_returns: set[tuple[str, str]] = set()
@@ -220,6 +238,8 @@ class TypeInfoService(_SourceCollectionMixin, _StubCollectionMixin, _TypeLookupM
                 if source is not None and not (path is not None and str(path).endswith(".pyi")):
                     self._collect_source_module(module_name, source, path)
                     self._imports_dirty = True
+                    self._dirty_import_refresh_sources.add(module_name)
+                    self._dirty_import_refresh_targets.add(module_name)
             except Exception as exc:
                 self._record_collection_failure(module_name, "type_source_failed", exc, path)
 
@@ -232,6 +252,8 @@ class TypeInfoService(_SourceCollectionMixin, _StubCollectionMixin, _TypeLookupM
                         resolved_stub.info,
                     )
                     self._imports_dirty = True
+                    self._dirty_import_refresh_sources.add(module_name)
+                    self._dirty_import_refresh_targets.add(module_name)
             except Exception as exc:
                 self._record_collection_failure(module_name, "type_stub_failed", exc, path)
 
@@ -289,36 +311,91 @@ class TypeInfoService(_SourceCollectionMixin, _StubCollectionMixin, _TypeLookupM
         prefix = f"{module_name}."
         top_root = module_name.split(".", 1)[0]
         if self._external_project_type_cache:
-            stale_project = [
-                key
-                for key, value in self._external_project_type_cache.items()
-                if (
-                    key[0] == module_name
-                    or key[0].startswith(prefix)
-                    or (
-                        value is None
-                        and (
-                            key[0].split(".", 1)[0] == top_root
-                            or self._module_may_be_project(key[0].rpartition(".")[0])
+            if len(self._external_project_type_cache) != self._external_project_indexed_count:
+                stale_project = [
+                    key
+                    for key, value in self._external_project_type_cache.items()
+                    if (
+                        key[0] == module_name
+                        or key[0].startswith(prefix)
+                        or (
+                            value is None
+                            and (
+                                key[0].split(".", 1)[0] == top_root
+                                or self._module_may_be_project(key[0].rpartition(".")[0])
+                            )
                         )
                     )
-                )
-            ]
-            for key in stale_project:
-                self._external_project_type_cache.pop(key, None)
+                ]
+                for key in stale_project:
+                    self._external_project_type_cache.pop(key, None)
+                    self._external_project_miss_keys.discard(key)
+                    target_bucket = self._external_project_keys_by_root.get(key[0].split(".", 1)[0])
+                    if target_bucket is not None:
+                        target_bucket.discard(key)
+            else:
+                root_keys = self._external_project_keys_by_root.get(top_root)
+                candidates = list(root_keys) if root_keys else []
+                if self._external_project_miss_keys:
+                    candidates.extend(self._external_project_miss_keys)
+                for key in candidates:
+                    qname = key[0]
+                    key_root = qname.split(".", 1)[0]
+                    if key_root == top_root and (qname == module_name or qname.startswith(prefix)):
+                        self._external_project_type_cache.pop(key, None)
+                        self._external_project_miss_keys.discard(key)
+                        if root_keys is not None:
+                            root_keys.discard(key)
+                    elif key in self._external_project_miss_keys:
+                        self._external_project_type_cache.pop(key, None)
+                        self._external_project_miss_keys.discard(key)
+                        target_bucket = self._external_project_keys_by_root.get(key_root)
+                        if target_bucket is not None:
+                            target_bucket.discard(key)
+            self._external_project_indexed_count = len(self._external_project_type_cache)
         if self._stub_annotation_cache:
-            stale_annot = [key for key in self._stub_annotation_cache if key[0] == module_name]
-            for key in stale_annot:
-                self._stub_annotation_cache.pop(key, None)
+            if len(self._stub_annotation_cache) != self._stub_annotation_indexed_count:
+                stale_annot = [key for key in self._stub_annotation_cache if key[0] == module_name]
+                for key in stale_annot:
+                    self._stub_annotation_cache.pop(key, None)
+                self._stub_annotation_keys_by_mod.pop(module_name, None)
+            else:
+                stale_annot = self._stub_annotation_keys_by_mod.pop(module_name, ())
+                for key in stale_annot:
+                    self._stub_annotation_cache.pop(key, None)
+            self._stub_annotation_indexed_count = len(self._stub_annotation_cache)
         if not self._external_symbol_cache:
+            self._external_symbol_indexed_count = 0
             return
-        stale = [
-            key
-            for key, value in self._external_symbol_cache.items()
-            if value is None or key == module_name or key.startswith(prefix)
-        ]
-        for key in stale:
-            self._external_symbol_cache.pop(key, None)
+        if len(self._external_symbol_cache) != self._external_symbol_indexed_count:
+            stale = [
+                key
+                for key, value in self._external_symbol_cache.items()
+                if value is None or key == module_name or key.startswith(prefix)
+            ]
+            for key in stale:
+                self._external_symbol_cache.pop(key, None)
+                self._external_symbol_miss_keys.discard(key)
+                target_syms = self._external_symbol_keys_by_root.get(key.split(".", 1)[0])
+                if target_syms is not None:
+                    target_syms.discard(key)
+        else:
+            root_syms = self._external_symbol_keys_by_root.get(top_root)
+            if root_syms:
+                for key in list(root_syms):
+                    if key == module_name or key.startswith(prefix):
+                        self._external_symbol_cache.pop(key, None)
+                        self._external_symbol_miss_keys.discard(key)
+                        root_syms.discard(key)
+            if self._external_symbol_miss_keys:
+                for key in self._external_symbol_miss_keys:
+                    self._external_symbol_cache.pop(key, None)
+                    key_root = key.split(".", 1)[0]
+                    target_syms = self._external_symbol_keys_by_root.get(key_root)
+                    if target_syms is not None:
+                        target_syms.discard(key)
+                self._external_symbol_miss_keys.clear()
+        self._external_symbol_indexed_count = len(self._external_symbol_cache)
 
     def _add_collection_diagnostic(self, diagnostic: StubDiagnostic) -> None:
         """Record *diagnostic* once in O(1) time."""

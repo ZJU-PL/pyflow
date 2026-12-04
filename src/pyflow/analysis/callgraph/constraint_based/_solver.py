@@ -1015,6 +1015,14 @@ class _FixpointSolverMixin:
             if not self.callsite_callees[site]:
                 del self.callsite_callees[site]
         module_defaults = self.module_bindings.get(scope.module, {})
+        if not scope.referenced_names_computed:
+            function_info = self.functions.get(scope.name)
+            scope.referenced_names = (
+                self._collect_scope_referenced_names(function_info)
+                if function_info is not None
+                else None
+            )
+            scope.referenced_names_computed = True
         if scope.referenced_names is not None:
             ref_names = scope.referenced_names
             env = {

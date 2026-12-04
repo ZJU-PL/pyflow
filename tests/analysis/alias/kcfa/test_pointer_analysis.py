@@ -1547,3 +1547,57 @@ x = C()
             detail["kind"] == "invalid_call" and "non-None" in detail["message"]
             for detail in analysis.unknown_details()
         )
+
+    def test_fast_ir_collectors_and_rename_match_semantics(self) -> None:
+        import ast as _ast
+        from pyflow.analysis.alias.kcfa._pythonstan.ir.ir_statements import (
+            IRAssign,
+            IRCall,
+            IRCopy,
+            IRLoadAttr,
+            IRReturn,
+            IRStoreAttr,
+            JumpIfFalse,
+        )
+        from pyflow.analysis.alias.kcfa._pythonstan.utils.temp_var_generator import update_ctx
+
+        copy_node = _ast.parse("x = y\n").body[0]
+        ir_copy = IRCopy(copy_node)
+        assert ir_copy.get_stores() == {"x"}
+        assert ir_copy.get_loads() == {"y"}
+        assert ir_copy.store_collector.get_vars() == {"x"}
+        assert ir_copy.load_collector.get_vars() == {"y"}
+        ir_copy.rename("y", "z", (_ast.Load,))
+        assert ir_copy.get_loads() == {"z"}
+
+        load_attr = IRLoadAttr(_ast.parse("res = obj.attr\n").body[0])
+        assert load_attr.get_stores() == {"res"}
+        assert load_attr.get_loads() == {"obj"}
+
+        store_attr = IRStoreAttr(_ast.parse("obj.attr = val\n").body[0])
+        assert store_attr.get_stores() == set()
+        assert store_attr.get_loads() == {"val"}
+
+        call_stmt = IRCall(_ast.parse("out = fn(a, *b, k=c)\n").body[0])
+        assert call_stmt.get_stores() == {"out"}
+        assert call_stmt.get_loads() == {"fn", "a", "b", "c"}
+        assert IRReturn(_ast.parse("return out\n").body[0]).get_loads() == {"out"}
+        assert JumpIfFalse(_ast.parse("cond\n").body[0].value).get_loads() == {"cond"}
+        assert IRAssign(_ast.parse("tmp = 42\n").body[0]).get_loads() == set()
+
+        name_node = _ast.Name(id="v", ctx=_ast.Store(), lineno=7, col_offset=2)
+        loaded_copy = update_ctx(name_node, _ast.Load())
+        assert isinstance(loaded_copy.ctx, _ast.Load)
+        assert loaded_copy.lineno == 7 and loaded_copy.col_offset == 2
+
+        closure_source = """
+def outer(flag):
+    captured = object()
+    def inner():
+        if flag:
+            return captured
+        return None
+    return inner()
+"""
+        result = PointerAnalysis(closure_source, k=1).run()
+        assert result.points_to("outer") is not None

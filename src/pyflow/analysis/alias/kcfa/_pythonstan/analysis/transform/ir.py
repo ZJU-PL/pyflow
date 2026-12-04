@@ -95,7 +95,7 @@ class IRTransformer(NodeVisitor):
         kept = [
             stmt
             for idx, stmt in enumerate(stmts[:-1])
-            if not (isinstance(stmt, IRPass) and not isinstance(stmts[idx + 1], Label))
+            if not (type(stmt) is IRPass and type(stmts[idx + 1]) is not Label)
         ]
         kept.append(stmts[-1])
         self.stmts = kept

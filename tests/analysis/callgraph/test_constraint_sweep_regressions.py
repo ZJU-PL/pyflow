@@ -310,3 +310,49 @@ def test_constraint_builder_and_stub_cache_close_sqlite_without_resource_warning
         assert "main.Worker.run" in graph.get().get("main", set())
         del builder
         gc.collect()
+
+
+def test_post_import_annotated_export_propagates_and_primitive_hints_skip_bridge(tmp_path):
+    leaf_file = tmp_path / "leaf.py"
+    mid_file = tmp_path / "mid.py"
+    app_file = tmp_path / "app.py"
+    leaf_src = "class Service:\n    def ping(self):\n        return 1\n"
+    mid_src = (
+        "from leaf import Service\n\n"
+        "active_service: Service\n"
+        "alias_service = active_service\n"
+    )
+    app_src = (
+        "from mid import alias_service\n\n"
+        "def run():\n"
+        "    return alias_service.ping()\n\n"
+        "run()\n"
+    )
+    leaf_file.write_text(leaf_src, encoding="utf-8")
+    mid_file.write_text(mid_src, encoding="utf-8")
+    app_file.write_text(app_src, encoding="utf-8")
+
+    graph = ConstraintCallGraphBuilder(
+        app_src,
+        entry_path=str(app_file),
+        project_root=str(tmp_path),
+        additional_sources={str(leaf_file): leaf_src, str(mid_file): mid_src},
+        options=AnalysisOptions(use_type_hints=True, use_typeinfo_facts=True),
+    ).build()
+    assert "leaf.Service.ping" in graph.get().get("main.run", set())
+
+    plain_src = (
+        "from typing import Any\n\n"
+        "title: str\n"
+        "count: int | None\n"
+        "tags: list[str]\n"
+        "mapping: dict[str, Any]\n"
+    )
+    plain_builder = ConstraintCallGraphBuilder(
+        plain_src,
+        entry_path=str(tmp_path / "plain.py"),
+        project_root=str(tmp_path),
+        options=AnalysisOptions(use_type_hints=True, use_typeinfo_facts=True),
+    )
+    plain_builder.build()
+    assert plain_builder._typeinfo_bridge is None

@@ -25,9 +25,18 @@ class LivenessAnalysis(DataflowAnalysis[Set[str]]):
 
     def transfer_node(self, node: BaseBlock, fact: Set[str]) -> Set[str]:
         fact_out = fact.copy()
-        for stmt in node.stmts[::-1]:
-            fact_out.difference_update(stmt.get_stores())
-            fact_out.update(stmt.get_nostores())
-            if isinstance(stmt, IRScope):
-                fact_out.update(stmt.get_cell_vars() | stmt.get_nonlocal_vars())
+        for stmt in reversed(node.stmts):
+            stores = stmt.get_stores()
+            if stores:
+                fact_out.difference_update(stores)
+            nostores = stmt.get_nostores()
+            if nostores:
+                fact_out.update(nostores)
+            if getattr(stmt, "_is_ir_scope", False):
+                cell_vars = stmt.get_cell_vars()
+                if cell_vars:
+                    fact_out.update(cell_vars)
+                nonlocal_vars = stmt.get_nonlocal_vars()
+                if nonlocal_vars:
+                    fact_out.update(nonlocal_vars)
         return fact_out

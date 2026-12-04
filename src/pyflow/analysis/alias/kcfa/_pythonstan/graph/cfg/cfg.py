@@ -37,15 +37,25 @@ class ControlFlowGraph(Graph):
         self.entry_blk = entry_blk if entry_blk is not None else BaseBlock(0)
         self.exit_blks = {*()}
         self.super_exit_blk = None
-        self.var_collector = VarCollector()
+        self._var_collector = None
         self.label2blk = {}
         self.blk2label = {}
+
+    @property
+    def var_collector(self) -> VarCollector:
+        if self._var_collector is None:
+            self._var_collector = VarCollector()
+        return self._var_collector
+
+    @var_collector.setter
+    def var_collector(self, value: VarCollector) -> None:
+        self._var_collector = value
 
     def preds_of(self, node: Node) -> List[BaseBlock]:
         preds = []
         for e in self.in_edges_of(node):
-            pred = e.get_src()
-            if isinstance(pred, BaseBlock):
+            pred = e.src
+            if type(pred) is BaseBlock or isinstance(pred, BaseBlock):
                 preds.append(pred)
             else:
                 raise ValueError("The type of Node in the current CFG can only be BaseBlock!")
@@ -54,34 +64,34 @@ class ControlFlowGraph(Graph):
     def succs_of(self, node: Node) -> List[BaseBlock]:
         succs = []
         for e in self.out_edges_of(node):
-            succ = e.get_tgt()
-            if isinstance(succ, BaseBlock):
+            succ = e.tgt
+            if type(succ) is BaseBlock or isinstance(succ, BaseBlock):
                 succs.append(succ)
             else:
                 raise ValueError("The type of Node in the current CFG can only be BaseBlock!")
         return succs
 
     def in_edges_of(self, node: Node):
-        if isinstance(node, BaseBlock):
+        if type(node) is BaseBlock or isinstance(node, BaseBlock):
             return self.in_edges[node]
         else:
             raise ValueError("The type of Node in the current CFG can only be BaseBlock!")
 
     def out_edges_of(self, node: Node):
-        if isinstance(node, BaseBlock):
+        if type(node) is BaseBlock or isinstance(node, BaseBlock):
             return self.out_edges[node]
         else:
             raise ValueError("The type of Node in the current CFG can only be BaseBlock!")
 
     def in_degree_of(self, node: Node) -> int:
-        if isinstance(node, BaseBlock):
-            return len(self.in_edges_of(node))
+        if type(node) is BaseBlock or isinstance(node, BaseBlock):
+            return len(self.in_edges[node])
         else:
             raise ValueError("The type of Node in the current CFG can only be BaseBlock!")
 
     def out_degree_of(self, node: Node) -> int:
-        if isinstance(node, BaseBlock):
-            return len(self.out_edges_of(node))
+        if type(node) is BaseBlock or isinstance(node, BaseBlock):
+            return len(self.out_edges[node])
         else:
             raise ValueError("The type of Node in the current CFG can only be BaseBlock!")
 
@@ -94,7 +104,7 @@ class ControlFlowGraph(Graph):
         return self.super_exit_blk
 
     def add_node(self, node: Node):
-        if isinstance(node, BaseBlock):
+        if type(node) is BaseBlock or isinstance(node, BaseBlock):
             self.add_blk(node)
         else:
             raise ValueError("The type of Node in the current CFG can only be BaseBlock!")
@@ -102,8 +112,8 @@ class ControlFlowGraph(Graph):
     def add_blk(self, blk: BaseBlock):
         if blk not in self.blks:
             self.blks.add(blk)
-            for stmt in blk.stmts:
-                self.stmts.add(stmt)
+            if blk.stmts:
+                self.stmts.update(blk.stmts)
             self.in_edges[blk] = []
             self.out_edges[blk] = []
 
@@ -112,13 +122,15 @@ class ControlFlowGraph(Graph):
         self.stmts.add(stmt)
 
     def add_edge(self, edge: Edge):
-        src = edge.get_src()
-        tgt = edge.get_tgt()
-        if isinstance(src, BaseBlock) and isinstance(tgt, BaseBlock):
+        src = edge.src
+        tgt = edge.tgt
+        if (type(src) is BaseBlock or isinstance(src, BaseBlock)) and (
+            type(tgt) is BaseBlock or isinstance(tgt, BaseBlock)
+        ):
             if src not in self.blks:
-                self.add_node(src)
+                self.add_blk(src)
             if tgt not in self.blks:
-                self.add_node(tgt)
+                self.add_blk(tgt)
             self.in_edges[tgt].append(edge)
             self.out_edges[src].append(edge)
         else:

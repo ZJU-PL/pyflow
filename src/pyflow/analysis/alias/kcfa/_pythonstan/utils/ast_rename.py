@@ -17,19 +17,16 @@ class RenameTransformer(NodeTransformer):
         self.ctxs = ctxs
 
     def visit_Name(self, node: ast.Name):
-        name = node
-        if isinstance(node.ctx, self.ctxs) and name.id == self.old_name:
-            name = copy.deepcopy(node)
-            name.id = self.new_name
-        return name
+        if isinstance(node.ctx, self.ctxs) and node.id == self.old_name:
+            renamed = ast.Name(id=self.new_name, ctx=node.ctx)
+            ast.copy_location(renamed, node)
+            return renamed
+        return node
 
     def visit_alias(self, node):
-        alias = node
-        if isinstance(ast.Store(), self.ctxs):
-            if alias.asname == self.old_name:
-                alias = copy.deepcopy(node)
-                alias.asname = self.new_name
-            elif alias.asname is None and alias.name == self.old_name:
-                alias = copy.deepcopy(node)
-                alias.asname = self.new_name
-        return alias
+        if ast.Store in self.ctxs or isinstance(ast.Store(), self.ctxs):
+            if node.asname == self.old_name or (node.asname is None and node.name == self.old_name):
+                renamed = ast.alias(name=node.name, asname=self.new_name)
+                ast.copy_location(renamed, node)
+                return renamed
+        return node

@@ -60,25 +60,33 @@ class CFGTransformer:
 
     def _trans(self, cfg: ControlFlowGraph, entry: BaseBlock, stmt_entry: BaseBlock):
         tgt_cfg = self.cfg
+        tgt_cfg.add_blk(stmt_entry)
+        head_map = self.head_map
+        exit_blks = cfg.exit_blks
+        out_edges_map = cfg.out_edges
+        blk2label = cfg.blk2label
+        super_exit_blk = cfg.super_exit_blk
         stack = [(entry, stmt_entry)]
         while stack:
             cur_entry, cur_stmt_entry = stack.pop()
-            if cur_entry in cfg.exit_blks:
+            if cur_entry in exit_blks:
                 tgt_cfg.add_exit(cur_stmt_entry)
             next_work = []
-            for e in cfg.out_edges_of(cur_entry):
-                if e.tgt == cfg.super_exit_blk:
+            for e in out_edges_map[cur_entry]:
+                tgt = e.tgt
+                if tgt == super_exit_blk:
                     continue
                 stmt_e = copy.copy(e)
                 stmt_e.src = cur_stmt_entry
-                if e.tgt in self.head_map:
-                    stmt_e.tgt = self.head_map[e.tgt]
+                if tgt in head_map:
+                    stmt_e.tgt = head_map[tgt]
                     tgt_cfg.add_edge(stmt_e)
                 else:
                     head_blk = cur_stmt_entry
                     tail_blk = cur_stmt_entry
-                    if e.tgt.n_stmt() > 0:
-                        for idx, cur_stmt in enumerate(e.tgt.stmts):
+                    stmts = tgt.stmts
+                    if stmts:
+                        for idx, cur_stmt in enumerate(stmts):
                             blk = self.new_blk(cur_stmt)
                             tgt_cfg.add_blk(blk)
                             if idx == 0:
@@ -91,11 +99,11 @@ class CFGTransformer:
                         tgt_cfg.add_blk(blk)
                         head_blk = blk
                         tail_blk = blk
-                    self.head_map[e.tgt] = head_blk
-                    if e.tgt in cfg.blk2label:
-                        tgt_cfg.add_label(cfg.blk2label[e.tgt], head_blk)
+                    head_map[tgt] = head_blk
+                    if tgt in blk2label:
+                        tgt_cfg.add_label(blk2label[tgt], head_blk)
                     stmt_e.tgt = head_blk
                     tgt_cfg.add_edge(stmt_e)
-                    next_work.append((e.tgt, tail_blk))
+                    next_work.append((tgt, tail_blk))
             for item in reversed(next_work):
                 stack.append(item)

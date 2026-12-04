@@ -571,60 +571,48 @@ class _SymbolAnalysisMixin:
             if source_text is None or "lambda" in source_text:
                 self._collect_lambdas(module_name, module_info.tree)
 
-            self.module_bindings[module_name] = {
-                name: set(values) for name, values in exports.items()
-            }
-
-            for node in module_info.tree.body:
-                if (
-                    not isinstance(node, ast.AnnAssign)
-                    or not isinstance(node.target, ast.Name)
-                    or node.target.id.startswith("_")
-                ):
-                    continue
-                annotated_values = self._resolve_type_expression_values(
-                    node.annotation,
-                    module_name,
-                    env=exports,
-                )
-                if self._return_annotation_is_type_object(node.annotation):
-                    exports[node.target.id].update(annotated_values)
-                else:
-                    for value in annotated_values:
-                        if value.kind == CLASS_KIND:
-                            exports[node.target.id].add(make_instance(value.name))
-                        else:
-                            exports[node.target.id].add(value)
-
-            # Basic top-level alias/constant propagation for direct assignments.
-            for node in module_info.tree.body:
-                if not isinstance(node, ast.Assign):
-                    continue
-                assigned_values: Set[AbstractValue] = set()
-                if isinstance(node.value, ast.Name):
-                    rhs_name = node.value.id
-                    assigned_values.update(exports.get(rhs_name, set()))
-                elif isinstance(node.value, ast.Constant):
-                    if isinstance(node.value.value, str):
-                        assigned_values.add(make_string(node.value.value))
-                    elif isinstance(node.value.value, int):
-                        assigned_values.add(make_string(f"#{node.value.value}"))
-                if not assigned_values:
-                    continue
-                for target in node.targets:
-                    if isinstance(target, ast.Name):
-                        exports[target.id].update(assigned_values)
+            self._propagate_top_level_aliases(module_info, exports)
 
             self.module_bindings[module_name] = {
                 name: set(values) for name, values in exports.items()
             }
+
+    def _propagate_top_level_aliases(
+        self,
+        module_info,
+        bindings: Dict[str, Set[AbstractValue]],
+    ) -> bool:
+        """Propagate simple top-level ``x = y`` and ``x = <literal>`` aliases."""
+        changed = False
+        for node in module_info.tree.body:
+            if not isinstance(node, ast.Assign):
+                continue
+            assigned_values: Set[AbstractValue] = set()
+            if isinstance(node.value, ast.Name):
+                assigned_values.update(bindings.get(node.value.id, set()))
+            elif isinstance(node.value, ast.Constant):
+                if isinstance(node.value.value, str):
+                    assigned_values.add(make_string(node.value.value))
+                elif isinstance(node.value.value, int):
+                    assigned_values.add(make_string(f"#{node.value.value}"))
+            if not assigned_values:
+                continue
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    target_set = bindings.setdefault(target.id, set())
+                    if not assigned_values.issubset(target_set):
+                        target_set.update(assigned_values)
+                        changed = True
+        return changed
 
     def _resolve_module_annotated_bindings(self) -> None:
         """Resolve module-level ``AnnAssign`` targets after imports and classes are collected."""
         if not self.options.use_type_hints:
             return
+        changed_modules: List[str] = []
         for module_name, module_info in self.modules.items():
             bindings = self.module_bindings.setdefault(module_name, {})
+            module_changed = False
             for node in module_info.tree.body:
                 if (
                     not isinstance(node, ast.AnnAssign)
@@ -642,14 +630,47 @@ class _SymbolAnalysisMixin:
                 if not annotated_values:
                     continue
                 target_values = bindings.setdefault(node.target.id, set())
-                if self._return_annotation_is_type_object(node.annotation):
-                    target_values.update(annotated_values)
+                is_type_obj = self._return_annotation_is_type_object(node.annotation)
+                if is_type_obj:
+                    new_vals = annotated_values
                 else:
-                    for value in annotated_values:
-                        if value.kind == CLASS_KIND:
-                            target_values.add(make_instance(value.name))
-                        else:
-                            target_values.add(value)
+                    new_vals = {
+                        make_instance(value.name) if value.kind == CLASS_KIND else value
+                        for value in annotated_values
+                    }
+                if not new_vals.issubset(target_values):
+                    target_values.update(new_vals)
+                    module_changed = True
+            if module_changed:
+                self._propagate_top_level_aliases(module_info, bindings)
+                changed_modules.append(module_name)
+
+        if not changed_modules:
+            return
+        imports = getattr(self, "_import_from_nodes_by_module", None)
+        dependents = getattr(self, "_import_dependents", None)
+        if not imports or not dependents:
+            return
+        queue = deque()
+        pending: Set[str] = set()
+        for changed_mod in changed_modules:
+            for dependent in sorted(dependents.get(changed_mod, ())):
+                if dependent not in pending:
+                    queue.append(dependent)
+                    pending.add(dependent)
+        while queue:
+            module_name = queue.popleft()
+            pending.remove(module_name)
+            env = copy_env(self.module_bindings[module_name])
+            for node in imports[module_name]:
+                self._bind_import_from(node, module_name, env)
+            if self._merge_bindings(self.module_bindings[module_name], env):
+                self._propagate_top_level_aliases(
+                    self.modules[module_name], self.module_bindings[module_name]
+                )
+                for dependent in sorted(dependents[module_name] - pending):
+                    queue.append(dependent)
+                    pending.add(dependent)
 
     def _collect_lambdas(self, module_name: str, module_tree: ast.Module) -> None:
         """Collect lambda expressions with stable per-scope synthetic names."""
@@ -800,6 +821,8 @@ class _SymbolAnalysisMixin:
                     if source in self.modules:
                         dependents[source].add(module_name)
 
+        self._import_from_nodes_by_module = imports
+        self._import_dependents = dependents
         queue = deque(self.modules)
         pending = set(queue)
         while queue:
@@ -1027,7 +1050,6 @@ class _SymbolAnalysisMixin:
             else:
                 body = list(function_info.node.body)
 
-            referenced_names = self._collect_scope_referenced_names(function_info)
             self.scopes[function_info.qualname] = ScopeInfo(
                 name=function_info.qualname,
                 module=function_info.module,
@@ -1048,7 +1070,8 @@ class _SymbolAnalysisMixin:
                 class_owner=None,
                 is_async=function_info.is_async,
                 is_generator=function_info.is_generator,
-                referenced_names=referenced_names,
+                referenced_names=None,
+                referenced_names_computed=False,
             )
 
     def _collect_scope_referenced_names(

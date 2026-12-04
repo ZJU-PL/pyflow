@@ -336,8 +336,10 @@ def check_sys_path_modifications(source: str, file_path: Optional[str]) -> List[
     if "sys" not in source or "path" not in source:
         return []
 
+    from pyflow.language.modules.workspace import parse_source_cached
+
     try:
-        tree = ast.parse(source)
+        tree = parse_source_cached(source, filename=file_path or "<string>")
     except SyntaxError:
         return []
 
@@ -414,16 +416,17 @@ class ProjectContext:
             for filename, name in (module_name_overrides or {}).items()
         }
         self._source_map_cache: Optional[Dict[str, str]] = None
+        self._source_map_prefixes: frozenset[str] = frozenset()
         self._source_map_cache_keys: Optional[frozenset[str]] = None
         self._source_map_cache_version: Optional[int] = None
         self._source_map_cache_identity: Optional[int] = None
         self._find_module_cache: Dict[tuple[object, ...], Optional[ModuleResolution]] = {}
         self._find_module_cache_order: List[tuple[object, ...]] = []
-        self._max_find_module_cache = 8192
+        self._max_find_module_cache = 32768
         self._realpath_cache: Dict[str, str] = {}
         self._dir_entries_cache: Dict[str, tuple[int, frozenset[str]]] = {}
         self._resolved_roots_cache: Dict[tuple[str, ...], tuple[str, ...]] = {}
-        self._sys_path_mod_cache: Dict[tuple[str, str], tuple[str, ...]] = {}
+        self._sys_path_mod_cache: Dict[tuple[str, int, int], tuple[str, ...]] = {}
         self._sys_path_cache: Dict[tuple[object, ...], tuple[str, ...]] = {}
 
     def _dir_has_entry(self, directory: str, name: str) -> bool:
@@ -512,11 +515,14 @@ class ProjectContext:
             if source is not None
             else (self.source_files.get(script_key) if script_key is not None else None)
         )
+        source_sig = (
+            (len(resolved_source), hash(resolved_source)) if resolved_source is not None else None
+        )
         cache_key = (
             script_key,
             add_parent_paths,
             add_init_paths,
-            resolved_source,
+            source_sig,
             self.smart_sys_path,
             tuple(base),
             tuple(self.added_sys_path),
@@ -529,39 +535,47 @@ class ProjectContext:
         suffixed: List[str] = list(self.added_sys_path)
 
         if self.smart_sys_path:
-            prefixed.append(str(self.path))
-            src_dir = self.path.joinpath("src")
-            if src_dir.is_dir() and not src_dir.joinpath("__init__.py").is_file():
-                prefixed.append(str(src_dir))
+            root_str = str(self.path)
+            prefixed.append(root_str)
+            src_str = os.path.join(root_str, "src")
+            if (
+                self._dir_has_entry(root_str, "src")
+                and os.path.isdir(src_str)
+                and not self._dir_has_entry(src_str, "__init__.py")
+            ):
+                prefixed.append(src_str)
 
             if script_path is not None:
-                script = Path(script_path).absolute()
+                script_abs = os.path.abspath(str(script_path))
                 if add_parent_paths:
                     traversed: List[str] = []
-                    for parent_path in script.parents:
-                        if parent_path == self.path or self.path not in parent_path.parents:
+                    root_abs = os.path.abspath(root_str)
+                    root_prefix = root_abs if root_abs.endswith(os.sep) else root_abs + os.sep
+                    cur_dir = os.path.dirname(script_abs)
+                    while cur_dir and cur_dir != root_abs and cur_dir.startswith(root_prefix):
+                        if add_init_paths or not self._dir_has_entry(cur_dir, "__init__.py"):
+                            traversed.append(cur_dir)
+                        parent_dir = os.path.dirname(cur_dir)
+                        if parent_dir == cur_dir:
                             break
-                        if not add_init_paths and parent_path.joinpath("__init__.py").is_file():
-                            continue
-                        traversed.append(str(parent_path))
+                        cur_dir = parent_dir
                     suffixed += list(reversed(traversed))
 
                 if resolved_source is not None:
-                    script_str = str(script)
-                    mod_key = (script_str, resolved_source)
+                    mod_key = (script_abs, source_sig[0], source_sig[1])
                     cached_mods = self._sys_path_mod_cache.get(mod_key)
                     if cached_mods is None:
                         cached_mods = tuple(
-                            check_sys_path_modifications(resolved_source, script_str)
+                            check_sys_path_modifications(resolved_source, script_abs)
                         )
-                        if len(self._sys_path_mod_cache) >= 512:
+                        if len(self._sys_path_mod_cache) >= 2048:
                             self._sys_path_mod_cache.clear()
                         self._sys_path_mod_cache[mod_key] = cached_mods
                     if cached_mods:
                         suffixed.extend(cached_mods)
 
         result = _remove_duplicates_from_path(prefixed + base + suffixed)
-        if len(self._sys_path_cache) >= 512:
+        if len(self._sys_path_cache) >= 2048:
             self._sys_path_cache.clear()
         self._sys_path_cache[cache_key] = tuple(result)
         return result
@@ -709,7 +723,13 @@ class ProjectContext:
         for alias, filename in aliases.items():
             if alias not in ambiguous_aliases:
                 mapping.setdefault(alias, filename)
+        prefixes: Set[str] = set()
+        for key in mapping:
+            parts = key.split(".")
+            for end in range(1, len(parts)):
+                prefixes.add(".".join(parts[:end]))
         self._source_map_cache = mapping
+        self._source_map_prefixes = frozenset(prefixes)
         self._source_map_cache_keys = current_keys
         self._source_map_cache_version = version
         self._source_map_cache_identity = source_id
@@ -872,7 +892,9 @@ class ProjectContext:
                 yield from emit(resolved)
                 if resolved:
                     resolved_mod = self.find_module(resolved, script_path=current_path)
-                    if resolved_mod is None or resolved_mod.is_package:
+                    if (resolved_mod is not None and resolved_mod.is_package) or (
+                        resolved_mod is None and resolved in self._source_map_prefixes
+                    ):
                         for alias in node.names:
                             if alias.name == "*":
                                 continue

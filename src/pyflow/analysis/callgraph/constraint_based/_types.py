@@ -35,6 +35,52 @@ def _parse_type_expression(text: str) -> Optional[ast.expr]:
         return None
 
 
+_BUILTIN_OR_TYPING_SKIP_BRIDGE = frozenset(
+    {
+        "Any",
+        "BaseException",
+        "Callable",
+        "ClassVar",
+        "Dict",
+        "Exception",
+        "Final",
+        "FrozenSet",
+        "Iterable",
+        "Iterator",
+        "List",
+        "Literal",
+        "Mapping",
+        "Never",
+        "NoReturn",
+        "None",
+        "Optional",
+        "Self",
+        "Sequence",
+        "Set",
+        "Tuple",
+        "Union",
+        "bool",
+        "bytearray",
+        "bytes",
+        "complex",
+        "dict",
+        "float",
+        "frozenset",
+        "int",
+        "list",
+        "object",
+        "range",
+        "set",
+        "slice",
+        "str",
+        "tuple",
+        "type",
+    }
+)
+_TYPING_MOD_PREFIXES = ("builtins.", "typing.", "typing_extensions.", "collections.abc.")
+_STD_TYPING_MODULES = frozenset({"builtins", "typing", "typing_extensions", "collections.abc"})
+
+
 class _TypeAnalysisMixin:
     """Type-expression, protocol, and registration resolution."""
 
@@ -129,6 +175,74 @@ class _TypeAnalysisMixin:
         cache[module_name] = (bindings_id, bindings_len, stamp, aliases)
         return aliases
 
+    def _is_unshadowed_builtin_type_name(
+        self,
+        raw_name: str,
+        module_name: str,
+        module_bindings: Mapping[str, Set[AbstractValue]],
+        lookup_env: Mapping[str, Set[AbstractValue]],
+    ) -> bool:
+        name = raw_name.strip()
+        for prefix in _TYPING_MOD_PREFIXES:
+            if name.startswith(prefix):
+                name = name[len(prefix) :]
+                break
+        if name not in _BUILTIN_OR_TYPING_SKIP_BRIDGE:
+            return False
+        head = raw_name.strip().split(".", 1)[0]
+        for env in (lookup_env, module_bindings):
+            vals = env.get(head)
+            if vals:
+                if "." in raw_name and all(
+                    v.kind == "module" and v.name in _STD_TYPING_MODULES for v in vals
+                ):
+                    continue
+                return False
+        return f"{module_name}.{head}" not in self.classes
+
+    def _annotation_may_use_bridge(
+        self,
+        ann,
+        module_name: str,
+        module_bindings: Mapping[str, Set[AbstractValue]],
+        lookup_env: Mapping[str, Set[AbstractValue]],
+    ) -> bool:
+        from pyflow.language.annotations import (
+            CallableAnnotation,
+            EllipsisAnnotation,
+            GenericAnnotation,
+            LiteralAnnotation,
+            NameAnnotation,
+            NoneAnnotation,
+            TypeObjectAnnotation,
+            UnionAnnotation,
+            UnpackedAnnotation,
+            WrappedAnnotation,
+        )
+
+        if ann is None or isinstance(
+            ann, (NoneAnnotation, EllipsisAnnotation, LiteralAnnotation, CallableAnnotation)
+        ):
+            return False
+        if isinstance(ann, (WrappedAnnotation, UnpackedAnnotation, TypeObjectAnnotation)):
+            return self._annotation_may_use_bridge(
+                ann.inner, module_name, module_bindings, lookup_env
+            )
+        if isinstance(ann, UnionAnnotation):
+            return any(
+                self._annotation_may_use_bridge(item, module_name, module_bindings, lookup_env)
+                for item in ann.items
+            )
+        if isinstance(ann, NameAnnotation):
+            return not self._is_unshadowed_builtin_type_name(
+                ann.name, module_name, module_bindings, lookup_env
+            )
+        if isinstance(ann, GenericAnnotation):
+            return not self._is_unshadowed_builtin_type_name(
+                ann.base, module_name, module_bindings, lookup_env
+            )
+        return True
+
     def _resolve_annotation_via_bridge(
         self,
         module_name: str,
@@ -218,10 +332,10 @@ class _TypeAnalysisMixin:
                     out.add(make_string(f"#{val}"))
             return out
         if isinstance(current, NameAnnotation):
+            module_bindings = self.module_bindings.get(module_name, {})
+            lookup_env = env or module_bindings
             expr = _parse_type_expression(current.name)
             if expr is not None:
-                module_bindings = self.module_bindings.get(module_name, {})
-                lookup_env = env or module_bindings
                 resolved = self._eval_expr_static(expr, lookup_env)
                 if resolved:
                     return resolved
@@ -229,12 +343,16 @@ class _TypeAnalysisMixin:
                     resolved = self._eval_expr_static(expr, module_bindings)
                     if resolved:
                         return resolved
+            if self._is_unshadowed_builtin_type_name(
+                current.name, module_name, module_bindings, lookup_env
+            ):
+                return set()
             return self._resolve_annotation_via_bridge(module_name, current.name)
         if isinstance(current, GenericAnnotation):
+            module_bindings = self.module_bindings.get(module_name, {})
+            lookup_env = env or module_bindings
             base_expr = _parse_type_expression(current.base)
             if base_expr is not None:
-                module_bindings = self.module_bindings.get(module_name, {})
-                lookup_env = env or module_bindings
                 resolved = self._eval_expr_static(base_expr, lookup_env)
                 if resolved:
                     return resolved
@@ -242,6 +360,10 @@ class _TypeAnalysisMixin:
                     resolved = self._eval_expr_static(base_expr, module_bindings)
                     if resolved:
                         return resolved
+            if self._is_unshadowed_builtin_type_name(
+                current.base, module_name, module_bindings, lookup_env
+            ):
+                return set()
             return self._resolve_annotation_via_bridge(module_name, current.base)
         if isinstance(current, UnknownAnnotation) and current.raw:
             return self._resolve_annotation_via_bridge(module_name, current.raw)
@@ -294,10 +416,16 @@ class _TypeAnalysisMixin:
 
         aliases = self._annotation_aliases(module_name)
         parsed = parse_annotation_ast(expr, aliases=aliases or None)
+        module_bindings = self.module_bindings.get(module_name, {})
+        lookup_env = env or module_bindings
         if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
             resolved_str = self._resolve_parsed_annotation(parsed, module_name, env=env)
             if resolved_str:
                 return resolved_str
+            if not self._annotation_may_use_bridge(
+                parsed, module_name, module_bindings, lookup_env
+            ):
+                return set()
             return self._resolve_annotation_via_bridge(module_name, expr.value)
 
         if isinstance(
@@ -317,6 +445,10 @@ class _TypeAnalysisMixin:
                 return resolved_ann
             if isinstance(parsed, LiteralAnnotation):
                 return resolved_ann
+            if not self._annotation_may_use_bridge(
+                parsed, module_name, module_bindings, lookup_env
+            ):
+                return resolved_ann
             try:
                 annotation_text = ast.unparse(expr)
             except Exception:
@@ -326,18 +458,19 @@ class _TypeAnalysisMixin:
                 return resolved_ann | bridge_vals
             return resolved_ann
 
-        lookup_env = env or self.module_bindings.get(module_name, {})
         resolved = self._eval_expr_static(expr, lookup_env)
         if resolved:
             return resolved
-        if lookup_env is not self.module_bindings.get(module_name, {}):
-            resolved = self._eval_expr_static(expr, self.module_bindings.get(module_name, {}))
+        if lookup_env is not module_bindings:
+            resolved = self._eval_expr_static(expr, module_bindings)
             if resolved:
                 return resolved
         if isinstance(parsed, (GenericAnnotation, NameAnnotation)):
             resolved_ann = self._resolve_parsed_annotation(parsed, module_name, env=env)
             if resolved_ann:
                 return resolved_ann
+        if not self._annotation_may_use_bridge(parsed, module_name, module_bindings, lookup_env):
+            return set()
         try:
             annotation_text = ast.unparse(expr)
         except Exception:

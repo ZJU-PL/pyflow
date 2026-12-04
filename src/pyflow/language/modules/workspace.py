@@ -52,7 +52,7 @@ DEFAULT_IGNORED_DIRS: frozenset[str] = frozenset(
 
 _STMT_CONTAINER_ATTRS = ("body", "orelse", "finalbody")
 
-_GLOBAL_AST_CACHE_MAX = 64
+_GLOBAL_AST_CACHE_MAX = 2048
 _GLOBAL_AST_CACHE: OrderedDict[tuple[bytes, int, str], ast.Module] = OrderedDict()
 _GLOBAL_AST_CACHE_LOCK = threading.RLock()
 
@@ -154,7 +154,8 @@ def discover_source_roots(
 
     parser = parse_fn or parse_source_cached
     roots: set[str] = set()
-    imports: defaultdict[str, set[tuple[str, ...]]] = defaultdict(set)
+    imports_by_head: defaultdict[str, set[int]] = defaultdict(set)
+    imports_set: set[tuple[str, ...]] = set()
     module_paths: list[list[str]] = []
     visited: set[str] = {root}
     package_dirs: dict[str, bool] = {}
@@ -200,13 +201,22 @@ def discover_source_roots(
                 continue
             for name in names:
                 imported = tuple(name.split("."))
-                imports[imported[0]].add(imported)
+                imports_set.add(imported)
+                imports_by_head[imported[0]].add(len(imported))
 
     candidates: defaultdict[tuple[str, ...], set[str]] = defaultdict(set)
     for parts in module_paths:
+        n_parts = len(parts)
         for offset, part in enumerate(parts):
-            for imported in imports.get(part, ()):
-                if tuple(parts[offset : offset + len(imported)]) != imported:
+            lengths = imports_by_head.get(part)
+            if not lengths:
+                continue
+            rem = n_parts - offset
+            for imp_len in lengths:
+                if imp_len > rem:
+                    continue
+                imported = tuple(parts[offset : offset + imp_len])
+                if imported not in imports_set:
                     continue
                 candidate = os.path.join(root, *parts[:offset])
                 if not is_package(candidate):

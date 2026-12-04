@@ -15,6 +15,16 @@ CONST_TEMPLATE = "$const_%d"
 VAR_TEMPLATE = "$tmp_%d"
 
 
+_SKIP_LOCATION_AST_TYPES = (
+    ast.Constant,
+    ast.expr_context,
+    ast.operator,
+    ast.unaryop,
+    ast.cmpop,
+    ast.boolop,
+)
+
+
 class ThreeAddress(Transform):
     transformer: "ThreeAddressTransformer"
 
@@ -584,10 +594,10 @@ class ThreeAddressTransformer(NodeTransformer):
         # Some generated temporary names are shared and later receive fallback
         # locations from ``fix_missing_locations``; explicitly stamping the
         # call instruction prevents all capability reports collapsing to line 1.
-        origin = {
-            name: getattr(node, name, None)
-            for name in ("lineno", "col_offset", "end_lineno", "end_col_offset")
-        }
+        lineno = getattr(node, "lineno", None)
+        col_offset = getattr(node, "col_offset", None)
+        end_lineno = getattr(node, "end_lineno", None)
+        end_col_offset = getattr(node, "end_col_offset", None)
         blk, args, keywords = [], [], []
         func_blk, func_elt = self.split_expr(node.func)
         blk.extend(func_blk)
@@ -601,13 +611,24 @@ class ThreeAddressTransformer(NodeTransformer):
             blk.extend(v_blk)
             keywords.append(new_kw)
         tmp_l, tmp_s = self.tmp_gen()
-        ins = ast.Assign(
-            targets=[tmp_s], value=ast.Call(func=func_elt, args=args, keywords=keywords)
-        )
-        for created in (ins, ins.value, tmp_s):
-            for name, value in origin.items():
-                if value is not None:
-                    setattr(created, name, value)
+        call_node = ast.Call(func=func_elt, args=args, keywords=keywords)
+        ins = ast.Assign(targets=[tmp_s], value=call_node)
+        if lineno is not None:
+            ins.lineno = lineno
+            call_node.lineno = lineno
+            tmp_s.lineno = lineno
+        if col_offset is not None:
+            ins.col_offset = col_offset
+            call_node.col_offset = col_offset
+            tmp_s.col_offset = col_offset
+        if end_lineno is not None:
+            ins.end_lineno = end_lineno
+            call_node.end_lineno = end_lineno
+            tmp_s.end_lineno = end_lineno
+        if end_col_offset is not None:
+            ins.end_col_offset = end_col_offset
+            call_node.end_col_offset = end_col_offset
+            tmp_s.end_col_offset = end_col_offset
         blk.append(ins)
         return blk, tmp_l
 
@@ -1837,40 +1858,47 @@ class ThreeAddressTransformer(NodeTransformer):
 
     @staticmethod
     def _fix_locations_and_mark(root):
+        ast_type = ast.AST
+        name_type = ast.Name
+        skip_types = _SKIP_LOCATION_AST_TYPES
         stack = [(root, 1, 0, 1, 0)]
         while stack:
             cur, lineno, col_offset, end_lineno, end_col_offset = stack.pop()
+            if isinstance(cur, skip_types):
+                continue
             attrs = cur._attributes
-            if "lineno" in attrs:
-                try:
-                    lineno = cur.lineno
-                except AttributeError:
+            if attrs:
+                val = getattr(cur, "lineno", None)
+                if val is None:
                     cur.lineno = lineno
-            if "end_lineno" in attrs:
+                else:
+                    lineno = val
                 val = getattr(cur, "end_lineno", None)
                 if val is None:
                     cur.end_lineno = end_lineno
                 else:
                     end_lineno = val
-            if "col_offset" in attrs:
-                try:
-                    col_offset = cur.col_offset
-                except AttributeError:
+                val = getattr(cur, "col_offset", None)
+                if val is None:
                     cur.col_offset = col_offset
-            if "end_col_offset" in attrs:
+                else:
+                    col_offset = val
                 val = getattr(cur, "end_col_offset", None)
                 if val is None:
                     cur.end_col_offset = end_col_offset
                 else:
                     end_col_offset = val
             cur._kcfa_locs_fixed = True
+            if type(cur) is name_type:
+                continue
             for field in cur._fields:
                 value = getattr(cur, field, None)
-                if isinstance(value, ast.AST):
-                    stack.append((value, lineno, col_offset, end_lineno, end_col_offset))
+                if isinstance(value, ast_type):
+                    if not isinstance(value, skip_types):
+                        stack.append((value, lineno, col_offset, end_lineno, end_col_offset))
                 elif isinstance(value, list):
                     for item in value:
-                        if isinstance(item, ast.AST):
+                        if isinstance(item, ast_type) and not isinstance(item, skip_types):
                             stack.append((item, lineno, col_offset, end_lineno, end_col_offset))
 
     def visit_Expression(self, node):

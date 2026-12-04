@@ -1,5 +1,5 @@
+from collections import deque
 from typing import List, Dict, Optional, Tuple, Any
-from queue import Queue
 
 from ..analysis import AnalysisConfig
 from .transform import Transform
@@ -11,6 +11,11 @@ __all__ = ["STAGE_NAME", "BlockCFG", "BlockCFGBuilder"]
 STAGE_NAME = "block cfg"
 
 
+_SPLIT_AFTER_TYPES = frozenset({Goto, JumpIfTrue, JumpIfFalse, IRCatchException, IRReturn, IRRaise})
+_GOTO_STMT_TYPES = frozenset({Goto, JumpIfTrue, JumpIfFalse, IRCatchException})
+_JUMP_STOP_TYPES = frozenset({Goto, IRReturn, IRRaise})
+
+
 class BlockCFG(Transform):
     transformer: "BlockCFGBuilder"
 
@@ -18,44 +23,38 @@ class BlockCFG(Transform):
         super().__init__(config)
 
     def transform(self, module: IRModule):
-        module_ir: List[IRStatement] = World().scope_manager.get_ir(module, "ir")
-        q = Queue()
-        q.put((module, module_ir))
-        while not q.empty():
-            cur_scope, cur_ir = q.get()
+        scope_manager = World().scope_manager
+        module_ir: List[IRStatement] = scope_manager.get_ir(module, "ir")
+        q = deque([(module, module_ir)])
+        while q:
+            cur_scope, cur_ir = q.popleft()
             transformer = BlockCFGBuilder(cur_scope)
             transformer.build_graph(cur_ir)
-            World().scope_manager.set_ir(cur_scope, STAGE_NAME, transformer.cfg)
-            for subscope in World().scope_manager.get_subscopes(cur_scope):
-                if World().scope_manager.get_ir(subscope, STAGE_NAME) is None:
-                    subscope_ir = World().scope_manager.get_ir(subscope, "ir")
-                    q.put((subscope, subscope_ir))
+            scope_manager.set_ir(cur_scope, STAGE_NAME, transformer.cfg)
+            for subscope in scope_manager.get_subscopes(cur_scope):
+                if scope_manager.get_ir(subscope, STAGE_NAME) is None:
+                    subscope_ir = scope_manager.get_ir(subscope, "ir")
+                    q.append((subscope, subscope_ir))
 
 
 class BaseBlockHelper:
     @staticmethod
     def get_goto_stmts(blk: BaseBlock) -> List[IRStatement]:
-        return [
-            s
-            for s in blk.get_stmts()
-            if isinstance(s, (Goto, JumpIfTrue, JumpIfFalse, IRCatchException))
-        ]
+        return [s for s in blk.stmts if type(s) in _GOTO_STMT_TYPES]
 
     @staticmethod
     def will_directly_jump(blk: BaseBlock) -> bool:
-        stmts = blk.get_stmts()
-        return len(stmts) > 0 and isinstance(stmts[-1], (Goto, IRReturn, IRRaise))
+        stmts = blk.stmts
+        return bool(stmts) and type(stmts[-1]) in _JUMP_STOP_TYPES
 
     @staticmethod
     def will_return(blk: BaseBlock) -> bool:
-        stmts = blk.get_stmts()
-        return len(stmts) > 0 and any([s for s in stmts if isinstance(s, IRReturn)])
+        return any(type(s) is IRReturn for s in blk.stmts)
 
     @staticmethod
     def retrive_label(blk: BaseBlock) -> Optional[Label]:
-        stmts = blk.get_stmts()
-        for stmt in stmts:
-            if isinstance(stmt, Label):
+        for stmt in blk.stmts:
+            if type(stmt) is Label:
                 return stmt
         return None
 
@@ -72,15 +71,15 @@ class BlockCFGBuilder:
         self.blk_count = 0
 
     def split_stmts(self, stmts: List[IRStatement]) -> List[List[IRStatement]]:
-        cur_blk = []
+        cur_blk: List[IRStatement] = []
         ret_blks = [cur_blk]
+        split_after = _SPLIT_AFTER_TYPES
         for stmt in stmts:
-            if isinstance(stmt, Label):
+            stmt_type = type(stmt)
+            if stmt_type is Label:
                 cur_blk = [stmt]
                 ret_blks.append(cur_blk)
-            elif isinstance(
-                stmt, (Goto, JumpIfTrue, JumpIfFalse, IRCatchException, IRReturn, IRRaise)
-            ):
+            elif stmt_type in split_after:
                 cur_blk.append(stmt)
                 cur_blk = []
                 ret_blks.append(cur_blk)
@@ -93,40 +92,58 @@ class BlockCFGBuilder:
         self.cfg = ControlFlowGraph(entry_blk)
         stmts_list = self.split_stmts(stmts)
         blk_list = []
+        goto_types = _GOTO_STMT_TYPES
+        jump_stop = _JUMP_STOP_TYPES
+        blk_meta = []
         for cur_stmts in stmts_list:
             blk = self.new_blk(cur_stmts)
-            blk_label = BaseBlockHelper.retrive_label(blk)
+            blk_label = None
+            has_return = False
+            gotos = []
+            for stmt in cur_stmts:
+                st = type(stmt)
+                if st is Label and blk_label is None:
+                    blk_label = stmt
+                elif st is IRReturn:
+                    has_return = True
+                if st in goto_types:
+                    gotos.append(stmt)
             if blk_label is not None:
                 self.lab2blk[blk_label] = blk
-                # Populate CFG label map so downstream analyses can resolve jumps
                 self.cfg.add_label(blk_label, blk)
-            blk_list.append(blk)
-        for blk in blk_list:
             self.cfg.add_blk(blk)
             if blk.idx == 1:
                 self.cfg.add_edge(NormalEdge(entry_blk, blk))
+            blk_list.append(blk)
+            blk_meta.append(
+                (bool(cur_stmts) and type(cur_stmts[-1]) in jump_stop, has_return, gotos)
+            )
+        n_blks = len(blk_list)
+        lab2blk = self.lab2blk
+        add_edge = self.cfg.add_edge
         for idx, blk in enumerate(blk_list):
-            if idx + 1 < len(blk_list) and not BaseBlockHelper.will_directly_jump(blk):
-                self.cfg.add_edge(NormalEdge(blk, blk_list[idx + 1]))
-            for stmt in BaseBlockHelper.get_goto_stmts(blk):
-                if isinstance(stmt, Goto):
-                    tgt_blk = self.lab2blk.get(stmt.label, None)
+            directly_jumps, has_return, gotos = blk_meta[idx]
+            if idx + 1 < n_blks and not directly_jumps:
+                add_edge(NormalEdge(blk, blk_list[idx + 1]))
+            for stmt in gotos:
+                st = type(stmt)
+                if st is Goto:
+                    tgt_blk = lab2blk.get(stmt.label)
                     if tgt_blk is not None:
-                        self.cfg.add_edge(NormalEdge(blk, tgt_blk))
-                if isinstance(stmt, JumpIfTrue):
-                    tgt_blk = self.lab2blk.get(stmt.label, None)
+                        add_edge(NormalEdge(blk, tgt_blk))
+                elif st is JumpIfTrue:
+                    tgt_blk = lab2blk.get(stmt.label)
                     if tgt_blk is not None:
-                        self.cfg.add_edge(IfEdge(blk, tgt_blk, stmt.test, True))
-                if isinstance(stmt, JumpIfFalse):
-                    tgt_blk = self.lab2blk.get(stmt.label, None)
+                        add_edge(IfEdge(blk, tgt_blk, stmt.test, True))
+                elif st is JumpIfFalse:
+                    tgt_blk = lab2blk.get(stmt.label)
                     if tgt_blk is not None:
-                        self.cfg.add_edge(IfEdge(blk, tgt_blk, stmt.test, False))
-                elif isinstance(stmt, IRCatchException):
-                    tgt_blk = self.lab2blk.get(stmt.goto_label, None)
+                        add_edge(IfEdge(blk, tgt_blk, stmt.test, False))
+                elif st is IRCatchException:
+                    tgt_blk = lab2blk.get(stmt.goto_label)
                     if tgt_blk is not None:
-                        self.cfg.add_edge(ExceptionEdge(blk, tgt_blk, stmt.exception))
-        for blk in blk_list:
-            if BaseBlockHelper.will_return(blk):
+                        add_edge(ExceptionEdge(blk, tgt_blk, stmt.exception))
+            if has_return:
                 self.cfg.add_exit(blk)
         self.cfg.add_exit(blk_list[-1])
         self.cfg.add_super_exit_blk(self.new_blk([]))

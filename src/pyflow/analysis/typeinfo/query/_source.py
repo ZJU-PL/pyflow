@@ -65,6 +65,28 @@ class _SourceCollectionMixin:
         self._find_module_cache[module_name] = resolution
         return resolution
 
+    def _index_module_import_facts(self, mod_name: str) -> list[tuple[str, str]]:
+        """Index import facts of *mod_name* into ``_import_dependents_by_target``."""
+        facts = self._module_facts.get(mod_name)
+        if not facts:
+            self._import_indexed_modules.add(mod_name)
+            return []
+        mod_prefix = f"{mod_name}."
+        pairs: list[tuple[str, str]] = []
+        dependents = self._import_dependents_by_target
+        for name, fact in facts.items():
+            if fact.source != "import" or not fact.raw_annotation:
+                continue
+            raw_target = fact.raw_annotation
+            if raw_target == mod_prefix + name:
+                continue
+            pairs.append((mod_name, name))
+            parts = raw_target.split(".")
+            for i in range(1, len(parts) + 1):
+                dependents[".".join(parts[:i])].add((mod_name, name))
+        self._import_indexed_modules.add(mod_name)
+        return pairs
+
     def _refresh_import_facts(self, *, module_name: str | None = None) -> bool:
         """Resolve stub import aliases after cyclic stub collections finish."""
         if self._refreshing_import_facts:
@@ -73,63 +95,100 @@ class _SourceCollectionMixin:
         changed_any = False
         changed_all: set[str] = set()
         try:
-            changed_modules: set[str] | None = None
+            dirty_sources: set[str] = set()
+            dirty_targets: set[str] = set()
+            use_incremental = module_name is None and bool(
+                self._dirty_import_refresh_sources or self._dirty_import_refresh_targets
+            )
+            if use_incremental:
+                dirty_sources = set(self._dirty_import_refresh_sources)
+                dirty_targets = set(self._dirty_import_refresh_targets)
+                self._dirty_import_refresh_sources.clear()
+                self._dirty_import_refresh_targets.clear()
+            elif module_name is None:
+                self._dirty_import_refresh_sources.clear()
+                self._dirty_import_refresh_targets.clear()
+
+            changed_targets: set[str] | None = None
             for pass_index in range(3):
                 changed = False
-                next_changed_modules: set[str] = set()
+                next_changed_targets: set[str] = set()
                 lookup_cache: dict[str, ProperType | None] = {}
                 if module_name is not None:
-                    items = (
-                        [(module_name, self._module_facts[module_name])]
-                        if module_name in self._module_facts
-                        else []
-                    )
+                    candidate_pairs = self._index_module_import_facts(module_name)
+                elif use_incremental:
+                    candidate_set: set[tuple[str, str]] = set()
+                    if pass_index == 0:
+                        for src_mod in dirty_sources:
+                            candidate_set.update(self._index_module_import_facts(src_mod))
+                        dependents = self._import_dependents_by_target
+                        for tgt in dirty_targets:
+                            deps = dependents.get(tgt)
+                            if deps:
+                                candidate_set.update(deps)
+                    elif changed_targets:
+                        dependents = self._import_dependents_by_target
+                        for tgt in changed_targets:
+                            deps = dependents.get(tgt)
+                            if deps:
+                                candidate_set.update(deps)
+                    if not candidate_set:
+                        break
+                    candidate_pairs = list(candidate_set)
                 else:
-                    items = list(self._module_facts.items())
-                for mod_name, facts in items:
+                    candidate_pairs = []
+                    for m in list(self._module_facts):
+                        if pass_index == 0 or m not in self._import_indexed_modules:
+                            candidate_pairs.extend(self._index_module_import_facts(m))
+                    if pass_index > 0 and changed_targets:
+                        dependents = self._import_dependents_by_target
+                        for tgt in changed_targets:
+                            deps = dependents.get(tgt)
+                            if deps:
+                                candidate_pairs.extend(deps)
+
+                for mod_name, name in candidate_pairs:
                     if self._third_party_kind.get(mod_name) == "typed":
                         continue
-                    for name, fact in list(facts.items()):
-                        if fact.source != "import" or not fact.raw_annotation:
-                            continue
-                        raw_target = fact.raw_annotation
-                        if raw_target == f"{mod_name}.{name}":
-                            continue
-                        # On subsequent fixpoint passes, only re-check still-unresolved
-                        # imports or aliases targeting a module updated in the prior pass.
-                        if pass_index > 0 and changed_modules is not None:
-                            target_mod = raw_target.rpartition(".")[0]
-                            if fact.typ is not ANY and target_mod not in changed_modules:
-                                continue
-                        # Fast path: already resolved to its exact ClassTypeInfo.
-                        existing_cls = self._classes.get(raw_target)
-                        if existing_cls is not None and fact.typ == existing_cls.typ:
-                            continue
-                        if raw_target in lookup_cache:
-                            resolved = lookup_cache[raw_target]
-                        else:
-                            resolved = self._lookup_project_type(
-                                raw_target,
-                                allow_synthetic=False,
-                                collect_missing=False,
-                            )
-                            lookup_cache[raw_target] = resolved
-                        if resolved is not None and resolved != fact.typ:
-                            self._lazy_stub_imports.discard((mod_name, name))
-                            facts[name] = TypeFact(
-                                name=fact.name,
-                                typ=resolved,
-                                raw_annotation=raw_target,
-                                source=fact.source,
-                                kind=fact.kind,
-                            )
-                            changed = True
-                            changed_any = True
-                            next_changed_modules.add(mod_name)
-                            changed_all.add(mod_name)
+                    facts = self._module_facts.get(mod_name)
+                    if not facts:
+                        continue
+                    fact = facts.get(name)
+                    if fact is None or fact.source != "import" or not fact.raw_annotation:
+                        continue
+                    raw_target = fact.raw_annotation
+                    if raw_target == f"{mod_name}.{name}":
+                        continue
+                    # Fast path: already resolved to its exact ClassTypeInfo.
+                    existing_cls = self._classes.get(raw_target)
+                    if existing_cls is not None and fact.typ == existing_cls.typ:
+                        continue
+                    if raw_target in lookup_cache:
+                        resolved = lookup_cache[raw_target]
+                    else:
+                        resolved = self._lookup_project_type(
+                            raw_target,
+                            allow_synthetic=False,
+                            collect_missing=False,
+                        )
+                        lookup_cache[raw_target] = resolved
+                    if resolved is not None and resolved != fact.typ:
+                        self._lazy_stub_imports.discard((mod_name, name))
+                        facts[name] = TypeFact(
+                            name=fact.name,
+                            typ=resolved,
+                            raw_annotation=raw_target,
+                            source=fact.source,
+                            kind=fact.kind,
+                        )
+                        changed = True
+                        changed_any = True
+                        next_changed_targets.add(mod_name)
+                        next_changed_targets.add(f"{mod_name}.{name}")
+                        changed_all.add(mod_name)
                 if not changed:
                     break
-                changed_modules = next_changed_modules
+                changed_targets = next_changed_targets
         finally:
             if module_name is None:
                 self._imports_dirty = False
@@ -719,7 +778,12 @@ class _SourceCollectionMixin:
             return self._external_symbol_cache[qualified_name]
         resolved = self._lookup_project_type(qualified_name, allow_synthetic=False)
         if module_name not in self._collecting_modules:
+            if qualified_name not in self._external_symbol_cache:
+                self._external_symbol_indexed_count += 1
             self._external_symbol_cache[qualified_name] = resolved
+            self._external_symbol_keys_by_root[qualified_name.split(".", 1)[0]].add(qualified_name)
+            if resolved is None:
+                self._external_symbol_miss_keys.add(qualified_name)
         return resolved
 
     def _collect_import_aliases(

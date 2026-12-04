@@ -59,7 +59,8 @@ class NormalEdge(CFGEdge):
     """Unconditional intraprocedural control-flow edge."""
 
     def __init__(self, src, tgt):
-        super().__init__(src, tgt)
+        self.src = src
+        self.tgt = tgt
 
 
 class IfEdge(CFGEdge):
@@ -68,7 +69,8 @@ class IfEdge(CFGEdge):
     value: bool
 
     def __init__(self, src, tgt, test_expr, value):
-        super().__init__(src, tgt)
+        self.src = src
+        self.tgt = tgt
         self._test_expr = test_expr
         self._test_str = None
         self.value = value

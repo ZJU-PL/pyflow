@@ -660,3 +660,38 @@ def test_service_caches_nested_lookup_and_bounds_refresh_passes(tmp_path: Path) 
     service._refresh_stale_annotation_checks()
     assert re_runs == []
     assert service._facts_epoch == epoch_before
+
+
+def test_service_refresh_import_facts_propagates_multi_hop_reexports_out_of_order(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "leaf.py").write_text("class Helper:\n    pass\n", encoding="utf-8")
+    (tmp_path / "mid.py").write_text("from leaf import Helper\n", encoding="utf-8")
+    (tmp_path / "app.py").write_text("from mid import Helper\n", encoding="utf-8")
+
+    service = TypeInfoService(ProjectContext(tmp_path), enable_static_inference=False)
+    service.collect_module("app")
+    service.collect_module("mid")
+    service.collect_module("leaf")
+
+    fact = service.fact_of("app", "Helper")
+    assert fact is not None and fact.typ is not None
+    assert "leaf.Helper" in str(fact.typ)
+
+
+def test_service_module_may_be_project_uses_source_file_candidate_index(
+    tmp_path: Path,
+) -> None:
+    in_memory = {
+        str(tmp_path / "alpha" / "__init__.py"): "",
+        str(tmp_path / "alpha" / "beta" / "__init__.py"): "",
+        str(tmp_path / "alpha" / "beta" / "gamma.py"): "VALUE = 1\n",
+    }
+    ctx = ProjectContext(tmp_path, source_files=in_memory)
+    service = TypeInfoService(ctx, enable_static_inference=False)
+
+    assert service._module_may_be_project("alpha")
+    assert service._module_may_be_project("alpha.beta")
+    assert service._module_may_be_project("alpha.beta.gamma")
+    assert not service._module_may_be_project("alpha.beta.missing")
+    assert not service._module_may_be_project("definitely_external_pkg")
