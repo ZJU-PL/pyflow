@@ -13,7 +13,7 @@ If you use pyflow in your research or work, please cite the following:
 ~~~~
 @misc{pyflow2026,
   title         = {PyFlow: An Inter-procedural Static Analysis Framework for Python},
-  author        = {Gu, Zinan and Yan, Haoxiang and Yao, Peisen},
+  author        = {Yao, Peisen and Gu, Zinan and Yan, Haoxiang},
   year          = {2026},
   eprint        = {2608.07026},
   archivePrefix = {arXiv},
