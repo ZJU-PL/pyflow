@@ -75,6 +75,8 @@ def _may_raise_implicitly(stmt: IRStatement) -> bool:
             IRStoreAttr,
             IRLoadSubscr,
             IRStoreSubscr,
+            JumpIfTrue,
+            JumpIfFalse,
             IRYield,
             IRAwait,
             IRRaise,
@@ -86,7 +88,15 @@ def _may_raise_implicitly(stmt: IRStatement) -> bool:
     if isinstance(stmt, IRAssign):
         return isinstance(
             stmt.get_rval(),
-            (ast.Attribute, ast.Subscript, ast.BinOp, ast.UnaryOp, ast.Call, ast.Await),
+            (
+                ast.Attribute,
+                ast.Subscript,
+                ast.BinOp,
+                ast.UnaryOp,
+                ast.Compare,
+                ast.Call,
+                ast.Await,
+            ),
         )
     return False
 
@@ -270,6 +280,8 @@ def _collect_func_descendant_captures(root_func: IRFunc, scope_manager) -> Set[s
                 stores.update(_statement_stores(s, sub, scope_manager))
             free = loads - stores - sub.get_global_vars() - sub.get_nonlocal_vars()
             captured.update(name for name in free if name and name.isidentifier())
+            loads_fn = _statement_loads(sub, root_func)
+            captured.update(name for name in loads_fn if name and name.isidentifier())
         elif isinstance(sub, IRClass):
             stmts = scope_manager.get_ir(sub, "ir") or ()
             loads = set()
@@ -279,6 +291,8 @@ def _collect_func_descendant_captures(root_func: IRFunc, scope_manager) -> Set[s
                 stores.update(_statement_stores(s, sub, scope_manager))
             free = loads - stores - sub.get_global_vars() - sub.get_nonlocal_vars()
             captured.update(name for name in free if name and name.isidentifier())
+            loads_fn = _statement_loads(sub, root_func)
+            captured.update(name for name in loads_fn if name and name.isidentifier())
             loads_cls = _statement_loads(sub, root_func)
             captured.update(name for name in loads_cls if name and name.isidentifier())
         for child in scope_manager.get_subscopes(sub):
@@ -295,15 +309,24 @@ def _collect_module_subscope_globals(
     read_globals: Set[str] = set()
     has_dynamic_exec = False
     visited: Set[IRScope] = set()
-    queue = deque(scope_manager.get_subscopes(module))
+    queue = deque((child, frozenset()) for child in scope_manager.get_subscopes(module))
     while queue:
-        sub = queue.popleft()
+        sub, enclosing_binders = queue.popleft()
         if sub in visited:
             continue
         visited.add(sub)
         sub_globals = set(sub.get_global_vars())
         mutated.update(sub_globals)
         read_globals.update(sub_globals)
+        header_loads = _statement_loads(sub, module)
+        read_globals.update(
+            name
+            for name in header_loads
+            if name
+            and name.isidentifier()
+            and name not in enclosing_binders
+            and name not in sub.get_nonlocal_vars()
+        )
         stmts = scope_manager.get_ir(sub, "ir") or ()
         local_binders: Set[str] = set()
         if isinstance(sub, IRFunc):
@@ -317,9 +340,10 @@ def _collect_module_subscope_globals(
         local_binders.difference_update(sub_globals)
         free = loads - local_binders - sub.get_nonlocal_vars()
         read_globals.update(name for name in free if name and name.isidentifier())
+        next_enclosing = enclosing_binders | frozenset(local_binders)
         for child in scope_manager.get_subscopes(sub):
             if child not in visited:
-                queue.append(child)
+                queue.append((child, next_enclosing))
     return mutated, read_globals, has_dynamic_exec
 
 
@@ -869,6 +893,8 @@ def build_ssa_scope_plan(
                             IRStoreAttr,
                             IRLoadSubscr,
                             IRStoreSubscr,
+                            JumpIfTrue,
+                            JumpIfFalse,
                             IRYield,
                             IRAwait,
                             IRRaise,

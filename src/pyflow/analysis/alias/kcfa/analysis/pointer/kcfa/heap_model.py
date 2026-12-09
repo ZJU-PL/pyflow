@@ -320,12 +320,12 @@ class HeapModel:
         self, scope: "Scope", context: "AbstractContext", c: "AllocSite", o: "AbstractObject"
     ):
         # print(f"New object: {o}")
-        self.objects[(context, c.stmt, c.kind)] = o
+        self.objects[(scope, context, c.stmt, c.kind)] = o
 
     def get_obj(
         self, scope: "Scope", context: "AbstractContext", c: "AllocSite"
     ) -> Optional["AbstractObject"]:
-        return self.objects.get((context, c.stmt, c.kind), None)
+        return self.objects.get((scope, context, c.stmt, c.kind), None)
 
     def get_cell_vars(self, obj: "FunctionObject") -> "Dict[str, Ctx[Variable]]":
         return self.cell_vars.get(obj, {})

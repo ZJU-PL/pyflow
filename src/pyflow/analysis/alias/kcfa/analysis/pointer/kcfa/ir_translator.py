@@ -44,6 +44,29 @@ BINOP_TABLE = {
     ast.Gt: "__gt__",  # >
     ast.GtE: "__ge__",  # >=
     ast.In: "__contains__",  # in
+    ast.NotIn: "__contains__",  # not in
+}
+
+REFLECTED_BINOP_TABLE = {
+    ast.Add: "__radd__",
+    ast.Sub: "__rsub__",
+    ast.Mult: "__rmul__",
+    ast.Div: "__rtruediv__",
+    ast.FloorDiv: "__rfloordiv__",
+    ast.Mod: "__rmod__",
+    ast.Pow: "__rpow__",
+    ast.LShift: "__rlshift__",
+    ast.RShift: "__rrshift__",
+    ast.BitOr: "__ror__",
+    ast.BitXor: "__rxor__",
+    ast.BitAnd: "__rand__",
+    ast.MatMult: "__rmatmul__",
+    ast.Eq: "__eq__",
+    ast.NotEq: "__ne__",
+    ast.Lt: "__gt__",
+    ast.LtE: "__ge__",
+    ast.Gt: "__lt__",
+    ast.GtE: "__le__",
 }
 
 UNARYOP_TABLE = {
@@ -251,6 +274,8 @@ class IRTranslator:
                 IRStoreAttr,
                 IRLoadSubscr,
                 IRStoreSubscr,
+                JumpIfTrue,
+                JumpIfFalse,
                 IRYield,
                 IRAwait,
                 IRRaise,
@@ -262,7 +287,15 @@ class IRTranslator:
         if isinstance(stmt, IRAssign):
             return isinstance(
                 stmt.get_rval(),
-                (ast.Attribute, ast.Subscript, ast.BinOp, ast.UnaryOp, ast.Call, ast.Await),
+                (
+                    ast.Attribute,
+                    ast.Subscript,
+                    ast.BinOp,
+                    ast.UnaryOp,
+                    ast.Compare,
+                    ast.Call,
+                    ast.Await,
+                ),
             )
         return False
 
@@ -1973,6 +2006,7 @@ class IRTranslator:
         dataclass_decorators = [d for d in decorators if self._is_dataclass_decorator(d)]
         other_decorators = [d for d in decorators if d not in dataclass_decorators]
         current_var = raw_class_var
+        constraints.extend(self._class_annotations(ir_cls, raw_class_var))
         for decorator in dataclass_decorators:
             self._apply_decorators(
                 [decorator],
@@ -1991,7 +2025,6 @@ class IRTranslator:
             skip_descriptors=False,
         )
         constraints.append(CopyConstraint(source=current_var, target=class_var))
-        constraints.extend(self._class_annotations(ir_cls, class_var))
 
         # TODO [CRITICAL] the method of treating inheritances is totally wrong, we should use the class hierarchy manager to handle this.
         """
@@ -2336,6 +2369,36 @@ class IRTranslator:
                 call_site=call_site,
             )
         )
+
+        rop_name = REFLECTED_BINOP_TABLE.get(type(op), None)
+        if rop_name is not None:
+            rtoken = stable_token(right_var)
+            rmethod_var = self._make_variable(f"$optional_callee@rbinop:{rop_name}@{rtoken}")
+            rcall_stmt = IRCall(
+                ast.Call(
+                    func=ast.Name(id=rop_name, ctx=ast.Load()),
+                    args=[ast.Name(id="_left", ctx=ast.Load())],
+                    keywords=[],
+                )
+            )
+            rcall_site = CallSite(statement=rcall_stmt, scope_name=self._get_current_scope_label())
+            constraints.append(
+                AttrReadConstraint(
+                    base=right_var,
+                    attr=rop_name,
+                    target=rmethod_var,
+                    call_site=rcall_site,
+                )
+            )
+            constraints.append(
+                CallConstraint(
+                    callee=rmethod_var,
+                    args=(left_var,),
+                    kwargs=(),
+                    target=target_var,
+                    call_site=rcall_site,
+                )
+            )
 
         if (
             isinstance(self._current_scope, IRClass) and not target_var.is_temporary

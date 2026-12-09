@@ -731,11 +731,31 @@ class PythonCallService(Processor):
         resolved_names: set = set()
         reported_unresolved = False
 
-        def resolve_dynamic() -> bool:
+        def _mark_unresolved() -> None:
             nonlocal reported_unresolved
+            if reported_unresolved:
+                return
+            reported_unresolved = True
+            solver.mark_semantic_incomplete(
+                variables=(target_var,),
+                kind=UnknownKind.UNKNOWN_BUILTIN.value,
+                message="dynamic import target is not loaded; import_module result is unresolved",
+            )
+            unknown_obj = AbstractObject(
+                context=context,
+                alloc_site=AllocSite(call.call_site.statement, AllocKind.UNKNOWN),
+            )
+            solver.handle_new_points_to(
+                target_var,
+                scope,
+                PointsToSet.singleton(unknown_obj, arena=state.arena),
+            )
+
+        def resolve_dynamic() -> None:
             name_pts = state.get_points_to(name_ctx)
             if name_pts.is_empty():
-                return False
+                return
+            package_pts = state.get_points_to(package_ctx) if package_ctx is not None else None
             requested = sorted(
                 {
                     obj.value
@@ -743,27 +763,33 @@ class PythonCallService(Processor):
                     if isinstance(obj, ConstantObject) and isinstance(obj.value, str) and obj.value
                 }
             )
+            saw_unresolved = any(
+                not (isinstance(obj, ConstantObject) and isinstance(obj.value, str) and obj.value)
+                for obj in name_pts
+            )
             package_candidates = [None]
             if package_ctx is not None:
                 pkgs = sorted(
                     {
                         obj.value
-                        for obj in state.get_points_to(package_ctx)
+                        for obj in package_pts
                         if isinstance(obj, ConstantObject) and isinstance(obj.value, str)
                     }
                 )
                 if pkgs:
                     package_candidates = pkgs
 
-            resolved_any = bool(resolved_names)
             for req_name in requested:
+                if req_name.startswith(".") and package_ctx is not None and package_pts.is_empty():
+                    continue
+                req_resolved = False
                 for pkg in package_candidates:
                     qualified = self._qualify_dynamic_import(req_name, pkg, scope)
                     if qualified is None:
                         continue
                     key_entry = (qualified,)
                     if key_entry in resolved_names:
-                        resolved_any = True
+                        req_resolved = True
                         continue
                     module_ir = solver.resolve_module_by_name(qualified)
                     if module_ir is None:
@@ -773,16 +799,12 @@ class PythonCallService(Processor):
                     solver.handle_new_points_to(
                         target_var, scope, PointsToSet.singleton(module_obj, arena=state.arena)
                     )
-                    resolved_any = True
+                    req_resolved = True
+                if not req_resolved:
+                    saw_unresolved = True
 
-            if not resolved_any and not reported_unresolved:
-                reported_unresolved = True
-                solver.mark_semantic_incomplete(
-                    variables=(target_var,),
-                    kind=UnknownKind.UNKNOWN_BUILTIN.value,
-                    message="dynamic import target is not loaded; import_module result is unresolved",
-                )
-            return resolved_any
+            if saw_unresolved:
+                _mark_unresolved()
 
         watch_vars = (name_ctx, package_ctx) if package_ctx is not None else (name_ctx,)
         state.dependencies.subscribe(
@@ -790,7 +812,19 @@ class PythonCallService(Processor):
             watch_vars,
             resolve_dynamic,
         )
-        return resolve_dynamic()
+        solver.register_post_fixpoint_check(
+            lambda: (
+                solver.mark_semantic_incomplete(
+                    variables=(target_var,),
+                    kind=UnknownKind.UNKNOWN_BUILTIN.value,
+                    message="dynamic import target is not loaded; import_module result is unresolved",
+                )
+                if not resolved_names and not reported_unresolved
+                else None
+            )
+        )
+        resolve_dynamic()
+        return True
 
     def _handle_builtin_import_call(
         self,
@@ -818,17 +852,52 @@ class PythonCallService(Processor):
         bound_modules: set = set()
         reported_unresolved = False
 
-        def resolve_builtin_import() -> bool:
+        def _mark_unresolved() -> None:
             nonlocal reported_unresolved
+            if reported_unresolved:
+                return
+            reported_unresolved = True
+            solver.mark_semantic_incomplete(
+                variables=(target_var,),
+                kind=UnknownKind.UNKNOWN_BUILTIN.value,
+                message="dynamic __import__ target could not be resolved",
+            )
+            unknown_obj = AbstractObject(
+                context=context,
+                alloc_site=AllocSite(call.call_site.statement, AllocKind.UNKNOWN),
+            )
+            solver.handle_new_points_to(
+                target_var,
+                scope,
+                PointsToSet.singleton(unknown_obj, arena=state.arena),
+            )
+
+        def resolve_builtin_import(*, allow_empty_optional: bool = False) -> None:
             name_pts = state.get_points_to(name_ctx)
             if name_pts.is_empty():
-                return False
+                return
+            if (
+                not allow_empty_optional
+                and fromlist_ctx is not None
+                and state.get_points_to(fromlist_ctx).is_empty()
+            ):
+                return
+            if (
+                not allow_empty_optional
+                and level_ctx is not None
+                and state.get_points_to(level_ctx).is_empty()
+            ):
+                return
             requested = sorted(
                 {
                     obj.value
                     for obj in name_pts
                     if isinstance(obj, ConstantObject) and isinstance(obj.value, str) and obj.value
                 }
+            )
+            saw_unresolved = any(
+                not (isinstance(obj, ConstantObject) and isinstance(obj.value, str) and obj.value)
+                for obj in name_pts
             )
             level = 0
             if level_ctx is not None:
@@ -849,15 +918,16 @@ class PythonCallService(Processor):
                         elif state.has_field(scope, context, fl_obj, key(0)) is not None:
                             has_fromlist = True
 
-            resolved_any = bool(bound_modules)
             for req_name in requested:
                 rel_name = ("." * level + req_name) if level > 0 else req_name
                 qualified = self._qualify_dynamic_import(rel_name, None, scope)
                 if qualified is None:
+                    saw_unresolved = True
                     continue
                 target_name = qualified if has_fromlist else qualified.split(".", 1)[0]
                 leaf_ir = solver.resolve_module_by_name(qualified)
                 if leaf_ir is None and target_name == qualified:
+                    saw_unresolved = True
                     continue
                 if leaf_ir is not None:
                     leaf_mod = solver.materialize_module(scope, context, leaf_ir, alloc_site)
@@ -869,10 +939,10 @@ class PythonCallService(Processor):
                                 scope,
                                 PointsToSet.singleton(leaf_mod, arena=state.arena),
                             )
-                        resolved_any = True
                         continue
                 top_ir = solver.resolve_module_by_name(target_name)
                 if top_ir is None:
+                    saw_unresolved = True
                     continue
                 top_mod = solver.materialize_module(scope, context, top_ir, alloc_site)
                 if top_mod not in bound_modules:
@@ -880,18 +950,9 @@ class PythonCallService(Processor):
                     solver.handle_new_points_to(
                         target_var, scope, PointsToSet.singleton(top_mod, arena=state.arena)
                     )
-                resolved_any = True
 
-            if resolved_any:
-                return True
-            if not reported_unresolved:
-                reported_unresolved = True
-                solver.mark_semantic_incomplete(
-                    variables=(target_var,),
-                    kind=UnknownKind.UNKNOWN_BUILTIN.value,
-                    message="dynamic __import__ target could not be resolved",
-                )
-            return False
+            if saw_unresolved:
+                _mark_unresolved()
 
         watch = [name_ctx]
         if fromlist_ctx is not None:
@@ -903,7 +964,22 @@ class PythonCallService(Processor):
             tuple(watch),
             resolve_builtin_import,
         )
-        return resolve_builtin_import()
+        solver.register_post_fixpoint_check(
+            lambda: (
+                resolve_builtin_import(allow_empty_optional=True),
+                (
+                    solver.mark_semantic_incomplete(
+                        variables=(target_var,),
+                        kind=UnknownKind.UNKNOWN_BUILTIN.value,
+                        message="dynamic __import__ target could not be resolved",
+                    )
+                    if not bound_modules and not reported_unresolved
+                    else None
+                ),
+            )
+        )
+        resolve_builtin_import()
+        return True
 
     def _handle_pkgutil_iter_modules(
         self,

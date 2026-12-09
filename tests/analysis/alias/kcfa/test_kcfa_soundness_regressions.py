@@ -859,3 +859,277 @@ value = convert(1)
     assert result.complete
     assert any("A()" in obj for obj in _points(result, "value"))
     assert any("B()" in obj for obj in _points(result, "value"))
+
+
+def test_inherited_method_alloc_binds_across_scopes_sharing_context():
+    code = """
+class Box: pass
+
+class Base:
+    def make(self):
+        return Box()
+
+class Sub(Base):
+    pass
+
+def call_make(x):
+    return x.make()
+
+a = call_make(Base())
+b = call_make(Sub())
+"""
+    for policy in ("fifo", "lifo"):
+        result = PointerAnalysis(code, k=0, worklist_policy=policy).run()
+        assert result.complete
+        assert any("Box()" in obj for obj in _points(result, "a"))
+        assert any("Box()" in obj for obj in _points(result, "b"))
+
+
+def test_inherited_method_super_starts_from_defining_class():
+    code = """
+class TagA: pass
+class TagB: pass
+
+class A:
+    def who(self):
+        return TagA()
+
+class B(A):
+    def who(self):
+        return TagB()
+    def call_super(self):
+        return super().who()
+
+class C(B):
+    pass
+
+r = C().call_super()
+"""
+    result = PointerAnalysis(code).run()
+    assert result.complete
+    assert any("TagA()" in obj for obj in _points(result, "r"))
+    assert not any("TagB()" in obj for obj in _points(result, "r"))
+
+
+def test_builtin_dict_subclass_super_and_method_override():
+    code = """
+class Tag: pass
+
+class CustomDict(dict):
+    def load(self, extra):
+        super().update(extra)
+    def get(self, key):
+        return Tag()
+
+d = CustomDict()
+val_tag = Tag()
+d.load({"k": val_tag})
+custom_get = d.get("k")
+"""
+    result = PointerAnalysis(code).run()
+    assert any("Tag()" in obj for obj in _points(result, "custom_get"))
+
+
+def test_native_bases_metaclass_and_metaclass_inheritance_order_independent():
+    code = """
+from collections.abc import MutableMapping
+
+class Sentinel: pass
+
+class BaseMeta(type):
+    pass
+
+class SubMeta(BaseMeta):
+    def __new__(mcs, name, bases, namespace):
+        cls = super().__new__(mcs, name, bases, namespace)
+        cls._tag = Sentinel()
+        return cls
+
+class Item(MutableMapping, metaclass=SubMeta):
+    pass
+
+tag = Item._tag
+"""
+    results = {
+        pol: PointerAnalysis(code, k=1, worklist_policy=pol).run() for pol in ("fifo", "lifo")
+    }
+    assert any("Sentinel()" in obj for obj in _points(results["fifo"], "tag"))
+    assert _points(results["fifo"], "tag") == _points(results["lifo"], "tag")
+
+
+def test_dynamic_and_builtin_import_order_independent(tmp_path):
+    pkg = tmp_path / "dynpkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("")
+    (pkg / "helper.py").write_text("class Loaded: pass\nVALUE = Loaded()\n")
+    entry = tmp_path / "main.py"
+    entry.write_text("""
+import importlib
+
+def pick(flag):
+    if flag:
+        return "dynpkg.helper"
+    return "dynpkg.helper"
+
+mod1 = importlib.import_module(pick(True))
+mod2 = __import__(pick(True), fromlist=["VALUE"])
+v1 = mod1.VALUE
+v2 = mod2.VALUE
+""")
+    res_fifo = PointerAnalysis.from_project(
+        entry, project_path=tmp_path, worklist_policy="fifo"
+    ).run()
+    res_lifo = PointerAnalysis.from_project(
+        entry, project_path=tmp_path, worklist_policy="lifo"
+    ).run()
+    assert _points(res_fifo, "v1") == _points(res_lifo, "v1")
+    assert _points(res_fifo, "v2") == _points(res_lifo, "v2")
+    assert any("Loaded()" in obj for obj in _points(res_fifo, "v1"))
+    assert any("Loaded()" in obj for obj in _points(res_fifo, "v2"))
+
+
+def test_getattr_indirect_name_no_spurious_unknown_and_fifo_matches_lifo():
+    code = """
+class Val: pass
+class Holder:
+    x = Val()
+
+def attr_name():
+    return "x"
+
+h = Holder()
+y = getattr(h, attr_name(), None)
+"""
+    res_fifo = PointerAnalysis(code, worklist_policy="fifo").run()
+    res_lifo = PointerAnalysis(code, worklist_policy="lifo").run()
+    assert _points(res_fifo, "y") == _points(res_lifo, "y")
+    assert any("Val()" in obj for obj in _points(res_fifo, "y"))
+
+
+def test_container_empty_index_and_late_imprecise_base():
+    code = """
+class A: pass
+class B: pass
+
+def unknown_key():
+    return external_missing()
+
+d = {}
+d[unknown_key()] = A()
+v1 = d["x"]
+
+c = [{"a": B()}]
+d2 = {"a": A()}
+v2 = d2[unknown_key()]
+"""
+    for pol in ("fifo", "lifo"):
+        res = PointerAnalysis(code, worklist_policy=pol).run()
+        assert any("A()" in obj for obj in _points(res, "v1"))
+        assert any("A()" in obj for obj in _points(res, "v2"))
+
+    late_code = """
+class ElemA: pass
+class ElemB: pass
+
+def build_imprecise():
+    lst = []
+    lst.append(ElemB())
+    return lst
+
+def get_flag():
+    return True
+
+def read_first(seq):
+    return seq[0]
+
+def get_precise():
+    return [ElemA()]
+
+mixed = get_precise()
+if get_flag():
+    mixed = build_imprecise()
+r_first = read_first(mixed)
+"""
+    r_fifo = PointerAnalysis(late_code, worklist_policy="fifo").run()
+    r_lifo = PointerAnalysis(late_code, worklist_policy="lifo").run()
+    assert _points(r_fifo, "r_first") == _points(r_lifo, "r_first")
+    assert any("ElemA()" in obj for obj in _points(r_fifo, "r_first"))
+    assert any("ElemB()" in obj for obj in _points(r_fifo, "r_first"))
+
+
+def test_default_arg_captures_in_nested_and_module_scopes():
+    code = """
+class A: pass
+class B: pass
+
+gval = A()
+def mod_fn(x=gval):
+    return x
+gval = B()
+mod_res = mod_fn()
+
+def outer():
+    val = A()
+    def inner(x=val):
+        return x
+    val = B()
+    return inner()
+
+nested_res = outer()
+"""
+    result = PointerAnalysis(code, flow_sensitive_ssa=True).run()
+    assert any("A()" in obj for obj in _points(result, "mod_res"))
+    assert any("A()" in obj for obj in _points(result, "nested_res"))
+
+
+def test_not_in_reflected_binop_and_compare_exception_ssa():
+    code = """
+class TagIn: pass
+class TagRAdd: pass
+class TagLt: pass
+class A: pass
+class B: pass
+
+class Box:
+    def __contains__(self, item):
+        return TagIn()
+
+class Right:
+    def __radd__(self, other):
+        return TagRAdd()
+    def __gt__(self, other):
+        return TagLt()
+
+r_not_in = 1 not in Box()
+r_add = 1 + Right()
+r_cmp = 1 < Right()
+
+x = A()
+c = object()
+try:
+    cond = c == 1
+    x = B()
+    cond2 = c == 2
+except ValueError:
+    err_x = x
+"""
+    result = PointerAnalysis(code, flow_sensitive_ssa=True).run()
+    assert any("TagIn()" in obj for obj in _points(result, "r_not_in"))
+    assert any("TagRAdd()" in obj for obj in _points(result, "r_add"))
+    assert any("TagLt()" in obj for obj in _points(result, "r_cmp"))
+    assert any("A()" in obj for obj in _points(result, "err_x"))
+    assert any("B()" in obj for obj in _points(result, "err_x"))
+
+
+def test_transitive_builtin_list_subclass_exposes_methods():
+    code = """
+class Item: pass
+class MyList(list): pass
+class SubList(MyList): pass
+
+xs = SubList()
+xs.append(Item())
+out = xs[0]
+"""
+    result = PointerAnalysis(code).run()
+    assert any("Item()" in obj for obj in _points(result, "out"))

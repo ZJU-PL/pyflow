@@ -873,24 +873,32 @@ class AttributeResolver(Processor):
         (the idiomatic form used by singletons and metaclasses) left the
         constructed instance unbound.
         """
-        if field.kind is not FieldKind.ATTRIBUTE or field.name not in self._BUILTIN_METAMETHODS:
+        if field.kind is not FieldKind.ATTRIBUTE or type_ref.kind is not TypeRefKind.BUILTIN:
             return False
-        if type_ref.kind is not TypeRefKind.BUILTIN:
-            return False
+        state = solver.state
         receiver = super_obj.receiver
-        if not isinstance(receiver, ClassObject):
-            return False
-        if type_ref.name == "type":
-            if field.name == "__call__":
-                method_receiver = receiver
-            elif field.name in {"__new__", "__init__"}:
-                method_receiver = ObjectFactory.create_builtin_function("type", super_obj.context)
+        if (
+            type_ref.name in state.BUILTIN_METHOD_BASES
+            and field.name in state._get_builtin_methods_for_type(type_ref.name)
+            and receiver is not None
+        ):
+            method_receiver = receiver
+        elif field.name in self._BUILTIN_METAMETHODS and isinstance(receiver, ClassObject):
+            if type_ref.name == "type":
+                if field.name == "__call__":
+                    method_receiver = receiver
+                elif field.name in {"__new__", "__init__"}:
+                    method_receiver = ObjectFactory.create_builtin_function(
+                        "type", super_obj.context
+                    )
+                else:
+                    return False
+            elif type_ref.name == "object":
+                if field.name not in {"__new__", "__init__"}:
+                    return False
+                method_receiver = ObjectFactory.create_builtin_function("object", super_obj.context)
             else:
                 return False
-        elif type_ref.name == "object":
-            if field.name not in {"__new__", "__init__"}:
-                return False
-            method_receiver = ObjectFactory.create_builtin_function("object", super_obj.context)
         else:
             return False
         key = (super_obj, field, type_ref)

@@ -187,18 +187,16 @@ class ContainerProcessor(Processor):
         """
         state = solver.state
         base_ctx = state.get_variable(scope, scope.context, c.base)
+        index_ctx = state.get_variable(scope, scope.context, c.index)
+        state.dependencies.subscribe(
+            ("load-subscr-base", scope, scope.context, c),
+            (base_ctx,),
+            lambda: self._apply_load_subscr(
+                solver, scope, index_ctx, c, state.get_points_to(index_ctx)
+            ),
+        )
         base_objects = state.get_points_to(base_ctx)
         if base_objects.is_empty():
-            # The index constants may be available before the container is
-            # allocated.  Wait for the base points-to set instead of adding an
-            # imprecise elem() fallback that can never be retracted.
-            state.dependencies.subscribe(
-                ("load-subscr-base", scope, scope.context, c),
-                (base_ctx,),
-                lambda: self._apply_load_subscr(
-                    solver, scope, base_ctx, c, state.get_points_to(variable)
-                ),
-            )
             return True
 
         constant_indices = [obj for obj in pts if isinstance(obj, ConstantObject)]
@@ -276,6 +274,8 @@ class ContainerProcessor(Processor):
             index_pts = state.get_points_to(index)
             if len(index_pts) > 0:
                 self._apply_load_subscr(solver, scope, index, constraint, index_pts)
+            else:
+                solver.record_empty_subscript(scope, constraint)
             return True
         elif isinstance(constraint, StoreSubscrConstraint):
             index = state.get_variable(scope, scope.context, constraint.index)
@@ -283,5 +283,7 @@ class ContainerProcessor(Processor):
             index_pts = state.get_points_to(index)
             if len(index_pts) > 0:
                 self._apply_store_subscr(solver, scope, index, constraint, index_pts)
+            else:
+                solver.record_empty_subscript(scope, constraint)
             return True
         return False

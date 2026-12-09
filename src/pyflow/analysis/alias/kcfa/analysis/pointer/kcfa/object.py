@@ -314,15 +314,28 @@ class MethodObject(FunctionObject):
 
     class_obj: "ClassObject"
     instance_obj: Optional["InstanceObject"]
+    defining_class: Optional["ClassObject"] = None
 
     def deliver_into(self, inst: "InstanceObject") -> "MethodObject":
         return MethodObject(
-            self.context, self.alloc_site, self.container_scope, self.ir, self.class_obj, inst
+            self.context,
+            self.alloc_site,
+            self.container_scope,
+            self.ir,
+            self.class_obj,
+            inst,
+            self.defining_class or self.class_obj,
         )
 
     def inherit_into(self, cls_obj: "ClassObject") -> "MethodObject":
         return MethodObject(
-            self.context, self.alloc_site, self.container_scope, self.ir, cls_obj, None
+            self.context,
+            self.alloc_site,
+            self.container_scope,
+            self.ir,
+            cls_obj,
+            None,
+            self.defining_class or self.class_obj,
         )
 
 

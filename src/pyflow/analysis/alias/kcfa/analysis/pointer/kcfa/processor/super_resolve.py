@@ -187,7 +187,9 @@ class SuperResolveProcessor(Processor):
         starts = []
         receivers = []
         if isinstance(scope.obj, MethodObject):
-            starts.append(scope.obj.class_obj)
+            defining_class = scope.obj.defining_class or scope.obj.class_obj
+            if defining_class is not None:
+                starts.append(defining_class)
             if scope.obj.instance_obj is not None:
                 receivers.append(scope.obj.instance_obj)
         cells = tuple(self._implicit_source_cells(solver, scope))

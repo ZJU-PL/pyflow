@@ -438,6 +438,79 @@ class PointerSolver:
         self._hydrated_incomplete_var_keys: Set[Tuple[Any, str, str]] = set()
         self._hydrated_incomplete_scope_keys: Set[Tuple[Any, str, str]] = set()
         self._hydrated_global_incomplete_keys: Set[Tuple[str, str]] = set()
+        self._post_fixpoint_checks: list = []
+        self._pending_empty_subscripts: list = []
+        self._flushed_empty_subscripts: Set[Any] = set()
+        self._pending_empty_attr_builtins: list = []
+        self._flushed_empty_attr_builtins: Set[Any] = set()
+
+    def register_post_fixpoint_check(self, check) -> None:
+        self._post_fixpoint_checks.append(check)
+
+    def record_empty_subscript(self, scope: "Scope", constraint: "Constraint") -> None:
+        self._pending_empty_subscripts.append((scope, constraint))
+
+    def _flush_pending_empty_subscripts(self) -> bool:
+        if not self._pending_empty_subscripts:
+            return False
+        added = False
+        pending = self._pending_empty_subscripts
+        self._pending_empty_subscripts = []
+        for scope, constraint in pending:
+            key = (scope, constraint)
+            if key in self._flushed_empty_subscripts or key in self._summarized_constraints:
+                continue
+            self._flushed_empty_subscripts.add(key)
+            index = self.state.get_variable(scope, scope.context, constraint.index)
+            if not self.state.get_points_to(index).is_empty():
+                continue
+            if isinstance(constraint, LoadSubscrConstraint):
+                # Emulate unresolved subscript load through ContainerProcessor
+                # once normal work drains so resolved indices stay precise.
+                base_ctx = self.state.get_variable(scope, scope.context, constraint.base)
+                empty_pts = self.state._empty_pts
+                self.add_constraint(
+                    scope,
+                    scope.context,
+                    LoadConstraint(constraint.base, elem(), constraint.target),
+                )
+                added = True
+            elif isinstance(constraint, StoreSubscrConstraint):
+                self.add_constraint(
+                    scope,
+                    scope.context,
+                    StoreConstraint(constraint.base, elem(), constraint.source),
+                )
+                self.add_constraint(
+                    scope,
+                    scope.context,
+                    StoreConstraint(constraint.base, elem_only(), constraint.source),
+                )
+                self.add_constraint(
+                    scope,
+                    scope.context,
+                    StoreConstraint(constraint.base, dict_keys(), constraint.index),
+                )
+                added = True
+        return added
+
+    def _flush_pending_empty_attr_builtins(self) -> bool:
+        if not self._pending_empty_attr_builtins:
+            return False
+        added = False
+        pending = self._pending_empty_attr_builtins
+        self._pending_empty_attr_builtins = []
+        for scope, context, call, builtin_obj in pending:
+            key = (scope, context, call, builtin_obj)
+            if key in self._flushed_empty_attr_builtins:
+                continue
+            self._flushed_empty_attr_builtins.add(key)
+            name_ctx = self.state.get_variable(scope, context, call.args[1])
+            if not self.state.get_points_to(name_ctx).is_empty():
+                continue
+            self._handle_builtin_call(scope, context, call, builtin_obj, allow_empty_attr_name=True)
+            added = True
+        return added
 
     def _reset_iteration_state(self) -> None:
         self._iteration = 0
@@ -745,6 +818,8 @@ class PointerSolver:
             )
         self._record_empty_callees()
         self._record_unresolved_subscripts()
+        for check in self._post_fixpoint_checks:
+            check()
         self._complete = (
             self._fixpoint_complete and self._frontend_complete and self._semantic_complete
         )
@@ -913,6 +988,15 @@ class PointerSolver:
             or self.state._static_constraints
             or self.state.dependencies.has_pending()
         )
+        if not has_work and self._iteration < self.config.max_iterations:
+            flushed_sub = self._flush_pending_empty_subscripts()
+            flushed_attr = self._flush_pending_empty_attr_builtins()
+            if flushed_sub or flushed_attr:
+                has_work = (
+                    not self.state._worklist.empty()
+                    or bool(self.state._static_constraints)
+                    or self.state.dependencies.has_pending()
+                )
         if has_work and self._iteration < self.config.max_iterations:
             self._iteration += 1
             available = []
@@ -1112,7 +1196,8 @@ class PointerSolver:
         target = self.state.get_variable(scope, context, c.target)
 
         orig_obj = self.state._heap.get_obj(scope, context, c.alloc_site)
-        if orig_obj is not None:  #  and not isinstance(orig_obj, AbstractObject):
+        if orig_obj is not None:
+            self._bind_allocated_object(orig_obj, scope, target)
             return
 
         if self.processor.handle_allocation(self, target, scope, context, c):
@@ -1174,17 +1259,26 @@ class PointerSolver:
                     target_var=str(c.target),
                 )
             self.state.obj_scope[obj] = scope
-            if isinstance(obj, ClassObject) and self._is_enum_class(obj):
-                # ``Enum``/``Flag`` members are installed from the class body
-                # below.  The stub metaclass is not modeled well enough to make
-                # the class binding feasible, so bind the raw class object.
-                self._bind_enum_class(obj, scope, target, pts)
-            elif isinstance(obj, ClassObject) and (obj.base_variables or obj.metaclass_variables):
-                self._watch_enum_bases(obj, scope, target, pts)
-                self.state.defer_class_binding(obj, scope, target)
-                self.state.release_class_binding_if_feasible(obj)
-            else:
-                self.handle_new_points_to(target, scope, pts)
+            self._bind_allocated_object(obj, scope, target)
+
+    def _bind_allocated_object(
+        self,
+        obj: "AbstractObject",
+        scope: "Scope",
+        target: "Ctx[Any]",
+    ) -> None:
+        pts = PointsToSet.singleton(obj, arena=self.state.arena)
+        if isinstance(obj, ClassObject) and self._is_enum_class(obj):
+            # ``Enum``/``Flag`` members are installed from the class body
+            # below.  The stub metaclass is not modeled well enough to make
+            # the class binding feasible, so bind the raw class object.
+            self._bind_enum_class(obj, scope, target, pts)
+        elif isinstance(obj, ClassObject) and (obj.base_variables or obj.metaclass_variables):
+            self._watch_enum_bases(obj, scope, target, pts)
+            self.state.defer_class_binding(obj, scope, target)
+            self.state.release_class_binding_if_feasible(obj)
+        else:
+            self.handle_new_points_to(target, scope, pts)
 
     @staticmethod
     def _native_import_path(stmt) -> str:
@@ -1321,6 +1415,7 @@ class PointerSolver:
             c.alloc_site.stmt,
             scope.obj,
             None,
+            scope.obj if isinstance(scope.obj, ClassObject) else None,
         )
 
         # process cell vars into the closure
@@ -1504,6 +1599,12 @@ class PointerSolver:
                 lambda: self._refresh_class_construction(scope, context, obj, c.target),
             )
 
+        self.state.dependencies.subscribe(
+            ("class-construction-variants", obj),
+            (("class-variants", obj),),
+            lambda: self._refresh_class_construction(scope, context, obj, c.target),
+        )
+
         self._refresh_class_construction(scope, context, obj, c.target)
 
         return obj
@@ -1536,12 +1637,11 @@ class PointerSolver:
         pts: PointsToSet,
     ) -> None:
         """Bind an enum class and install its member objects once."""
-        if class_obj in self._enum_bound_classes:
-            return
-        self._enum_bound_classes.add(class_obj)
-        class_scope = self.state.get_internal_scope(class_obj)
-        if class_scope is not None:
-            self._install_enum_members(class_obj, class_scope, class_scope.context)
+        if class_obj not in self._enum_bound_classes:
+            self._enum_bound_classes.add(class_obj)
+            class_scope = self.state.get_internal_scope(class_obj)
+            if class_scope is not None:
+                self._install_enum_members(class_obj, class_scope, class_scope.context)
         self.handle_new_points_to(target, scope, pts)
 
     def _watch_enum_bases(
@@ -3528,6 +3628,21 @@ class PointerSolver:
                     builtin_type = base_obj.builtin_type
                 elif isinstance(base_obj, InstanceObject):
                     builtin_type = self.state.builtin_base_name(base_obj.class_obj)
+                    if builtin_type is None:
+                        self.state.dependencies.subscribe(
+                            ("load-builtin-base", scope, context, c, base_obj),
+                            (("class-variants", base_obj.class_obj),),
+                            lambda scope=scope, context=context, c=c, base_obj=base_obj: (
+                                self._apply_load(
+                                    scope,
+                                    self.state.get_variable(scope, context, c.base),
+                                    c,
+                                    PointsToSet.singleton(base_obj, arena=self.state.arena),
+                                )
+                                if self.state.builtin_base_name(base_obj.class_obj) is not None
+                                else None
+                            ),
+                        )
                 elif isinstance(base_obj, GeneratorObject):
                     builtin_type = (
                         "async_generator" if base_obj.func_obj.ir.is_async else "generator"
@@ -3611,7 +3726,8 @@ class PointerSolver:
                                 PointsToSet.singleton(method_obj, self.state.arena),
                             )
                         )
-                        continue
+                        if not isinstance(base_obj, InstanceObject):
+                            continue
 
                 if self.processor.handle_field_read(
                     self,
@@ -5186,7 +5302,7 @@ class PointerSolver:
             for obj in self.state.get_points_to(ctx_init_callee):
                 if not isinstance(obj, FunctionObject) or isinstance(obj, MethodObject):
                     continue
-                fact = (call.call_site, obj)
+                fact = (target, call.call_site, obj)
                 if fact in self._scheduled_optional_calls:
                     continue
                 self._scheduled_optional_calls.add(fact)
@@ -5224,6 +5340,8 @@ class PointerSolver:
         context: "AbstractContext",
         call: "CallConstraint",
         builtin_obj: "AbstractObject",
+        *,
+        allow_empty_attr_name: bool = False,
     ) -> bool:
         """Handle builtin call: use builtin API handler to generate constraints.
 
@@ -5273,10 +5391,13 @@ class PointerSolver:
         if builtin_name in {"getattr", "setattr", "delattr", "hasattr"} and len(call.args) >= 2:
             name_ctx = self.state.get_variable(scope, context, call.args[1])
             self.state.dependencies.subscribe(
-                ("builtin-attribute-name", call, builtin_obj),
+                ("builtin-attribute-name", scope, context, call, builtin_obj),
                 (name_ctx,),
                 lambda: self._handle_builtin_call(scope, context, call, builtin_obj),
             )
+            if not allow_empty_attr_name and self.state.get_points_to(name_ctx).is_empty():
+                self._pending_empty_attr_builtins.append((scope, context, call, builtin_obj))
+                return True
 
         # Delegate to handler to generate constraints
         try:
@@ -5309,7 +5430,7 @@ class PointerSolver:
             for obj in self.state.get_points_to(cls_var):
                 if not isinstance(obj, ClassObject):
                     continue
-                fact = (call.call_site, obj)
+                fact = (target, call.call_site, obj)
                 if fact in self._scheduled_optional_calls:
                     continue
                 self._scheduled_optional_calls.add(fact)

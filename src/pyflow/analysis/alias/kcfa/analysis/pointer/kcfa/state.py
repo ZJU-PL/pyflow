@@ -1041,6 +1041,15 @@ class PointerAnalysisState:
             self.class_hierarchy.update_bases(owner, bases)
         else:
             self.class_hierarchy.add_class(owner, bases)
+        pending = [owner]
+        seen = set()
+        while pending:
+            cls_obj = pending.pop()
+            if cls_obj in seen:
+                continue
+            seen.add(cls_obj)
+            self.dependencies.notify_growth(("class-hierarchy", cls_obj))
+            pending.extend(self.class_hierarchy.get_subclasses(cls_obj))
 
     #: Builtin bases whose method tables the solver models.
     BUILTIN_METHOD_BASES = frozenset({"list", "dict", "set", "tuple", "str"})
@@ -1053,13 +1062,29 @@ class PointerAnalysisState:
         """
         if class_obj is None:
             return None
-        for position in range(len(getattr(class_obj, "base_variables", ()) or ())):
-            for sequence in self._effective_base_sequences.get((class_obj, position), ()):
-                for ref in sequence:
-                    if getattr(ref, "kind", None) is TypeRefKind.BUILTIN and (
-                        ref.name in self.BUILTIN_METHOD_BASES
-                    ):
-                        return ref.name
+        for type_ref in self.types.mro(self.types.ref(class_obj)):
+            if getattr(type_ref, "kind", None) is TypeRefKind.BUILTIN and (
+                type_ref.name in self.BUILTIN_METHOD_BASES
+            ):
+                return type_ref.name
+        pending = [class_obj]
+        seen = set()
+        while pending:
+            cur = pending.pop(0)
+            if cur in seen:
+                continue
+            seen.add(cur)
+            for position in range(len(getattr(cur, "base_variables", ()) or ())):
+                for sequence in self._effective_base_sequences.get((cur, position), ()):
+                    for ref in sequence:
+                        if getattr(ref, "kind", None) is TypeRefKind.BUILTIN and (
+                            ref.name in self.BUILTIN_METHOD_BASES
+                        ):
+                            return ref.name
+                        if getattr(ref, "kind", None) is TypeRefKind.USER and isinstance(
+                            ref.target, ClassObject
+                        ):
+                            pending.append(ref.target)
         return None
 
     def class_base_validity(

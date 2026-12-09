@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from itertools import product
-from typing import TYPE_CHECKING, FrozenSet, Iterable, Optional, Set, Tuple
+from typing import TYPE_CHECKING, FrozenSet, Iterable, Optional, Sequence, Set, Tuple
 
 from .type_ref import (
     ClassConstructionKind,
@@ -88,15 +88,45 @@ class ClassSemantics:
             return TypeRef.opaque("unresolved-metaclass-hierarchy"), None
         compatible = []
         for candidate in user_refs:
-            try:
-                candidate_mro = set(state.class_hierarchy.get_mro(candidate.target))
-            except Exception:
-                continue
-            if all(other.target in candidate_mro for other in user_refs):
+            candidate_mro = set()
+            if state.class_hierarchy is not None:
+                try:
+                    candidate_mro.update(state.class_hierarchy.get_mro(candidate.target))
+                except Exception:
+                    pass
+            for variant in self.variants(candidate.target):
+                for ref in variant.mro:
+                    if ref.kind is TypeRefKind.USER and isinstance(ref.target, ClassObject):
+                        candidate_mro.add(ref.target)
+            if candidate_mro and all(other.target in candidate_mro for other in user_refs):
                 compatible.append(candidate)
         if not compatible:
             return None, "metaclass conflict"
         return compatible[0], None
+
+    def _subscribe_metaclass_hierarchy(
+        self,
+        owner: ClassObject,
+        metaclass_refs: Sequence[TypeRef],
+    ) -> None:
+        state = self._state
+
+        def _refresh() -> None:
+            before = state.class_variants(owner)
+            self.refresh_variants(owner)
+            if state.class_variants(owner) != before:
+                state.dependencies.notify_growth(("class-variants", owner))
+            state.release_class_binding_if_feasible(owner)
+
+        for ref in metaclass_refs:
+            if ref.kind is not TypeRefKind.USER or not isinstance(ref.target, ClassObject):
+                continue
+            state.dependencies.subscribe(
+                ("metaclass-hierarchy", owner, ref.target),
+                (("class-hierarchy", ref.target), ("class-variants", ref.target)),
+                _refresh,
+                run_initial=False,
+            )
 
     def refresh_variants(self, owner: ClassObject) -> None:
         state = self._state
@@ -110,6 +140,7 @@ class ClassSemantics:
                 )
                 if not metaclass_refs:
                     return
+            self._subscribe_metaclass_hierarchy(owner, metaclass_refs)
             metaclass, error = self.select_metaclass(metaclass_refs)
             if error is not None:
                 state._invalid_class_variants[owner].add(InvalidClassVariant(owner, (), error))
@@ -173,6 +204,7 @@ class ClassSemantics:
                     continue
             for base_ref in base_refs:
                 metaclass_candidates.extend(state.types.metaclass(base_ref))
+            self._subscribe_metaclass_hierarchy(owner, metaclass_candidates)
             metaclass, error = self.select_metaclass(metaclass_candidates)
             if error is not None or metaclass is None:
                 state._invalid_class_variants[owner].add(
