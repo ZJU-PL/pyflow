@@ -514,6 +514,9 @@ class BuiltinAPIHandler:
             "__anext__": self._handle_async_generator_next,
             "__new__": self._handle_generic_method,
             "__init__": self._handle_generic_method,
+            "__getattribute__": self._handle_object_getattribute,
+            "__setattr__": self._handle_object_setattr,
+            "__delattr__": self._handle_object_delattr,
             "__call__": self._handle_type_call,
             "__len__": self._handle_len_method,
             "__bool__": self._handle_bool_method,
@@ -587,6 +590,7 @@ class BuiltinAPIHandler:
             "reversed": self._handle_reversed,
             "sorted": self._handle_sorted,
             "range": self._handle_range,
+            "slice": self._handle_generic_precise,
             # Type/scalar functions
             "len": self._handle_len,
             "isinstance": self._handle_isinstance,
@@ -3315,6 +3319,134 @@ class BuiltinAPIHandler:
             "dynamic-delattr",
         )
 
+    def _resolve_object_attr_hook_args(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        method_obj: "BuiltinMethodObject",
+    ) -> Optional[Tuple["Variable", Tuple["Variable", ...]]]:
+        """Resolve ``(base_var, hook_args)`` for ``object.__*attr__`` or ``super()`` hooks."""
+        recv = method_obj.receiver
+        if (
+            isinstance(recv, BuiltinFunctionObject) and recv.function_name == "object" and call.args
+        ) or (isinstance(recv, BuiltinClassObject) and recv.builtin_name == "object" and call.args):
+            return call.args[0], tuple(call.args[1:])
+        if isinstance(recv, (BuiltinFunctionObject, BuiltinClassObject)):
+            return None
+        if method_obj.receiver_var is not None:
+            return method_obj.receiver_var, tuple(call.args)
+        base_var = self._make_temp_var("super_attr_recv", call)
+        base_ctx = self.state.get_variable(scope, context, base_var)
+        self.state._worklist.add(
+            (
+                scope,
+                NormalNode(base_ctx),
+                PointsToSet.singleton(recv, arena=self.state.arena),
+            )
+        )
+        return base_var, tuple(call.args)
+
+    def _dispatch_object_attr_hook(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        method_obj: "BuiltinMethodObject",
+        *,
+        min_args: int,
+        needs_target: bool,
+        build_constraint,
+        op_tag: str,
+    ) -> List["Constraint"]:
+        """Dispatch ``object.__*attr__`` or ``super().__*attr__`` via dynamic attr constraints."""
+        resolved = self._resolve_object_attr_hook_args(scope, context, call, method_obj)
+        if resolved is None:
+            return self._handle_generic_method(scope, context, call, method_obj)
+        base_var, hook_args = resolved
+        if (needs_target and not call.target) or len(hook_args) < min_args:
+            return []
+        name_var = hook_args[0]
+        return self._emit_dynamic_attr_constraints(
+            scope,
+            context,
+            call,
+            name_var,
+            lambda attr_name: build_constraint(base_var, attr_name, hook_args),
+            op_tag,
+        )
+
+    def _handle_object_getattribute(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        method_obj: "BuiltinMethodObject",
+    ) -> List["Constraint"]:
+        """Handle ``object.__getattribute__(obj, name)`` and ``super().__getattribute__(name)``."""
+        return self._dispatch_object_attr_hook(
+            scope,
+            context,
+            call,
+            method_obj,
+            min_args=1,
+            needs_target=True,
+            build_constraint=lambda base_var, attr_name, _args: AttrReadConstraint(
+                base=base_var,
+                attr=attr_name,
+                target=call.target,
+                call_site=call.call_site,
+            ),
+            op_tag="object-getattribute",
+        )
+
+    def _handle_object_setattr(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        method_obj: "BuiltinMethodObject",
+    ) -> List["Constraint"]:
+        """Handle ``object.__setattr__(obj, name, value)`` and ``super().__setattr__(name, value)``."""
+        return self._dispatch_object_attr_hook(
+            scope,
+            context,
+            call,
+            method_obj,
+            min_args=2,
+            needs_target=False,
+            build_constraint=lambda base_var, attr_name, hook_args: AttrWriteConstraint(
+                base=base_var,
+                attr=attr_name,
+                source=hook_args[1],
+                call_site=call.call_site,
+            ),
+            op_tag="object-setattr",
+        )
+
+    def _handle_object_delattr(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        method_obj: "BuiltinMethodObject",
+    ) -> List["Constraint"]:
+        """Handle ``object.__delattr__(obj, name)`` and ``super().__delattr__(name)``."""
+        return self._dispatch_object_attr_hook(
+            scope,
+            context,
+            call,
+            method_obj,
+            min_args=1,
+            needs_target=False,
+            build_constraint=lambda base_var, attr_name, _args: AttrDeleteConstraint(
+                base=base_var,
+                attr=attr_name,
+                call_site=call.call_site,
+            ),
+            op_tag="object-delattr",
+        )
+
     @staticmethod
     def _collect_scope_names(target_scope: "Scope") -> Set[str]:
         ast_node = getattr(target_scope, "stmt", None)
@@ -3447,10 +3579,12 @@ class BuiltinAPIHandler:
     def _handle_vars(
         self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
     ) -> List["Constraint"]:
-        """Handle vars(obj)."""
+        """Handle ``vars()`` and ``vars(obj)``."""
         constraints = []
 
-        if not call.target or len(call.args) < 1:
+        if not call.args:
+            return self._handle_locals(scope, context, call)
+        if not call.target:
             return constraints
 
         base_var = call.args[0]

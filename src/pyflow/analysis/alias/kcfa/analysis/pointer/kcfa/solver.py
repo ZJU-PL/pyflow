@@ -184,6 +184,7 @@ class PointerSolver:
         "map",
         "filter",
         "range",
+        "slice",
         "reversed",
         "sorted",
         "sum",
@@ -3755,12 +3756,24 @@ class PointerSolver:
                     )
                 elif isinstance(base_obj, CoroutineObject):
                     builtin_type = "generator"
-                elif isinstance(base_obj, BuiltinFunctionObject) and (
-                    (
-                        base_obj.function_name in {"object", "type"}
-                        and c.field.name in {"__new__", "__init__"}
+                elif (
+                    isinstance(base_obj, BuiltinFunctionObject)
+                    and (
+                        (
+                            base_obj.function_name in {"object", "type"}
+                            and c.field.name in {"__new__", "__init__"}
+                        )
+                        or (
+                            base_obj.function_name == "object"
+                            and c.field.name in {"__getattribute__", "__setattr__", "__delattr__"}
+                        )
+                        or (base_obj.function_name == "dict" and c.field.name == "fromkeys")
                     )
-                    or (base_obj.function_name == "dict" and c.field.name == "fromkeys")
+                ) or (
+                    isinstance(base_obj, BuiltinClassObject)
+                    and base_obj.builtin_name == "object"
+                    and c.field.name
+                    in {"__new__", "__init__", "__getattribute__", "__setattr__", "__delattr__"}
                 ):
                     # ``object.__new__(cls)`` / ``type.__new__(...)`` are the
                     # hooks custom ``__new__`` implementations call.

@@ -883,6 +883,12 @@ class AttributeResolver(Processor):
             and receiver is not None
         ):
             method_receiver = receiver
+        elif (
+            type_ref.name == "object"
+            and field.name in {"__init__", "__getattribute__", "__setattr__", "__delattr__"}
+            and isinstance(receiver, InstanceObject)
+        ):
+            method_receiver = receiver
         elif field.name in self._BUILTIN_METAMETHODS and isinstance(receiver, ClassObject):
             if type_ref.name == "type":
                 if field.name == "__call__":

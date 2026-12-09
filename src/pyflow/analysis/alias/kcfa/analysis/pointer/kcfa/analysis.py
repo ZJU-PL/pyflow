@@ -213,6 +213,8 @@ class PointerAnalysis(AnalysisDriver):
             logger.debug(f"Translating module: {scope_name}")
             c = self.translator.translate_module(scope)
             constraints.extend(c)
+        except TimeoutError:
+            raise
         except Exception as e:
             self.solver.mark_frontend_incomplete()
             self.solver._unknown_tracker.record(

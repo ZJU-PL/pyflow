@@ -34,7 +34,8 @@ class ArgumentBinding:
         return self.status is BindingStatus.DEFINITELY_INVALID
 
 
-def _star_lengths(state, source_var) -> Optional[FrozenSet[int]]:
+def star_lengths(state, source_var) -> Optional[FrozenSet[int]]:
+    """Return known static lengths when every target of ``source_var`` is a non-starred tuple literal."""
     lengths = set()
     points_to = state.get_points_to(source_var)
     if points_to.is_empty():
@@ -42,9 +43,12 @@ def _star_lengths(state, source_var) -> Optional[FrozenSet[int]]:
     for obj in points_to:
         stmt = getattr(obj.alloc_site, "stmt", None)
         rval = stmt.get_rval() if hasattr(stmt, "get_rval") else None
-        # Tuple length is immutable.  A list allocation's original syntax is
+        # Tuple length is immutable, unless the literal contains starred elements
+        # whose runtime length is unknown.  A list allocation's original syntax is
         # not a current-shape fact after append/extend/slice mutation.
-        if not isinstance(rval, ast.Tuple):
+        if not isinstance(rval, ast.Tuple) or any(
+            isinstance(elt, ast.Starred) for elt in rval.elts
+        ):
             return None
         lengths.add(len(rval.elts))
     return frozenset(lengths)
@@ -159,7 +163,7 @@ def bind_arguments(state, scope, context, func_args, call, *, leading_positional
             possible_counts = {count + 1 for count in possible_counts}
             continue
         source_var = state.get_variable(scope, context, source)
-        lengths = _star_lengths(state, source_var)
+        lengths = star_lengths(state, source_var)
         if lengths is None:
             uncertain = True
             possible_counts = None

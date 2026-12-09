@@ -84,9 +84,8 @@ def groupby(iterable, key=None):
 
 
 def islice(iterable, *args):
-    s = slice(*args)
-    it = iter(iterable)
-    return list(it)[s]
+    for item in iterable:
+        yield item
 
 
 def starmap(function, iterable):

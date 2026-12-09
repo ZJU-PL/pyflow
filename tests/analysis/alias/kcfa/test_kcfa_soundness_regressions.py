@@ -1580,3 +1580,153 @@ b = Beta
     res = PointerAnalysis.from_project(entry, project_path=tmp_path, k=1, max_import_depth=2).run()
     assert any("class Alpha" in obj for obj in _points(res, "a"))
     assert any("class Beta" in obj for obj in _points(res, "b"))
+
+
+def test_starred_tuple_literal_preserves_trailing_elements_in_call_binding():
+    res = PointerAnalysis("""
+class Tag1: pass
+class Tag2: pass
+
+def f(a, b, c):
+    return c
+
+rest = [Tag1()]
+t2 = (1, *rest)
+r2 = f(1, *t2)
+
+t3 = (1, 2, *rest)
+r3 = f(1, *t3)
+
+def g(a, b, c, d=None):
+    return d
+
+t4 = (Tag2(), *rest)
+r4 = g(1, *t4)
+""").run()
+
+    assert res.complete is True
+    assert any("Tag1()" in obj for obj in _points(res, "r2"))
+    assert any("Tag1()" in obj for obj in _points(res, "r3"))
+    assert any("Tag1()" in obj for obj in _points(res, "r4"))
+
+
+def test_vars_zero_arg_bails_out_of_ssa_like_locals():
+    res = PointerAnalysis("""
+class Tag1: pass
+class Tag2: pass
+
+def read_vars():
+    x = Tag1()
+    x = Tag2()
+    return vars()["x"]
+
+out = read_vars()
+""").run()
+
+    assert res.complete is True
+    out = _points(res, "out")
+    assert any("Tag1()" in obj for obj in out)
+    assert any("Tag2()" in obj for obj in out)
+
+
+def test_fstring_format_hook_triggers_module_escape_before_later_write():
+    res = PointerAnalysis("""
+class Tag1: pass
+class Tag2: pass
+
+class Fmt:
+    def __format__(self, spec):
+        global captured
+        captured = g
+        return ""
+
+g = Tag1()
+s = f"{Fmt()}"
+g = Tag2()
+""").run()
+
+    assert res.complete is True
+    captured = _points(res, "captured")
+    assert any("Tag1()" in obj for obj in captured)
+    assert any("Tag2()" in obj for obj in captured)
+
+
+def test_itertools_islice_and_slice_builtin_yield_elements_cleanly():
+    res = PointerAnalysis("""
+import itertools
+
+class Tag1: pass
+class Tag2: pass
+
+s = slice(1, None)
+elem = list(itertools.islice([Tag1(), Tag2()], 1, None))[0]
+""").run()
+
+    assert res.complete is True
+    elem = _points(res, "elem")
+    assert any("Tag1()" in obj for obj in elem)
+    assert any("Tag2()" in obj for obj in elem)
+
+
+def test_object_and_super_attr_and_init_dunder_hooks():
+    res = PointerAnalysis("""
+class Tag1: pass
+class Tag2: pass
+class Tag3: pass
+class Tag4: pass
+
+class Desc:
+    def __delete__(self, inst):
+        inst._deleted_via_desc = Tag3()
+
+class CustomAttr:
+    d = Desc()
+    def __setattr__(self, k, v):
+        object.__setattr__(self, "_hook", v)
+    def __getattribute__(self, k):
+        if k == "special":
+            return Tag4()
+        return object.__getattribute__(self, k)
+
+ca = CustomAttr()
+ca.x = Tag1()
+hook_val = ca._hook
+special_val = ca.special
+object.__delattr__(ca, "d")
+del_val = ca._deleted_via_desc
+
+class SuperHook:
+    d = Desc()
+    def __init__(self, v):
+        super().__init__()
+        super().__setattr__("_s_hook", v)
+    def __getattribute__(self, k):
+        return super().__getattribute__(k)
+    def drop_d(self):
+        super().__delattr__("d")
+
+sh = SuperHook(Tag2())
+sh_val = sh._s_hook
+sh.drop_d()
+sh_del_val = sh._deleted_via_desc
+""").run()
+
+    assert res.complete is True
+    assert any("Tag1()" in obj for obj in _points(res, "hook_val"))
+    assert any("Tag4()" in obj for obj in _points(res, "special_val"))
+    assert any("Tag3()" in obj for obj in _points(res, "del_val"))
+    assert any("Tag2()" in obj for obj in _points(res, "sh_val"))
+    assert any("Tag3()" in obj for obj in _points(res, "sh_del_val"))
+
+
+def test_translation_boundaries_do_not_swallow_timeout_error(monkeypatch):
+    from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.ir_translator import IRTranslator
+
+    pa = PointerAnalysis("def f():\n    return 1\nx = f()\n")
+
+    def boom(_self, _func_ir):
+        raise TimeoutError("alarm fired")
+
+    monkeypatch.setattr(IRTranslator, "translate_function", boom)
+    with pytest.raises(TimeoutError, match="alarm fired"):
+        pa.run()

@@ -38,7 +38,7 @@ from ..context import Ctx, Scope, AbstractContext
 from ..variable import VariableKind, Variable
 from ..unknown_tracker import UnknownKind
 from ..heap_model import key, attr, dict_keys, elem, value
-from ..call_binding import bind_arguments, mapping_key_hints
+from ..call_binding import bind_arguments, mapping_key_hints, star_lengths
 from ..stable_key import stable_token
 from ..type_ref import ClassConstructionKind, TypeRefKind
 from ..builtin_types import BUILTIN_EXCEPTION_NAMES
@@ -214,6 +214,8 @@ class PythonCallService(Processor):
         solver.ir_translator._current_scope = func_ir
         try:
             body_constraints = solver.ir_translator.translate_function(func_ir)
+        except TimeoutError:
+            raise
         except Exception as e:
             solver.mark_semantic_incomplete(scopes=(callee_scope,))
             solver._unknown_tracker.record(
@@ -1742,17 +1744,7 @@ class PythonCallService(Processor):
 
     @staticmethod
     def _known_star_lengths(state, source_var: "Ctx[Variable]"):
-        lengths = set()
-        points_to = state.get_points_to(source_var)
-        if points_to.is_empty():
-            return None
-        for obj in points_to:
-            stmt = getattr(obj.alloc_site, "stmt", None)
-            rval = stmt.get_rval() if hasattr(stmt, "get_rval") else None
-            if not isinstance(rval, ast.Tuple):
-                return None
-            lengths.add(len(rval.elts))
-        return lengths
+        return star_lengths(state, source_var)
 
     @staticmethod
     def _mapping_key_sets(state, source_var: "Ctx[Variable]"):

@@ -371,6 +371,8 @@ def solve_dependency_scc(
 
     try:
         constraints = parent_solver.ir_translator.translate_module(trigger_module_ir)
+    except TimeoutError:
+        raise
     except Exception as exc:
         sub_solver.mark_frontend_incomplete()
         sub_solver._unknown_tracker.record(

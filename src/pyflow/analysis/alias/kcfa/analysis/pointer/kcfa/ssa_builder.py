@@ -324,7 +324,13 @@ def _collect_module_subscope_globals(
             local_binders.update(sub.get_arg_names())
         loads: Set[str] = set()
         for s in stmts:
-            if isinstance(s, IRCall) and s.func_name in {"exec", "eval", "locals", "globals"}:
+            if isinstance(s, IRCall) and s.func_name in {
+                "exec",
+                "eval",
+                "locals",
+                "globals",
+                "vars",
+            }:
                 has_dynamic_exec = True
             loads.update(_statement_loads(s, sub))
             local_binders.update(_statement_stores(s, sub, scope_manager))
@@ -560,7 +566,13 @@ def build_ssa_scope_plan(
         return None
 
     for stmt in statements:
-        if isinstance(stmt, IRCall) and stmt.func_name in {"exec", "eval", "locals", "globals"}:
+        if isinstance(stmt, IRCall) and stmt.func_name in {
+            "exec",
+            "eval",
+            "locals",
+            "globals",
+            "vars",
+        }:
             return None
 
     is_module = isinstance(scope, IRModule)
@@ -897,7 +909,14 @@ def build_ssa_scope_plan(
                         isinstance(stmt, IRAssign)
                         and isinstance(
                             stmt.get_rval(),
-                            (ast.Attribute, ast.Subscript, ast.BinOp, ast.UnaryOp, ast.Compare),
+                            (
+                                ast.Attribute,
+                                ast.Subscript,
+                                ast.BinOp,
+                                ast.UnaryOp,
+                                ast.Compare,
+                                ast.JoinedStr,
+                            ),
                         )
                     )
                 ):
