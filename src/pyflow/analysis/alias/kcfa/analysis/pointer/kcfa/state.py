@@ -449,6 +449,8 @@ class PointerAnalysisState:
         #: cells.  Constant-index loads can then skip the imprecise elem()
         #: fallback until a mutation introduces an elem-only value.
         self._precise_container_objects: Set["AbstractObject"] = set()
+        self._precise_container_targets: Set["Ctx[Variable]"] = set()
+        self._module_globals_dicts: Dict["Scope", "AbstractObject"] = {}
         self._effective_base_sequences = defaultdict(set)
         self._class_variants = defaultdict(set)
         self._invalid_class_variants = defaultdict(set)
@@ -1325,6 +1327,15 @@ class PointerAnalysisState:
 
         ssa_version = getattr(var, "ssa_version", None)
         if (
+            var.name.startswith("$const_")
+            and var.name[7:].isdigit()
+            and ssa_version is None
+            and scope.module
+        ):
+            owner_scope = scope.module
+            owner_context = scope.module.context
+            var_kind = VariableKind.TEMPORARY
+        elif (
             var.name.startswith("$const")
             and ssa_version is None
             and scope.module

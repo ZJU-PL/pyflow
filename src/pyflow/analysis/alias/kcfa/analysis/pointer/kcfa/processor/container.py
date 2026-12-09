@@ -60,7 +60,10 @@ class ContainerProcessor(Processor):
         if obj is not None:
             state._heap.set_obj(scope, context, c.alloc_site, obj)
             state.obj_scope[obj] = scope
-            if self._literal_positions_are_complete(c.alloc_site):
+            if (
+                self._literal_positions_are_complete(c.alloc_site)
+                or target in state._precise_container_targets
+            ):
                 state._precise_container_objects.add(obj)
             solver.handle_new_points_to(
                 target, scope, PointsToSet.singleton(obj, arena=state.arena)

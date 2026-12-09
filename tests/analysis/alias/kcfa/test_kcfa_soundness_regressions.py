@@ -1133,3 +1133,98 @@ out = xs[0]
 """
     result = PointerAnalysis(code).run()
     assert any("Item()" in obj for obj in _points(result, "out"))
+
+
+def test_module_hoisted_constants_and_random_agenda_determinism():
+    code = """
+class TagA: pass
+class TagB: pass
+
+REGISTRY = {
+    "alpha": {"inner": TagA()},
+    "beta": {"inner": TagB()},
+}
+
+def extract(flag):
+    key = "alpha" if flag else "beta"
+    entry = REGISTRY[key]
+    return getattr(entry, "missing", entry["inner"])
+
+def caller(flag):
+    return extract(flag)
+
+out_a = caller(True)
+out_b = caller(False)
+"""
+    expected = _points(PointerAnalysis(code, worklist_policy="fifo").run(), "out_a")
+    assert any("TagA()" in obj for obj in expected)
+    for pol, seed in [("lifo", 0), ("random", 7), ("random", 99), ("random", 123)]:
+        res = PointerAnalysis(code, worklist_policy=pol, worklist_seed=seed).run()
+        assert _points(res, "out_a") == expected
+        assert _points(res, "out_b") == _points(
+            PointerAnalysis(code, worklist_policy="fifo").run(), "out_b"
+        )
+
+
+def test_globals_dict_is_precise_shared_and_order_independent():
+    code = """
+class Tag: pass
+
+def _target():
+    return Tag()
+
+ref = globals()["_target"]
+out = ref()
+
+def _make_name():
+    return "_dyn"
+
+globals()[_make_name()] = Tag()
+dyn_out = globals()["_dyn"]
+
+def read_from_func():
+    return globals()["_target"]()
+
+func_out = read_from_func()
+"""
+    baseline_ref = _points(
+        PointerAnalysis(code, worklist_policy="fifo", worklist_seed=0).run(), "ref"
+    )
+    assert any("_target" in obj for obj in baseline_ref)
+    assert not any("globals" in obj for obj in baseline_ref)
+    for pol, seed in [("fifo", 99), ("lifo", 0), ("random", 7), ("random", 99)]:
+        res = PointerAnalysis(code, worklist_policy=pol, worklist_seed=seed).run()
+        assert _points(res, "ref") == baseline_ref
+        assert any("Tag()" in obj for obj in _points(res, "out"))
+        assert any("Tag()" in obj for obj in _points(res, "dyn_out"))
+        assert any("Tag()" in obj for obj in _points(res, "func_out"))
+
+
+def test_dynamic_import_expands_already_graphed_depth_limited_module(tmp_path):
+    pkg = tmp_path / "lazypkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("")
+    (pkg / "c.py").write_text("class DeepTag: pass\nDEEP = DeepTag()\n")
+    (pkg / "b.py").write_text("from lazypkg.c import DEEP\nVALUE = DEEP\n")
+    (pkg / "a.py").write_text("from lazypkg import b\n")
+    entry = tmp_path / "main.py"
+    entry.write_text("""
+import importlib
+
+def load_mod(name):
+    return importlib.import_module(name)
+
+m_a = load_mod("lazypkg.a")
+m_b = load_mod("lazypkg.b")
+val = m_b.VALUE
+""")
+    for k_val, pol, seed in [(0, "fifo", 0), (1, "fifo", 0), (1, "random", 99)]:
+        res = PointerAnalysis.from_project(
+            entry,
+            project_path=tmp_path,
+            k=k_val,
+            max_import_depth=1,
+            worklist_policy=pol,
+            worklist_seed=seed,
+        ).run()
+        assert any("DeepTag()" in obj for obj in _points(res, "val"))

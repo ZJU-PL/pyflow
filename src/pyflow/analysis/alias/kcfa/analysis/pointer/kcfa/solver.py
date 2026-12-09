@@ -166,6 +166,7 @@ class PointerSolver:
         self._global_incomplete_reasons = []
         self._unresolved_project_imports: Dict[Any, List[str]] = defaultdict(list)
         self._truncated_project_imports: Dict[Any, List[str]] = defaultdict(list)
+        self._lazy_expanded_modules: Set[Any] = set()
         self._module_path_lists: Dict[Any, ListObject] = {}
         self._module_for_path_list: Dict[Any, ModuleObject] = {}
 
@@ -768,12 +769,14 @@ class PointerSolver:
                     )
             elif isinstance(constraint, ContainerPreciseConstraint):
                 target = self.state.get_variable(scope, context, constraint.target)
+                self.state._precise_container_targets.add(target)
 
                 def mark_precise(target=target) -> None:
                     for obj in self.state.get_points_to(target):
                         if isinstance(obj, (ListObject, TupleObject, DictObject)):
                             self.state._precise_container_objects.add(obj)
 
+                mark_precise()
                 self.state.dependencies.subscribe(
                     ("precise-container", scope, context, constraint),
                     (target,),
@@ -2642,13 +2645,42 @@ class PointerSolver:
     def resolve_module_by_name(self, name: str):
         """Return the module IR for dotted ``name``, loading it if necessary."""
         graph = self.state.scope_manager.module_graph
+        existing = None
         for node in graph.nodes:
             if node.get_qualname() == name:
-                return node
-        existing = self.state.scope_manager.get_module(name)
-        if isinstance(existing, IRModule):
-            return existing
+                existing = node
+                break
+        if existing is None:
+            candidate = self.state.scope_manager.get_module(name)
+            if isinstance(candidate, IRModule):
+                existing = candidate
+        if existing is not None:
+            if existing in self._lazy_expanded_modules or bool(
+                getattr(graph, "succs", {}).get(existing)
+            ):
+                return existing
+            had_succs = bool(getattr(graph, "succs", {}).get(existing))
+            expanded = self._lazy_load_module(name)
+            target_mod = expanded if expanded is not None else existing
+            if not had_succs and bool(getattr(graph, "succs", {}).get(target_mod)):
+                self._refresh_reexpanded_module(target_mod)
+            return target_mod
         return self._lazy_load_module(name)
+
+    def _refresh_reexpanded_module(self, module_ir) -> None:
+        self._shared_module_summaries.pop(module_ir, None)
+        self._hydrated_summaries.pop(module_ir, None)
+        if self.ir_translator is not None:
+            self.ir_translator._scope_constraints.pop(module_ir, None)
+        self._synced_ssa_scopes.discard(module_ir)
+        mod_obj = self._module_objects.get(module_ir)
+        if mod_obj is None:
+            return
+        ctx_scope = self.state.get_internal_scope(mod_obj)
+        if ctx_scope is None or self.ir_translator is None:
+            return
+        for constraint in self.ir_translator.translate_module(module_ir):
+            self.add_constraint(ctx_scope, ctx_scope.context, constraint)
 
     #: Upper bound on modules loaded on demand for dynamic imports.
     MAX_LAZY_MODULES = 150
@@ -2702,6 +2734,7 @@ class PointerSolver:
         if not already_graphed:
             self._lazy_modules_loaded = getattr(self, "_lazy_modules_loaded", 0) + 1
             graph.add_node(target_module)
+        self._lazy_expanded_modules.add(target_module)
         try:
             self._lower_lazy_module(target_module)
         except Exception:

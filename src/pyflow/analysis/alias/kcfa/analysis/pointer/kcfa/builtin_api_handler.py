@@ -2972,6 +2972,22 @@ class BuiltinAPIHandler:
 
         return constraints
 
+    @staticmethod
+    def _collect_scope_names(target_scope: "Scope") -> Set[str]:
+        ast_node = getattr(target_scope, "stmt", None)
+        ast_node = getattr(ast_node, "stmt", ast_node)
+        names: Set[str] = set()
+        if isinstance(ast_node, ast.AST):
+            for node in ast.walk(ast_node):
+                if isinstance(node, ast.Name):
+                    names.add(node.id)
+                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    names.add(node.name)
+                elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                    for alias in node.names:
+                        names.add(alias.asname or alias.name.split(".", 1)[0])
+        return {name for name in names if name.isidentifier() and not name.startswith("$")}
+
     def _scope_dict(
         self,
         scope: "Scope",
@@ -2982,27 +2998,74 @@ class BuiltinAPIHandler:
     ) -> List["Constraint"]:
         if not call.target:
             return []
+        target_scope = scope.module if globals_only else scope
+        solver = self._solver
+        if globals_only and solver is not None and target_scope is not None:
+            state = solver.state
+            globals_dict = state._module_globals_dicts.get(target_scope)
+            if globals_dict is None:
+                globals_dict = DictObject(
+                    target_scope.context,
+                    AllocSite(stmt=target_scope.stmt, kind=AllocKind.DICT),
+                )
+                state._module_globals_dicts[target_scope] = globals_dict
+                state.obj_scope[globals_dict] = target_scope
+                state._precise_container_objects.add(globals_dict)
+                mod_dict_var = Variable("$module_globals_dict", VariableKind.TEMPORARY)
+                mod_dict_ctx = state.get_variable(target_scope, target_scope.context, mod_dict_var)
+                solver.handle_new_points_to(
+                    mod_dict_ctx,
+                    target_scope,
+                    PointsToSet.singleton(globals_dict, arena=state.arena),
+                )
+                for name in sorted(self._collect_scope_names(target_scope)):
+                    source = Variable(name, VariableKind.GLOBAL)
+                    key_name = f"$scope_key@module@{name}"
+                    key_var = Variable(key_name, VariableKind.TEMPORARY)
+                    key_assign = IRAssign(
+                        ast.Assign(
+                            targets=[ast.Name(id=key_name, ctx=ast.Store())],
+                            value=ast.Constant(value=name),
+                        )
+                    )
+                    solver.add_constraint(
+                        target_scope,
+                        target_scope.context,
+                        AllocConstraint(
+                            target=key_var,
+                            alloc_site=AllocSite.from_ir_node(key_assign, AllocKind.CONSTANT),
+                        ),
+                    )
+                    solver.add_constraint(
+                        target_scope,
+                        target_scope.context,
+                        StoreConstraint(base=mod_dict_var, field=key(name), source=source),
+                    )
+                    solver.add_constraint(
+                        target_scope,
+                        target_scope.context,
+                        StoreConstraint(base=mod_dict_var, field=elem(), source=source),
+                    )
+                    solver.add_constraint(
+                        target_scope,
+                        target_scope.context,
+                        StoreConstraint(base=mod_dict_var, field=dict_keys(), source=key_var),
+                    )
+            target_ctx = state.get_variable(scope, context, call.target)
+            solver.handle_new_points_to(
+                target_ctx,
+                scope,
+                PointsToSet.singleton(globals_dict, arena=state.arena),
+            )
+            return []
+
         constraints: List["Constraint"] = [
             AllocConstraint(
                 target=call.target,
                 alloc_site=AllocSite(stmt=call.stmt, kind=AllocKind.DICT),
             )
         ]
-        target_scope = scope.module if globals_only else scope
-        ast_node = getattr(target_scope, "stmt", None)
-        ast_node = getattr(ast_node, "stmt", ast_node)
-        names = set()
-        if isinstance(ast_node, ast.AST):
-            for node in ast.walk(ast_node):
-                if isinstance(node, ast.Name):
-                    names.add(node.id)
-                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                    names.add(node.name)
-                elif isinstance(node, (ast.Import, ast.ImportFrom)):
-                    for alias in node.names:
-                        names.add(alias.asname or alias.name.split(".", 1)[0])
-        names = {name for name in names if name.isidentifier() and not name.startswith("$")}
-        for name in sorted(names):
+        for name in sorted(self._collect_scope_names(target_scope)):
             source_globals = globals_only or target_scope is scope.module
             source = Variable(
                 name,
