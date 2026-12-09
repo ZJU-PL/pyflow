@@ -2837,6 +2837,76 @@ class PointerSolver:
             self._cached_module_graph_sig = sig
         return self._cached_module_sccs
 
+    def _reregister_hydrated_dependencies(
+        self,
+        c_scope: "Scope",
+        trigger_var: "Ctx[Any]",
+        constraint: "Constraint",
+    ) -> None:
+        """Re-attach cross-variable dependencies for hydrated SCC constraints.
+
+        A summarized SCC's ``DependencyManager`` closures belong to the
+        transient sub-solver and are discarded once extracted.  If a secondary
+        input (such as ``getattr``'s attribute-name argument or a subscript base)
+        later grows in the parent solver, re-attaching those subscriptions
+        with ``run_initial=False`` triggers incremental updates without any
+        upfront cost on closed scopes.
+        """
+        state = self.state
+        context = c_scope.context
+        if isinstance(constraint, LoadSubscrConstraint):
+            base_ctx = state.get_variable(c_scope, context, constraint.base)
+            state.dependencies.subscribe(
+                ("hydrated-load-subscr-base", c_scope, context, constraint),
+                (base_ctx,),
+                lambda c=constraint, s=c_scope, tv=trigger_var: self.processor.handle_constraint(
+                    self, tv, s, c, state.get_points_to(tv)
+                ),
+                run_initial=False,
+            )
+            return
+        if isinstance(constraint, BaseResolutionConstraint):
+            base_ctx = state.get_variable(c_scope, context, constraint.base)
+            state.dependencies.subscribe(
+                ("hydrated-base-res", constraint.owner, constraint.position, base_ctx),
+                (base_ctx,),
+                lambda c=constraint, s=c_scope, b=base_ctx: self.processor.handle_new_constraint(
+                    self, s, c
+                ),
+                run_initial=False,
+            )
+            return
+        if isinstance(constraint, SuperResolveConstraint):
+            sources = [trigger_var]
+            if constraint.class_var is not None:
+                sources.append(state.get_variable(c_scope, context, constraint.class_var))
+            if constraint.instance_var is not None:
+                sources.append(state.get_variable(c_scope, context, constraint.instance_var))
+            state.dependencies.subscribe(
+                ("hydrated-super", c_scope, constraint),
+                sources,
+                lambda c=constraint, s=c_scope, tv=trigger_var: self.processor.handle_constraint(
+                    self, tv, s, c, state.get_points_to(tv)
+                ),
+                run_initial=False,
+            )
+            return
+        if isinstance(constraint, CallConstraint):
+            watch = [state.get_variable(c_scope, context, arg) for arg in constraint.args]
+            watch.extend(state.get_variable(c_scope, context, arg) for _, arg in constraint.kwargs)
+            if not watch:
+                return
+            state.dependencies.subscribe(
+                ("hydrated-call-args", c_scope, constraint),
+                tuple(dict.fromkeys(watch)),
+                lambda c=constraint, s=c_scope, tv=trigger_var: (
+                    None
+                    if state.get_points_to(tv).is_empty()
+                    else self._apply_call(s, tv, c, state.get_points_to(tv))
+                ),
+                run_initial=False,
+            )
+
     def _apply_module_summary(self, summary, context: "AbstractContext") -> "ModuleObject":
         """Hydrate a pre-solved module summary and its SCC state into this solver."""
         module_ir = summary.module_ir
@@ -3166,7 +3236,9 @@ class PointerSolver:
 
                 node = normal_nodes.get(cvar)
                 if node is None:
-                    has_listeners = bool(deps_by_source.get(cvar))
+                    has_listeners = bool(constraints_by_var.get(cvar)) or bool(
+                        deps_by_source.get(cvar)
+                    )
                 else:
                     has_listeners = (
                         bool(pfg_succs.get(node))
@@ -3198,7 +3270,13 @@ class PointerSolver:
                     diff = pts if old_pts is empty_pts else (pts - old_pts)
                     if diff.is_empty():
                         continue
-                    has_listeners = bool(pfg_succs.get(node)) or bool(deps_by_source.get(node))
+                    raw_node = node.var if isinstance(node, NormalNode) else node
+                    has_listeners = (
+                        bool(pfg_succs.get(node))
+                        or bool(constraints_by_var.get(raw_node))
+                        or bool(deps_by_source.get(raw_node))
+                        or bool(deps_by_source.get(node))
+                    )
                     if not has_listeners and old_pts is empty_pts:
                         env[node] = pts
                     elif not has_listeners:
@@ -3231,6 +3309,7 @@ class PointerSolver:
             for c_scope, trigger_var, constraint in payload.constraints:
                 state.constraints.add(c_scope, trigger_var, constraint)
                 self._summarized_constraints.add((c_scope, constraint))
+                self._reregister_hydrated_dependencies(c_scope, trigger_var, constraint)
 
             for edge in payload.pfg_edges:
                 self._hydrated_pfg_edges.add(edge)

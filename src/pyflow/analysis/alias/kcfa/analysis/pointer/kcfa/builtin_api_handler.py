@@ -259,7 +259,7 @@ class BuiltinAPIHandler:
                 isinstance(obj, InstanceObject) for obj in self.state.get_points_to(receiver_ctx)
             ):
                 return
-            method_var = self._make_temp_var(f"protocol_{method_name}", call)
+            method_var = self._make_temp_var(f"optional_callee@protocol_{method_name}", call)
             solver.add_constraint(
                 scope,
                 context,
@@ -605,26 +605,26 @@ class BuiltinAPIHandler:
             "sum": self._handle_sum,
             "min": self._handle_min_max,
             "max": self._handle_min_max,
-            "bytes": self._handle_generic_precise,
+            "bytes": self._handle_bytes,
             "round": self._handle_generic_precise,
-            "abs": self._handle_generic_precise,
-            "repr": self._handle_generic_precise,
-            "hash": self._handle_generic_precise,
+            "abs": self._handle_abs,
+            "repr": self._handle_repr,
+            "hash": self._handle_hash,
             "id": self._handle_generic_precise,
             "chr": self._handle_generic_precise,
             "ord": self._handle_generic_precise,
             "hex": self._handle_generic_precise,
             "oct": self._handle_generic_precise,
             "bin": self._handle_generic_precise,
-            "format": self._handle_generic_precise,
+            "format": self._handle_format,
             "divmod": self._handle_generic_precise,
             "pow": self._handle_generic_precise,
-            "ascii": self._handle_generic_precise,
+            "ascii": self._handle_repr,
             "complex": self._handle_generic_precise,
             "bytearray": self._handle_generic_precise,
             "memoryview": self._handle_generic_precise,
-            "all": self._handle_bool_result,
-            "any": self._handle_bool_result,
+            "all": self._handle_all_any,
+            "any": self._handle_all_any,
             # Introspection/dynamic attribute functions
             "getattr": self._handle_getattr,
             "setattr": self._handle_setattr,
@@ -828,6 +828,81 @@ class BuiltinAPIHandler:
         )
         return []
 
+    def _emit_iterable_elem_reads(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        source_var: "Variable",
+        elem_var: "Variable",
+        prefix: str,
+        *,
+        note_target: Optional["Variable"] = None,
+    ) -> List["Constraint"]:
+        """Populate ``elem_var`` from containers, mappings, and custom iterables."""
+        solver = self._solver
+        if solver is None:
+            return [LoadConstraint(base=source_var, field=elem(), target=elem_var)]
+
+        def emit() -> None:
+            source_ctx = self.state.get_variable(scope, context, source_var)
+            points = self.state.get_points_to(source_ctx)
+            if not points:
+                return
+            self._note_unmodelled_string_iteration(scope, context, points, note_target or elem_var)
+            for field in (elem(), dict_keys()):
+                if field not in self._iteration_fields(points):
+                    continue
+                solver.add_constraint(
+                    scope,
+                    context,
+                    LoadConstraint(base=source_var, field=field, target=elem_var),
+                )
+            if any(isinstance(obj, InstanceObject) for obj in points):
+                install_key = ("iter-elem-dunder", scope, context, call, source_var, elem_var)
+                if install_key in self._installed_iteration_helpers:
+                    return
+                self._installed_iteration_helpers.add(install_key)
+                iter_method = self._make_temp_var(f"optional_callee@{prefix}_iter_m", call)
+                iter_obj = self._make_temp_var(f"{prefix}_iter_obj", call)
+                next_method = self._make_temp_var(f"optional_callee@{prefix}_next_m", call)
+                direct_next = self._make_temp_var(f"optional_callee@{prefix}_direct_next", call)
+                for src, attr_name, fn_var, tgt in (
+                    (source_var, "__iter__", iter_method, iter_obj),
+                    (iter_obj, "__next__", next_method, elem_var),
+                    (source_var, "__next__", direct_next, elem_var),
+                ):
+                    solver.add_constraint(
+                        scope,
+                        context,
+                        AttrReadConstraint(
+                            base=src,
+                            attr=attr_name,
+                            target=fn_var,
+                            call_site=call.call_site,
+                        ),
+                    )
+                    solver.add_constraint(
+                        scope,
+                        context,
+                        CallConstraint(
+                            callee=fn_var,
+                            args=(),
+                            kwargs=(),
+                            target=tgt,
+                            call_site=call.call_site,
+                        ),
+                    )
+
+        self._defer_on_source(
+            (f"{prefix}-iter-elem", scope, context, call, source_var, elem_var),
+            scope,
+            context,
+            source_var,
+            emit,
+        )
+        return []
+
     def _copy_iteration_values(
         self,
         scope: "Scope",
@@ -837,38 +912,12 @@ class BuiltinAPIHandler:
         prefix: str,
     ) -> List["Constraint"]:
         """Copy a source iterable's iteration values onto ``call.target``."""
-        solver = self._solver
-        if solver is None:
-            # No solver binding: fall back to the previous conservative model.
-            elem_var = self._make_temp_var(f"{prefix}_elem", call)
-            return [
-                LoadConstraint(base=source_var, field=elem(), target=elem_var),
-                StoreConstraint(base=call.target, field=elem(), source=elem_var),
-            ]
-
-        def emit() -> None:
-            source_ctx = self.state.get_variable(scope, context, source_var)
-            points = self.state.get_points_to(source_ctx)
-            self._note_unmodelled_string_iteration(scope, context, points, call.target)
-            for field, suffix in ((elem(), "elem"), (dict_keys(), "key")):
-                if field not in self._iteration_fields(points):
-                    continue
-                tmp_var = self._make_temp_var(f"{prefix}_{suffix}", call)
-                solver.add_constraint(
-                    scope,
-                    context,
-                    LoadConstraint(base=source_var, field=field, target=tmp_var),
-                )
-                solver.add_constraint(
-                    scope,
-                    context,
-                    StoreConstraint(base=call.target, field=elem(), source=tmp_var),
-                )
-
-        self._defer_on_source(
-            (f"{prefix}-source", scope, context, call), scope, context, source_var, emit
+        elem_var = self._make_temp_var(f"{prefix}_elem", call)
+        constraints = self._emit_iterable_elem_reads(
+            scope, context, call, source_var, elem_var, prefix, note_target=call.target
         )
-        return []
+        constraints.append(StoreConstraint(base=call.target, field=elem(), source=elem_var))
+        return constraints
 
     def _handle_dict_constructor(
         self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
@@ -2126,11 +2175,15 @@ class BuiltinAPIHandler:
             )
 
             item_var = self._make_temp_var("enumerate_item", call)
-            constraints.append(
-                LoadConstraint(
-                    base=call.args[0],
-                    field=elem(),
-                    target=item_var,
+            constraints.extend(
+                self._emit_iterable_elem_reads(
+                    scope,
+                    context,
+                    call,
+                    call.args[0],
+                    item_var,
+                    "enumerate",
+                    note_target=call.target,
                 )
             )
             constraints.append(
@@ -2198,11 +2251,15 @@ class BuiltinAPIHandler:
             )
             for idx, iterable_var in enumerate(call.args):
                 elem_var = self._make_temp_var(f"zip_elem_{idx}", call)
-                constraints.append(
-                    LoadConstraint(
-                        base=iterable_var,
-                        field=elem(),
-                        target=elem_var,
+                constraints.extend(
+                    self._emit_iterable_elem_reads(
+                        scope,
+                        context,
+                        call,
+                        iterable_var,
+                        elem_var,
+                        f"zip_{idx}",
+                        note_target=call.target,
                     )
                 )
                 constraints.append(
@@ -2236,11 +2293,15 @@ class BuiltinAPIHandler:
             elem_vars = []
             for idx, iterable_var in enumerate(call.args[1:]):
                 elem_var = self._make_temp_var(f"map_elem_{idx}", call)
-                constraints.append(
-                    LoadConstraint(
-                        base=iterable_var,
-                        field=elem(),
-                        target=elem_var,
+                constraints.extend(
+                    self._emit_iterable_elem_reads(
+                        scope,
+                        context,
+                        call,
+                        iterable_var,
+                        elem_var,
+                        f"map_{idx}",
+                        note_target=call.target,
                     )
                 )
                 elem_vars.append(elem_var)
@@ -2283,23 +2344,67 @@ class BuiltinAPIHandler:
 
             # Link to iterable elements
             elem_var = self._make_temp_var("filter_elem", call)
-            constraints.append(
-                LoadConstraint(
-                    base=iterable_var,
-                    field=elem(),
-                    target=elem_var,
+            constraints.extend(
+                self._emit_iterable_elem_reads(
+                    scope, context, call, iterable_var, elem_var, "filter", note_target=call.target
                 )
             )
             pred_var = self._make_temp_var("filter_pred", call)
-            constraints.append(
-                CallConstraint(
-                    callee=func_var,
-                    args=(elem_var,),
-                    kwargs=(),
-                    target=pred_var,
-                    call_site=call.call_site,
+            solver = self._solver
+            if solver is None:
+                constraints.append(
+                    CallConstraint(
+                        callee=func_var,
+                        args=(elem_var,),
+                        kwargs=(),
+                        target=pred_var,
+                        call_site=call.call_site,
+                    )
                 )
-            )
+            else:
+                func_ctx = self.state.get_variable(scope, context, func_var)
+                filtered_fn = self._make_temp_var("filter_fn", call)
+                filtered_ctx = self.state.get_variable(scope, context, filtered_fn)
+                emitted_filter = False
+
+                def dispatch_filter_fn() -> None:
+                    nonlocal emitted_filter
+                    pts = self.state.get_points_to(func_ctx)
+                    has_none = any(isinstance(o, ConstantObject) and o.value is None for o in pts)
+                    if has_none:
+                        self._install_user_truth_protocol(scope, context, call, elem_var)
+                    callables = [
+                        o for o in pts if not (isinstance(o, ConstantObject) and o.value is None)
+                    ]
+                    if not callables:
+                        return
+                    solver.handle_new_points_to(
+                        filtered_ctx,
+                        scope,
+                        PointsToSet.from_objects(callables, arena=self.state.arena),
+                    )
+                    if emitted_filter:
+                        return
+                    emitted_filter = True
+                    solver.add_constraint(
+                        scope,
+                        context,
+                        CallConstraint(
+                            callee=filtered_fn,
+                            args=(elem_var,),
+                            kwargs=(),
+                            target=pred_var,
+                            call_site=call.call_site,
+                        ),
+                    )
+
+                self._defer_on_source(
+                    ("filter-fn", scope, context, call),
+                    scope,
+                    context,
+                    func_var,
+                    dispatch_filter_fn,
+                )
             constraints.append(
                 StoreConstraint(
                     base=call.target,
@@ -2326,13 +2431,47 @@ class BuiltinAPIHandler:
             alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.OBJECT)
             constraints.append(AllocConstraint(target=call.target, alloc_site=alloc_site))
 
-            # Link to sequence elements
+            # Link to sequence elements and custom __reversed__ protocol
             elem_var = self._make_temp_var("reversed_elem", call)
+            constraints.extend(
+                self._emit_iterable_elem_reads(
+                    scope,
+                    context,
+                    call,
+                    sequence_var,
+                    elem_var,
+                    "reversed",
+                    note_target=call.target,
+                )
+            )
+            rev_method = self._make_temp_var("optional_callee@reversed_dunder", call)
+            rev_iter = self._make_temp_var("reversed_custom", call)
             constraints.append(
-                LoadConstraint(
+                AttrReadConstraint(
                     base=sequence_var,
-                    field=elem(),
-                    target=elem_var,
+                    attr="__reversed__",
+                    target=rev_method,
+                    call_site=call.call_site,
+                )
+            )
+            constraints.append(
+                CallConstraint(
+                    callee=rev_method,
+                    args=(),
+                    kwargs=(),
+                    target=rev_iter,
+                    call_site=call.call_site,
+                )
+            )
+            constraints.extend(
+                self._emit_iterable_elem_reads(
+                    scope,
+                    context,
+                    call,
+                    rev_iter,
+                    elem_var,
+                    "reversed_iter",
+                    note_target=call.target,
                 )
             )
             constraints.append(
@@ -2475,11 +2614,9 @@ class BuiltinAPIHandler:
 
         if len(call.args) > 0:
             elem_var = self._make_temp_var("sorted_elem", call)
-            constraints.append(
-                LoadConstraint(
-                    base=call.args[0],
-                    field=elem(),
-                    target=elem_var,
+            constraints.extend(
+                self._emit_iterable_elem_reads(
+                    scope, context, call, call.args[0], elem_var, "sorted", note_target=call.target
                 )
             )
             self._emit_key_callback_calls(scope, context, call, (elem_var,))
@@ -2516,7 +2653,11 @@ class BuiltinAPIHandler:
                     constraints.append(CopyConstraint(source=argument, target=call.target))
         else:
             item_var = self._make_temp_var("minmax_elem", call)
-            constraints.append(LoadConstraint(base=call.args[0], field=elem(), target=item_var))
+            constraints.extend(
+                self._emit_iterable_elem_reads(
+                    scope, context, call, call.args[0], item_var, "minmax", note_target=call.target
+                )
+            )
             self._emit_key_callback_calls(scope, context, call, (item_var,))
             if call.target:
                 constraints.append(CopyConstraint(source=item_var, target=call.target))
@@ -2734,6 +2875,9 @@ class BuiltinAPIHandler:
     ) -> List["Constraint"]:
         """Handle int(obj)."""
         constraints = []
+        if call.args:
+            self._install_user_special_method_call(scope, context, call, call.args[0], "__int__")
+            self._install_user_special_method_call(scope, context, call, call.args[0], "__index__")
 
         if call.target:
             alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.INTEGER)
@@ -2746,6 +2890,9 @@ class BuiltinAPIHandler:
     ) -> List["Constraint"]:
         """Handle float(obj)."""
         constraints = []
+        if call.args:
+            self._install_user_special_method_call(scope, context, call, call.args[0], "__float__")
+            self._install_user_special_method_call(scope, context, call, call.args[0], "__index__")
 
         if call.target:
             alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.FLOAT)
@@ -2758,11 +2905,74 @@ class BuiltinAPIHandler:
     ) -> List["Constraint"]:
         """Handle str(obj)."""
         constraints = []
+        if call.args:
+            self._install_user_special_method_call(scope, context, call, call.args[0], "__str__")
+            self._install_user_special_method_call(scope, context, call, call.args[0], "__repr__")
 
         if call.target:
             alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.STRING)
             constraints.append(AllocConstraint(target=call.target, alloc_site=alloc_site))
 
+        return constraints
+
+    def _handle_repr(
+        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
+    ) -> List["Constraint"]:
+        """Handle repr(obj) / ascii(obj)."""
+        if call.args:
+            self._install_user_special_method_call(scope, context, call, call.args[0], "__repr__")
+        return self._handle_generic_precise(scope, context, call)
+
+    def _handle_format(
+        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
+    ) -> List["Constraint"]:
+        """Handle format(value, format_spec)."""
+        if call.args:
+            self._install_user_special_method_call(scope, context, call, call.args[0], "__format__")
+            self._install_user_special_method_call(scope, context, call, call.args[0], "__str__")
+            self._install_user_special_method_call(scope, context, call, call.args[0], "__repr__")
+        return self._handle_generic_precise(scope, context, call)
+
+    def _handle_hash(
+        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
+    ) -> List["Constraint"]:
+        """Handle hash(obj)."""
+        if call.args:
+            self._install_user_special_method_call(scope, context, call, call.args[0], "__hash__")
+        return self._handle_generic_precise(scope, context, call)
+
+    def _handle_abs(
+        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
+    ) -> List["Constraint"]:
+        """Handle abs(obj)."""
+        if call.args:
+            self._install_user_special_method_call(scope, context, call, call.args[0], "__abs__")
+        return self._handle_generic_precise(scope, context, call)
+
+    def _handle_bytes(
+        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
+    ) -> List["Constraint"]:
+        """Handle bytes(obj)."""
+        if call.args:
+            self._install_user_special_method_call(scope, context, call, call.args[0], "__bytes__")
+        return self._handle_generic_precise(scope, context, call)
+
+    def _handle_all_any(
+        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
+    ) -> List["Constraint"]:
+        """Handle ``all(iterable)`` and ``any(iterable)``."""
+        constraints: List["Constraint"] = []
+        if call.args:
+            elem_var = self._make_temp_var("bool_iter_elem", call)
+            constraints.extend(
+                self._emit_iterable_elem_reads(
+                    scope, context, call, call.args[0], elem_var, "all_any", note_target=call.target
+                )
+            )
+            self._install_user_truth_protocol(scope, context, call, elem_var)
+        if call.target:
+            alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.BOOLEAN)
+            constraints.append(AllocConstraint(target=call.target, alloc_site=alloc_site))
         return constraints
 
     def _handle_callable(
@@ -2951,6 +3161,42 @@ class BuiltinAPIHandler:
         """Model dunder methods returning a boolean (``__bool__``, ...)."""
         return self._handle_bool(scope, context, call)
 
+    def _emit_dynamic_attr_constraints(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        name_var: "Variable",
+        build_constraint,
+        op_tag: str,
+    ) -> List["Constraint"]:
+        """Subscribe dynamic attribute operations to growing ``name_var`` values."""
+        solver = self._solver
+        if solver is None:
+            const_names, has_non_const = self._resolve_attr_names(scope, context, name_var)
+            constraints = [build_constraint(name) for name in sorted(const_names)]
+            if has_non_const or not const_names:
+                constraints.append(build_constraint(unknown()))
+            return constraints
+
+        emitted_names: Set[str] = set()
+        emitted_unknown = False
+
+        def emit() -> None:
+            nonlocal emitted_unknown
+            const_names, has_non_const = self._resolve_attr_names(scope, context, name_var)
+            for name in sorted(const_names):
+                if name in emitted_names:
+                    continue
+                emitted_names.add(name)
+                solver.add_constraint(scope, context, build_constraint(name))
+            if not emitted_unknown and (has_non_const or not emitted_names):
+                emitted_unknown = True
+                solver.add_constraint(scope, context, build_constraint(unknown()))
+
+        self._defer_on_source((op_tag, scope, context, call), scope, context, name_var, emit)
+        return []
+
     def _handle_getattr(
         self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
     ) -> List["Constraint"]:
@@ -2962,27 +3208,21 @@ class BuiltinAPIHandler:
 
         base_var = call.args[0]
         name_var = call.args[1]
-        const_names, has_non_const = self._resolve_attr_names(scope, context, name_var)
-
-        for name in const_names:
-            constraints.append(
-                AttrReadConstraint(
+        constraints.extend(
+            self._emit_dynamic_attr_constraints(
+                scope,
+                context,
+                call,
+                name_var,
+                lambda attr_name: AttrReadConstraint(
                     base=base_var,
-                    attr=name,
+                    attr=attr_name,
                     target=call.target,
                     call_site=call.call_site,
-                )
+                ),
+                "dynamic-getattr",
             )
-
-        if has_non_const or not const_names:
-            constraints.append(
-                AttrReadConstraint(
-                    base=base_var,
-                    attr=unknown(),
-                    target=call.target,
-                    call_site=call.call_site,
-                )
-            )
+        )
 
         if len(call.args) > 2:
             default_var = call.args[2]
@@ -2999,37 +3239,25 @@ class BuiltinAPIHandler:
         self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
     ) -> List["Constraint"]:
         """Handle setattr(obj, name, value)."""
-        constraints = []
-
         if len(call.args) < 3:
-            return constraints
+            return []
 
         base_var = call.args[0]
         name_var = call.args[1]
         value_var = call.args[2]
-        const_names, has_non_const = self._resolve_attr_names(scope, context, name_var)
-
-        for name in const_names:
-            constraints.append(
-                AttrWriteConstraint(
-                    base=base_var,
-                    attr=name,
-                    source=value_var,
-                    call_site=call.call_site,
-                )
-            )
-
-        if has_non_const or not const_names:
-            constraints.append(
-                AttrWriteConstraint(
-                    base=base_var,
-                    attr=unknown(),
-                    source=value_var,
-                    call_site=call.call_site,
-                )
-            )
-
-        return constraints
+        return self._emit_dynamic_attr_constraints(
+            scope,
+            context,
+            call,
+            name_var,
+            lambda attr_name: AttrWriteConstraint(
+                base=base_var,
+                attr=attr_name,
+                source=value_var,
+                call_site=call.call_site,
+            ),
+            "dynamic-setattr",
+        )
 
     def _handle_hasattr(
         self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
@@ -3046,28 +3274,22 @@ class BuiltinAPIHandler:
 
         base_var = call.args[0]
         name_var = call.args[1]
-        const_names, has_non_const = self._resolve_attr_names(scope, context, name_var)
         temp_var = self._make_temp_var("hasattr_value", call)
-
-        for name in const_names:
-            constraints.append(
-                AttrReadConstraint(
+        constraints.extend(
+            self._emit_dynamic_attr_constraints(
+                scope,
+                context,
+                call,
+                name_var,
+                lambda attr_name: AttrReadConstraint(
                     base=base_var,
-                    attr=name,
+                    attr=attr_name,
                     target=temp_var,
                     call_site=call.call_site,
-                )
+                ),
+                "dynamic-hasattr",
             )
-
-        if has_non_const or not const_names:
-            constraints.append(
-                AttrReadConstraint(
-                    base=base_var,
-                    attr=unknown(),
-                    target=temp_var,
-                    call_site=call.call_site,
-                )
-            )
+        )
 
         return constraints
 
@@ -3075,34 +3297,23 @@ class BuiltinAPIHandler:
         self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
     ) -> List["Constraint"]:
         """Handle delattr(obj, name)."""
-        constraints = []
-
         if len(call.args) < 2:
-            return constraints
+            return []
 
         base_var = call.args[0]
         name_var = call.args[1]
-        const_names, has_non_const = self._resolve_attr_names(scope, context, name_var)
-
-        for name in const_names:
-            constraints.append(
-                AttrDeleteConstraint(
-                    base=base_var,
-                    attr=name,
-                    call_site=call.call_site,
-                )
-            )
-
-        if has_non_const or not const_names:
-            constraints.append(
-                AttrDeleteConstraint(
-                    base=base_var,
-                    attr=unknown(),
-                    call_site=call.call_site,
-                )
-            )
-
-        return constraints
+        return self._emit_dynamic_attr_constraints(
+            scope,
+            context,
+            call,
+            name_var,
+            lambda attr_name: AttrDeleteConstraint(
+                base=base_var,
+                attr=attr_name,
+                call_site=call.call_site,
+            ),
+            "dynamic-delattr",
+        )
 
     @staticmethod
     def _collect_scope_names(target_scope: "Scope") -> Set[str]:

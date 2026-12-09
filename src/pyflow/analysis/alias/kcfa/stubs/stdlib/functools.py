@@ -29,6 +29,10 @@ def lru_cache(maxsize=128, typed=False):
     return decorator
 
 
+def cache(user_function):
+    return lru_cache(maxsize=None)(user_function)
+
+
 def wraps(wrapped, assigned=None, updated=None):
     def decorator(wrapper):
         wrapper.__wrapped__ = wrapped

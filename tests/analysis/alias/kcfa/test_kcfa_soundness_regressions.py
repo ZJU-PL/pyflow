@@ -1429,3 +1429,154 @@ m_ref = sub_mod
         assert _points(res, "m_ref") == base_m
         assert _points(res, "a_cls") == _points(base, "a_cls")
         assert _points(res, "b_cls") == _points(base, "b_cls")
+
+
+def test_while_condition_ssa_nonsimple_annassign_and_with_return_exit():
+    code = """
+class Tag1: pass
+class Tag2: pass
+class ExitTag: pass
+class AnnTag: pass
+
+seen_while = []
+def check(v):
+    seen_while.append(v)
+    return 0
+
+x = Tag1()
+while check(x):
+    x = Tag2()
+while_out = seen_while[0]
+
+class Inner: pass
+class Box:
+    def __init__(self):
+        self.inner = Inner()
+
+def set_ann(b):
+    b.inner.val: object = AnnTag()
+
+box = Box()
+set_ann(box)
+ann_out = box.inner.val
+
+seen_exit = []
+class CM:
+    def __enter__(self):
+        return self
+    def __exit__(self, *args):
+        seen_exit.append(ExitTag())
+
+def with_early_return():
+    with CM():
+        return 1
+
+with_early_return()
+exit_out = seen_exit[0]
+"""
+    res = PointerAnalysis(code, flow_sensitive_ssa=True).run()
+    assert res.complete is True
+    assert any("Tag1()" in obj for obj in _points(res, "while_out"))
+    assert any("Tag2()" in obj for obj in _points(res, "while_out"))
+    assert any("AnnTag()" in obj for obj in _points(res, "ann_out"))
+    assert any("ExitTag()" in obj for obj in _points(res, "exit_out"))
+
+
+def test_builtin_iterables_all_any_reversed_dunders_and_functools_cache():
+    code = """
+import functools
+
+class TagIter: pass
+class TagRev: pass
+class TagBool: pass
+class TagStr: pass
+class TagRepr: pass
+class TagInt: pass
+class TagHash: pass
+class TagCache: pass
+
+seen = []
+
+class CustomIter:
+    def __iter__(self):
+        return self
+    def __next__(self):
+        return TagIter()
+
+class BoolItem:
+    def __bool__(self):
+        seen.append(TagBool())
+        return True
+
+class RevSeq:
+    def __reversed__(self):
+        return [TagRev()]
+
+class CustomObj:
+    def __str__(self):
+        seen.append(TagStr())
+        return "s"
+    def __repr__(self):
+        seen.append(TagRepr())
+        return "r"
+    def __int__(self):
+        seen.append(TagInt())
+        return 1
+    def __hash__(self):
+        seen.append(TagHash())
+        return 7
+
+@functools.cache
+def cached_fn(v):
+    return v
+
+sorted_out = sorted(CustomIter())[0]
+rev_out = list(reversed(RevSeq()))[0]
+_ = all([BoolItem()])
+_ = filter(None, [BoolItem()])
+_ = str(CustomObj())
+_ = repr(CustomObj())
+_ = int(CustomObj())
+_ = hash(CustomObj())
+seen_out = seen[0]
+cache_out = cached_fn(TagCache())
+"""
+    res = PointerAnalysis(code).run()
+    assert res.complete is True
+    assert any("TagIter()" in obj for obj in _points(res, "sorted_out"))
+    assert any("TagRev()" in obj for obj in _points(res, "rev_out"))
+    assert any("TagBool()" in obj for obj in _points(res, "seen_out"))
+    assert any("TagStr()" in obj for obj in _points(res, "seen_out"))
+    assert any("TagRepr()" in obj for obj in _points(res, "seen_out"))
+    assert any("TagInt()" in obj for obj in _points(res, "seen_out"))
+    assert any("TagHash()" in obj for obj in _points(res, "seen_out"))
+    assert any("TagCache()" in obj for obj in _points(res, "cache_out"))
+
+
+def test_modular_summary_lazy_getattr_rehydrates_growing_names(tmp_path):
+    pkg = tmp_path / "lazypkg"
+    pkg.mkdir()
+    (pkg / "mods.py").write_text("class Alpha: pass\nclass Beta: pass\n")
+    (pkg / "__init__.py").write_text("""
+_EXPORTS = {
+    "Alpha": ("lazypkg.mods", "Alpha"),
+    "Beta": ("lazypkg.mods", "Beta"),
+}
+
+def __getattr__(name):
+    mod_name, cls_name = _EXPORTS[name]
+    mod = __import__(mod_name, fromlist=[cls_name])
+    return getattr(mod, cls_name)
+""")
+    (pkg / "helper.py").write_text("from lazypkg import Alpha\nA_REF = Alpha\n")
+    entry = tmp_path / "main.py"
+    entry.write_text("""
+from lazypkg import helper
+from lazypkg import Beta
+
+a = helper.A_REF
+b = Beta
+""")
+    res = PointerAnalysis.from_project(entry, project_path=tmp_path, k=1, max_import_depth=2).run()
+    assert any("class Alpha" in obj for obj in _points(res, "a"))
+    assert any("class Beta" in obj for obj in _points(res, "b"))

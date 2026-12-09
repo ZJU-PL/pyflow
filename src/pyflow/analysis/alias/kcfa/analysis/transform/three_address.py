@@ -953,12 +953,14 @@ class ThreeAddressTransformer(NodeTransformer):
                 blk.extend([ins1, ins2])
             else:
                 tmp_blk, tmp_t = self.split_expr(node.target)
-                ins1 = ast.AnnAssign(target=tmp_t, annotation=node.annotation, simple=1)
-                ast.copy_location(ins1, node)
+                blk.extend(tmp_blk)
+                if isinstance(tmp_t, ast.Name):
+                    ins1 = ast.AnnAssign(target=tmp_t, annotation=node.annotation, simple=1)
+                    ast.copy_location(ins1, node)
+                    blk.append(ins1)
                 ins2 = ast.Assign(targets=[tmp_t], value=v_elt)
                 ast.copy_location(ins2, node)
-                blk.extend([ins1, ins2])
-                blk.extend(tmp_blk)
+                blk.append(ins2)
         return blk
 
     def visit_TypeAlias(self, node):
@@ -1216,10 +1218,30 @@ class ThreeAddressTransformer(NodeTransformer):
         t_blk, test_elt = self.split_expr(node.test)
         b_blk = self.visit_stmt_list(node.body)
         o_blk = self.visit_stmt_list(node.orelse)
-        ins = ast.While(test=test_elt, body=b_blk, orelse=o_blk)
+        if not t_blk:
+            ins = ast.While(test=test_elt, body=b_blk, orelse=o_blk)
+            ast.copy_location(ins, node)
+            return [ins]
+        exit_body = list(o_blk)
+        brk = ast.Break()
+        ast.copy_location(brk, node)
+        exit_body.append(brk)
+        guard = ast.If(
+            test=test_elt,
+            body=[ast.copy_location(ast.Pass(), node)],
+            orelse=exit_body,
+        )
+        ast.copy_location(guard, node)
+        loop_body = list(t_blk)
+        loop_body.append(guard)
+        loop_body.extend(b_blk)
+        ins = ast.While(
+            test=self.const_colle.load(True),
+            body=loop_body,
+            orelse=[],
+        )
         ast.copy_location(ins, node)
-        t_blk.append(ins)
-        return t_blk
+        return [ins]
 
     def visit_If(self, node):
         # Flatten chained ``if / elif / ... / else`` iteratively so long
@@ -1270,7 +1292,7 @@ class ThreeAddressTransformer(NodeTransformer):
             return None if value is None else not value
         return None
 
-    def visit_With(self, node):
+    def _lower_with(self, node, with_cls):
         items = []
         for item in node.items:
             ctx_blk, ctx_e = self.split_expr(item.context_expr)
@@ -1288,39 +1310,19 @@ class ThreeAddressTransformer(NodeTransformer):
                 with_blk.extend(blk)
             else:
                 with_blk = blk
-            with_stmt = ast.With(
+            with_stmt = with_cls(
                 items=[ast.withitem(context_expr=ctx_e, optional_vars=tmp_s)], body=with_blk
             )
             ast.copy_location(with_stmt, node)
             blk = ctx_blk
             blk.append(with_stmt)
         return blk
+
+    def visit_With(self, node):
+        return self._lower_with(node, ast.With)
 
     def visit_AsyncWith(self, node):
-        items = []
-        for item in node.items:
-            ctx_blk, ctx_e = self.split_expr(item.context_expr)
-            tmp_l, tmp_s = self.tmp_gen()
-            if item.optional_vars is not None:
-                with_blk = self.resolve_single_Assign(item.optional_vars, tmp_l, item)
-                items.append((ctx_blk, ctx_e, tmp_s, with_blk))
-            else:
-                items.append((ctx_blk, ctx_e, tmp_s, None))
-        blk = self.visit_stmt_list(node.body)
-
-        for idx in range(len(items) - 1, -1, -1):
-            ctx_blk, ctx_e, tmp_s, with_blk = items[idx]
-            if with_blk is not None:
-                with_blk.extend(blk)
-            else:
-                with_blk = blk
-            with_stmt = ast.AsyncWith(
-                items=[ast.withitem(context_expr=ctx_e, optional_vars=tmp_s)], body=with_blk
-            )
-            ast.copy_location(with_stmt, node)
-            blk = ctx_blk
-            blk.append(with_stmt)
-        return blk
+        return self._lower_with(node, ast.AsyncWith)
 
     def visit_Raise(self, node):
         blk = []

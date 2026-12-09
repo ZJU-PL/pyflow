@@ -212,10 +212,23 @@ class IRTranslator:
         for src_var, tgt_var, site in plan.module_publish_copies:
             constraints.append(CopyConstraint(source=src_var, target=tgt_var, site=site))
 
+        self._connect_exception_handlers(statements, constraints)
+
+    def _connect_exception_handlers(
+        self, statements: List["IRStatement"], constraints: List["Constraint"]
+    ) -> None:
+        """Connect try bodies to explicit ``except`` handlers (skipping ``finally`` cleanup)."""
         positions = {
             stmt: index for index, stmt in enumerate(statements) if isinstance(stmt, Label)
         }
-        handlers = [stmt for stmt in statements if isinstance(stmt, IRCatchException)]
+        handlers = [
+            stmt
+            for stmt in statements
+            if isinstance(stmt, IRCatchException)
+            and (stmt.exception is not None or stmt.exception_ast is not None)
+        ]
+        if not handlers:
+            return
         caught = self._make_variable("$caught_exception")
         raised = self._make_variable("$raised_exception")
         for handler in handlers:
@@ -266,41 +279,10 @@ class IRTranslator:
         self, statements: List["IRStatement"], constraints: List["Constraint"]
     ) -> None:
         """Translate statements and connect try bodies to their handler bindings."""
-        positions = {
-            stmt: index for index, stmt in enumerate(statements) if isinstance(stmt, Label)
-        }
-        handlers = [stmt for stmt in statements if isinstance(stmt, IRCatchException)]
-
         for stmt in statements:
             constraints.extend(self._process_stmt(stmt))
 
-        caught = self._make_variable("$caught_exception")
-        raised = self._make_variable("$raised_exception")
-        for handler in handlers:
-            start = positions.get(handler.from_label)
-            end = positions.get(handler.to_label)
-            if start is None or end is None or end <= start:
-                continue
-            body = statements[start + 1 : end]
-            for stmt in body:
-                if isinstance(stmt, IRRaise):
-                    constraints.append(CopyConstraint(source=raised, target=caught))
-            implicit_operations = [stmt for stmt in body if may_raise_implicitly(stmt)]
-            for stmt in implicit_operations:
-                constraints.append(
-                    AllocConstraint(
-                        target=caught,
-                        alloc_site=AllocSite.from_ir_node(stmt, AllocKind.UNKNOWN),
-                    )
-                )
-            if implicit_operations:
-                constraints.append(
-                    SemanticGapConstraint(
-                        target=caught,
-                        kind="implicit_exceptions_unmodeled",
-                        message="implicit exception values are not modeled for this handler",
-                    )
-                )
+        self._connect_exception_handlers(statements, constraints)
 
     def translate_class(self, cls_stmt: IRClass) -> Tuple[Variable, List["Constraint"]]:
         """Translate class definition: allocate class object and bind methods."""

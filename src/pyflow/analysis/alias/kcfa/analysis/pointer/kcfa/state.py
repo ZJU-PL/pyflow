@@ -698,9 +698,11 @@ class PointerAnalysisState:
         if super_mask and (new_pts.objs_mask & super_mask):
             self._super_vars.add(raw_var)
 
-        self.dependencies.notify_growth(var)
-        if type(var) is Ctx and type(var.content) is FieldAccess:
-            self._notify_field_population(var.content)
+        self.dependencies.notify_growth(raw_var)
+        if var is not raw_var:
+            self.dependencies.notify_growth(var)
+        if type(raw_var) is Ctx and type(raw_var.content) is FieldAccess:
+            self._notify_field_population(raw_var.content)
 
         # Debug monitoring
         if self._debug_monitor and self._debug_monitor.enabled:
@@ -748,9 +750,11 @@ class PointerAnalysisState:
         super_mask = self.arena.super_mask
         if super_mask and (pts.objs_mask & super_mask):
             self._super_vars.add(raw_var)
-        self.dependencies.notify_growth(var)
-        if not pts.is_empty() and type(var) is Ctx and type(var.content) is FieldAccess:
-            self._notify_field_population(var.content)
+        self.dependencies.notify_growth(raw_var)
+        if var is not raw_var:
+            self.dependencies.notify_growth(var)
+        if not pts.is_empty() and type(raw_var) is Ctx and type(raw_var.content) is FieldAccess:
+            self._notify_field_population(raw_var.content)
         return True
 
     def has_field(

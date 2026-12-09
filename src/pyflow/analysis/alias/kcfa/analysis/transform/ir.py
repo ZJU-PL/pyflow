@@ -446,7 +446,21 @@ label_fin:
                 node,
             )
 
+        label_try = self.label_gen.gen()
+        self.stmts.append(label_try)
+        self.stmts.append(IRPass())
         self._visit_with_items(rest, body, node, enter_name, exit_name, is_async=is_async)
+        try_goto = Goto()
+        self.stmts.append(try_goto)
+        label_catch = self.label_gen.gen()
+        self.stmts.append(label_catch)
+        self.stmts.append(IRPass())
+        label_fin = self.label_gen.gen()
+        catch_fin = IRCatchException(None, label_try, label_catch, label_fin)
+        self.stmts.append(catch_fin)
+        self.stmts.append(label_fin)
+        self.stmts.append(IRPass())
+        try_goto.set_label(label_fin)
 
         exit_method_var = self._new_temporary("with_exit_method")
         self._emit_assign(
