@@ -440,8 +440,26 @@ class ThreeAddressTransformer(NodeTransformer):
         blk.insert(0, set_init)
         return blk, set_l
 
+    @staticmethod
+    def _contains_await(expr: Optional[ast.AST]) -> bool:
+        if expr is None:
+            return False
+        for node in ast.walk(expr):
+            if isinstance(node, ast.Await):
+                return True
+        return False
+
     def visit_GeneratorExp(self, node):
         (fn_name,) = self.tmp_func_gen(ctxs=[Load()])
+        is_async = (
+            any(getattr(comp, "is_async", 0) for comp in node.generators)
+            or self._contains_await(node.elt)
+            or any(
+                self._contains_await(cond)
+                for comp in node.generators
+                for cond in getattr(comp, "ifs", ())
+            )
+        )
 
         body = [ast.Expr(value=ast.Yield(value=node.elt))]
         for idx in range(len(node.generators) - 1, -1, -1):
@@ -451,7 +469,8 @@ class ThreeAddressTransformer(NodeTransformer):
         blk = self.visit_stmt_list(body)
         for ins in blk:
             ast.copy_location(ins, node)
-        fn = ast.FunctionDef(
+        fn_cls = ast.AsyncFunctionDef if is_async else ast.FunctionDef
+        fn = fn_cls(
             name=fn_name.id,
             args=ast.arguments(posonlyargs=[], args=[], kwonlyargs=[], kw_defaults=[], defaults=[]),
             body=blk,
@@ -459,6 +478,7 @@ class ThreeAddressTransformer(NodeTransformer):
             returns=None,
             type_comment=None,
         )
+        ast.copy_location(fn, node)
         call_elt = ast.Call(func=fn_name, args=[], keywords=[])
         ast.copy_location(call_elt, node)
         return [fn], call_elt
@@ -774,7 +794,9 @@ class ThreeAddressTransformer(NodeTransformer):
 
     def visit_AugAssign(self, node):
         inplace_name = self._INPLACE_OPS.get(type(node.op))
-        if inplace_name is None or not isinstance(node.target, ast.Name):
+        if inplace_name is None or not isinstance(
+            node.target, (ast.Name, ast.Attribute, ast.Subscript)
+        ):
             expand_stmt = ast.Assign(
                 targets=[node.target],
                 value=ast.BinOp(left=update_ctx(node.target, Load()), op=node.op, right=node.value),
@@ -782,19 +804,69 @@ class ThreeAddressTransformer(NodeTransformer):
             ast.copy_location(expand_stmt, node)
             return self.visit(expand_stmt)
 
+        prefix_blk = []
+        if isinstance(node.target, ast.Name):
+            read_target = ast.Name(id=node.target.id, ctx=Load())
+            write_target_factory = lambda val: ast.Assign(
+                targets=[ast.Name(id=node.target.id, ctx=Store())],
+                value=val,
+            )
+        elif isinstance(node.target, ast.Attribute):
+            b_blk, b_val = self.split_expr(node.target.value)
+            prefix_blk.extend(b_blk)
+            read_target = ast.Attribute(value=b_val, attr=node.target.attr, ctx=Load())
+            write_target_factory = lambda val: ast.Assign(
+                targets=[
+                    ast.Attribute(
+                        value=(
+                            ast.Name(id=b_val.id, ctx=Load())
+                            if isinstance(b_val, ast.Name)
+                            else b_val
+                        ),
+                        attr=node.target.attr,
+                        ctx=Store(),
+                    )
+                ],
+                value=val,
+            )
+        else:
+            b_blk, b_val = self.split_expr(node.target.value)
+            s_blk, s_val = (
+                self.visit(node.target.slice)
+                if isinstance(node.target.slice, ast.Slice)
+                else self.split_expr(node.target.slice)
+            )
+            prefix_blk.extend(b_blk)
+            prefix_blk.extend(s_blk)
+            read_target = ast.Subscript(value=b_val, slice=s_val, ctx=Load())
+            write_target_factory = lambda val: ast.Assign(
+                targets=[
+                    ast.Subscript(
+                        value=(
+                            ast.Name(id=b_val.id, ctx=Load())
+                            if isinstance(b_val, ast.Name)
+                            else b_val
+                        ),
+                        slice=(
+                            ast.Name(id=s_val.id, ctx=Load())
+                            if isinstance(s_val, ast.Name)
+                            else copy.deepcopy(s_val)
+                        ),
+                        ctx=Store(),
+                    )
+                ],
+                value=val,
+            )
+        ast.copy_location(read_target, node.target)
+
         rhs_blk, rhs_val = self.split_expr(node.value)
         orig_l, orig_s = self.tmp_gen()
-        orig_assign = ast.Assign(
-            targets=[orig_s],
-            value=ast.Name(id=node.target.id, ctx=Load()),
-        )
+        orig_assign = ast.Assign(targets=[orig_s], value=read_target)
         ast.copy_location(orig_assign, node)
         load_bin = ast.Name(id=orig_l.id, ctx=Load())
         load_inplace = ast.Name(id=orig_l.id, ctx=Load())
-        store_target = ast.Name(id=node.target.id, ctx=Store())
         ast.copy_location(load_bin, node.target)
         ast.copy_location(load_inplace, node.target)
-        ast.copy_location(store_target, node.target)
 
         tmp_l, tmp_s = self.tmp_gen()
         bin_assign = ast.Assign(
@@ -802,7 +874,7 @@ class ThreeAddressTransformer(NodeTransformer):
             value=ast.BinOp(left=load_bin, op=node.op, right=rhs_val),
         )
         ast.copy_location(bin_assign, node)
-        write_assign = ast.Assign(targets=[store_target], value=tmp_l)
+        write_assign = write_target_factory(tmp_l)
         ast.copy_location(write_assign, node)
 
         token = f"{getattr(node, 'lineno', 0)}_{getattr(node, 'col_offset', 0)}"
@@ -824,10 +896,7 @@ class ThreeAddressTransformer(NodeTransformer):
                 keywords=[],
             ),
         )
-        write_inplace = ast.Assign(
-            targets=[ast.Name(id=node.target.id, ctx=Store())],
-            value=call_tmp_l,
-        )
+        write_inplace = write_target_factory(call_tmp_l)
         choice_if = ast.If(
             test=ast.Name(id=f"$nondet_inplace_{token}", ctx=Load()),
             body=[write_assign],
@@ -837,6 +906,24 @@ class ThreeAddressTransformer(NodeTransformer):
         ast.copy_location(call_inplace, node)
         ast.copy_location(write_inplace, node)
         ast.copy_location(choice_if, node)
+        if not isinstance(node.target, ast.Name):
+            res_stmts = [
+                *prefix_blk,
+                *rhs_blk,
+                orig_assign,
+                bin_assign,
+                load_callee,
+                call_inplace,
+                choice_if,
+            ]
+            return (
+                self.visit_stmt_list([bin_assign, load_callee, call_inplace, choice_if])
+                if False
+                else (
+                    [*prefix_blk, *rhs_blk, orig_assign, bin_assign, load_callee, call_inplace]
+                    + self.visit_stmt_list([choice_if])
+                )
+            )
         return [*rhs_blk, orig_assign, bin_assign, load_callee, call_inplace, choice_if]
 
     def visit_Assign(self, node):

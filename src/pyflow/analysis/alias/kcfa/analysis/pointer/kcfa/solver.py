@@ -3337,17 +3337,11 @@ class PointerSolver:
                         return self._apply_module_summary(summary, context)
 
         self._modules.add(module_ir)
-        if getattr(self.config, "modular_summaries", True) and module_ir in self._active_scc:
-            module_ctx = (
-                self.context_selector.empty_context()
-                if self.context_selector is not None
-                else context
-            )
-            mod_alloc_site = AllocSite.from_ir_node(module_ir, AllocKind.MODULE)
-            module_obj = ModuleObject(module_ctx, mod_alloc_site, module_ir)
-        else:
-            module_ctx = context
-            module_obj = ModuleObject(context, alloc_site, module_ir)
+        module_ctx = (
+            self.context_selector.empty_context() if self.context_selector is not None else context
+        )
+        mod_alloc_site = AllocSite.from_ir_node(module_ir, AllocKind.MODULE)
+        module_obj = ModuleObject(module_ctx, mod_alloc_site, module_ir)
         self._module_objects[module_ir] = module_obj
 
         ctx_scope = Scope.new(module_obj, None, module_ctx, module_ir, None)
@@ -3682,10 +3676,12 @@ class PointerSolver:
                     )
                 elif isinstance(base_obj, CoroutineObject):
                     builtin_type = "generator"
-                elif (
-                    isinstance(base_obj, BuiltinFunctionObject)
-                    and base_obj.function_name in {"object", "type"}
-                    and c.field.name in {"__new__", "__init__"}
+                elif isinstance(base_obj, BuiltinFunctionObject) and (
+                    (
+                        base_obj.function_name in {"object", "type"}
+                        and c.field.name in {"__new__", "__init__"}
+                    )
+                    or (base_obj.function_name == "dict" and c.field.name == "fromkeys")
                 ):
                     # ``object.__new__(cls)`` / ``type.__new__(...)`` are the
                     # hooks custom ``__new__`` implementations call.
@@ -4547,6 +4543,8 @@ class PointerSolver:
         instance_ctx: AbstractContext,
         target_vars: Tuple[Any, ...] = (),
         target_scope: Optional[Scope] = None,
+        instance_obj: Optional[InstanceObject] = None,
+        on_field_change: Optional[Any] = None,
     ) -> Optional[PointsToSet]:
         """Read a dataclass field default from the analyzed class namespace.
 
@@ -4608,6 +4606,13 @@ class PointerSolver:
                     factory_field = state.raw_field(
                         field_scope, obj.context, obj, attr("default_factory")
                     )
+                    if on_field_change is not None:
+                        state.dependencies.subscribe(
+                            ("dataclass-field-attrs", class_obj, name, instance_obj, obj),
+                            (default_field, factory_field),
+                            on_field_change,
+                            run_initial=False,
+                        )
                     factory_values = [
                         value
                         for value in state.get_points_to(factory_field)
@@ -4641,6 +4646,73 @@ class PointerSolver:
                                         ),
                                     )
                                 )
+                            elif (
+                                target_vars
+                                and target_scope is not None
+                                and isinstance(
+                                    factory,
+                                    (
+                                        FunctionObject,
+                                        MethodObject,
+                                        ClassObject,
+                                        InstanceObject,
+                                        NativeObject,
+                                    ),
+                                )
+                            ):
+                                call_key = (
+                                    "dataclass-factory-call",
+                                    class_obj,
+                                    name,
+                                    instance_obj,
+                                    factory,
+                                    tuple(target_vars),
+                                )
+                                if call_key not in self._scheduled_optional_calls:
+                                    self._scheduled_optional_calls.add(call_key)
+                                    call_ctx = target_scope.context
+                                    callee_var = Variable(
+                                        name=(
+                                            f"$dataclass_factory_fn@{stable_token(class_obj)}:{name}"
+                                            f"@{stable_token(instance_obj)}@{stable_token(factory)}"
+                                        ),
+                                        kind=VariableKind.TEMPORARY,
+                                    )
+                                    callee_ctx = state.get_variable(
+                                        target_scope, call_ctx, callee_var
+                                    )
+                                    self.handle_new_points_to(
+                                        callee_ctx,
+                                        target_scope,
+                                        PointsToSet.singleton(factory, arena=state.arena),
+                                    )
+                                    result_var = Variable(
+                                        name=(
+                                            f"$dataclass_factory_res@{stable_token(class_obj)}:{name}"
+                                            f"@{stable_token(instance_obj)}@{stable_token(factory)}"
+                                        ),
+                                        kind=VariableKind.TEMPORARY,
+                                    )
+                                    result_ctx = state.get_variable(
+                                        target_scope, call_ctx, result_var
+                                    )
+                                    for dst in target_vars:
+                                        state._add_var_points_flow(result_ctx, dst)
+                                    self.add_constraint(
+                                        target_scope,
+                                        call_ctx,
+                                        CallConstraint(
+                                            callee=callee_var,
+                                            args=(),
+                                            kwargs=(),
+                                            target=result_var,
+                                            call_site=CallSite(
+                                                statement=class_obj.ir,
+                                                scope_name=class_obj.ir.get_qualname(),
+                                                index=41,
+                                            ),
+                                        ),
+                                    )
                             else:
                                 fallback_scope = target_scope or class_scope
                                 self.mark_semantic_incomplete(
@@ -4846,6 +4918,8 @@ class PointerSolver:
                                 instance_ctx,
                                 target_vars=(temp_ctx,),
                                 target_scope=instance_scope,
+                                instance_obj=instance_obj,
+                                on_field_change=fill_initvar,
                             )
                             if values is not None:
                                 self.handle_new_points_to(temp_ctx, instance_scope, values)
@@ -4897,6 +4971,8 @@ class PointerSolver:
                     instance_ctx,
                     target_vars=(field_ctx,),
                     target_scope=instance_scope,
+                    instance_obj=instance_obj,
+                    on_field_change=fill_default,
                 )
                 if defaults is None:
                     return

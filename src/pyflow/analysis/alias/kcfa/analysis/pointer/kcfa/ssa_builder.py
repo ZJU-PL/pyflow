@@ -36,7 +36,7 @@ from pyflow.analysis.alias.kcfa.ir.ir_statements import (
 )
 from .variable import Variable, VariableFactory, VariableKind
 
-__all__ = ["SSAScopePlan", "build_ssa_scope_plan"]
+__all__ = ["SSAScopePlan", "build_ssa_scope_plan", "may_raise_implicitly"]
 
 UNDEF = -1
 ENTRY_VER = 0
@@ -64,7 +64,8 @@ def _is_eligible_name(name: Optional[str]) -> bool:
     return True
 
 
-def _may_raise_implicitly(stmt: IRStatement) -> bool:
+def may_raise_implicitly(stmt: IRStatement) -> bool:
+    """Return whether ``stmt`` can raise without an explicit ``raise``."""
     if isinstance(
         stmt,
         (
@@ -82,22 +83,12 @@ def _may_raise_implicitly(stmt: IRStatement) -> bool:
             IRRaise,
             IRFunc,
             IRClass,
+            IRCopy,
         ),
     ):
         return True
     if isinstance(stmt, IRAssign):
-        return isinstance(
-            stmt.get_rval(),
-            (
-                ast.Attribute,
-                ast.Subscript,
-                ast.BinOp,
-                ast.UnaryOp,
-                ast.Compare,
-                ast.Call,
-                ast.Await,
-            ),
-        )
+        return not isinstance(stmt.get_rval(), ast.Constant)
     return False
 
 
@@ -480,7 +471,7 @@ def _build_exception_aware_cfg(
 
         handlers = exc_at[i]
         fin_handlers = fin_at[i]
-        may_raise = handlers and _may_raise_implicitly(stmt)
+        may_raise = handlers and may_raise_implicitly(stmt)
         is_ret_in_fin = isinstance(stmt, IRReturn) and bool(fin_handlers)
 
         if may_raise:

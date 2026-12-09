@@ -478,10 +478,12 @@ class BuiltinAPIHandler:
             "copy": self._handle_container_binop,
             "union": self._handle_container_binop,
             "pop": self._handle_container_pop,
-            "send": self._handle_generic_method,
+            "send": self._handle_generator_send,
             "throw": self._handle_generic_method,
-            "sort": self._handle_generic_method,
+            "sort": self._handle_list_sort,
             "reverse": self._handle_generic_method,
+            "fromkeys": self._handle_dict_fromkeys,
+            "asend": self._handle_async_generator_send,
             # Dict methods
             "get": self._handle_dict_get,
             "setdefault": self._handle_dict_setdefault,
@@ -507,7 +509,7 @@ class BuiltinAPIHandler:
             "truncate": self._handle_generic_method,
             "__enter__": self._handle_enter_method,
             "__exit__": self._handle_generic_method,
-            "__next__": self._handle_generic_method,
+            "__next__": self._handle_generator_next,
             "__aiter__": self._handle_async_generator_iter,
             "__anext__": self._handle_async_generator_next,
             "__new__": self._handle_generic_method,
@@ -2343,18 +2345,135 @@ class BuiltinAPIHandler:
 
         return constraints
 
+    def _emit_key_callback_calls(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        item_vars: Tuple["Variable", ...],
+    ) -> None:
+        """Invoke a ``key=`` callback passed to ``sorted``, ``min``, ``max``, or ``list.sort``."""
+        solver = self._solver
+        if solver is None or not item_vars:
+            return
+        key_var = next((val for name, val in call.kwargs if name == "key"), None)
+        if key_var is None:
+            return
+        key_ctx = self.state.get_variable(scope, context, key_var)
+        filtered_key = self._make_temp_var("key_fn", call)
+        filtered_ctx = self.state.get_variable(scope, context, filtered_key)
+        emitted_call = False
+
+        def dispatch_key_fn() -> None:
+            nonlocal emitted_call
+            key_pts = self.state.get_points_to(key_ctx)
+            callable_objs = [
+                obj
+                for obj in key_pts
+                if not (isinstance(obj, ConstantObject) and obj.value is None)
+            ]
+            if not callable_objs:
+                return
+            solver.handle_new_points_to(
+                filtered_ctx,
+                scope,
+                PointsToSet.from_objects(callable_objs, arena=self.state.arena),
+            )
+            if emitted_call:
+                return
+            emitted_call = True
+            for idx, item_var in enumerate(item_vars):
+                result_var = self._make_temp_var(f"key_result_{idx}", call)
+                solver.add_constraint(
+                    scope,
+                    context,
+                    CallConstraint(
+                        callee=filtered_key,
+                        args=(item_var,),
+                        kwargs=(),
+                        target=result_var,
+                        call_site=call.call_site,
+                    ),
+                )
+
+        self._defer_on_source(
+            ("key-callback", scope, context, call),
+            scope,
+            context,
+            key_var,
+            dispatch_key_fn,
+        )
+
+    def _handle_list_sort(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        method_obj: "BuiltinMethodObject",
+    ) -> List["Constraint"]:
+        """Handle list.sort(*, key=None, reverse=False)."""
+        constraints: List["Constraint"] = []
+        if method_obj.receiver_var is not None:
+            elem_var = self._make_temp_var("sort_elem", call)
+            constraints.append(
+                LoadConstraint(
+                    base=method_obj.receiver_var,
+                    field=elem(),
+                    target=elem_var,
+                )
+            )
+            self._emit_key_callback_calls(scope, context, call, (elem_var,))
+        return constraints
+
+    def _handle_dict_fromkeys(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        method_obj: "BuiltinMethodObject",
+    ) -> List["Constraint"]:
+        """Handle ``dict.fromkeys(iterable, value=None)``."""
+        recv = method_obj.receiver
+        is_dict_ctor = (
+            isinstance(recv, BuiltinFunctionObject) and recv.function_name == "dict"
+        ) or (isinstance(recv, BuiltinClassObject) and recv.builtin_name == "dict")
+        if not is_dict_ctor:
+            return self._handle_generic_method(scope, context, call, method_obj)
+        constraints: List["Constraint"] = []
+        if not call.target or not call.args:
+            return constraints
+        alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.DICT)
+        constraints.append(AllocConstraint(target=call.target, alloc_site=alloc_site))
+        key_var = self._make_temp_var("fromkeys_key", call)
+        constraints.append(LoadConstraint(base=call.args[0], field=elem(), target=key_var))
+        constraints.append(StoreConstraint(base=call.target, field=dict_keys(), source=key_var))
+        if len(call.args) > 1:
+            value_var = call.args[1]
+        else:
+            value_var = self._make_temp_var("fromkeys_default", call)
+            default_ctx = self.state.get_variable(scope, context, value_var)
+            none_obj = ConstantObject(context, AllocSite(call.stmt, AllocKind.CONSTANT), None)
+            self.state._worklist.add(
+                (
+                    scope,
+                    self.state.normal_node(default_ctx),
+                    PointsToSet.singleton(none_obj, arena=self.state.arena),
+                )
+            )
+        constraints.append(StoreConstraint(base=call.target, field=elem(), source=value_var))
+        constraints.append(StoreConstraint(base=call.target, field=elem_only(), source=value_var))
+        return constraints
+
     def _handle_sorted(
         self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
     ) -> List["Constraint"]:
-        """Handle sorted(iterable).
+        """Handle sorted(iterable, *, key=None, reverse=False).
 
-        Creates new list with elements from iterable.
+        Creates new list with elements from iterable and invokes key callbacks.
         """
         constraints = []
 
-        if call.target and len(call.args) > 0:
-            alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.LIST)
-            constraints.append(AllocConstraint(target=call.target, alloc_site=alloc_site))
+        if len(call.args) > 0:
             elem_var = self._make_temp_var("sorted_elem", call)
             constraints.append(
                 LoadConstraint(
@@ -2363,13 +2482,17 @@ class BuiltinAPIHandler:
                     target=elem_var,
                 )
             )
-            constraints.append(
-                StoreConstraint(
-                    base=call.target,
-                    field=elem(),
-                    source=elem_var,
+            self._emit_key_callback_calls(scope, context, call, (elem_var,))
+            if call.target:
+                alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.LIST)
+                constraints.append(AllocConstraint(target=call.target, alloc_site=alloc_site))
+                constraints.append(
+                    StoreConstraint(
+                        base=call.target,
+                        field=elem(),
+                        source=elem_var,
+                    )
                 )
-            )
 
         return constraints
 
@@ -2384,13 +2507,22 @@ class BuiltinAPIHandler:
         reported itself complete.
         """
         constraints: List["Constraint"] = []
-        if not call.target or not call.args:
+        if not call.args:
             return constraints
         if len(call.args) > 1:
-            for argument in call.args:
-                constraints.append(CopyConstraint(source=argument, target=call.target))
+            self._emit_key_callback_calls(scope, context, call, call.args)
+            if call.target:
+                for argument in call.args:
+                    constraints.append(CopyConstraint(source=argument, target=call.target))
         else:
-            constraints.append(LoadConstraint(base=call.args[0], field=elem(), target=call.target))
+            item_var = self._make_temp_var("minmax_elem", call)
+            constraints.append(LoadConstraint(base=call.args[0], field=elem(), target=item_var))
+            self._emit_key_callback_calls(scope, context, call, (item_var,))
+            if call.target:
+                constraints.append(CopyConstraint(source=item_var, target=call.target))
+                default_var = next((val for name, val in call.kwargs if name == "default"), None)
+                if default_var is not None:
+                    constraints.append(CopyConstraint(source=default_var, target=call.target))
         return constraints
 
     def _handle_range(
@@ -3622,6 +3754,57 @@ class BuiltinAPIHandler:
 
         return constraints
 
+    def _handle_generator_next(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        method_obj: "BuiltinMethodObject",
+    ) -> List["Constraint"]:
+        """Model ``generator.__next__()`` yielding from ``elem()``."""
+        if not isinstance(method_obj.receiver, GeneratorObject):
+            return self._handle_generic_method(scope, context, call, method_obj)
+        if call.target is None or method_obj.receiver_var is None:
+            return []
+        return [
+            LoadConstraint(
+                base=method_obj.receiver_var,
+                field=elem(),
+                target=call.target,
+            )
+        ]
+
+    def _handle_generator_send(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        method_obj: "BuiltinMethodObject",
+    ) -> List["Constraint"]:
+        """Model ``generator.send(value)`` writing ``$sent`` and returning ``elem()``."""
+        if not isinstance(method_obj.receiver, GeneratorObject):
+            return self._handle_generic_method(scope, context, call, method_obj)
+        if method_obj.receiver_var is None:
+            return []
+        constraints: List["Constraint"] = []
+        if len(call.args) > 0:
+            constraints.append(
+                StoreConstraint(
+                    base=method_obj.receiver_var,
+                    field=attr("$sent"),
+                    source=call.args[0],
+                )
+            )
+        if call.target is not None:
+            constraints.append(
+                LoadConstraint(
+                    base=method_obj.receiver_var,
+                    field=elem(),
+                    target=call.target,
+                )
+            )
+        return constraints
+
     def _handle_async_generator_iter(
         self,
         scope: "Scope",
@@ -3666,6 +3849,28 @@ class BuiltinAPIHandler:
                 source=yielded_var,
             ),
         ]
+
+    def _handle_async_generator_send(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        method_obj: "BuiltinMethodObject",
+    ) -> List["Constraint"]:
+        """Model ``async_generator.asend(value)``."""
+        if not isinstance(method_obj.receiver, GeneratorObject):
+            return self._handle_generic_method(scope, context, call, method_obj)
+        constraints: List["Constraint"] = []
+        if method_obj.receiver_var is not None and len(call.args) > 0:
+            constraints.append(
+                StoreConstraint(
+                    base=method_obj.receiver_var,
+                    field=attr("$sent"),
+                    source=call.args[0],
+                )
+            )
+        constraints.extend(self._handle_async_generator_next(scope, context, call, method_obj))
+        return constraints
 
 
 # Maintain backward compatibility with old BuiltinSummaryManager

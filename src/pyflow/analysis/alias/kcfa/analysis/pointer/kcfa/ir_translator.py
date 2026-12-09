@@ -13,11 +13,12 @@ from .constraints import *
 from .config import Config
 from .context import CallSite
 from .variable import Variable, VariableFactory, VariableKind
-from .heap_model import dict_keys, elem, attr, key
+from .heap_model import dict_keys, elem, elem_only, attr, key
 from .builtin_types import BUILTIN_EXCEPTION_NAMES
 from pyflow.analysis.alias.kcfa.ir.ir_statements import *
 from .object import AllocSite, AllocKind
 from .stable_key import stable_token
+from .ssa_builder import may_raise_implicitly
 
 logger = logging.getLogger(__name__)
 
@@ -226,7 +227,7 @@ class IRTranslator:
             for stmt in body:
                 if isinstance(stmt, IRRaise):
                     constraints.append(CopyConstraint(source=raised, target=caught))
-            implicit_operations = [stmt for stmt in body if self._may_raise_implicitly(stmt)]
+            implicit_operations = [stmt for stmt in body if may_raise_implicitly(stmt)]
             for stmt in implicit_operations:
                 constraints.append(
                     AllocConstraint(
@@ -261,44 +262,6 @@ class IRTranslator:
                 return True
         return False
 
-    @staticmethod
-    def _may_raise_implicitly(stmt: "IRStatement") -> bool:
-        """Whether the operation can raise without an explicit ``raise``."""
-        if isinstance(
-            stmt,
-            (
-                IRCall,
-                IRImport,
-                IRDel,
-                IRLoadAttr,
-                IRStoreAttr,
-                IRLoadSubscr,
-                IRStoreSubscr,
-                JumpIfTrue,
-                JumpIfFalse,
-                IRYield,
-                IRAwait,
-                IRRaise,
-                IRFunc,
-                IRClass,
-            ),
-        ):
-            return True
-        if isinstance(stmt, IRAssign):
-            return isinstance(
-                stmt.get_rval(),
-                (
-                    ast.Attribute,
-                    ast.Subscript,
-                    ast.BinOp,
-                    ast.UnaryOp,
-                    ast.Compare,
-                    ast.Call,
-                    ast.Await,
-                ),
-            )
-        return False
-
     def _translate_statements(
         self, statements: List["IRStatement"], constraints: List["Constraint"]
     ) -> None:
@@ -322,7 +285,7 @@ class IRTranslator:
             for stmt in body:
                 if isinstance(stmt, IRRaise):
                     constraints.append(CopyConstraint(source=raised, target=caught))
-            implicit_operations = [stmt for stmt in body if self._may_raise_implicitly(stmt)]
+            implicit_operations = [stmt for stmt in body if may_raise_implicitly(stmt)]
             for stmt in implicit_operations:
                 constraints.append(
                     AllocConstraint(
@@ -997,6 +960,77 @@ class IRTranslator:
                             StoreConstraint(base=target_var, field=elem(), source=elem_var)
                         )
 
+        elif isinstance(rval, ast.JoinedStr):
+            alloc_site = AllocSite.from_ir_node(stmt, AllocKind.UNKNOWN)
+            constraints.append(AllocConstraint(target=target_var, alloc_site=alloc_site))
+            call_site = CallSite(statement=stmt, scope_name=self._get_current_scope_label())
+            empty_spec_var = None
+            pending_fvalues = [
+                part for part in getattr(rval, "values", ()) if isinstance(part, ast.FormattedValue)
+            ]
+            fvalues: List[ast.FormattedValue] = []
+            while pending_fvalues:
+                part = pending_fvalues.pop(0)
+                fvalues.append(part)
+                spec = getattr(part, "format_spec", None)
+                if isinstance(spec, ast.JoinedStr):
+                    pending_fvalues.extend(
+                        nested
+                        for nested in getattr(spec, "values", ())
+                        if isinstance(nested, ast.FormattedValue)
+                    )
+            for idx, part in enumerate(fvalues):
+                if not isinstance(part.value, ast.Name):
+                    continue
+                val_var = self._make_variable(part.value.id)
+                if part.conversion in (114, 97):
+                    dunders = ("__repr__",)
+                elif part.conversion == 115:
+                    dunders = ("__str__", "__repr__")
+                else:
+                    dunders = ("__format__", "__str__", "__repr__")
+                for dunder in dunders:
+                    callee_var = self._make_variable(
+                        f"$optional_callee@fstr_{dunder}:{stable_token(stmt)}_{idx}"
+                    )
+                    constraints.append(
+                        AttrReadConstraint(
+                            base=val_var,
+                            attr=dunder,
+                            target=callee_var,
+                            call_site=call_site,
+                        )
+                    )
+                    args: Tuple[Variable, ...] = ()
+                    if dunder == "__format__":
+                        if empty_spec_var is None:
+                            empty_spec_name = f"$fstr_spec_{stable_token(stmt)}"
+                            empty_spec_var = self._make_variable(empty_spec_name)
+                            spec_assign = IRAssign(
+                                ast.Assign(
+                                    targets=[ast.Name(id=empty_spec_name, ctx=ast.Store())],
+                                    value=ast.Constant(value=""),
+                                )
+                            )
+                            constraints.append(
+                                AllocConstraint(
+                                    target=empty_spec_var,
+                                    alloc_site=AllocSite.from_ir_node(
+                                        spec_assign, AllocKind.CONSTANT
+                                    ),
+                                )
+                            )
+                        args = (empty_spec_var,)
+                    constraints.append(
+                        CallConstraint(
+                            callee=callee_var,
+                            args=args,
+                            kwargs=(),
+                            target=None,
+                            call_site=call_site,
+                        )
+                    )
+
         elif isinstance(rval, ast.Constant):
             alloc_site = AllocSite.from_ir_node(stmt, AllocKind.CONSTANT)
             constraints.append(AllocConstraint(target=target_var, alloc_site=alloc_site))
@@ -1522,32 +1556,62 @@ class IRTranslator:
 
         # Extract index variable for dynamic field resolution
         index_expr = stmt.get_slice()
-        if hasattr(index_expr, "id"):
-            index_var = self._make_variable(index_expr.id)
-        else:
-            # For non-name indexes (constants, etc.), create a temporary
-            index_name = f"$index_{stable_token(stmt)}"
+        call_site = CallSite(statement=stmt, scope_name=self._get_current_scope_label())
+        if isinstance(index_expr, ast.Slice):
+            # A slice assignment writes elements of ``value_var`` at arbitrary
+            # positions in ``container_var``, rather than storing the RHS
+            # container itself.  Mirror the element transfer into both
+            # ``elem()`` and ``elem_only()`` so positional reads remain sound.
+            index_name = f"$slice_index_{stable_token(stmt)}"
             index_var = self._make_variable(index_name)
-            if isinstance(index_expr, ast.Constant):
-                const_assign = IRAssign(
-                    ast.Assign(
-                        targets=[ast.Name(id=index_name, ctx=ast.Store())],
-                        value=index_expr,
-                    )
+            slice_assign = IRAssign(
+                ast.Assign(
+                    targets=[ast.Name(id=index_name, ctx=ast.Store())],
+                    value=ast.Constant(value=None),
                 )
-                const_alloc = AllocSite.from_ir_node(const_assign, AllocKind.CONSTANT)
-                constraints.append(AllocConstraint(target=index_var, alloc_site=const_alloc))
+            )
+            constraints.append(
+                AllocConstraint(
+                    target=index_var,
+                    alloc_site=AllocSite.from_ir_node(slice_assign, AllocKind.UNKNOWN),
+                )
+            )
+            slice_elem_var = self._make_variable(f"$slice_store_elem@{stable_token(stmt)}")
+            constraints.append(LoadConstraint(base=value_var, field=elem(), target=slice_elem_var))
+            constraints.append(
+                StoreConstraint(base=container_var, field=elem(), source=slice_elem_var)
+            )
+            constraints.append(
+                StoreConstraint(base=container_var, field=elem_only(), source=slice_elem_var)
+            )
+        else:
+            if hasattr(index_expr, "id"):
+                index_var = self._make_variable(index_expr.id)
+            else:
+                # For non-name indexes (constants, etc.), create a temporary
+                index_name = f"$index_{stable_token(stmt)}"
+                index_var = self._make_variable(index_name)
+                if isinstance(index_expr, ast.Constant):
+                    const_assign = IRAssign(
+                        ast.Assign(
+                            targets=[ast.Name(id=index_name, ctx=ast.Store())],
+                            value=index_expr,
+                        )
+                    )
+                    const_alloc = AllocSite.from_ir_node(const_assign, AllocKind.CONSTANT)
+                    constraints.append(AllocConstraint(target=index_var, alloc_site=const_alloc))
 
-        # Generate StoreSubscrConstraint with index variable for dynamic resolution
-        constraints.append(
-            StoreSubscrConstraint(base=container_var, index=index_var, source=value_var)
-        )
-        if not self.config.index_sensitive:
-            constraints.append(StoreConstraint(base=container_var, field=elem(), source=value_var))
+            # Generate StoreSubscrConstraint with index variable for dynamic resolution
+            constraints.append(
+                StoreSubscrConstraint(base=container_var, index=index_var, source=value_var)
+            )
+            if not self.config.index_sensitive:
+                constraints.append(
+                    StoreConstraint(base=container_var, field=elem(), source=value_var)
+                )
 
         # Also generate __setitem__ call for custom container types
         setitem_method_var = self._make_variable(f"$optional_callee@setitem:{stable_token(stmt)}")
-        call_site = CallSite(statement=stmt, scope_name=self._get_current_scope_label())
         constraints.append(
             AttrReadConstraint(
                 base=container_var,

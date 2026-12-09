@@ -246,6 +246,7 @@ class ContainerProcessor(Processor):
         # An empty index set means "the index is not known", not "no store
         # happens": keep the write visible through the generic element cell.
         unknown_index = len(pts) == 0
+        negative_int_index = False
         stored_elem = False
         for index_obj in pts:
             if isinstance(index_obj, ConstantObject):
@@ -254,11 +255,17 @@ class ContainerProcessor(Processor):
                     scope, scope.context, StoreConstraint(c.base, field, c.source)
                 )
                 stored_elem = True
+                if (
+                    isinstance(index_obj.value, int)
+                    and not isinstance(index_obj.value, bool)
+                    and index_obj.value < 0
+                ):
+                    negative_int_index = True
             else:
                 unknown_index = True
         if unknown_index or stored_elem:
             solver.add_constraint(scope, scope.context, StoreConstraint(c.base, elem(), c.source))
-        if unknown_index:
+        if unknown_index or negative_int_index:
             solver.add_constraint(
                 scope, scope.context, StoreConstraint(c.base, elem_only(), c.source)
             )

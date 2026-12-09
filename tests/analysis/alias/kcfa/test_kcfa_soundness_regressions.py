@@ -1228,3 +1228,204 @@ val = m_b.VALUE
             worklist_seed=seed,
         ).run()
         assert any("DeepTag()" in obj for obj in _points(res, "val"))
+
+
+def test_async_generator_expression_and_send_asend_flow():
+    code = """
+import asyncio
+
+class Tag: pass
+class Ack: pass
+
+async def produce(x):
+    return x
+
+async def run():
+    gen = (await produce(x) for x in [Tag()])
+    async for item in gen:
+        gen_out = item
+    return gen_out
+
+res_coro = asyncio.run(run())
+
+def relay():
+    val = yield Ack()
+    yield val
+
+g = relay()
+first_val = g.__next__()
+sent_out = g.send(Tag())
+
+async def arelay():
+    v = yield Ack()
+    yield v
+
+ag = arelay()
+async def consume_async():
+    a = await ag.asend(Tag())
+    return a
+
+ares = asyncio.run(consume_async())
+"""
+    res = PointerAnalysis(code).run()
+    assert any("Tag()" in obj for obj in _points(res, "res_coro"))
+    assert any("Ack()" in obj for obj in _points(res, "first_val"))
+    assert any("Tag()" in obj for obj in _points(res, "sent_out"))
+    assert any("Tag()" in obj for obj in _points(res, "ares"))
+
+
+def test_augassign_on_attribute_and_subscript_dispatches_inplace_dunders():
+    code = """
+class Tag: pass
+
+class Box:
+    def __init__(self, v):
+        self.v = v
+    def __iadd__(self, other):
+        return Box(other)
+
+class Holder:
+    def __init__(self):
+        self.inner = Box(object())
+
+h = Holder()
+h.inner += Tag()
+attr_out = h.inner.v
+
+d = {"k": Box(object())}
+d["k"] += Tag()
+sub_out = d["k"].v
+"""
+    res = PointerAnalysis(code).run()
+    assert any("Tag()" in obj for obj in _points(res, "attr_out"))
+    assert any("Tag()" in obj for obj in _points(res, "sub_out"))
+
+
+def test_builtin_fromkeys_key_callbacks_default_and_slice_negative_store():
+    code = """
+class TagA: pass
+class TagB: pass
+class TagC: pass
+class KeySeen: pass
+class KeyName: pass
+
+seen_sort = []
+seen_min = []
+seen_lsort = []
+
+def key_sort(x):
+    seen_sort.append(x)
+    return 0
+
+def key_min(x):
+    seen_min.append(x)
+    return 0
+
+def key_lsort(x):
+    seen_lsort.append(x)
+    return 0
+
+s_res = sorted([TagA()], key=key_sort)
+s_none = sorted([TagB()], key=None)
+m_res = min([], default=TagC(), key=key_min)
+m_key = min([TagA()], key=key_min)
+xs = [TagA(), TagB()]
+xs.sort(key=key_lsort)
+
+s_out = s_res[0]
+s_none_out = s_none[0]
+xs_out = xs[0]
+seen_sort_out = seen_sort[0]
+seen_min_out = seen_min[0]
+seen_lsort_out = seen_lsort[0]
+
+mapped = dict.fromkeys([KeyName()], TagA())
+mapped_val = mapped["missing_or_dyn"]
+
+arr = [TagA(), TagB()]
+arr[0:1] = [TagC()]
+slice_out = arr[0]
+
+arr2 = [TagA(), TagB()]
+arr2[-1] = TagC()
+neg_out = arr2[1]
+"""
+    res = PointerAnalysis(code).run()
+    assert any("TagA()" in obj for obj in _points(res, "s_out"))
+    assert any("TagB()" in obj for obj in _points(res, "s_none_out"))
+    assert any("TagC()" in obj for obj in _points(res, "m_res"))
+    assert any("TagA()" in obj for obj in _points(res, "m_key"))
+    assert any("TagA()" in obj for obj in _points(res, "xs_out"))
+    assert any("TagA()" in obj for obj in _points(res, "seen_sort_out"))
+    assert any("TagA()" in obj for obj in _points(res, "seen_min_out"))
+    assert any("TagA()" in obj for obj in _points(res, "seen_lsort_out"))
+    assert any("TagA()" in obj for obj in _points(res, "mapped_val"))
+    assert any("TagC()" in obj for obj in _points(res, "slice_out"))
+    assert any("TagC()" in obj for obj in _points(res, "neg_out"))
+
+
+def test_dataclass_custom_default_factory_fstring_and_try_nameerror():
+    code = """
+from dataclasses import dataclass, field
+
+class FactoryTag: pass
+class FmtTag: pass
+
+def make_items():
+    return [FactoryTag()]
+
+@dataclass
+class Bag:
+    items: list = field(default_factory=make_items)
+
+b = Bag()
+dc_out = b.items[0]
+
+fmt_seen = []
+class Printable:
+    def __str__(self):
+        fmt_seen.append(FmtTag())
+        return "ok"
+
+txt = f"{Printable()}"
+fmt_out = fmt_seen[0]
+
+try:
+    compat_types = (int, unresolved_long_name)
+except NameError:
+    compat_types = (int,)
+compat_int = compat_types[-1]
+"""
+    res = PointerAnalysis(code).run()
+    assert any("FactoryTag()" in obj for obj in _points(res, "dc_out"))
+    assert any("FmtTag()" in obj for obj in _points(res, "fmt_out"))
+    assert any("int" in obj for obj in _points(res, "compat_int"))
+
+
+def test_canonical_module_object_order_independent_across_from_imports(tmp_path):
+    pkg = tmp_path / "modpkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("")
+    (pkg / "sub.py").write_text("class A: pass\nclass B: pass\n")
+    entry = tmp_path / "main.py"
+    entry.write_text("""
+from modpkg.sub import A
+from modpkg.sub import B
+import modpkg.sub as sub_mod
+
+a_cls = A
+b_cls = B
+m_ref = sub_mod
+""")
+    base = PointerAnalysis.from_project(
+        entry, project_path=tmp_path, worklist_policy="fifo", worklist_seed=0
+    ).run()
+    base_m = _points(base, "m_ref")
+    assert len(base_m) == 1
+    for pol, seed in [("lifo", 0), ("random", 7), ("random", 42)]:
+        res = PointerAnalysis.from_project(
+            entry, project_path=tmp_path, worklist_policy=pol, worklist_seed=seed
+        ).run()
+        assert _points(res, "m_ref") == base_m
+        assert _points(res, "a_cls") == _points(base, "a_cls")
+        assert _points(res, "b_cls") == _points(base, "b_cls")
