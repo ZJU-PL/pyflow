@@ -140,3 +140,25 @@ class singledispatchmethod:
             return result
 
         return wrapper
+
+
+class partialmethod:
+    """Descriptor wrapper matching ``functools.partialmethod``."""
+
+    def __init__(self, func, *args, **keywords):
+        self.func = func
+        self.args = args
+        self.keywords = keywords
+
+    def __get__(self, obj, cls=None):
+        if obj is None:
+
+            def _method(target, *args, **keywords):
+                return self.func(target, *self.args, *args, **self.keywords, **keywords)
+
+            return _method
+
+        def _bound(*args, **keywords):
+            return self.func(obj, *self.args, *args, **self.keywords, **keywords)
+
+        return _bound

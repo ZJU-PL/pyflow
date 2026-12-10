@@ -194,7 +194,9 @@ class AttributeResolver(Processor):
                 self._install_class_lookup(
                     solver, scope, base_obj, attr("__class_getitem__"), target_ctx
                 )
-                if not self._class_declares(base_obj, "__class_getitem__"):
+                if not self._class_declares(
+                    base_obj, "__class_getitem__"
+                ) and not solver._is_enum_class(base_obj):
                     # ``typing.Generic`` / PEP 585 aliases are native.  A
                     # sound over-approximation of ``Box[int]`` is ``Box``;
                     # otherwise generic-alias construction produced nothing.

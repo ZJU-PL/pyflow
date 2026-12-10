@@ -2292,7 +2292,41 @@ class BuiltinAPIHandler:
                     source=tuple_var,
                 )
             )
-            for idx, iterable_var in enumerate(call.args):
+            has_starred = any(call.starred)
+            for idx, (iterable_var, is_starred) in enumerate(call.iter_args()):
+                if is_starred:
+                    outer_var = self._make_temp_var(f"zip_star_outer_{idx}", call)
+                    inner_var = self._make_temp_var(f"zip_star_inner_{idx}", call)
+                    constraints.extend(
+                        self._emit_iterable_elem_reads(
+                            scope,
+                            context,
+                            call,
+                            iterable_var,
+                            outer_var,
+                            f"zip_star_{idx}",
+                            note_target=call.target,
+                        )
+                    )
+                    constraints.extend(
+                        self._emit_iterable_elem_reads(
+                            scope,
+                            context,
+                            call,
+                            outer_var,
+                            inner_var,
+                            f"zip_star_elem_{idx}",
+                            note_target=call.target,
+                        )
+                    )
+                    constraints.append(
+                        StoreConstraint(
+                            base=tuple_var,
+                            field=elem(),
+                            source=inner_var,
+                        )
+                    )
+                    continue
                 elem_var = self._make_temp_var(f"zip_elem_{idx}", call)
                 constraints.extend(
                     self._emit_iterable_elem_reads(
@@ -2305,13 +2339,14 @@ class BuiltinAPIHandler:
                         note_target=call.target,
                     )
                 )
-                constraints.append(
-                    StoreConstraint(
-                        base=tuple_var,
-                        field=key(idx),
-                        source=elem_var,
+                if not has_starred:
+                    constraints.append(
+                        StoreConstraint(
+                            base=tuple_var,
+                            field=key(idx),
+                            source=elem_var,
+                        )
                     )
-                )
                 constraints.append(
                     StoreConstraint(
                         base=tuple_var,
@@ -2334,7 +2369,52 @@ class BuiltinAPIHandler:
             constraints.append(AllocConstraint(target=call.target, alloc_site=alloc_site))
             func_var = call.args[0]
             elem_vars = []
-            for idx, iterable_var in enumerate(call.args[1:]):
+            call_starred = []
+            for idx, (iterable_var, is_starred) in enumerate(call.iter_args()):
+                if idx == 0:
+                    continue
+                if is_starred:
+                    outer_var = self._make_temp_var(f"map_star_outer_{idx}", call)
+                    inner_var = self._make_temp_var(f"map_star_inner_{idx}", call)
+                    starred_list_var = self._make_temp_var(f"map_star_list_{idx}", call)
+                    constraints.extend(
+                        self._emit_iterable_elem_reads(
+                            scope,
+                            context,
+                            call,
+                            iterable_var,
+                            outer_var,
+                            f"map_star_{idx}",
+                            note_target=call.target,
+                        )
+                    )
+                    constraints.extend(
+                        self._emit_iterable_elem_reads(
+                            scope,
+                            context,
+                            call,
+                            outer_var,
+                            inner_var,
+                            f"map_star_elem_{idx}",
+                            note_target=call.target,
+                        )
+                    )
+                    constraints.append(
+                        AllocConstraint(
+                            target=starred_list_var,
+                            alloc_site=AllocSite(stmt=call.stmt, kind=AllocKind.LIST),
+                        )
+                    )
+                    constraints.append(
+                        StoreConstraint(
+                            base=starred_list_var,
+                            field=elem(),
+                            source=inner_var,
+                        )
+                    )
+                    elem_vars.append(starred_list_var)
+                    call_starred.append(True)
+                    continue
                 elem_var = self._make_temp_var(f"map_elem_{idx}", call)
                 constraints.extend(
                     self._emit_iterable_elem_reads(
@@ -2348,6 +2428,7 @@ class BuiltinAPIHandler:
                     )
                 )
                 elem_vars.append(elem_var)
+                call_starred.append(False)
             result_var = self._make_temp_var("map_result", call)
             constraints.append(
                 CallConstraint(
@@ -2356,6 +2437,7 @@ class BuiltinAPIHandler:
                     kwargs=call.kwargs,
                     target=result_var,
                     call_site=call.call_site,
+                    starred=tuple(call_starred),
                 )
             )
             constraints.append(
@@ -2689,12 +2771,7 @@ class BuiltinAPIHandler:
         constraints: List["Constraint"] = []
         if not call.args:
             return constraints
-        if len(call.args) > 1:
-            self._emit_key_callback_calls(scope, context, call, call.args)
-            if call.target:
-                for argument in call.args:
-                    constraints.append(CopyConstraint(source=argument, target=call.target))
-        else:
+        if len(call.args) == 1 and not any(call.starred):
             item_var = self._make_temp_var("minmax_elem", call)
             constraints.extend(
                 self._emit_iterable_elem_reads(
@@ -2704,6 +2781,35 @@ class BuiltinAPIHandler:
             self._emit_key_callback_calls(scope, context, call, (item_var,))
             if call.target:
                 constraints.append(CopyConstraint(source=item_var, target=call.target))
+                default_var = next((val for name, val in call.kwargs if name == "default"), None)
+                if default_var is not None:
+                    constraints.append(CopyConstraint(source=default_var, target=call.target))
+        else:
+            key_inputs: List["Variable"] = []
+            for idx, (argument, is_starred) in enumerate(call.iter_args()):
+                if is_starred:
+                    item_var = self._make_temp_var(f"minmax_star_elem_{idx}", call)
+                    constraints.extend(
+                        self._emit_iterable_elem_reads(
+                            scope,
+                            context,
+                            call,
+                            argument,
+                            item_var,
+                            f"minmax_star_{idx}",
+                            note_target=call.target,
+                        )
+                    )
+                    key_inputs.append(item_var)
+                    if call.target:
+                        constraints.append(CopyConstraint(source=item_var, target=call.target))
+                else:
+                    key_inputs.append(argument)
+                    if call.target:
+                        constraints.append(CopyConstraint(source=argument, target=call.target))
+            if key_inputs:
+                self._emit_key_callback_calls(scope, context, call, tuple(key_inputs))
+            if call.target:
                 default_var = next((val for name, val in call.kwargs if name == "default"), None)
                 if default_var is not None:
                     constraints.append(CopyConstraint(source=default_var, target=call.target))

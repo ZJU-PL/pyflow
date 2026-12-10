@@ -1814,10 +1814,21 @@ class PointerSolver:
                     PointsToSet.singleton(name_obj, state.arena),
                 )
                 self._enum_member_names[class_obj].add(name)
+                member_pts = PointsToSet.singleton(member, state.arena)
                 self.handle_new_points_to(
                     class_field,
                     class_scope,
-                    PointsToSet.singleton(member, state.arena),
+                    member_pts,
+                )
+                self.handle_new_points_to(
+                    state.raw_field(class_scope, class_context, class_obj, key(name)),
+                    class_scope,
+                    member_pts,
+                )
+                self.handle_new_points_to(
+                    state.raw_field(class_scope, class_context, class_obj, elem()),
+                    class_scope,
+                    member_pts,
                 )
 
     def _install_enum_member_init(

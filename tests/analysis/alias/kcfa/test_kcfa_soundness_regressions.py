@@ -1871,3 +1871,90 @@ cnt = collections.Counter(["x"])
         assert any("Tag1()" in obj for obj in pts), name
         assert any("Tag2()" in obj for obj in pts), name
         assert any("Tag3()" in obj for obj in pts), name
+
+
+def test_zip_map_and_min_max_preserve_starred_iterable_elements():
+    res = PointerAnalysis("""
+class Tag1: pass
+class Tag2: pass
+class Tag3: pass
+
+pairs = [[Tag1(), Tag2()]]
+z = list(zip(*pairs))[0]
+z0 = z[0]
+z1 = z[1]
+
+def fn2(a, b):
+    return b
+
+rows = [[1], [Tag3()]]
+m_out = list(map(fn2, *rows))[0]
+mm_min = min(Tag1(), *[Tag2(), Tag3()])
+mm_max = max(Tag1(), *[Tag2(), Tag3()])
+""").run()
+
+    assert res.complete is True
+    for name in ("z0", "z1"):
+        pts = _points(res, name)
+        assert any("Tag1()" in obj for obj in pts), name
+        assert any("Tag2()" in obj for obj in pts), name
+    assert any("Tag3()" in obj for obj in _points(res, "m_out"))
+    for name in ("mm_min", "mm_max"):
+        pts = _points(res, name)
+        assert any("Tag1()" in obj for obj in pts), name
+        assert any("Tag2()" in obj for obj in pts), name
+        assert any("Tag3()" in obj for obj in pts), name
+
+
+def test_functools_partialmethod_and_weakref_dicts_resolve_cleanly():
+    res = PointerAnalysis("""
+import functools, weakref
+
+class Tag1: pass
+class Tag2: pass
+class Tag3: pass
+
+class WithPM:
+    def f(self, a, b):
+        return a
+    pm = functools.partialmethod(f, Tag2())
+
+pm_out = WithPM().pm(1)
+
+t3 = Tag3()
+wvd = weakref.WeakValueDictionary()
+wvd["k"] = t3
+wvd_out = wvd["k"]
+
+wkd = weakref.WeakKeyDictionary()
+wkd[t3] = Tag1()
+wkd_out = wkd[t3]
+""").run()
+
+    assert res.complete is True
+    assert any("Tag2()" in obj for obj in _points(res, "pm_out"))
+    assert any("Tag3()" in obj for obj in _points(res, "wvd_out"))
+    assert any("Tag1()" in obj for obj in _points(res, "wkd_out"))
+
+
+def test_enum_subscripting_and_iteration_resolve_members_completely():
+    res = PointerAnalysis("""
+import enum
+
+class Tag1: pass
+class Tag2: pass
+
+class Color(enum.Enum):
+    RED = Tag1()
+    BLUE = Tag2()
+
+e_sub = Color["BLUE"].value
+e_iter = list(Color)[0].value
+e_for = [c.value for c in Color][0]
+""").run()
+
+    assert res.complete is True
+    for name in ("e_sub", "e_iter", "e_for"):
+        pts = _points(res, name)
+        assert any("Tag1()" in obj for obj in pts), name
+        assert any("Tag2()" in obj for obj in pts), name

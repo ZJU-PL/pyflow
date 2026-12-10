@@ -85,12 +85,8 @@ class WeakValueDictionary(dict):
         return r
 
     def update(self, other=(), **kwargs):
-        if hasattr(other, "items"):
-            for k, v in other.items():
-                self[k] = v
-        else:
-            for k, v in other:
-                self[k] = v
+        for k, v in dict(other).items():
+            self[k] = v
         for k, v in kwargs.items():
             self[k] = v
 
@@ -152,12 +148,8 @@ class WeakKeyDictionary(dict):
         return pair
 
     def update(self, other=(), **kwargs):
-        if hasattr(other, "items"):
-            for k, v in other.items():
-                self[k] = v
-        else:
-            for k, v in other:
-                self[k] = v
+        for k, v in dict(other).items():
+            self[k] = v
         for k, v in kwargs.items():
             self[k] = v
 
