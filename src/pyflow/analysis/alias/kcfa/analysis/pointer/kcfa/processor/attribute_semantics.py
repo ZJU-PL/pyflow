@@ -981,10 +981,14 @@ class AttributeResolver(Processor):
                     )
                 else:
                     return False
-            elif type_ref.name == "object":
+            elif type_ref.name in (
+                {"object"} | state.BUILTIN_METHOD_BASES | {"int", "float", "bool"}
+            ):
                 if field.name not in {"__new__", "__init__"}:
                     return False
-                method_receiver = ObjectFactory.create_builtin_function("object", super_obj.context)
+                method_receiver = ObjectFactory.create_builtin_function(
+                    type_ref.name, super_obj.context
+                )
             else:
                 return False
         else:

@@ -346,6 +346,8 @@ label_fin:
                     value=Name(id="@caught_except", ctx=Load()),
                 )
                 copy_location(e_ass_stmt, expt)
+                if getattr(expt, "_pyflow_trystar", False):
+                    e_ass_stmt._pyflow_trystar = True
                 e_ass = IRAssign(e_ass_stmt)
                 self.stmts.append(e_ass)
             self.visit_stmts(expt.body)

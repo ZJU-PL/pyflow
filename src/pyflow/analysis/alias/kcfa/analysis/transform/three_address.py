@@ -1352,9 +1352,9 @@ class ThreeAddressTransformer(NodeTransformer):
         # ``except*`` only changes how an exception group is matched.  For a
         # may-analysis it is sound (and far better than dropping the whole
         # statement) to lower it exactly like ``try``.
-        return self._lower_try(node)
+        return self._lower_try(node, is_star=True)
 
-    def _lower_try(self, node):
+    def _lower_try(self, node, *, is_star: bool = False):
         handlers = []
         body_stmts = self.visit_stmt_list(node.body)
         stmts = []
@@ -1374,6 +1374,8 @@ class ThreeAddressTransformer(NodeTransformer):
                 type=t_elt, name=old_handler.name, body=self.visit_stmt_list(old_handler.body)
             )
             ast.copy_location(handler, old_handler)
+            if is_star:
+                handler._pyflow_trystar = True
             handlers.append(handler)
         ins = ast.Try(
             body=body_stmts,

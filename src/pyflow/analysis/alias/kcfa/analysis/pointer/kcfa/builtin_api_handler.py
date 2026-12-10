@@ -247,6 +247,7 @@ class BuiltinAPIHandler:
         call: "CallConstraint",
         receiver: "Variable",
         method_name: str,
+        call_args: Tuple["Variable", ...] = (),
     ) -> None:
         """Model user special-method side effects behind scalar builtins."""
         solver = self._solver
@@ -275,7 +276,7 @@ class BuiltinAPIHandler:
                 context,
                 CallConstraint(
                     callee=method_var,
-                    args=(),
+                    args=call_args,
                     kwargs=(),
                     target=None,
                     call_site=call.call_site,
@@ -283,12 +284,43 @@ class BuiltinAPIHandler:
             )
 
         self._defer_on_source(
-            ("builtin-user-protocol", scope, context, call, method_name),
+            ("builtin-user-protocol", scope, context, call, receiver, method_name),
             scope,
             context,
             receiver,
             emit,
         )
+
+    def _emit_user_format_hooks(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        receiver: "Variable",
+        *,
+        include_format: bool,
+        spec_var: Optional["Variable"] = None,
+    ) -> None:
+        """Emit ``__format__``/``__str__``/``__repr__`` side-effect calls on ``receiver``."""
+        if include_format:
+            if spec_var is None:
+                spec_var = self._make_temp_var("fmt_spec", call)
+                spec_ctx = self.state.get_variable(scope, context, spec_var)
+                empty_str = ConstantObject(
+                    context, AllocSite(stmt=call.stmt, kind=AllocKind.CONSTANT), ""
+                )
+                self.state._worklist.add(
+                    (
+                        scope,
+                        NormalNode(spec_ctx),
+                        PointsToSet.singleton(empty_str, arena=self.state.arena),
+                    )
+                )
+            self._install_user_special_method_call(
+                scope, context, call, receiver, "__format__", call_args=(spec_var,)
+            )
+        self._install_user_special_method_call(scope, context, call, receiver, "__str__")
+        self._install_user_special_method_call(scope, context, call, receiver, "__repr__")
 
     def _user_truth_method(self, instance: InstanceObject) -> Optional[str]:
         """Resolve Python's ``__bool__``-before-``__len__`` truth protocol."""
@@ -462,7 +494,7 @@ class BuiltinAPIHandler:
             "insert": self._handle_list_insert,
             "__getitem__": self._handle_container_getitem,
             "__setitem__": self._handle_container_setitem,
-            "__delitem__": self._handle_generic_method,
+            "__delitem__": self._handle_container_delitem,
             "__iter__": self._handle_container_iter,
             "__add__": self._handle_container_binop,
             "__mul__": self._handle_container_binop,
@@ -478,6 +510,9 @@ class BuiltinAPIHandler:
             "__rshift__": self._handle_container_binop,
             "__iadd__": self._handle_container_inplace_binop,
             "__imul__": self._handle_container_inplace_binop,
+            "__iand__": self._handle_container_inplace_binop,
+            "__isub__": self._handle_container_inplace_binop,
+            "__ixor__": self._handle_container_inplace_binop,
             "__ior__": self._handle_container_inplace_binop,
             "__neg__": self._handle_container_binop,
             "__pos__": self._handle_container_binop,
@@ -485,6 +520,9 @@ class BuiltinAPIHandler:
             "__invert__": self._handle_container_binop,
             "copy": self._handle_container_binop,
             "union": self._handle_container_binop,
+            "intersection": self._handle_container_binop,
+            "difference": self._handle_container_binop,
+            "symmetric_difference": self._handle_container_binop,
             "pop": self._handle_container_pop,
             "send": self._handle_generator_send,
             "throw": self._handle_generic_method,
@@ -496,6 +534,7 @@ class BuiltinAPIHandler:
             # Dict methods
             "get": self._handle_dict_get,
             "setdefault": self._handle_dict_setdefault,
+            "popitem": self._handle_dict_popitem,
             "update": self._handle_container_update,
             "keys": self._handle_dict_keys,
             "values": self._handle_dict_values,
@@ -505,6 +544,9 @@ class BuiltinAPIHandler:
             "discard": self._handle_set_discard,
             "remove": self._handle_set_remove,
             "update": self._handle_container_update,
+            "intersection_update": self._handle_container_inplace_binop,
+            "difference_update": self._handle_container_inplace_binop,
+            "symmetric_difference_update": self._handle_container_inplace_binop,
             # File methods
             "read": self._handle_generic_method,
             "readline": self._handle_generic_method,
@@ -1282,6 +1324,7 @@ class BuiltinAPIHandler:
                     source=item_var,
                 )
             )
+            constraints.extend(self._demote_positional_list(call, method_obj.receiver_var))
 
         return constraints
 
@@ -1376,6 +1419,31 @@ class BuiltinAPIHandler:
 
         return constraints
 
+    def _demote_positional_list(
+        self, call: "CallConstraint", list_var: "Variable"
+    ) -> List["Constraint"]:
+        """Mirror ``elem()`` into ``elem_only()`` after index-shifting list mutations."""
+        elem_var = self._make_temp_var("list_demoted_elem", call)
+        return [
+            LoadConstraint(base=list_var, field=elem(), target=elem_var),
+            StoreConstraint(base=list_var, field=elem_only(), source=elem_var),
+        ]
+
+    def _handle_container_delitem(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        method_obj: "BuiltinMethodObject",
+    ) -> List["Constraint"]:
+        """Handle ``del container[key]``: shift positional list reads when receiver is a list."""
+        if (
+            self._infer_container_type(method_obj.receiver) == "list"
+            and method_obj.receiver_var is not None
+        ):
+            return self._demote_positional_list(call, method_obj.receiver_var)
+        return []
+
     def _handle_container_iter(
         self,
         scope: "Scope",
@@ -1447,7 +1515,7 @@ class BuiltinAPIHandler:
         literal containers.
         """
         container_type = self._infer_container_type(method_obj.receiver)
-        if not method_obj.receiver_var or not call.target:
+        if not method_obj.receiver_var:
             return []
         constraints: List["Constraint"] = []
         if container_type == "list" and call.args:
@@ -1490,13 +1558,31 @@ class BuiltinAPIHandler:
                     )
                 )
         elif container_type == "set" and call.args:
-            for argument in call.args:
-                elem_var = self._make_temp_var("inplace_set_elem", call)
-                constraints.append(LoadConstraint(base=argument, field=elem(), target=elem_var))
-                constraints.append(
-                    StoreConstraint(base=method_obj.receiver_var, field=elem(), source=elem_var)
-                )
-        constraints.append(CopyConstraint(source=method_obj.receiver_var, target=call.target))
+            if method_obj.method_name not in {"difference_update", "__isub__"}:
+                for idx, (argument, is_starred) in enumerate(call.iter_args()):
+                    if is_starred:
+                        outer_var = self._make_temp_var(f"inplace_set_star_{idx}", call)
+                        elem_var = self._make_temp_var(f"inplace_set_star_elem_{idx}", call)
+                        constraints.extend(
+                            self._emit_iterable_elem_reads(
+                                scope, context, call, argument, outer_var, f"iset_star_{idx}"
+                            )
+                        )
+                        constraints.extend(
+                            self._emit_iterable_elem_reads(
+                                scope, context, call, outer_var, elem_var, f"iset_elem_{idx}"
+                            )
+                        )
+                    else:
+                        elem_var = self._make_temp_var(f"inplace_set_elem_{idx}", call)
+                        constraints.append(
+                            LoadConstraint(base=argument, field=elem(), target=elem_var)
+                        )
+                    constraints.append(
+                        StoreConstraint(base=method_obj.receiver_var, field=elem(), source=elem_var)
+                    )
+        if call.target:
+            constraints.append(CopyConstraint(source=method_obj.receiver_var, target=call.target))
         return constraints
 
     def _handle_container_binop(
@@ -1552,6 +1638,24 @@ class BuiltinAPIHandler:
                     ]
                 return []
             if self._is_string_like(method_obj.receiver):
+                if method_obj.method_name == "__mod__" and call.args:
+                    arg_var = call.args[0]
+                    self._emit_user_format_hooks(
+                        scope, context, call, arg_var, include_format=False
+                    )
+                    elem_var = self._make_temp_var("str_mod_elem", call)
+                    self._emit_user_format_hooks(
+                        scope, context, call, elem_var, include_format=False
+                    )
+                    constraints = [LoadConstraint(base=arg_var, field=elem(), target=elem_var)]
+                    if call.target:
+                        constraints.append(
+                            AllocConstraint(
+                                target=call.target,
+                                alloc_site=AllocSite(stmt=call.stmt, kind=AllocKind.STRING),
+                            )
+                        )
+                    return constraints
                 if call.target:
                     return [
                         AllocConstraint(
@@ -1567,7 +1671,8 @@ class BuiltinAPIHandler:
             AllocConstraint(target=call.target, alloc_site=AllocSite(stmt=call.stmt, kind=kind))
         ]
         sources = [(method_obj.receiver_var, "recv")]
-        sources.extend((argument, f"arg{index}") for index, argument in enumerate(call.args))
+        if method_obj.method_name not in {"difference", "__sub__", "intersection", "__and__"}:
+            sources.extend((argument, f"arg{index}") for index, argument in enumerate(call.args))
         for source, label in sources:
             elem_var = self._make_temp_var(f"container_binop_elem_{label}", call)
             constraints.append(LoadConstraint(base=source, field=elem(), target=elem_var))
@@ -1589,10 +1694,14 @@ class BuiltinAPIHandler:
     ) -> List["Constraint"]:
         """Handle container.pop(...) for list/dict/set."""
         constraints = []
-        if not call.target or not method_obj.receiver_var:
+        if not method_obj.receiver_var:
             return constraints
 
         container_type = self._infer_container_type(method_obj.receiver)
+        if container_type == "list" and len(call.args) > 0:
+            constraints.extend(self._demote_positional_list(call, method_obj.receiver_var))
+        if not call.target:
+            return constraints
         if container_type == "dict":
             if len(call.args) > 0:
                 key_var = call.args[0]
@@ -2000,8 +2109,12 @@ class BuiltinAPIHandler:
         call: "CallConstraint",
         method_obj: "BuiltinMethodObject",
     ) -> List["Constraint"]:
-        """Handle set.remove(x)."""
-        # No-op for pointer analysis
+        """Handle ``set.remove(x)`` and ``list.remove(x)``."""
+        if (
+            self._infer_container_type(method_obj.receiver) == "list"
+            and method_obj.receiver_var is not None
+        ):
+            return self._demote_positional_list(call, method_obj.receiver_var)
         return []
 
     # ===== Iterator Functions =====
@@ -2695,6 +2808,12 @@ class BuiltinAPIHandler:
                     PointsToSet.singleton(none_obj, arena=self.state.arena),
                 )
             )
+        if (
+            method_obj.method_name == "reverse"
+            and self._infer_container_type(method_obj.receiver) == "list"
+            and method_obj.receiver_var is not None
+        ):
+            return self._demote_positional_list(call, method_obj.receiver_var)
         return []
 
     def _handle_list_sort(
@@ -2716,7 +2835,33 @@ class BuiltinAPIHandler:
                 )
             )
             self._emit_key_callback_calls(scope, context, call, (elem_var,))
+            constraints.extend(self._demote_positional_list(call, method_obj.receiver_var))
         return constraints
+
+    def _handle_dict_popitem(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        method_obj: "BuiltinMethodObject",
+    ) -> List["Constraint"]:
+        """Handle ``dict.popitem()`` returning a ``(key, value)`` pair."""
+        if not call.target or method_obj.receiver_var is None:
+            return []
+        key_var = self._make_temp_var("popitem_key", call)
+        val_var = self._make_temp_var("popitem_val", call)
+        return [
+            AllocConstraint(
+                target=call.target,
+                alloc_site=AllocSite(stmt=call.stmt, kind=AllocKind.TUPLE),
+            ),
+            LoadConstraint(base=method_obj.receiver_var, field=dict_keys(), target=key_var),
+            LoadConstraint(base=method_obj.receiver_var, field=elem(), target=val_var),
+            StoreConstraint(base=call.target, field=key(0), source=key_var),
+            StoreConstraint(base=call.target, field=key(1), source=val_var),
+            StoreConstraint(base=call.target, field=elem(), source=key_var),
+            StoreConstraint(base=call.target, field=elem(), source=val_var),
+        ]
 
     def _handle_dict_fromkeys(
         self,
@@ -3106,9 +3251,10 @@ class BuiltinAPIHandler:
     ) -> List["Constraint"]:
         """Handle format(value, format_spec)."""
         if call.args:
-            self._install_user_special_method_call(scope, context, call, call.args[0], "__format__")
-            self._install_user_special_method_call(scope, context, call, call.args[0], "__str__")
-            self._install_user_special_method_call(scope, context, call, call.args[0], "__repr__")
+            spec_var = call.args[1] if len(call.args) > 1 else None
+            self._emit_user_format_hooks(
+                scope, context, call, call.args[0], include_format=True, spec_var=spec_var
+            )
         return self._handle_generic_precise(scope, context, call)
 
     def _handle_hash(
@@ -4200,6 +4346,29 @@ class BuiltinAPIHandler:
         handler returned an untyped object that broke the chain.
         """
         constraints: List["Constraint"] = []
+        if method_obj.method_name == "format":
+            for idx, (arg_var, is_starred) in enumerate(call.iter_args()):
+                if is_starred:
+                    elem_var = self._make_temp_var(f"str_fmt_star_{idx}", call)
+                    constraints.append(LoadConstraint(base=arg_var, field=elem(), target=elem_var))
+                    self._emit_user_format_hooks(
+                        scope, context, call, elem_var, include_format=True
+                    )
+                else:
+                    self._emit_user_format_hooks(scope, context, call, arg_var, include_format=True)
+            for idx, (kw_name, kw_var) in enumerate(call.kwargs):
+                if kw_name is None:
+                    elem_var = self._make_temp_var(f"str_fmt_kw_{idx}", call)
+                    constraints.append(LoadConstraint(base=kw_var, field=elem(), target=elem_var))
+                    self._emit_user_format_hooks(
+                        scope, context, call, elem_var, include_format=True
+                    )
+                else:
+                    self._emit_user_format_hooks(scope, context, call, kw_var, include_format=True)
+        elif method_obj.method_name == "format_map" and call.args:
+            elem_var = self._make_temp_var("str_fmt_map_val", call)
+            constraints.append(LoadConstraint(base=call.args[0], field=elem(), target=elem_var))
+            self._emit_user_format_hooks(scope, context, call, elem_var, include_format=True)
         if call.target:
             constraints.append(
                 AllocConstraint(

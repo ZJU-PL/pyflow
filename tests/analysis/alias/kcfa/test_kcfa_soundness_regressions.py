@@ -2033,3 +2033,155 @@ bit_v = (3 & 6) | (1 ^ 2) << 1
     assert _points(res, "neg_v")
     assert _points(res, "pos_v")
     assert _points(res, "bit_v")
+
+
+def test_set_binary_and_inplace_operations_and_dict_popitem():
+    res = PointerAnalysis("""
+class Tag1: pass
+class Tag2: pass
+class Tag3: pass
+
+s1 = {Tag1()}
+s2 = {Tag2()}
+r_and = list(s1 & s2)[0]
+r_sub = list(s1 - s2)[0]
+r_xor = list(s1 ^ s2)[0]
+r_inter = list(s1.intersection(s2))[0]
+r_diff = list(s1.difference(s2))[0]
+r_sym = list(s1.symmetric_difference(s2))[0]
+
+s3 = {Tag3()}
+s3.difference_update(s2)
+r_du = list(s3)[0]
+
+s4 = {Tag1()}
+s4 ^= {Tag2()}
+r_ixor = list(s4)[0]
+
+d = {"k": Tag1()}
+r_pi = d.popitem()[1]
+""").run()
+
+    assert res.complete is True
+    for name in ("r_and", "r_sub", "r_inter", "r_diff", "r_pi"):
+        assert any("Tag1()" in obj for obj in _points(res, name)), name
+    assert any("Tag3()" in obj for obj in _points(res, "r_du"))
+    for name in ("r_xor", "r_sym", "r_ixor"):
+        pts = _points(res, name)
+        assert any("Tag1()" in obj for obj in pts), name
+        assert any("Tag2()" in obj for obj in pts), name
+
+
+def test_str_format_format_map_percent_and_builtin_format_invoke_dunders():
+    res = PointerAnalysis("""
+class Tag1: pass
+class Tag2: pass
+class Tag3: pass
+
+seen = []
+
+class F:
+    def __format__(self, spec):
+        seen.append(Tag1())
+        return "ok"
+
+class R:
+    def __str__(self):
+        seen.append(Tag2())
+        return "r"
+
+class Q:
+    def __repr__(self):
+        seen.append(Tag3())
+        return "q"
+
+_ = format(F())
+_ = "val={0}".format(F())
+_ = "{k}".format_map({"k": F()})
+_ = "%s %s" % (R(), Q())
+r_fmt = seen[0]
+""").run()
+
+    assert res.complete is True
+    pts = _points(res, "r_fmt")
+    assert any("Tag1()" in obj for obj in pts)
+    assert any("Tag2()" in obj for obj in pts)
+    assert any("Tag3()" in obj for obj in pts)
+
+
+def test_builtin_subclass_super_new_resolves_completely():
+    res = PointerAnalysis("""
+class Tag1: pass
+class Tag2: pass
+
+class MyTuple(tuple):
+    def __new__(cls, items, extra):
+        obj = super().__new__(cls, items)
+        obj._extra = extra
+        return obj
+
+mt = MyTuple([Tag1()], Tag2())
+r_mt0 = mt[0]
+r_mte = mt._extra
+""").run()
+
+    assert res.complete is True
+    assert any("Tag1()" in obj for obj in _points(res, "r_mt0"))
+    assert any("Tag2()" in obj for obj in _points(res, "r_mte"))
+
+
+def test_list_reordering_and_shifting_mutations_preserve_positional_reads():
+    res = PointerAnalysis("""
+class Tag1: pass
+class Tag2: pass
+
+xs_rev = [Tag1(), Tag2()]
+xs_rev.reverse()
+r_rev0 = xs_rev[0]
+
+xs_pop = [Tag1(), Tag2()]
+xs_pop.pop(0)
+r_pop0 = xs_pop[0]
+
+xs_sort = [Tag1(), Tag2()]
+xs_sort.sort()
+r_sort0 = xs_sort[0]
+
+xs_del = [Tag1(), Tag2()]
+del xs_del[0]
+r_del0 = xs_del[0]
+
+xs_rem = [Tag1(), Tag2()]
+xs_rem.remove(Tag1())
+r_rem0 = xs_rem[0]
+
+xs_sl = [Tag1(), Tag2()]
+xs_sl[0:1] = []
+r_sl0 = xs_sl[0]
+""").run()
+
+    assert res.complete is True
+    for name in ("r_rev0", "r_pop0", "r_sort0", "r_del0", "r_rem0", "r_sl0"):
+        pts = _points(res, name)
+        assert any("Tag1()" in obj for obj in pts), name
+        assert any("Tag2()" in obj for obj in pts), name
+
+
+@pytest.mark.skipif(
+    not hasattr(builtins, "ExceptionGroup"), reason="ExceptionGroup requires Python 3.11+"
+)
+def test_trystar_except_star_wraps_non_group_exception():
+    res = PointerAnalysis("""
+class Tag1: pass
+
+class MyE(Exception):
+    def __init__(self, p):
+        self.p = p
+
+try:
+    raise MyE(Tag1())
+except* MyE as eg:
+    r_eg = eg.exceptions[0].p
+""").run()
+
+    assert any("Tag1()" in obj for obj in _points(res, "r_eg"))

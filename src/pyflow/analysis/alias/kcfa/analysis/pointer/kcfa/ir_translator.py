@@ -754,6 +754,41 @@ class IRTranslator:
                 "$caught_exception" if rval.id == "@caught_except" else rval.id
             )
             constraints.append(CopyConstraint(source=source_var, target=target_var))
+            if rval.id == "@caught_except" and getattr(stmt.stmt, "_pyflow_trystar", False):
+                # ``except*`` wraps non-group exceptions in an ExceptionGroup
+                # whose ``.exceptions`` tuple holds the caught exception.
+                group_var = self._make_variable(f"$trystar_group@{stable_token(stmt)}")
+                exceptions_var = self._make_variable(f"$trystar_exceptions@{stable_token(stmt)}")
+                group_assign = IRAssign(
+                    ast.Assign(
+                        targets=[ast.Name(id=group_var.name, ctx=ast.Store())],
+                        value=ast.Constant(value=None),
+                    )
+                )
+                exceptions_assign = IRAssign(
+                    ast.Assign(
+                        targets=[ast.Name(id=exceptions_var.name, ctx=ast.Store())],
+                        value=ast.Tuple(elts=[], ctx=ast.Load()),
+                    )
+                )
+                constraints.extend(
+                    [
+                        AllocConstraint(
+                            target=group_var,
+                            alloc_site=AllocSite.from_ir_node(group_assign, AllocKind.OBJECT),
+                        ),
+                        AllocConstraint(
+                            target=exceptions_var,
+                            alloc_site=AllocSite.from_ir_node(exceptions_assign, AllocKind.TUPLE),
+                        ),
+                        StoreConstraint(base=exceptions_var, field=elem(), source=source_var),
+                        StoreConstraint(base=exceptions_var, field=elem_only(), source=source_var),
+                        StoreConstraint(
+                            base=group_var, field=attr("exceptions"), source=exceptions_var
+                        ),
+                        CopyConstraint(source=group_var, target=target_var),
+                    ]
+                )
             if (
                 rval.id == "__class__"
                 and isinstance(self._current_scope, IRFunc)
@@ -1559,12 +1594,19 @@ class IRTranslator:
                 )
             )
             slice_elem_var = self._make_variable(f"$slice_store_elem@{stable_token(stmt)}")
+            existing_elem_var = self._make_variable(f"$slice_existing_elem@{stable_token(stmt)}")
             constraints.append(LoadConstraint(base=value_var, field=elem(), target=slice_elem_var))
             constraints.append(
                 StoreConstraint(base=container_var, field=elem(), source=slice_elem_var)
             )
             constraints.append(
                 StoreConstraint(base=container_var, field=elem_only(), source=slice_elem_var)
+            )
+            constraints.append(
+                LoadConstraint(base=container_var, field=elem(), target=existing_elem_var)
+            )
+            constraints.append(
+                StoreConstraint(base=container_var, field=elem_only(), source=existing_elem_var)
             )
         else:
             if hasattr(index_expr, "id"):

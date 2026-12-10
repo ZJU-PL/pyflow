@@ -3771,7 +3771,12 @@ class PointerSolver:
                     isinstance(base_obj, BuiltinFunctionObject)
                     and (
                         (
-                            base_obj.function_name in {"object", "type"}
+                            base_obj.function_name
+                            in (
+                                {"object", "type"}
+                                | self.state.BUILTIN_METHOD_BASES
+                                | {"int", "float", "bool"}
+                            )
                             and c.field.name in {"__new__", "__init__"}
                         )
                         or (
@@ -5603,9 +5608,48 @@ class PointerSolver:
         }:
             receiver = getattr(builtin_obj, "receiver", None)
             if isinstance(receiver, BuiltinFunctionObject):
-                if receiver.function_name == "object":
+                if receiver.function_name in (
+                    {"object"} | self.state.BUILTIN_METHOD_BASES | {"int", "float", "bool"}
+                ):
                     if builtin_obj.method_name == "__new__":
-                        return self._handle_object_new_call(scope, context, call)
+                        handled = self._handle_object_new_call(scope, context, call)
+                        if (
+                            receiver.function_name in {"list", "dict", "set", "tuple"}
+                            and len(call.args) >= 2
+                            and call.target is not None
+                        ):
+                            elem_var = self.variable_factory.make_variable(
+                                f"$builtin_new_elem@{call.call_site.short_id()}"
+                            )
+                            self.add_constraint(
+                                scope,
+                                context,
+                                LoadConstraint(base=call.args[1], field=elem(), target=elem_var),
+                            )
+                            self.add_constraint(
+                                scope,
+                                context,
+                                StoreConstraint(base=call.target, field=elem(), source=elem_var),
+                            )
+                            if receiver.function_name == "dict":
+                                keys_var = self.variable_factory.make_variable(
+                                    f"$builtin_new_keys@{call.call_site.short_id()}"
+                                )
+                                self.add_constraint(
+                                    scope,
+                                    context,
+                                    LoadConstraint(
+                                        base=call.args[1], field=dict_keys(), target=keys_var
+                                    ),
+                                )
+                                self.add_constraint(
+                                    scope,
+                                    context,
+                                    StoreConstraint(
+                                        base=call.target, field=dict_keys(), source=keys_var
+                                    ),
+                                )
+                        return handled
                     return True
                 if receiver.function_name == "type" and builtin_obj.method_name == "__new__":
                     return self._handle_type_new_call(scope, context, call)
