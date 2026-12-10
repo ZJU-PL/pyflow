@@ -1,0 +1,299 @@
+{
+  "schema_version": 1,
+  "framework": "pydantic",
+  "version": "1.0",
+  "description": "Pointer, descriptor, and validator models for pydantic and pydantic_settings.",
+  "packages": ["pydantic", "pydantic_settings"],
+  "derive_from_configs": [],
+  "modules": {
+    "pydantic": {
+      "prelude": [
+        "class _MissingSentinel:",
+        "    pass",
+        "_MISSING = _MissingSentinel()"
+      ],
+      "classes": {
+        "ValidationError": {
+          "bases": ["ValueError"],
+          "methods": {
+            "errors": {"params": "self", "behavior": "return_list"}
+          }
+        },
+        "FieldInfo": {
+          "methods": {
+            "__init__": {
+              "params": "self, default=_MISSING, default_factory=_MISSING, alias=None, *args, **kwargs",
+              "behavior": "custom",
+              "body": [
+                "self.default = default",
+                "self.default_factory = default_factory",
+                "self.alias = alias",
+                "self.metadata = {}"
+              ]
+            },
+            "__get__": {
+              "params": "self, instance, owner=None",
+              "behavior": "custom",
+              "body": [
+                "if instance is None:",
+                "    return self.default",
+                "if self.default_factory is not _MISSING:",
+                "    return self.default_factory()",
+                "return self.default"
+              ]
+            }
+          }
+        },
+        "BaseModel": {
+          "attributes": {
+            "model_fields": "{}"
+          },
+          "class_getitem": true,
+          "methods": {
+            "__init__": {
+              "params": "self, *args, **data",
+              "behavior": "custom",
+              "body": [
+                "self.__dict__.update(data)"
+              ]
+            },
+            "model_dump": {
+              "params": "self, *args, **kwargs",
+              "behavior": "custom",
+              "body": [
+                "return dict(self.__dict__)"
+              ]
+            },
+            "dict": {
+              "params": "self, *args, **kwargs",
+              "behavior": "custom",
+              "body": [
+                "return dict(self.__dict__)"
+              ]
+            },
+            "model_dump_json": {"params": "self, *args, **kwargs", "behavior": "return_str"},
+            "json": {"params": "self, *args, **kwargs", "behavior": "return_str"},
+            "model_copy": {"params": "self, *, update=None, deep=False", "behavior": "return_self"},
+            "copy": {"params": "self, *, include=None, exclude=None, update=None, deep=False", "behavior": "return_self"}
+          },
+          "classmethods": {
+            "model_validate": {
+              "params": "cls, obj, *args, **kwargs",
+              "behavior": "custom",
+              "body": [
+                "if isinstance(obj, dict):",
+                "    return cls(**obj)",
+                "return cls()"
+              ]
+            },
+            "model_validate_json": {
+              "params": "cls, json_data, *args, **kwargs",
+              "behavior": "custom",
+              "body": [
+                "return cls()"
+              ]
+            },
+            "model_construct": {
+              "params": "cls, _fields_set=None, **values",
+              "behavior": "custom",
+              "body": [
+                "return cls(**values)"
+              ]
+            },
+            "parse_obj": {
+              "params": "cls, obj",
+              "behavior": "custom",
+              "body": [
+                "if isinstance(obj, dict):",
+                "    return cls(**obj)",
+                "return cls()"
+              ]
+            },
+            "parse_raw": {
+              "params": "cls, b, *args, **kwargs",
+              "behavior": "custom",
+              "body": [
+                "return cls()"
+              ]
+            }
+          }
+        },
+        "BaseSettings": {
+          "bases": ["BaseModel"]
+        },
+        "TypeAdapter": {
+          "init": "self.type = type_",
+          "class_getitem": true,
+          "methods": {
+            "validate_python": {"params": "self, object, *args, **kwargs", "behavior": "return_arg", "arg_index": 0},
+            "validate_json": {"params": "self, data, *args, **kwargs", "behavior": "return_fresh"},
+            "dump_python": {"params": "self, instance, *args, **kwargs", "behavior": "return_arg", "arg_index": 0},
+            "dump_json": {"params": "self, instance, *args, **kwargs", "behavior": "return_bytes"}
+          }
+        },
+        "SecretStr": {
+          "init": "self._secret_value = secret_value",
+          "methods": {
+            "get_secret_value": {"params": "self", "behavior": "custom", "body": ["return self._secret_value"]}
+          }
+        },
+        "AnyUrl": {"bases": ["str"]},
+        "HttpUrl": {"bases": ["AnyUrl"]},
+        "EmailStr": {"bases": ["str"]}
+      },
+      "functions": {
+        "Field": {
+          "params": "default=_MISSING, *, default_factory=_MISSING, alias=None, **extra",
+          "behavior": "custom",
+          "body": [
+            "return FieldInfo(default=default, default_factory=default_factory, alias=alias)"
+          ]
+        },
+        "PrivateAttr": {
+          "params": "default=_MISSING, *, default_factory=_MISSING, **extra",
+          "behavior": "custom",
+          "body": [
+            "return FieldInfo(default=default, default_factory=default_factory)"
+          ]
+        },
+        "ConfigDict": {
+          "params": "**kwargs",
+          "behavior": "return_arg",
+          "arg_index": 0,
+          "body": [
+            "return dict(kwargs)"
+          ]
+        },
+        "create_model": {
+          "params": "model_name, **field_definitions",
+          "behavior": "custom",
+          "body": [
+            "return BaseModel"
+          ]
+        },
+        "field_validator": {"params": "*fields, **kwargs", "behavior": "decorator_validator"},
+        "model_validator": {"params": "*, mode='after'", "behavior": "decorator_validator"},
+        "validator": {"params": "*fields, **kwargs", "behavior": "decorator_validator"},
+        "root_validator": {"params": "*args, **kwargs", "behavior": "decorator_validator"},
+        "computed_field": {
+          "params": "func=None, **kwargs",
+          "behavior": "custom",
+          "body": [
+            "def decorator(f):",
+            "    return f if isinstance(f, property) else property(f)",
+            "return decorator(func) if func is not None else decorator"
+          ]
+        }
+      },
+      "reexports": {
+        "fields": "pydantic.fields",
+        "functional_validators": "pydantic.functional_validators",
+        "networks": "pydantic.networks",
+        "types": "pydantic.types"
+      }
+    },
+    "pydantic.networks": {
+      "classes": {
+        "AnyUrl": {"bases": ["str"]},
+        "AnyHttpUrl": {"bases": ["AnyUrl"]},
+        "HttpUrl": {"bases": ["AnyHttpUrl"]},
+        "PostgresDsn": {"bases": ["AnyUrl"]},
+        "RedisDsn": {"bases": ["AnyUrl"]},
+        "EmailStr": {"bases": ["str"]},
+        "NameEmail": {"init": "self.name = name\nself.email = email"},
+        "IPvAnyAddress": {"bases": ["str"]},
+        "IPvAnyInterface": {"bases": ["str"]},
+        "IPvAnyNetwork": {"bases": ["str"]}
+      },
+      "functions": {
+        "validate_email": {"params": "value", "behavior": "return_tuple"}
+      }
+    },
+    "pydantic.types": {
+      "classes": {
+        "SecretStr": {
+          "init": "self._secret_value = secret_value",
+          "methods": {
+            "get_secret_value": {"params": "self", "behavior": "custom", "body": ["return self._secret_value"]}
+          }
+        },
+        "SecretBytes": {
+          "init": "self._secret_value = secret_value",
+          "methods": {
+            "get_secret_value": {"params": "self", "behavior": "custom", "body": ["return self._secret_value"]}
+          }
+        },
+        "PositiveInt": {"bases": ["int"]},
+        "NegativeInt": {"bases": ["int"]},
+        "NonNegativeInt": {"bases": ["int"]},
+        "NonPositiveInt": {"bases": ["int"]},
+        "StrictStr": {"bases": ["str"]},
+        "StrictInt": {"bases": ["int"]},
+        "StrictFloat": {"bases": ["float"]},
+        "StrictBool": {"bases": ["int"]},
+        "DirectoryPath": {"bases": ["str"]},
+        "FilePath": {"bases": ["str"]},
+        "UUID4": {"bases": ["str"]},
+        "Json": {"class_getitem": true}
+      },
+      "functions": {
+        "conint": {"params": "**kwargs", "behavior": "return_fresh"},
+        "constr": {"params": "**kwargs", "behavior": "return_fresh"},
+        "conlist": {"params": "item_type=None, **kwargs", "behavior": "return_list"}
+      }
+    },
+    "pydantic.fields": {
+      "imports": ["from pydantic import Field, FieldInfo, PrivateAttr"],
+      "all": ["Field", "FieldInfo", "PrivateAttr"]
+    },
+    "pydantic.functional_validators": {
+      "imports": ["from pydantic import field_validator, model_validator"],
+      "all": ["field_validator", "model_validator"]
+    },
+    "pydantic.v1": {
+      "imports": [
+        "from pydantic import BaseModel, BaseSettings, Field, PrivateAttr, ValidationError, root_validator, validator"
+      ],
+      "all": [
+        "BaseModel",
+        "BaseSettings",
+        "Field",
+        "PrivateAttr",
+        "ValidationError",
+        "root_validator",
+        "validator"
+      ]
+    },
+    "pydantic_core": {
+      "imports": ["from pydantic import ValidationError"],
+      "classes": {
+        "Url": {"init": "self._url = str(url)"},
+        "MultiHostUrl": {"init": "self._url = str(url)"}
+      },
+      "reexports": {
+        "core_schema": "pydantic_core.core_schema"
+      }
+    },
+    "pydantic_core.core_schema": {
+      "classes": {
+        "CoreSchema": {"bases": ["dict"]},
+        "ValidationInfo": {"init": "self.data = {}\nself.context = None\nself.field_name = ''"}
+      }
+    },
+    "pydantic_settings": {
+      "imports": ["from pydantic import BaseModel, ConfigDict"],
+      "classes": {
+        "BaseSettings": {
+          "bases": ["BaseModel"]
+        },
+        "SettingsConfigDict": {
+          "bases": ["dict"]
+        }
+      },
+      "functions": {
+        "SettingsConfigDict": {"params": "**kwargs", "behavior": "custom", "body": ["return dict(kwargs)"]}
+      },
+      "all": ["BaseSettings", "SettingsConfigDict"]
+    }
+  }
+}

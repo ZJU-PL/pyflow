@@ -1,0 +1,155 @@
+{
+  "schema_version": 1,
+  "framework": "typing_extensions",
+  "version": "1.0",
+  "description": "Pointer and decorator models for typing_extensions compatibility exports.",
+  "packages": ["typing_extensions", "mypy_extensions"],
+  "derive_from_configs": [],
+  "derive_from_pyi": [
+    {"path": "typeshed/stubs/mypy-extensions/mypy_extensions.pyi", "module": "mypy_extensions"}
+  ],
+  "native_effects": [
+    {
+      "access_path": "typing_extensions.cast",
+      "kind": "return_argument",
+      "arguments": [1],
+      "exhaustive": true
+    },
+    {
+      "access_path": "typing_extensions.overload",
+      "kind": "return_argument",
+      "arguments": [0],
+      "exhaustive": true
+    },
+    {
+      "access_path": "typing_extensions.final",
+      "kind": "return_argument",
+      "arguments": [0],
+      "exhaustive": true
+    },
+    {
+      "access_path": "typing_extensions.runtime_checkable",
+      "kind": "return_argument",
+      "arguments": [0],
+      "exhaustive": true
+    },
+    {
+      "access_path": "typing_extensions.no_type_check",
+      "kind": "return_argument",
+      "arguments": [0],
+      "exhaustive": true
+    },
+    {
+      "access_path": "typing_extensions.override",
+      "kind": "return_argument",
+      "arguments": [0],
+      "exhaustive": true
+    }
+  ],
+  "modules": {
+    "mypy_extensions": {
+      "functions": {
+        "mypyc_attr": {"params": "*attrs, **kwattrs", "behavior": "decorator_wrapper"},
+        "trait": {"params": "cls=None", "behavior": "decorator_passthrough"},
+        "Arg": {"params": "type=None, name=None", "behavior": "return_arg", "arg_index": 0},
+        "DefaultArg": {"params": "type=None, name=None", "behavior": "return_arg", "arg_index": 0},
+        "NamedArg": {"params": "type=None, name=None", "behavior": "return_arg", "arg_index": 0},
+        "DefaultNamedArg": {"params": "type=None, name=None", "behavior": "return_arg", "arg_index": 0},
+        "VarArg": {"params": "type=None", "behavior": "return_arg", "arg_index": 0},
+        "KwArg": {"params": "type=None", "behavior": "return_arg", "arg_index": 0}
+      }
+    },
+    "typing_extensions": {
+      "prelude": [
+        "class _TypingForm:",
+        "    def __getitem__(self, item):",
+        "        return self",
+        "    def __class_getitem__(cls, item):",
+        "        return cls",
+        "    def __call__(self, *args, **kwargs):",
+        "        return args[0] if args else self"
+      ],
+      "globals": {
+        "Any": "_TypingForm()",
+        "Annotated": "_TypingForm()",
+        "Literal": "_TypingForm()",
+        "LiteralString": "_TypingForm()",
+        "Self": "_TypingForm()",
+        "Never": "_TypingForm()",
+        "NoReturn": "_TypingForm()",
+        "TypeAlias": "_TypingForm()",
+        "TypeGuard": "_TypingForm()",
+        "TypeIs": "_TypingForm()",
+        "Unpack": "_TypingForm()",
+        "Required": "_TypingForm()",
+        "NotRequired": "_TypingForm()",
+        "ReadOnly": "_TypingForm()",
+        "ClassVar": "_TypingForm()",
+        "Final": "_TypingForm()",
+        "Concatenate": "_TypingForm()",
+        "Callable": "_TypingForm()",
+        "Union": "_TypingForm()",
+        "Optional": "_TypingForm()",
+        "Buffer": "_TypingForm()"
+      },
+      "classes": {
+        "TypeVar": {
+          "init": "self.name = name",
+          "class_getitem": true
+        },
+        "ParamSpec": {
+          "init": "self.name = name",
+          "class_getitem": true
+        },
+        "TypeVarTuple": {
+          "init": "self.name = name",
+          "class_getitem": true
+        },
+        "Generic": {
+          "class_getitem": true
+        },
+        "Protocol": {
+          "class_getitem": true
+        },
+        "TypedDict": {
+          "bases": ["dict"],
+          "class_getitem": true
+        },
+        "NamedTuple": {
+          "bases": ["tuple"],
+          "class_getitem": true
+        }
+      },
+      "functions": {
+        "cast": {"params": "typ, val", "behavior": "return_arg", "arg_index": 1},
+        "assert_type": {"params": "val, typ", "behavior": "return_arg", "arg_index": 0},
+        "reveal_type": {"params": "obj", "behavior": "return_arg", "arg_index": 0},
+        "overload": {"params": "func", "behavior": "decorator_passthrough"},
+        "final": {"params": "f", "behavior": "decorator_passthrough"},
+        "override": {"params": "method", "behavior": "decorator_passthrough"},
+        "runtime_checkable": {"params": "cls", "behavior": "decorator_passthrough"},
+        "no_type_check": {"params": "func", "behavior": "decorator_passthrough"},
+        "deprecated": {"params": "message, *, category=DeprecationWarning, stacklevel=1", "behavior": "decorator_wrapper"},
+        "_wrap_dataclass_transform": {"params": "cls", "behavior": "decorator_passthrough"},
+        "dataclass_transform": {
+          "params": "*args, **kwargs",
+          "behavior": "custom",
+          "body": ["return _wrap_dataclass_transform"]
+        },
+        "NewType": {
+          "params": "name, tp",
+          "behavior": "custom",
+          "body": [
+            "def new_type(x):",
+            "    return x",
+            "return new_type"
+          ]
+        },
+        "get_origin": {"params": "tp", "behavior": "return_none"},
+        "get_args": {"params": "tp", "behavior": "return_tuple"},
+        "get_type_hints": {"params": "obj, globalns=None, localns=None, include_extras=False", "behavior": "return_dict"},
+        "is_typeddict": {"params": "tp", "behavior": "return_bool"}
+      }
+    }
+  }
+}

@@ -1730,7 +1730,20 @@ class IRTranslator:
         else:
             func_alloc = AllocSite.from_ir_node(stmt, AllocKind.FUNCTION)
         func_var = self._make_variable(stmt.name, for_store=True)
-        constraints.append(AllocConstraint(target=func_var, alloc_site=func_alloc))
+        non_descriptor_decorators = [
+            expr
+            for expr in (getattr(stmt, "decorator_list", ()) or ())
+            if not (isinstance(expr, ast.Name) and expr.id in self._DESCRIPTOR_DECORATORS)
+            and not (
+                isinstance(expr, ast.Attribute) and expr.attr in {"setter", "getter", "deleter"}
+            )
+        ]
+        target_alloc_var = (
+            self._make_variable(f"$func_raw@{stable_token(stmt)}")
+            if non_descriptor_decorators
+            else func_var
+        )
+        constraints.append(AllocConstraint(target=target_alloc_var, alloc_site=func_alloc))
 
         type_params = getattr(getattr(stmt, "stmt", None), "type_params", ())
         if type_params:
@@ -1864,7 +1877,7 @@ class IRTranslator:
                     )
             constraints.append(
                 StoreConstraint(
-                    base=func_var,
+                    base=target_alloc_var,
                     field=attr("__type_params__"),
                     source=type_params_var,
                 )
@@ -1873,7 +1886,7 @@ class IRTranslator:
         if hasattr(stmt, "decorator_list") and stmt.decorator_list:
             current_var = self._apply_decorators(
                 stmt.decorator_list,
-                func_var,
+                target_alloc_var,
                 stmt.name,
                 stmt,
                 constraints,
@@ -2052,14 +2065,17 @@ class IRTranslator:
         return current_var
 
     def _decorator_callee(
-        self, expr, owner_name: str, index: int, constraints: List["Constraint"]
+        self, expr, owner_name: str, index: int, constraints: List["Constraint"], depth: int = 0
     ) -> "Variable":
         """Resolve the callable part of a decorator expression."""
         if isinstance(expr, ast.Name):
             return self._make_variable(expr.id)
-        target = self._make_variable(f"$decorator_factory_{owner_name}_{index}")
-        if isinstance(expr, ast.Attribute) and isinstance(expr.value, ast.Name):
-            obj_var = self._make_variable(expr.value.id)
+        suffix = f"_{depth}" if depth else ""
+        target = self._make_variable(f"$decorator_factory_{owner_name}_{index}{suffix}")
+        if isinstance(expr, ast.Attribute):
+            obj_var = self._decorator_callee(
+                expr.value, owner_name, index, constraints, depth=depth + 1
+            )
             constraints.append(LoadConstraint(base=obj_var, field=attr(expr.attr), target=target))
         return target
 

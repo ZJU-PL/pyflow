@@ -1,0 +1,818 @@
+{
+  "schema_version": 1,
+  "framework": "web_frameworks",
+  "version": "1.0",
+  "description": "Pointer, route-decorator, DI, and request/response models for FastAPI, Starlette, Uvicorn, Flask, Quart, Django, and related web frameworks.",
+  "packages": [
+    "fastapi",
+    "starlette",
+    "uvicorn",
+    "flask",
+    "quart",
+    "django",
+    "tornado",
+    "falcon",
+    "bottle",
+    "sanic",
+    "pyramid"
+  ],
+  "derive_from_configs": [
+    "taint:fastapi",
+    "taint:flask",
+    "taint:django",
+    "taint:tornado",
+    "taint:falcon",
+    "taint:bottle",
+    "taint:sanic",
+    "taint:pyramid",
+    "nullness:fastapi",
+    "nullness:flask",
+    "nullness:django"
+  ],
+    "derive_from_pyi": [
+      {"path": "lsp/starlette_datastructures.pyi", "module": "starlette.datastructures"},
+      {"path": "lsp/starlette_requests.pyi", "module": "starlette.requests"},
+      {"path": "lsp/starlette_websockets.pyi", "module": "starlette.websockets"},
+      {"path": "lsp/starlette_applications.pyi", "module": "starlette.applications"},
+      {"path": "lsp/fastapi_applications.pyi", "module": "fastapi"},
+      {"path": "lsp/flask_app.pyi", "module": "flask"}
+    ],
+    "modules": {
+    "starlette.datastructures": {
+      "classes": {
+        "URL": {"init": "self._url = url"},
+        "Headers": {"bases": ["dict"]},
+        "QueryParams": {"bases": ["dict"]},
+        "State": {
+          "init": "self.__dict__.update(state or {})"
+        },
+        "UploadFile": {
+          "init": "self.filename = filename\nself.file = file\nself.content_type = ''",
+          "methods": {
+            "read": {"params": "self, size=-1", "is_async": true, "behavior": "return_bytes"},
+            "write": {"params": "self, data", "is_async": true, "behavior": "return_none"},
+            "seek": {"params": "self, offset", "is_async": true, "behavior": "return_none"},
+            "close": {"params": "self", "is_async": true, "behavior": "return_none"}
+          }
+        }
+      }
+    },
+    "starlette.requests": {
+      "imports": [
+        "from starlette.datastructures import Headers, QueryParams, State, URL"
+      ],
+      "classes": {
+        "HTTPConnection": {
+          "bases": ["dict"],
+          "init": "self.scope = scope or {}\nself.headers = Headers()\nself.query_params = QueryParams()\nself.path_params = {}\nself.cookies = {}\nself.state = State()\nself.url = URL('')\nself.app = None\nself.client = None"
+        },
+        "Request": {
+          "bases": ["HTTPConnection"],
+          "methods": {
+            "body": {"params": "self", "is_async": true, "behavior": "return_bytes"},
+            "json": {"params": "self", "is_async": true, "behavior": "return_dict"},
+            "form": {"params": "self", "is_async": true, "behavior": "return_dict"},
+            "receive": {"params": "self", "is_async": true, "behavior": "return_dict"}
+          }
+        }
+      }
+    },
+    "starlette.websockets": {
+      "imports": ["from starlette.requests import HTTPConnection"],
+      "classes": {
+        "WebSocket": {
+          "bases": ["HTTPConnection"],
+          "methods": {
+            "accept": {"params": "self, *args, **kwargs", "is_async": true, "behavior": "return_none"},
+            "receive_text": {"params": "self", "is_async": true, "behavior": "return_str"},
+            "receive_bytes": {"params": "self", "is_async": true, "behavior": "return_bytes"},
+            "receive_json": {"params": "self, mode='text'", "is_async": true, "behavior": "return_dict"},
+            "send_text": {"params": "self, data", "is_async": true, "behavior": "return_none"},
+            "send_bytes": {"params": "self, data", "is_async": true, "behavior": "return_none"},
+            "send_json": {"params": "self, data, mode='text'", "is_async": true, "behavior": "return_none"},
+            "close": {"params": "self, code=1000, reason=None", "is_async": true, "behavior": "return_none"}
+          }
+        }
+      }
+    },
+    "starlette.responses": {
+      "classes": {
+        "Response": {
+          "init": "self.content = content\nself.status_code = status_code\nself.headers = dict(headers or {})\nself.media_type = media_type"
+        },
+        "JSONResponse": {"bases": ["Response"]},
+        "HTMLResponse": {"bases": ["Response"]},
+        "PlainTextResponse": {"bases": ["Response"]},
+        "RedirectResponse": {"bases": ["Response"]},
+        "StreamingResponse": {"bases": ["Response"]},
+        "FileResponse": {"bases": ["Response"]}
+      }
+    },
+    "starlette.applications": {
+      "imports": [
+        "from starlette.requests import Request",
+        "from starlette.responses import Response"
+      ],
+      "classes": {
+        "Starlette": {
+          "init": "self.routes = []\nself.state = {}",
+          "methods": {
+            "route": {"params": "self, path, methods=None, **kwargs", "behavior": "decorator_route", "target_class": "Request"},
+            "websocket_route": {"params": "self, path, **kwargs", "behavior": "decorator_passthrough"},
+            "add_route": {"params": "self, path, route, methods=None, **kwargs", "behavior": "return_none"},
+            "add_middleware": {"params": "self, middleware_class, **options", "behavior": "return_none"},
+            "middleware": {"params": "self, middleware_type", "behavior": "decorator_wrapper"},
+            "exception_handler": {"params": "self, exc_class_or_status_code", "behavior": "decorator_wrapper"},
+            "on_event": {"params": "self, event_type", "behavior": "decorator_wrapper"},
+            "mount": {"params": "self, path, app, name=None", "behavior": "return_none"}
+          }
+        }
+      }
+    },
+    "starlette.middleware": {
+      "reexports": {
+        "cors": "starlette.middleware.cors",
+        "base": "starlette.middleware.base",
+        "trustedhost": "starlette.middleware.trustedhost"
+      }
+    },
+    "starlette.middleware.base": {
+      "classes": {
+        "RequestResponseEndpoint": {},
+        "BaseHTTPMiddleware": {
+          "init": "self.app = app\nself.dispatch_func = dispatch",
+          "methods": {
+            "dispatch": {"params": "self, request, call_next", "is_async": true, "behavior": "return_fresh"}
+          }
+        }
+      }
+    },
+    "starlette.middleware.trustedhost": {
+      "classes": {
+        "TrustedHostMiddleware": {"init": "self.app = app\nself.allowed_hosts = allowed_hosts"}
+      }
+    },
+    "starlette.concurrency": {
+      "functions": {
+        "run_in_threadpool": {
+          "params": "func, *args, **kwargs",
+          "is_async": true,
+          "behavior": "custom",
+          "body": ["return func(*args, **kwargs)"]
+        },
+        "iterate_in_threadpool": {
+          "params": "iterator",
+          "behavior": "yield_arg_items"
+        },
+        "contextmanager_in_threadpool": {
+          "params": "cm",
+          "behavior": "return_arg",
+          "arg_index": 0
+        }
+      }
+    },
+    "starlette.routing": {
+      "classes": {
+        "Match": {},
+        "BaseRoute": {},
+        "Route": {
+          "bases": ["BaseRoute"],
+          "init": "self.path = path\nself.endpoint = endpoint\nself.methods = methods"
+        },
+        "WebSocketRoute": {
+          "bases": ["BaseRoute"],
+          "init": "self.path = path\nself.endpoint = endpoint"
+        },
+        "Mount": {
+          "bases": ["BaseRoute"],
+          "init": "self.path = path\nself.app = app\nself.routes = routes or []"
+        },
+        "Router": {
+          "init": "self.routes = list(routes or [])",
+          "methods": {
+            "add_route": {"params": "self, path, endpoint, methods=None, **kwargs", "behavior": "return_none"},
+            "mount": {"params": "self, path, app, name=None", "behavior": "return_none"}
+          }
+        }
+      }
+    },
+    "starlette.middleware.cors": {
+      "classes": {
+        "CORSMiddleware": {"init": "*args, **kwargs"}
+      }
+    },
+    "starlette.testclient": {
+      "imports": ["from starlette.responses import Response"],
+      "classes": {
+        "TestClient": {
+          "init": "self.app = app",
+          "context_manager": "self",
+          "methods": {
+            "request": {"params": "self, method, url, **kwargs", "behavior": "return_fresh", "target_class": "Response"},
+            "get": {"params": "self, url, **kwargs", "behavior": "return_fresh", "target_class": "Response"},
+            "post": {"params": "self, url, **kwargs", "behavior": "return_fresh", "target_class": "Response"},
+            "put": {"params": "self, url, **kwargs", "behavior": "return_fresh", "target_class": "Response"},
+            "patch": {"params": "self, url, **kwargs", "behavior": "return_fresh", "target_class": "Response"},
+            "delete": {"params": "self, url, **kwargs", "behavior": "return_fresh", "target_class": "Response"}
+          }
+        }
+      }
+    },
+    "starlette": {
+      "reexports": {
+        "applications": "starlette.applications",
+        "datastructures": "starlette.datastructures",
+        "requests": "starlette.requests",
+        "responses": "starlette.responses",
+        "websockets": "starlette.websockets",
+        "middleware": "starlette.middleware",
+        "testclient": "starlette.testclient",
+        "concurrency": "starlette.concurrency",
+        "routing": "starlette.routing",
+        "exceptions": "starlette.exceptions",
+        "status": "starlette.status",
+        "types": "starlette.types"
+      }
+    },
+    "fastapi": {
+      "imports": [
+        "from starlette.applications import Starlette",
+        "from starlette.datastructures import UploadFile",
+        "from starlette.requests import Request",
+        "from starlette.responses import JSONResponse, Response",
+        "from starlette.websockets import WebSocket"
+      ],
+      "classes": {
+        "HTTPException": {
+          "bases": ["Exception"],
+          "init": "self.status_code = status_code\nself.detail = detail\nself.headers = headers"
+        },
+        "BackgroundTasks": {
+          "init": "self.tasks = []",
+          "methods": {
+            "add_task": {
+              "params": "self, func, *args, **kwargs",
+              "behavior": "custom",
+              "body": [
+                "self.tasks.append(func)",
+                "return func(*args, **kwargs)"
+              ]
+            }
+          }
+        },
+        "APIRouter": {
+          "init": "self.prefix = prefix\nself.routes = []",
+          "methods": {
+            "get": {"params": "self, path, **kwargs", "behavior": "decorator_route", "target_class": "Request"},
+            "post": {"params": "self, path, **kwargs", "behavior": "decorator_route", "target_class": "Request"},
+            "put": {"params": "self, path, **kwargs", "behavior": "decorator_route", "target_class": "Request"},
+            "delete": {"params": "self, path, **kwargs", "behavior": "decorator_route", "target_class": "Request"},
+            "patch": {"params": "self, path, **kwargs", "behavior": "decorator_route", "target_class": "Request"},
+            "options": {"params": "self, path, **kwargs", "behavior": "decorator_route", "target_class": "Request"},
+            "head": {"params": "self, path, **kwargs", "behavior": "decorator_route", "target_class": "Request"},
+            "trace": {"params": "self, path, **kwargs", "behavior": "decorator_route", "target_class": "Request"},
+            "api_route": {"params": "self, path, **kwargs", "behavior": "decorator_route", "target_class": "Request"},
+            "websocket": {"params": "self, path, **kwargs", "behavior": "decorator_wrapper"},
+            "include_router": {"params": "self, router, **kwargs", "behavior": "return_none"},
+            "add_api_route": {"params": "self, path, endpoint, **kwargs", "behavior": "return_none"}
+          }
+        },
+        "FastAPI": {
+          "bases": ["Starlette", "APIRouter"],
+          "init": "self.title = title\nself.routes = []\nself.state = {}"
+        }
+      },
+      "functions": {
+        "Depends": {"params": "dependency=None, *, use_cache=True", "behavior": "depends"},
+        "Security": {"params": "dependency=None, *, scopes=None, use_cache=True", "behavior": "depends"},
+        "Query": {"params": "default=None, **kwargs", "behavior": "return_arg", "arg_index": 0},
+        "Path": {"params": "default=None, **kwargs", "behavior": "return_arg", "arg_index": 0},
+        "Header": {"params": "default=None, **kwargs", "behavior": "return_arg", "arg_index": 0},
+        "Cookie": {"params": "default=None, **kwargs", "behavior": "return_arg", "arg_index": 0},
+        "Body": {"params": "default=None, **kwargs", "behavior": "return_arg", "arg_index": 0},
+        "Form": {"params": "default=None, **kwargs", "behavior": "return_arg", "arg_index": 0},
+        "File": {"params": "default=None, **kwargs", "behavior": "return_arg", "arg_index": 0}
+      },
+      "reexports": {
+        "responses": "fastapi.responses",
+        "middleware": "fastapi.middleware",
+        "testclient": "fastapi.testclient",
+        "security": "fastapi.security",
+        "status": "fastapi.status",
+        "staticfiles": "fastapi.staticfiles",
+        "exceptions": "fastapi.exceptions",
+        "encoders": "fastapi.encoders",
+        "openapi": "fastapi.openapi",
+        "concurrency": "fastapi.concurrency",
+        "routing": "fastapi.routing"
+      }
+    },
+    "fastapi.concurrency": {
+      "imports": [
+        "from starlette.concurrency import contextmanager_in_threadpool, iterate_in_threadpool, run_in_threadpool"
+      ],
+      "functions": {
+        "asynccontextmanager": {"params": "func", "behavior": "decorator_passthrough"}
+      },
+      "all": [
+        "asynccontextmanager",
+        "contextmanager_in_threadpool",
+        "iterate_in_threadpool",
+        "run_in_threadpool"
+      ]
+    },
+    "fastapi.routing": {
+      "imports": [
+        "from fastapi import APIRouter",
+        "from starlette.routing import Route"
+      ],
+      "classes": {
+        "APIRoute": {"bases": ["Route"]}
+      },
+      "all": ["APIRoute", "APIRouter"]
+    },
+    "starlette.types": {
+      "classes": {
+        "ASGIApp": {},
+        "Scope": {"bases": ["dict"]},
+        "Message": {"bases": ["dict"]}
+      }
+    },
+    "starlette.exceptions": {
+      "classes": {
+        "HTTPException": {
+          "bases": ["Exception"],
+          "init": "self.status_code = status_code\nself.detail = detail\nself.headers = headers"
+        }
+      }
+    },
+    "starlette.status": {
+      "imports": [
+        "from fastapi.status import HTTP_200_OK, HTTP_201_CREATED, HTTP_204_NO_CONTENT, HTTP_400_BAD_REQUEST, HTTP_401_UNAUTHORIZED, HTTP_403_FORBIDDEN, HTTP_404_NOT_FOUND, HTTP_500_INTERNAL_SERVER_ERROR"
+      ],
+      "all": [
+        "HTTP_200_OK",
+        "HTTP_201_CREATED",
+        "HTTP_204_NO_CONTENT",
+        "HTTP_400_BAD_REQUEST",
+        "HTTP_401_UNAUTHORIZED",
+        "HTTP_403_FORBIDDEN",
+        "HTTP_404_NOT_FOUND",
+        "HTTP_500_INTERNAL_SERVER_ERROR"
+      ]
+    },
+    "fastapi.staticfiles": {
+      "classes": {
+        "StaticFiles": {"init": "*args, **kwargs"}
+      }
+    },
+    "fastapi.exceptions": {
+      "imports": ["from fastapi import HTTPException"],
+      "classes": {
+        "RequestValidationError": {"bases": ["Exception"], "init": "self.errors = errors"}
+      },
+      "all": ["HTTPException", "RequestValidationError"]
+    },
+    "fastapi.encoders": {
+      "functions": {
+        "jsonable_encoder": {"params": "obj, *args, **kwargs", "behavior": "return_arg", "arg_index": 0}
+      }
+    },
+    "fastapi.openapi": {
+      "reexports": {"models": "fastapi.openapi.models"}
+    },
+    "fastapi.openapi.models": {
+      "classes": {
+        "APIKey": {"init": "*args, **kwargs"},
+        "OAuth2": {"init": "*args, **kwargs"},
+        "SecurityScheme": {"init": "*args, **kwargs"}
+      }
+    },
+    "fastapi.responses": {
+      "imports": [
+        "from starlette.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response, StreamingResponse"
+      ],
+      "all": [
+        "FileResponse",
+        "HTMLResponse",
+        "JSONResponse",
+        "PlainTextResponse",
+        "RedirectResponse",
+        "Response",
+        "StreamingResponse"
+      ]
+    },
+    "fastapi.middleware": {
+      "reexports": {
+        "cors": "fastapi.middleware.cors",
+        "trustedhost": "fastapi.middleware.trustedhost"
+      }
+    },
+    "fastapi.middleware.trustedhost": {
+      "imports": ["from starlette.middleware.trustedhost import TrustedHostMiddleware"],
+      "all": ["TrustedHostMiddleware"]
+    },
+    "fastapi.middleware.cors": {
+      "imports": ["from starlette.middleware.cors import CORSMiddleware"],
+      "all": ["CORSMiddleware"]
+    },
+    "fastapi.testclient": {
+      "imports": ["from starlette.testclient import TestClient"],
+      "all": ["TestClient"]
+    },
+    "fastapi.security": {
+      "classes": {
+        "OAuth2PasswordBearer": {
+          "init": "self.tokenUrl = tokenUrl",
+          "methods": {"__call__": {"params": "self, request=None", "is_async": true, "behavior": "return_str"}}
+        },
+        "HTTPBearer": {
+          "init": "*args, **kwargs",
+          "methods": {"__call__": {"params": "self, request=None", "is_async": true, "behavior": "return_fresh"}}
+        },
+        "HTTPBasic": {
+          "init": "*args, **kwargs",
+          "methods": {"__call__": {"params": "self, request=None", "is_async": true, "behavior": "return_fresh"}}
+        }
+      }
+    },
+    "fastapi.status": {
+      "globals": {
+        "HTTP_200_OK": "200",
+        "HTTP_201_CREATED": "201",
+        "HTTP_204_NO_CONTENT": "204",
+        "HTTP_400_BAD_REQUEST": "400",
+        "HTTP_401_UNAUTHORIZED": "401",
+        "HTTP_403_FORBIDDEN": "403",
+        "HTTP_404_NOT_FOUND": "404",
+        "HTTP_500_INTERNAL_SERVER_ERROR": "500"
+      }
+    },
+    "uvicorn": {
+      "functions": {
+        "run": {"params": "app, *args, **kwargs", "behavior": "return_none"}
+      }
+    },
+    "flask": {
+      "classes": {
+        "Request": {
+          "init": "self.args = {}\nself.form = {}\nself.json = {}\nself.data = b''\nself.headers = {}\nself.cookies = {}\nself.files = {}\nself.values = {}\nself.environ = {}\nself.method = 'GET'\nself.path = '/'\nself.url = ''",
+          "methods": {
+            "get_json": {"params": "self, *args, **kwargs", "behavior": "return_dict"},
+            "get_data": {"params": "self, *args, **kwargs", "behavior": "return_bytes"}
+          }
+        },
+        "Response": {
+          "init": "self.response = response\nself.status = status\nself.headers = dict(headers or {})"
+        },
+        "Blueprint": {
+          "init": "self.name = name\nself.import_name = import_name\nself.routes = []",
+          "methods": {
+            "route": {"params": "self, rule, **options", "behavior": "decorator_route"},
+            "get": {"params": "self, rule, **options", "behavior": "decorator_route"},
+            "post": {"params": "self, rule, **options", "behavior": "decorator_route"},
+            "put": {"params": "self, rule, **options", "behavior": "decorator_route"},
+            "delete": {"params": "self, rule, **options", "behavior": "decorator_route"},
+            "patch": {"params": "self, rule, **options", "behavior": "decorator_route"},
+            "before_request": {"params": "self, f", "behavior": "decorator_passthrough"},
+            "after_request": {"params": "self, f", "behavior": "decorator_passthrough"},
+            "errorhandler": {"params": "self, code_or_exception", "behavior": "decorator_wrapper"},
+            "add_url_rule": {"params": "self, rule, endpoint=None, view_func=None, **options", "behavior": "return_none"}
+          }
+        },
+        "Flask": {
+          "bases": ["Blueprint"],
+          "init": "self.import_name = import_name\nself.config = {}\nself.blueprints = {}\nself.routes = []",
+          "methods": {
+            "register_blueprint": {"params": "self, blueprint, **options", "behavior": "return_none"},
+            "context_processor": {"params": "self, f", "behavior": "decorator_passthrough"},
+            "test_client": {"params": "self, *args, **kwargs", "behavior": "return_fresh", "target_class": "_FlaskTestClient"},
+            "run": {"params": "self, *args, **kwargs", "behavior": "return_none"}
+          }
+        },
+        "_FlaskTestClient": {
+          "context_manager": "self",
+          "methods": {
+            "get": {"params": "self, *args, **kwargs", "behavior": "return_fresh", "target_class": "Response"},
+            "post": {"params": "self, *args, **kwargs", "behavior": "return_fresh", "target_class": "Response"},
+            "open": {"params": "self, *args, **kwargs", "behavior": "return_fresh", "target_class": "Response"}
+          }
+        }
+      },
+      "globals": {
+        "request": "Request()",
+        "session": "{}",
+        "g": "{}",
+        "current_app": "Flask(__name__)"
+      },
+      "functions": {
+        "jsonify": {"params": "*args, **kwargs", "behavior": "return_fresh", "target_class": "Response"},
+        "make_response": {"params": "*args", "behavior": "return_fresh", "target_class": "Response"},
+        "render_template": {"params": "template_name_or_list, **context", "behavior": "return_str"},
+        "render_template_string": {"params": "source, **context", "behavior": "return_str"},
+        "redirect": {"params": "location, code=302, Response=None", "behavior": "return_fresh", "target_class": "Response"},
+        "url_for": {"params": "endpoint, **values", "behavior": "return_str"},
+        "abort": {"params": "code, *args, **kwargs", "behavior": "return_none"},
+        "send_file": {"params": "path_or_file, **kwargs", "behavior": "return_fresh", "target_class": "Response"},
+        "send_from_directory": {"params": "directory, path, **kwargs", "behavior": "return_fresh", "target_class": "Response"}
+      }
+    },
+    "quart": {
+      "imports": [
+        "from flask import Blueprint, Flask, Request, Response, abort, current_app, g, jsonify, make_response, redirect, render_template, render_template_string, request, session, url_for"
+      ],
+      "classes": {
+        "Quart": {"bases": ["Flask"]}
+      }
+    },
+    "django.http": {
+      "classes": {
+        "HttpRequest": {
+          "init": "self.GET = {}\nself.POST = {}\nself.COOKIES = {}\nself.FILES = {}\nself.META = {}\nself.headers = {}\nself.body = b''\nself.session = {}\nself.user = None\nself.method = 'GET'\nself.path = '/'",
+          "methods": {
+            "get_full_path": {"params": "self, force_append_slash=False", "behavior": "return_str"}
+          }
+        },
+        "HttpResponse": {
+          "init": "self.content = content\nself.status_code = status\nself.headers = {}"
+        },
+        "JsonResponse": {"bases": ["HttpResponse"]},
+        "HttpResponseRedirect": {"bases": ["HttpResponse"]},
+        "Http404": {"bases": ["Exception"]}
+      }
+    },
+    "django.shortcuts": {
+      "imports": ["from django.http import HttpResponse, HttpResponseRedirect"],
+      "functions": {
+        "render": {"params": "request, template_name, context=None, *args, **kwargs", "behavior": "return_fresh", "target_class": "HttpResponse"},
+        "redirect": {"params": "to, *args, permanent=False, **kwargs", "behavior": "return_fresh", "target_class": "HttpResponseRedirect"},
+        "get_object_or_404": {
+          "params": "klass, *args, **kwargs",
+          "behavior": "custom",
+          "body": [
+            "return klass()"
+          ]
+        }
+      }
+    },
+    "django.db.models": {
+      "classes": {
+        "QuerySet": {
+          "init": "self.model = model",
+          "iterable": "self",
+          "methods": {
+            "filter": {"params": "self, *args, **kwargs", "behavior": "return_self"},
+            "exclude": {"params": "self, *args, **kwargs", "behavior": "return_self"},
+            "order_by": {"params": "self, *field_names", "behavior": "return_self"},
+            "all": {"params": "self", "behavior": "return_self"},
+            "first": {"params": "self", "behavior": "custom", "body": ["return self.model()"]},
+            "get": {"params": "self, *args, **kwargs", "behavior": "custom", "body": ["return self.model()"]},
+            "create": {"params": "self, **kwargs", "behavior": "custom", "body": ["return self.model(**kwargs)"]},
+            "count": {"params": "self", "behavior": "return_int"},
+            "exists": {"params": "self", "behavior": "return_bool"}
+          }
+        },
+        "Manager": {
+          "init": "self.model = model",
+          "methods": {
+            "get_queryset": {"params": "self", "behavior": "custom", "body": ["return QuerySet(self.model)"]},
+            "filter": {"params": "self, *args, **kwargs", "behavior": "custom", "body": ["return QuerySet(self.model)"]},
+            "all": {"params": "self", "behavior": "custom", "body": ["return QuerySet(self.model)"]},
+            "get": {"params": "self, *args, **kwargs", "behavior": "custom", "body": ["return self.model()"]},
+            "create": {"params": "self, **kwargs", "behavior": "custom", "body": ["return self.model(**kwargs)"]}
+          }
+        },
+        "_ManagerDescriptor": {
+          "methods": {
+            "__get__": {
+              "params": "self, instance, owner=None",
+              "behavior": "custom",
+              "body": ["return Manager(owner)"]
+            }
+          }
+        },
+        "Model": {
+          "init": "*args, **kwargs",
+          "init_attrs_from_kwargs": true,
+          "attributes": {
+            "objects": "_ManagerDescriptor()"
+          },
+          "methods": {
+            "save": {"params": "self, *args, **kwargs", "behavior": "return_none"},
+            "delete": {"params": "self, *args, **kwargs", "behavior": "return_tuple"}
+          }
+        },
+        "Field": {"init": "*args, **kwargs"},
+        "CharField": {"bases": ["Field"]},
+        "TextField": {"bases": ["Field"]},
+        "IntegerField": {"bases": ["Field"]},
+        "BooleanField": {"bases": ["Field"]},
+        "DateTimeField": {"bases": ["Field"]},
+        "ForeignKey": {"bases": ["Field"]},
+        "OneToOneField": {"bases": ["Field"]},
+        "ManyToManyField": {"bases": ["Field"]},
+        "Q": {"init": "*args, **kwargs"}
+      }
+    },
+    "django.db": {
+      "classes": {
+        "_Cursor": {
+          "context_manager": "self",
+          "methods": {
+            "execute": {"params": "self, sql, params=None", "behavior": "return_self"},
+            "fetchall": {"params": "self", "behavior": "return_list"},
+            "fetchone": {"params": "self", "behavior": "return_tuple"},
+            "close": {"params": "self", "behavior": "return_none"}
+          }
+        },
+        "_Connection": {
+          "methods": {
+            "cursor": {"params": "self", "behavior": "return_fresh", "target_class": "_Cursor"}
+          }
+        }
+      },
+      "globals": {
+        "connection": "_Connection()"
+      },
+      "reexports": {
+        "models": "django.db.models"
+      }
+    },
+    "django.urls": {
+      "functions": {
+        "path": {"params": "route, view, kwargs=None, name=None", "behavior": "return_fresh"},
+        "re_path": {"params": "route, view, kwargs=None, name=None", "behavior": "return_fresh"},
+        "include": {"params": "arg, namespace=None", "behavior": "return_tuple"},
+        "reverse": {"params": "viewname, *args, **kwargs", "behavior": "return_str"}
+      }
+    },
+    "django.views": {
+      "classes": {
+        "View": {
+          "classmethods": {
+            "as_view": {
+              "params": "cls, **initkwargs",
+              "behavior": "custom",
+              "body": [
+                "def view(request, *args, **kwargs):",
+                "    self = cls(**initkwargs)",
+                "    return self.dispatch(request, *args, **kwargs)",
+                "return view"
+              ]
+            }
+          },
+          "methods": {
+            "dispatch": {"params": "self, request, *args, **kwargs", "behavior": "return_none"}
+          }
+        }
+      }
+    },
+    "django.conf": {
+      "classes": {
+        "_Settings": {}
+      },
+      "globals": {
+        "settings": "_Settings()"
+      }
+    },
+    "django.utils.html": {
+      "functions": {
+        "escape": {"params": "text", "behavior": "return_arg", "arg_index": 0},
+        "strip_tags": {"params": "value", "behavior": "return_arg", "arg_index": 0},
+        "format_html": {"params": "format_string, *args, **kwargs", "behavior": "return_str"}
+      }
+    },
+    "django.core.exceptions": {
+      "classes": {
+        "ValidationError": {"bases": ["Exception"]},
+        "ObjectDoesNotExist": {"bases": ["Exception"]},
+        "ImproperlyConfigured": {"bases": ["Exception"]},
+        "PermissionDenied": {"bases": ["Exception"]},
+        "FieldError": {"bases": ["Exception"]}
+      }
+    },
+    "django.utils.functional": {
+      "imports": ["from functools import cached_property"],
+      "classes": {
+        "SimpleLazyObject": {
+          "init": "self._setupfunc = func",
+          "methods": {
+            "__getattr__": {"params": "self, name", "behavior": "return_fresh"}
+          }
+        }
+      },
+      "functions": {
+        "lazy": {"params": "func, *resultclasses", "behavior": "decorator_passthrough"}
+      },
+      "all": ["SimpleLazyObject", "cached_property", "lazy"]
+    },
+    "django.utils.translation": {
+      "functions": {
+        "gettext": {"params": "message", "behavior": "return_arg", "arg_index": 0},
+        "gettext_lazy": {"params": "message", "behavior": "return_arg", "arg_index": 0},
+        "ugettext": {"params": "message", "behavior": "return_arg", "arg_index": 0},
+        "activate": {"params": "language", "behavior": "return_none"},
+        "get_language": {"params": "", "behavior": "return_str"}
+      }
+    },
+    "django.utils.regex_helper": {
+      "functions": {
+        "normalize": {"params": "pattern", "behavior": "return_list"}
+      }
+    },
+    "django.utils.module_loading": {
+      "functions": {
+        "import_string": {"params": "dotted_path", "behavior": "return_fresh"}
+      }
+    },
+    "django.utils.encoding": {
+      "functions": {
+        "force_str": {"params": "s, *args, **kwargs", "behavior": "return_arg", "arg_index": 0},
+        "smart_str": {"params": "s, *args, **kwargs", "behavior": "return_arg", "arg_index": 0},
+        "force_bytes": {"params": "s, *args, **kwargs", "behavior": "return_bytes"}
+      }
+    },
+    "django.utils.deprecation": {
+      "classes": {
+        "MiddlewareMixin": {"init": "self.get_response = get_response"}
+      }
+    },
+    "django.apps": {
+      "classes": {
+        "AppConfig": {"init": "self.name = app_name\nself.module = app_module"},
+        "_Apps": {
+          "methods": {
+            "get_model": {"params": "self, app_label, model_name=None, require_ready=True", "behavior": "return_fresh"},
+            "get_app_config": {"params": "self, app_label", "behavior": "return_fresh", "target_class": "AppConfig"}
+          }
+        }
+      },
+      "globals": {"apps": "_Apps()"}
+    },
+    "django.core.management.base": {
+      "classes": {
+        "CommandError": {"bases": ["Exception"]},
+        "BaseCommand": {
+          "methods": {
+            "add_arguments": {"params": "self, parser", "behavior": "return_none"},
+            "handle": {"params": "self, *args, **options", "behavior": "return_none"}
+          }
+        }
+      }
+    },
+    "django.views.decorators.csrf": {
+      "functions": {
+        "csrf_exempt": {"params": "view_func", "behavior": "decorator_passthrough"},
+        "csrf_protect": {"params": "view_func", "behavior": "decorator_passthrough"}
+      }
+    },
+    "django.views.decorators.http": {
+      "functions": {
+        "require_GET": {"params": "func", "behavior": "decorator_passthrough"},
+        "require_POST": {"params": "func", "behavior": "decorator_passthrough"},
+        "require_http_methods": {"params": "request_method_list", "behavior": "decorator_wrapper"}
+      }
+    },
+    "django": {
+      "reexports": {
+        "conf": "django.conf",
+        "db": "django.db",
+        "http": "django.http",
+        "shortcuts": "django.shortcuts",
+        "urls": "django.urls",
+        "views": "django.views",
+        "utils": "django.utils"
+      }
+    },
+    "django.utils": {
+      "reexports": {
+        "html": "django.utils.html"
+      }
+    },
+    "bottle": {
+      "classes": {
+        "BaseRequest": {
+          "init": "self.forms = {}\nself.query = {}\nself.params = {}\nself.headers = {}\nself.cookies = {}",
+          "methods": {}
+        },
+        "Bottle": {
+          "init": "self.routes = []",
+          "methods": {
+            "route": {"params": "self, path=None, **kwargs", "behavior": "decorator_route"},
+            "get": {"params": "self, path=None, **kwargs", "behavior": "decorator_route"},
+            "post": {"params": "self, path=None, **kwargs", "behavior": "decorator_route"}
+          }
+        }
+      },
+      "globals": {
+        "request": "BaseRequest()"
+      },
+      "functions": {
+        "route": {"params": "path=None, **kwargs", "behavior": "decorator_route"},
+        "get": {"params": "path=None, **kwargs", "behavior": "decorator_route"},
+        "post": {"params": "path=None, **kwargs", "behavior": "decorator_route"},
+        "template": {"params": "tpl, *args, **kwargs", "behavior": "return_str"}
+      }
+    }
+  }
+}

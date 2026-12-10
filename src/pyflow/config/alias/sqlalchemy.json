@@ -1,0 +1,262 @@
+{
+  "schema_version": 1,
+  "framework": "sqlalchemy",
+  "version": "1.0",
+  "description": "Pointer, ORM, query, and session models for SQLAlchemy and Alembic.",
+  "packages": ["sqlalchemy", "alembic"],
+  "derive_from_configs": ["taint:sqlalchemy", "typestate:sqlalchemy", "nullness:sqlalchemy"],
+  "modules": {
+    "sqlalchemy": {
+      "classes": {
+        "Engine": {
+          "methods": {
+            "connect": {"params": "self", "behavior": "return_fresh", "target_class": "Connection"},
+            "begin": {"params": "self", "behavior": "return_fresh", "target_class": "Connection"},
+            "execute": {"params": "self, statement, *args, **kwargs", "behavior": "return_fresh", "target_class": "Result"},
+            "dispose": {"params": "self", "behavior": "return_none"}
+          }
+        },
+        "Connection": {
+          "context_manager": "self",
+          "methods": {
+            "execute": {"params": "self, statement, *args, **kwargs", "behavior": "return_fresh", "target_class": "Result"},
+            "scalar": {"params": "self, statement, *args, **kwargs", "behavior": "return_fresh"},
+            "commit": {"params": "self", "behavior": "return_none"},
+            "rollback": {"params": "self", "behavior": "return_none"},
+            "close": {"params": "self", "behavior": "return_none"}
+          }
+        },
+        "Result": {
+          "iterable": "self",
+          "methods": {
+            "all": {"params": "self", "behavior": "return_list"},
+            "fetchall": {"params": "self", "behavior": "return_list"},
+            "first": {"params": "self", "behavior": "return_fresh"},
+            "one": {"params": "self", "behavior": "return_fresh"},
+            "one_or_none": {"params": "self", "behavior": "return_fresh"},
+            "scalar": {"params": "self", "behavior": "return_fresh"},
+            "scalar_one": {"params": "self", "behavior": "return_fresh"},
+            "scalar_one_or_none": {"params": "self", "behavior": "return_fresh"},
+            "scalars": {"params": "self", "behavior": "return_self"},
+            "mappings": {"params": "self", "behavior": "return_self"},
+            "unique": {"params": "self", "behavior": "return_self"}
+          }
+        },
+        "Select": {
+          "methods": {
+            "where": {"params": "self, *whereclause", "behavior": "return_self"},
+            "filter": {"params": "self, *criteria", "behavior": "return_self"},
+            "filter_by": {"params": "self, **kwargs", "behavior": "return_self"},
+            "join": {"params": "self, *args, **kwargs", "behavior": "return_self"},
+            "outerjoin": {"params": "self, *args, **kwargs", "behavior": "return_self"},
+            "options": {"params": "self, *args", "behavior": "return_self"},
+            "order_by": {"params": "self, *clauses", "behavior": "return_self"},
+            "group_by": {"params": "self, *clauses", "behavior": "return_self"},
+            "limit": {"params": "self, limit", "behavior": "return_self"},
+            "offset": {"params": "self, offset", "behavior": "return_self"},
+            "subquery": {"params": "self, name=None", "behavior": "return_self"}
+          }
+        },
+        "MetaData": {
+          "init": "*args, **kwargs",
+          "methods": {
+            "create_all": {"params": "self, bind=None, *args, **kwargs", "behavior": "return_none"},
+            "drop_all": {"params": "self, bind=None, *args, **kwargs", "behavior": "return_none"}
+          }
+        },
+        "Column": {"init": "*args, **kwargs"},
+        "Table": {"init": "*args, **kwargs"},
+        "ForeignKey": {"init": "*args, **kwargs"},
+        "Index": {"init": "*args, **kwargs"},
+        "UniqueConstraint": {"init": "*args, **kwargs"},
+        "Integer": {"init": "*args, **kwargs"},
+        "String": {"init": "*args, **kwargs"},
+        "Text": {"init": "*args, **kwargs"},
+        "Boolean": {"init": "*args, **kwargs"},
+        "Float": {"init": "*args, **kwargs"},
+        "DateTime": {"init": "*args, **kwargs"},
+        "JSON": {"init": "*args, **kwargs"}
+      },
+      "functions": {
+        "create_engine": {"params": "url, **kwargs", "behavior": "return_fresh", "target_class": "Engine"},
+        "select": {"params": "*entities", "behavior": "return_fresh", "target_class": "Select"},
+        "insert": {"params": "table", "behavior": "return_fresh", "target_class": "Select"},
+        "update": {"params": "table", "behavior": "return_fresh", "target_class": "Select"},
+        "delete": {"params": "table", "behavior": "return_fresh", "target_class": "Select"},
+        "text": {"params": "text, *args, **kwargs", "behavior": "return_arg", "arg_index": 0},
+        "and_": {"params": "*clauses", "behavior": "return_tuple"},
+        "or_": {"params": "*clauses", "behavior": "return_tuple"},
+        "not_": {"params": "clause", "behavior": "return_arg", "arg_index": 0},
+        "desc": {"params": "column", "behavior": "return_arg", "arg_index": 0},
+        "asc": {"params": "column", "behavior": "return_arg", "arg_index": 0}
+      },
+      "reexports": {
+        "orm": "sqlalchemy.orm",
+        "exc": "sqlalchemy.exc",
+        "sql": "sqlalchemy.sql",
+        "ext": "sqlalchemy.ext"
+      }
+    },
+    "sqlalchemy.exc": {
+      "classes": {
+        "SQLAlchemyError": {"bases": ["Exception"]},
+        "DBAPIError": {"bases": ["SQLAlchemyError"]},
+        "IntegrityError": {"bases": ["DBAPIError"]},
+        "OperationalError": {"bases": ["DBAPIError"]},
+        "ProgrammingError": {"bases": ["DBAPIError"]},
+        "NoResultFound": {"bases": ["SQLAlchemyError"]},
+        "MultipleResultsFound": {"bases": ["SQLAlchemyError"]}
+      }
+    },
+    "sqlalchemy.sql": {
+      "imports": [
+        "from sqlalchemy import Select, and_, asc, delete, desc, insert, not_, or_, select, text, update"
+      ],
+      "all": [
+        "Select",
+        "and_",
+        "asc",
+        "delete",
+        "desc",
+        "insert",
+        "not_",
+        "or_",
+        "select",
+        "text",
+        "update"
+      ]
+    },
+    "sqlalchemy.orm": {
+      "imports": ["from sqlalchemy import Result"],
+      "classes": {
+        "DeclarativeBase": {
+          "init": "*args, **kwargs",
+          "init_attrs_from_kwargs": true
+        },
+        "Query": {
+          "init": "self._entities = entities",
+          "iterable": "self",
+          "methods": {
+            "filter": {"params": "self, *criterion", "behavior": "return_self"},
+            "filter_by": {"params": "self, **kwargs", "behavior": "return_self"},
+            "join": {"params": "self, *props, **kwargs", "behavior": "return_self"},
+            "options": {"params": "self, *args", "behavior": "return_self"},
+            "order_by": {"params": "self, *clauses", "behavior": "return_self"},
+            "limit": {"params": "self, limit", "behavior": "return_self"},
+            "offset": {"params": "self, offset", "behavior": "return_self"},
+            "all": {"params": "self", "behavior": "custom", "body": ["return list(self._entities)"]},
+            "first": {"params": "self", "behavior": "custom", "body": ["return self._entities[0] if self._entities else None"]},
+            "one": {"params": "self", "behavior": "custom", "body": ["return self._entities[0] if self._entities else None"]},
+            "one_or_none": {"params": "self", "behavior": "custom", "body": ["return self._entities[0] if self._entities else None"]},
+            "count": {"params": "self", "behavior": "return_int"},
+            "delete": {"params": "self, *args, **kwargs", "behavior": "return_int"}
+          }
+        },
+        "Session": {
+          "init": "self.bind = bind",
+          "context_manager": "self",
+          "methods": {
+            "query": {"params": "self, *entities, **kwargs", "behavior": "custom", "body": ["return Query(*entities)"]},
+            "execute": {"params": "self, statement, *args, **kwargs", "behavior": "return_fresh", "target_class": "Result"},
+            "scalar": {"params": "self, statement, *args, **kwargs", "behavior": "return_fresh"},
+            "scalars": {"params": "self, statement, *args, **kwargs", "behavior": "return_fresh", "target_class": "Result"},
+            "get": {"params": "self, entity, ident, **kwargs", "behavior": "custom", "body": ["return entity()"]},
+            "add": {"params": "self, instance, _warn=True", "behavior": "return_none"},
+            "add_all": {"params": "self, instances", "behavior": "return_none"},
+            "delete": {"params": "self, instance", "behavior": "return_none"},
+            "flush": {"params": "self, objects=None", "behavior": "return_none"},
+            "commit": {"params": "self", "behavior": "return_none"},
+            "rollback": {"params": "self", "behavior": "return_none"},
+            "refresh": {"params": "self, instance, *args, **kwargs", "behavior": "return_none"},
+            "close": {"params": "self", "behavior": "return_none"}
+          }
+        },
+        "Mapped": {"class_getitem": true}
+      },
+      "functions": {
+        "declarative_base": {"params": "*args, **kwargs", "behavior": "custom", "body": ["return DeclarativeBase"]},
+        "sessionmaker": {
+          "params": "bind=None, class_=Session, **kw",
+          "behavior": "custom",
+          "body": [
+            "def _make_session(**overrides):",
+            "    return class_(bind=bind)",
+            "return _make_session"
+          ]
+        },
+        "scoped_session": {
+          "params": "session_factory, scopefunc=None",
+          "behavior": "return_arg",
+          "arg_index": 0
+        },
+        "mapped_column": {"params": "*args, **kwargs", "behavior": "return_arg", "arg_index": 0},
+        "relationship": {"params": "*args, **kwargs", "behavior": "return_list"},
+        "joinedload": {"params": "*args, **kwargs", "behavior": "return_none"},
+        "selectinload": {"params": "*args, **kwargs", "behavior": "return_none"}
+      }
+    },
+    "sqlalchemy.ext.asyncio": {
+      "imports": ["from sqlalchemy import Result"],
+      "classes": {
+        "AsyncEngine": {
+          "methods": {
+            "begin": {"params": "self", "behavior": "return_fresh", "target_class": "AsyncConnection"},
+            "connect": {"params": "self", "behavior": "return_fresh", "target_class": "AsyncConnection"},
+            "dispose": {"params": "self", "is_async": true, "behavior": "return_none"}
+          }
+        },
+        "AsyncConnection": {
+          "context_manager": "async_self",
+          "methods": {
+            "execute": {"params": "self, statement, *args, **kwargs", "is_async": true, "behavior": "return_fresh", "target_class": "Result"},
+            "commit": {"params": "self", "is_async": true, "behavior": "return_none"},
+            "rollback": {"params": "self", "is_async": true, "behavior": "return_none"},
+            "close": {"params": "self", "is_async": true, "behavior": "return_none"}
+          }
+        },
+        "AsyncSession": {
+          "init": "self.bind = bind",
+          "context_manager": "async_self",
+          "methods": {
+            "execute": {"params": "self, statement, *args, **kwargs", "is_async": true, "behavior": "return_fresh", "target_class": "Result"},
+            "scalar": {"params": "self, statement, *args, **kwargs", "is_async": true, "behavior": "return_fresh"},
+            "scalars": {"params": "self, statement, *args, **kwargs", "is_async": true, "behavior": "return_fresh", "target_class": "Result"},
+            "add": {"params": "self, instance", "behavior": "return_none"},
+            "commit": {"params": "self", "is_async": true, "behavior": "return_none"},
+            "rollback": {"params": "self", "is_async": true, "behavior": "return_none"},
+            "close": {"params": "self", "is_async": true, "behavior": "return_none"}
+          }
+        }
+      },
+      "functions": {
+        "create_async_engine": {"params": "url, **kwargs", "behavior": "return_fresh", "target_class": "AsyncEngine"},
+        "async_sessionmaker": {
+          "params": "bind=None, class_=AsyncSession, **kw",
+          "behavior": "custom",
+          "body": [
+            "def _make_async_session(**overrides):",
+            "    return class_(bind=bind)",
+            "return _make_async_session"
+          ]
+        }
+      }
+    },
+    "alembic": {
+      "classes": {
+        "_Op": {
+          "methods": {
+            "create_table": {"params": "self, *args, **kwargs", "behavior": "return_none"},
+            "drop_table": {"params": "self, *args, **kwargs", "behavior": "return_none"},
+            "add_column": {"params": "self, *args, **kwargs", "behavior": "return_none"},
+            "drop_column": {"params": "self, *args, **kwargs", "behavior": "return_none"},
+            "create_index": {"params": "self, *args, **kwargs", "behavior": "return_none"},
+            "execute": {"params": "self, *args, **kwargs", "behavior": "return_none"}
+          }
+        }
+      },
+      "globals": {
+        "op": "_Op()"
+      }
+    }
+  }
+}

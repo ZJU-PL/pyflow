@@ -1,0 +1,248 @@
+{
+  "schema_version": 1,
+  "framework": "scientific_ui",
+  "version": "1.0",
+  "description": "Pointer and model definitions for matplotlib, sklearn, datasets, torchvision, safetensors, onnxruntime, gradio, and streamlit.",
+  "packages": [
+    "matplotlib",
+    "sklearn",
+    "datasets",
+    "torchvision",
+    "safetensors",
+    "onnxruntime",
+    "gradio",
+    "streamlit"
+  ],
+  "derive_from_configs": [],
+  "modules": {
+    "matplotlib.axes": {
+      "classes": {
+        "Axes": {
+          "methods": {
+            "plot": {"params": "self, *args, **kwargs", "behavior": "return_list"},
+            "scatter": {"params": "self, *args, **kwargs", "behavior": "return_fresh"},
+            "imshow": {"params": "self, X, *args, **kwargs", "behavior": "return_fresh"},
+            "set_title": {"params": "self, label, *args, **kwargs", "behavior": "return_none"},
+            "set_xlabel": {"params": "self, xlabel, *args, **kwargs", "behavior": "return_none"},
+            "set_ylabel": {"params": "self, ylabel, *args, **kwargs", "behavior": "return_none"},
+            "legend": {"params": "self, *args, **kwargs", "behavior": "return_fresh"}
+          }
+        }
+      }
+    },
+    "matplotlib.figure": {
+      "imports": ["from matplotlib.axes import Axes"],
+      "classes": {
+        "Figure": {
+          "methods": {
+            "add_subplot": {"params": "self, *args, **kwargs", "behavior": "return_fresh", "target_class": "Axes"},
+            "savefig": {"params": "self, fname, *args, **kwargs", "behavior": "return_none"}
+          }
+        }
+      }
+    },
+    "matplotlib.pyplot": {
+      "imports": [
+        "from matplotlib.axes import Axes",
+        "from matplotlib.figure import Figure"
+      ],
+      "functions": {
+        "figure": {"params": "*args, **kwargs", "behavior": "return_fresh", "target_class": "Figure"},
+        "subplots": {"params": "*args, **kwargs", "behavior": "custom", "body": ["return (Figure(), Axes())"]},
+        "plot": {"params": "*args, **kwargs", "behavior": "return_list"},
+        "imshow": {"params": "X, *args, **kwargs", "behavior": "return_fresh"},
+        "title": {"params": "label, *args, **kwargs", "behavior": "return_none"},
+        "savefig": {"params": "*args, **kwargs", "behavior": "return_none"},
+        "show": {"params": "*args, **kwargs", "behavior": "return_none"},
+        "close": {"params": "fig=None", "behavior": "return_none"}
+      }
+    },
+    "matplotlib": {
+      "reexports": {
+        "pyplot": "matplotlib.pyplot",
+        "figure": "matplotlib.figure",
+        "axes": "matplotlib.axes"
+      }
+    },
+    "sklearn.base": {
+      "classes": {
+        "BaseEstimator": {
+          "methods": {
+            "fit": {"params": "self, X, y=None, **fit_params", "behavior": "return_self"},
+            "predict": {"params": "self, X", "behavior": "return_list"},
+            "get_params": {"params": "self, deep=True", "behavior": "return_dict"},
+            "set_params": {"params": "self, **params", "behavior": "return_self"}
+          }
+        },
+        "TransformerMixin": {
+          "methods": {
+            "fit_transform": {"params": "self, X, y=None, **fit_params", "behavior": "return_arg", "arg_index": 0},
+            "transform": {"params": "self, X", "behavior": "return_arg", "arg_index": 0}
+          }
+        }
+      }
+    },
+    "sklearn.pipeline": {
+      "imports": ["from sklearn.base import BaseEstimator, TransformerMixin"],
+      "classes": {
+        "Pipeline": {
+          "bases": ["BaseEstimator", "TransformerMixin"],
+          "init": "self.steps = steps"
+        }
+      },
+      "functions": {
+        "make_pipeline": {"params": "*steps, **kwargs", "behavior": "return_fresh", "target_class": "Pipeline"}
+      }
+    },
+    "sklearn.model_selection": {
+      "functions": {
+        "train_test_split": {
+          "params": "*arrays, **options",
+          "behavior": "custom",
+          "body": ["return list(arrays)"]
+        }
+      }
+    },
+    "sklearn.preprocessing": {
+      "imports": ["from sklearn.base import BaseEstimator, TransformerMixin"],
+      "classes": {
+        "StandardScaler": {"bases": ["BaseEstimator", "TransformerMixin"], "init": "*args, **kwargs"}
+      }
+    },
+    "sklearn.metrics": {
+      "functions": {
+        "accuracy_score": {"params": "y_true, y_pred, *args, **kwargs", "behavior": "return_float"},
+        "f1_score": {"params": "y_true, y_pred, *args, **kwargs", "behavior": "return_float"}
+      }
+    },
+    "sklearn": {
+      "reexports": {
+        "base": "sklearn.base",
+        "pipeline": "sklearn.pipeline",
+        "model_selection": "sklearn.model_selection",
+        "preprocessing": "sklearn.preprocessing",
+        "metrics": "sklearn.metrics"
+      }
+    },
+    "datasets": {
+      "classes": {
+        "Dataset": {
+          "iterable": "self",
+          "methods": {
+            "map": {"params": "self, function=None, *args, **kwargs", "behavior": "return_self"},
+            "filter": {"params": "self, function=None, *args, **kwargs", "behavior": "return_self"},
+            "select": {"params": "self, indices, *args, **kwargs", "behavior": "return_self"},
+            "shuffle": {"params": "self, *args, **kwargs", "behavior": "return_self"},
+            "train_test_split": {"params": "self, *args, **kwargs", "behavior": "return_dict"},
+            "__getitem__": {"params": "self, key", "behavior": "return_dict"},
+            "__len__": {"params": "self", "behavior": "return_int"}
+          }
+        },
+        "DatasetDict": {"bases": ["dict"]}
+      },
+      "functions": {
+        "load_dataset": {"params": "path, *args, **kwargs", "behavior": "return_fresh", "target_class": "Dataset"}
+      }
+    },
+    "torchvision.transforms": {
+      "classes": {
+        "Compose": {
+          "init": "self.transforms = transforms",
+          "methods": {
+            "__call__": {"params": "self, img", "behavior": "return_arg", "arg_index": 0}
+          }
+        },
+        "ToTensor": {"methods": {"__call__": {"params": "self, pic", "behavior": "return_arg", "arg_index": 0}}},
+        "Resize": {"init": "*args, **kwargs", "methods": {"__call__": {"params": "self, img", "behavior": "return_arg", "arg_index": 0}}},
+        "Normalize": {"init": "*args, **kwargs", "methods": {"__call__": {"params": "self, tensor", "behavior": "return_arg", "arg_index": 0}}}
+      }
+    },
+    "torchvision": {
+      "reexports": {"transforms": "torchvision.transforms"}
+    },
+    "safetensors.torch": {
+      "functions": {
+        "load_file": {"params": "filename, device='cpu'", "behavior": "return_dict"},
+        "save_file": {"params": "tensors, filename, metadata=None", "behavior": "return_none"}
+      }
+    },
+    "safetensors": {
+      "classes": {
+        "safe_open": {
+          "init": "self.filename = filename",
+          "context_manager": "self",
+          "methods": {
+            "keys": {"params": "self", "behavior": "return_list"},
+            "get_tensor": {"params": "self, name", "behavior": "return_fresh"}
+          }
+        }
+      },
+      "reexports": {"torch": "safetensors.torch"}
+    },
+    "onnxruntime": {
+      "classes": {
+        "SessionOptions": {"init": "*args, **kwargs"},
+        "InferenceSession": {
+          "init": "self.path_or_bytes = path_or_bytes",
+          "methods": {
+            "run": {"params": "self, output_names, input_feed, run_options=None", "behavior": "return_list"},
+            "get_inputs": {"params": "self", "behavior": "return_list"},
+            "get_outputs": {"params": "self", "behavior": "return_list"}
+          }
+        }
+      },
+      "functions": {
+        "get_available_providers": {"params": "", "behavior": "return_list"}
+      }
+    },
+    "gradio": {
+      "classes": {
+        "_Component": {
+          "init": "*args, **kwargs",
+          "methods": {
+            "click": {"params": "self, fn=None, *args, **kwargs", "behavior": "return_self"},
+            "change": {"params": "self, fn=None, *args, **kwargs", "behavior": "return_self"},
+            "submit": {"params": "self, fn=None, *args, **kwargs", "behavior": "return_self"}
+          }
+        },
+        "Button": {"bases": ["_Component"]},
+        "Textbox": {"bases": ["_Component"]},
+        "Chatbot": {"bases": ["_Component"]},
+        "Number": {"bases": ["_Component"]},
+        "Markdown": {"bases": ["_Component"]},
+        "Row": {"init": "*args, **kwargs", "context_manager": "self"},
+        "Column": {"init": "*args, **kwargs", "context_manager": "self"},
+        "Blocks": {
+          "init": "*args, **kwargs",
+          "context_manager": "self",
+          "methods": {
+            "launch": {"params": "self, *args, **kwargs", "behavior": "return_none"},
+            "queue": {"params": "self, *args, **kwargs", "behavior": "return_self"}
+          }
+        },
+        "Interface": {
+          "init": "*args, **kwargs",
+          "methods": {
+            "launch": {"params": "self, *args, **kwargs", "behavior": "return_none"}
+          }
+        }
+      }
+    },
+    "streamlit": {
+      "globals": {"session_state": "{}"},
+      "functions": {
+        "title": {"params": "body, *args, **kwargs", "behavior": "return_none"},
+        "header": {"params": "body, *args, **kwargs", "behavior": "return_none"},
+        "write": {"params": "*args, **kwargs", "behavior": "return_none"},
+        "markdown": {"params": "body, *args, **kwargs", "behavior": "return_none"},
+        "text_input": {"params": "label, *args, **kwargs", "behavior": "return_str"},
+        "button": {"params": "label, *args, **kwargs", "behavior": "return_bool"},
+        "selectbox": {"params": "label, options=(), *args, **kwargs", "behavior": "return_fresh"},
+        "slider": {"params": "label, *args, **kwargs", "behavior": "return_int"},
+        "columns": {"params": "spec, *args, **kwargs", "behavior": "return_list"},
+        "cache_data": {"params": "func=None, *args, **kwargs", "behavior": "decorator_wrapper"},
+        "cache_resource": {"params": "func=None, *args, **kwargs", "behavior": "decorator_wrapper"}
+      }
+    }
+  }
+}

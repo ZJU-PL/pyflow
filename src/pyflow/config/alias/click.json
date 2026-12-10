@@ -1,0 +1,188 @@
+{
+  "schema_version": 1,
+  "framework": "click",
+  "version": "1.0",
+  "description": "Pointer and decorator models for Click CLI commands, groups, options, and contexts.",
+  "packages": ["click"],
+  "derive_from_configs": [],
+  "modules": {
+    "click": {
+      "classes": {
+        "ClickException": {
+          "bases": ["Exception"],
+          "init": "self.message = message"
+        },
+        "UsageError": {"bases": ["ClickException"]},
+        "BadParameter": {"bases": ["UsageError"]},
+        "Abort": {"bases": ["RuntimeError"]},
+        "Context": {
+          "init": "self.command = command\nself.parent = parent\nself.obj = obj\nself.params = {}",
+          "methods": {
+            "ensure_object": {
+              "params": "self, object_type",
+              "behavior": "custom",
+              "body": [
+                "if self.obj is None:",
+                "    self.obj = object_type()",
+                "return self.obj"
+              ]
+            },
+            "find_object": {"params": "self, object_type", "behavior": "custom", "body": ["return self.obj"]},
+            "invoke": {
+              "params": "self, callback, *args, **kwargs",
+              "behavior": "custom",
+              "body": [
+                "return callback(*args, **kwargs)"
+              ]
+            },
+            "forward": {
+              "params": "self, cmd, *args, **kwargs",
+              "behavior": "custom",
+              "body": [
+                "return cmd(*args, **kwargs)"
+              ]
+            },
+            "exit": {"params": "self, code=0", "behavior": "return_none"}
+          }
+        },
+        "ParamType": {
+          "methods": {
+            "convert": {"params": "self, value, param, ctx", "behavior": "return_arg", "arg_index": 0}
+          }
+        },
+        "Path": {"bases": ["ParamType"], "init": "*args, **kwargs"},
+        "Choice": {"bases": ["ParamType"], "init": "choices, case_sensitive=True"},
+        "IntRange": {"bases": ["ParamType"], "init": "*args, **kwargs"},
+        "FloatRange": {"bases": ["ParamType"], "init": "*args, **kwargs"},
+        "Command": {
+          "init": "self.name = name\nself.callback = callback\nself.__wrapped__ = callback\nself.params = params or []",
+          "methods": {
+            "__call__": {
+              "params": "self, *args, **kwargs",
+              "behavior": "custom",
+              "body": [
+                "if self.callback is not None:",
+                "    if args or kwargs:",
+                "        return self.callback(*args, **kwargs)",
+                "    _argv = []",
+                "    _kw = {}",
+                "    return self.callback(*_argv, **_kw)",
+                "return None"
+              ]
+            },
+            "main": {
+              "params": "self, *args, **kwargs",
+              "behavior": "custom",
+              "body": [
+                "return self(*args, **kwargs)"
+              ]
+            }
+          }
+        },
+        "Group": {
+          "bases": ["Command"],
+          "init": "self.name = name\nself.callback = callback\nself.__wrapped__ = callback\nself.params = []\nself.commands = dict(commands or {})",
+          "methods": {
+            "add_command": {
+              "params": "self, cmd, name=None",
+              "behavior": "custom",
+              "body": [
+                "self.commands[name or getattr(cmd, 'name', '')] = cmd"
+              ]
+            },
+            "command": {
+              "params": "self, name=None, *attrs, **kwargs",
+              "behavior": "custom",
+              "body": [
+                "return self._wrap_member_command"
+              ]
+            },
+            "_wrap_member_command": {
+              "params": "self, fn",
+              "behavior": "custom",
+              "body": [
+                "cmd = Command(name=getattr(fn, '__name__', None), callback=fn)",
+                "self.add_command(cmd)",
+                "return cmd"
+              ]
+            },
+            "group": {
+              "params": "self, name=None, *attrs, **kwargs",
+              "behavior": "custom",
+              "body": [
+                "return self._wrap_member_group"
+              ]
+            },
+            "_wrap_member_group": {
+              "params": "self, fn",
+              "behavior": "custom",
+              "body": [
+                "grp = Group(name=getattr(fn, '__name__', None), callback=fn)",
+                "self.add_command(grp)",
+                "return grp"
+              ]
+            }
+          }
+        }
+      },
+      "functions": {
+        "_wrap_command": {
+          "params": "fn",
+          "behavior": "custom",
+          "body": [
+            "return Command(name=getattr(fn, '__name__', None), callback=fn)"
+          ]
+        },
+        "_wrap_group": {
+          "params": "fn",
+          "behavior": "custom",
+          "body": [
+            "return Group(name=getattr(fn, '__name__', None), callback=fn)"
+          ]
+        },
+        "command": {
+          "params": "name=None, cls=None, **attrs",
+          "behavior": "custom",
+          "body": [
+            "return _wrap_command"
+          ]
+        },
+        "group": {
+          "params": "name=None, cls=None, **attrs",
+          "behavior": "custom",
+          "body": [
+            "return _wrap_group"
+          ]
+        },
+        "option": {"params": "*param_decls, **attrs", "behavior": "decorator_wrapper"},
+        "argument": {"params": "*param_decls, **attrs", "behavior": "decorator_wrapper"},
+        "version_option": {"params": "*args, **kwargs", "behavior": "decorator_wrapper"},
+        "help_option": {"params": "*param_decls, **attrs", "behavior": "decorator_wrapper"},
+        "pass_context": {"params": "f", "behavior": "decorator_passthrough"},
+        "pass_obj": {"params": "f", "behavior": "decorator_passthrough"},
+        "make_pass_decorator": {
+          "params": "object_type, ensure=False",
+          "behavior": "custom",
+          "body": [
+            "def decorator(f):",
+            "    return f",
+            "return decorator"
+          ]
+        },
+        "get_current_context": {
+          "params": "silent=False",
+          "behavior": "custom",
+          "body": [
+            "return Context(None)"
+          ]
+        },
+        "echo": {"params": "message=None, file=None, nl=True, err=False, color=None", "behavior": "return_none"},
+        "secho": {"params": "message=None, file=None, nl=True, err=False, color=None, **styles", "behavior": "return_none"},
+        "style": {"params": "text, **kwargs", "behavior": "return_arg", "arg_index": 0},
+        "confirm": {"params": "text, default=False, **kwargs", "behavior": "return_bool"},
+        "prompt": {"params": "text, default=None, **kwargs", "behavior": "return_str"},
+        "launch": {"params": "url, wait=False, locate=False", "behavior": "return_int"}
+      }
+    }
+  }
+}

@@ -31,6 +31,8 @@ from ..object import (
     BuiltinInstanceObject,
     AllocSite,
     ConstantObject,
+    CoroutineObject,
+    GeneratorObject,
     ListObject,
     TupleObject,
     DictObject,
@@ -999,32 +1001,54 @@ class PythonCallService(Processor):
         resolve_builtin_import()
         return True
 
-    def _handle_lru_cache_call(
+    _BARE_DECORATOR_WRAPPERS = {
+        "functools.lru_cache": "_wrap_lru_cache",
+        "click.command": "_wrap_command",
+        "click.group": "_wrap_group",
+        "pytest.fixture": "_wrap_fixture",
+        "tenacity.retry": "_wrap_retry",
+        "typing_extensions.dataclass_transform": "_wrap_dataclass_transform",
+        "attrs.define": "_wrap_attrs_cls",
+        "attrs.frozen": "_wrap_attrs_cls",
+        "attrs.mutable": "_wrap_attrs_cls",
+        "attr.s": "_wrap_attrs_cls",
+        "attr.attrs": "_wrap_attrs_cls",
+        "attr.define": "_wrap_attrs_cls",
+        "attr.frozen": "_wrap_attrs_cls",
+        "attr.mutable": "_wrap_attrs_cls",
+        "celery.shared_task": "_wrap_shared_task",
+        "triton.jit": "_wrap_triton_jit",
+        "torch.jit.ignore": "_wrap_ignore",
+    }
+
+    _BARE_METHOD_DECORATOR_WRAPPERS = {
+        "click.Group.command": "_wrap_member_command",
+        "click.Group.group": "_wrap_member_group",
+        "typer.Typer.command": "_wrap_typer_command",
+        "mcp.server.fastmcp.FastMCP.tool": "_wrap_tool",
+        "celery.Celery.task": "_wrap_task",
+    }
+
+    def _dispatch_bare_decorator(
         self,
         solver: "PointerSolver",
         scope: "Scope",
         context: "AbstractContext",
         call: "CallConstraint",
-        func_obj: FunctionObject,
+        callee_obj: "AbstractObject",
+        wrap_callee_var: "Variable",
+        *,
+        on_retry,
     ) -> bool:
-        """Handle bare ``@functools.lru_cache`` calls passing the decorated callable."""
-        func_ir = func_obj.alloc_site.stmt
-        if func_ir.get_qualname() != "functools.lru_cache":
-            return False
-        if len(call.args) != 1 or call.kwargs or (call.starred and call.starred[0]):
-            return False
-        mod_scope = getattr(func_obj.container_scope, "module", None)
-        if mod_scope is None:
-            return False
-
+        """Invoke a wrapper helper when a configurable decorator is used bare (`@dec`)."""
         state = solver.state
         arg0_ctx = state.get_variable(scope, context, call.args[0])
         pts = state.get_points_to(arg0_ctx)
         if pts.is_empty():
             state.dependencies.subscribe(
-                ("lru-cache-arg0", scope, context, call, func_obj),
+                ("bare-decorator-arg0", scope, context, call, callee_obj),
                 (arg0_ctx,),
-                lambda: self._handle_function_call(solver, scope, context, call, func_obj),
+                on_retry,
             )
             return True
 
@@ -1039,17 +1063,8 @@ class PythonCallService(Processor):
         if not callables:
             return False
 
-        wrap_global = state.get_variable(
-            mod_scope, mod_scope.context, Variable("_wrap_lru_cache", VariableKind.GLOBAL)
-        )
-        wrap_local = solver.variable_factory.make_variable(
-            f"$lru_wrap_callee@{call.call_site.short_id()}"
-        )
-        wrap_local_ctx = state.get_variable(scope, context, wrap_local)
-        state._add_var_points_flow(wrap_global, wrap_local_ctx)
-
         callable_arg = solver.variable_factory.make_variable(
-            f"$lru_wrap_func@{call.call_site.short_id()}"
+            f"$bare_wrap_func@{call.call_site.short_id()}"
         )
         callable_arg_ctx = state.get_variable(scope, context, callable_arg)
         solver.handle_new_points_to(
@@ -1057,19 +1072,14 @@ class PythonCallService(Processor):
             scope,
             PointsToSet.from_objects(callables, arena=state.arena),
         )
-        if (
-            "lru-cache-wrap",
-            scope,
-            context,
-            call,
-            func_obj,
-        ) not in solver._scheduled_optional_calls:
-            solver._scheduled_optional_calls.add(("lru-cache-wrap", scope, context, call, func_obj))
+        key_token = ("bare-decorator-wrap", scope, context, call, callee_obj)
+        if key_token not in solver._scheduled_optional_calls:
+            solver._scheduled_optional_calls.add(key_token)
             solver.add_constraint(
                 scope,
                 context,
                 CallConstraint(
-                    callee=wrap_local,
+                    callee=wrap_callee_var,
                     args=(callable_arg,),
                     kwargs=(),
                     target=call.target,
@@ -1077,6 +1087,195 @@ class PythonCallService(Processor):
                 ),
             )
         return len(callables) == len(pts)
+
+    def _handle_lru_cache_call(
+        self,
+        solver: "PointerSolver",
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        func_obj: FunctionObject,
+    ) -> bool:
+        """Handle bare decorator calls (e.g. ``@functools.lru_cache``, ``@click.command``)."""
+        func_ir = func_obj.alloc_site.stmt
+        wrapper_name = self._BARE_DECORATOR_WRAPPERS.get(func_ir.get_qualname())
+        if wrapper_name is None:
+            return False
+        if len(call.args) != 1 or call.kwargs or (call.starred and call.starred[0]):
+            return False
+        mod_scope = getattr(func_obj.container_scope, "module", None)
+        if mod_scope is None:
+            return False
+
+        state = solver.state
+        wrap_global = state.get_variable(
+            mod_scope, mod_scope.context, Variable(wrapper_name, VariableKind.GLOBAL)
+        )
+        wrap_local = solver.variable_factory.make_variable(
+            f"$lru_wrap_callee@{call.call_site.short_id()}"
+        )
+        wrap_local_ctx = state.get_variable(scope, context, wrap_local)
+        state._add_var_points_flow(wrap_global, wrap_local_ctx)
+        return self._dispatch_bare_decorator(
+            solver,
+            scope,
+            context,
+            call,
+            func_obj,
+            wrap_local,
+            on_retry=lambda: self._handle_function_call(solver, scope, context, call, func_obj),
+        )
+
+    def _handle_bare_method_decorator_call(
+        self,
+        solver: "PointerSolver",
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        method_obj: MethodObject,
+        holder_obj: AbstractObject,
+    ) -> bool:
+        """Handle bare bound-method decorators such as ``@cli.command`` and ``@mcp.tool``."""
+        func_ir = method_obj.alloc_site.stmt
+        wrapper_method = self._BARE_METHOD_DECORATOR_WRAPPERS.get(func_ir.get_qualname())
+        if wrapper_method is None:
+            return False
+        if len(call.args) != 1 or call.kwargs or (call.starred and call.starred[0]):
+            return False
+
+        state = solver.state
+        holder_var = solver.variable_factory.make_variable(
+            f"$bare_holder@{call.call_site.short_id()}@{stable_token(holder_obj)}"
+        )
+        holder_var_ctx = state.get_variable(scope, context, holder_var)
+        solver.handle_new_points_to(
+            holder_var_ctx, scope, PointsToSet.singleton(holder_obj, arena=state.arena)
+        )
+        wrap_local = solver.variable_factory.make_variable(
+            f"$bare_method_wrap@{call.call_site.short_id()}@{stable_token(holder_obj)}"
+        )
+        solver.add_constraint(
+            scope,
+            context,
+            LoadConstraint(base=holder_var, field=attr(wrapper_method), target=wrap_local),
+        )
+        return self._dispatch_bare_decorator(
+            solver,
+            scope,
+            context,
+            call,
+            method_obj,
+            wrap_local,
+            on_retry=lambda: self._handle_method_call(solver, scope, context, call, method_obj),
+        )
+
+    def _handle_fastapi_depends_call(
+        self,
+        solver: "PointerSolver",
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        func_obj: FunctionObject,
+    ) -> bool:
+        """Resolve ``fastapi.Depends`` / ``fastapi.Security`` across sync, async, and yield providers."""
+        func_ir = func_obj.alloc_site.stmt
+        if func_ir.get_qualname() not in {"fastapi.Depends", "fastapi.Security"}:
+            return False
+
+        kw_map = {k: v for k, v in call.kwargs if k is not None}
+        dep_arg = call.args[0] if call.args else kw_map.get("dependency")
+        if dep_arg is None:
+            if call.target is not None:
+                target_ctx = solver.state.get_variable(scope, context, call.target)
+                none_obj = ConstantObject(
+                    context,
+                    AllocSite(call.call_site.statement, AllocKind.CONSTANT),
+                    None,
+                )
+                solver.handle_new_points_to(
+                    target_ctx,
+                    scope,
+                    PointsToSet.singleton(none_obj, arena=solver.state.arena),
+                )
+            return True
+
+        state = solver.state
+        dep_ctx = state.get_variable(scope, context, dep_arg)
+        raw_res_var = solver.variable_factory.make_variable(
+            f"$depends_raw@{call.call_site.short_id()}"
+        )
+        raw_res_ctx = state.get_variable(scope, context, raw_res_var)
+        dep_callee_var = solver.variable_factory.make_variable(
+            f"$depends_callee@{call.call_site.short_id()}"
+        )
+        dep_callee_ctx = state.get_variable(scope, context, dep_callee_var)
+
+        target_ctx = (
+            state.get_variable(scope, context, call.target) if call.target is not None else None
+        )
+
+        def forward_non_none_deps() -> None:
+            deps = [
+                obj
+                for obj in state.get_points_to(dep_ctx)
+                if not (isinstance(obj, ConstantObject) and obj.value is None)
+            ]
+            if not deps:
+                return
+            solver.handle_new_points_to(
+                dep_callee_ctx, scope, PointsToSet.from_objects(deps, arena=state.arena)
+            )
+            key_token = ("fastapi-depends-call", scope, context, call)
+            if key_token not in solver._scheduled_optional_calls:
+                solver._scheduled_optional_calls.add(key_token)
+                solver.add_constraint(
+                    scope,
+                    context,
+                    CallConstraint(
+                        callee=dep_callee_var,
+                        args=(),
+                        kwargs=(),
+                        target=raw_res_var,
+                        call_site=call.call_site,
+                    ),
+                )
+
+        seen_raw: set = set()
+
+        def forward_resolved_result() -> None:
+            if target_ctx is None:
+                return
+            for obj in state.get_points_to(raw_res_ctx):
+                if obj in seen_raw:
+                    continue
+                seen_raw.add(obj)
+                if isinstance(obj, GeneratorObject):
+                    yield_field = state.raw_field(scope, context, obj, elem())
+                    state._add_var_points_flow(yield_field, target_ctx)
+                elif isinstance(obj, CoroutineObject) or (
+                    getattr(getattr(obj, "alloc_site", None), "kind", None) is AllocKind.COROUTINE
+                ):
+                    await_field = state.raw_field(scope, context, obj, attr("$await_result"))
+                    state._add_var_points_flow(await_field, target_ctx)
+                else:
+                    solver.handle_new_points_to(
+                        target_ctx, scope, PointsToSet.singleton(obj, arena=state.arena)
+                    )
+
+        state.dependencies.subscribe(
+            ("fastapi-depends-arg", scope, context, call),
+            (dep_ctx,),
+            forward_non_none_deps,
+            run_initial=True,
+        )
+        if target_ctx is not None:
+            state.dependencies.subscribe(
+                ("fastapi-depends-result", scope, context, call),
+                (raw_res_ctx,),
+                forward_resolved_result,
+                run_initial=True,
+            )
+        return True
 
     def _handle_pkgutil_iter_modules(
         self,
@@ -1356,6 +1555,11 @@ class PythonCallService(Processor):
         ):
             return True
 
+        if self._handle_bare_method_decorator_call(
+            solver, scope, context, call, method_obj, holder_obj
+        ):
+            return True
+
         self_var = solver.state.get_variable(
             scope,
             context,
@@ -1504,6 +1708,9 @@ class PythonCallService(Processor):
             return True
 
         if self._handle_lru_cache_call(solver, scope, context, call, func_obj):
+            return True
+
+        if self._handle_fastapi_depends_call(solver, scope, context, call, func_obj):
             return True
 
         if self._defer_unpack_dependent_call(

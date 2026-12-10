@@ -1,0 +1,350 @@
+{
+  "schema_version": 1,
+  "framework": "cloud_security_docs",
+  "version": "1.0",
+  "description": "Pointer models for google, botocore, cryptography, jwt, pypdf, docx, openpyxl, soundfile, defusedxml, psutil, setuptools, IPython, dateutil, anthropic, litellm, playwright, and colorama.",
+  "packages": [
+    "google",
+    "botocore",
+    "cryptography",
+    "jwt",
+    "pypdf",
+    "docx",
+    "openpyxl",
+    "soundfile",
+    "defusedxml",
+    "psutil",
+    "setuptools",
+    "IPython",
+    "dateutil",
+    "anthropic",
+    "litellm",
+    "playwright",
+    "colorama"
+  ],
+  "derive_from_configs": [],
+  "modules": {
+    "google": {
+      "reexports": {
+        "genai": "google.genai",
+        "cloud": "google.cloud",
+        "oauth2": "google.oauth2",
+        "protobuf": "google.protobuf"
+      }
+    },
+    "google.genai": {
+      "classes": {
+        "_Models": {
+          "methods": {
+            "generate_content": {"params": "self, *args, **kwargs", "behavior": "return_fresh"}
+          }
+        },
+        "Client": {"init": "self.models = _Models()"}
+      }
+    },
+    "google.cloud": {"reexports": {"storage": "google.cloud.storage"}},
+    "google.cloud.storage": {
+      "classes": {
+        "Client": {
+          "init": "*args, **kwargs",
+          "methods": {"bucket": {"params": "self, bucket_name, *args, **kwargs", "behavior": "return_fresh"}}
+        }
+      }
+    },
+    "google.oauth2.credentials": {
+      "classes": {"Credentials": {"init": "*args, **kwargs"}}
+    },
+    "google.oauth2": {"reexports": {"credentials": "google.oauth2.credentials"}},
+    "google.protobuf": {
+      "reexports": {
+        "message": "google.protobuf.message",
+        "json_format": "google.protobuf.json_format"
+      }
+    },
+    "google.protobuf.message": {
+      "classes": {"Message": {}, "DecodeError": {"bases": ["Exception"]}}
+    },
+    "google.protobuf.json_format": {
+      "functions": {
+        "MessageToDict": {"params": "message, *args, **kwargs", "behavior": "return_dict"},
+        "ParseDict": {"params": "js_dict, message, *args, **kwargs", "behavior": "return_arg", "arg_index": 1}
+      }
+    },
+    "botocore.exceptions": {
+      "classes": {
+        "BotoCoreError": {"bases": ["Exception"]},
+        "ClientError": {"bases": ["BotoCoreError"], "init": "self.response = error_response or {}\nself.operation_name = operation_name"}
+      }
+    },
+    "botocore.config": {
+      "classes": {"Config": {"init": "*args, **kwargs"}}
+    },
+    "botocore": {
+      "reexports": {
+        "exceptions": "botocore.exceptions",
+        "config": "botocore.config"
+      }
+    },
+    "cryptography.fernet": {
+      "classes": {
+        "Fernet": {
+          "init": "self._key = key",
+          "methods": {
+            "encrypt": {"params": "self, data", "behavior": "return_bytes"},
+            "decrypt": {"params": "self, token, ttl=None", "behavior": "return_bytes"}
+          }
+        }
+      }
+    },
+    "cryptography.hazmat.primitives.hashes": {
+      "classes": {
+        "HashAlgorithm": {},
+        "SHA256": {"bases": ["HashAlgorithm"]}
+      }
+    },
+    "cryptography.hazmat.primitives": {
+      "reexports": {"hashes": "cryptography.hazmat.primitives.hashes"}
+    },
+    "cryptography.hazmat": {
+      "reexports": {"primitives": "cryptography.hazmat.primitives"}
+    },
+    "cryptography": {
+      "reexports": {
+        "fernet": "cryptography.fernet",
+        "hazmat": "cryptography.hazmat"
+      }
+    },
+    "jwt": {
+      "classes": {
+        "PyJWTError": {"bases": ["Exception"]},
+        "ExpiredSignatureError": {"bases": ["PyJWTError"]},
+        "InvalidTokenError": {"bases": ["PyJWTError"]}
+      },
+      "functions": {
+        "encode": {"params": "payload, key, algorithm='HS256', **kwargs", "behavior": "return_str"},
+        "decode": {"params": "jwt, key='', algorithms=None, **kwargs", "behavior": "return_dict"}
+      }
+    },
+    "pypdf": {
+      "classes": {
+        "PageObject": {
+          "methods": {"extract_text": {"params": "self, *args, **kwargs", "behavior": "return_str"}}
+        },
+        "PdfReader": {
+          "init": "self.pages = [PageObject()]\nself.metadata = {}"
+        },
+        "PdfWriter": {
+          "init": "self.pages = []",
+          "methods": {
+            "add_page": {"params": "self, page", "behavior": "return_arg", "arg_index": 0},
+            "write": {"params": "self, stream", "behavior": "return_none"}
+          }
+        }
+      }
+    },
+    "docx": {
+      "classes": {
+        "_Paragraph": {"init": "self.text = ''"},
+        "_Document": {
+          "init": "self.paragraphs = [_Paragraph()]\nself.tables = []",
+          "methods": {
+            "add_paragraph": {"params": "self, text='', style=None", "behavior": "return_fresh", "target_class": "_Paragraph"},
+            "save": {"params": "self, path_or_stream", "behavior": "return_none"}
+          }
+        }
+      },
+      "functions": {
+        "Document": {"params": "docx=None", "behavior": "return_fresh", "target_class": "_Document"}
+      }
+    },
+    "openpyxl": {
+      "classes": {
+        "Worksheet": {
+          "init": "self.title = 'Sheet'",
+          "methods": {"append": {"params": "self, iterable", "behavior": "return_none"}}
+        },
+        "Workbook": {
+          "init": "self.active = Worksheet()",
+          "methods": {"save": {"params": "self, filename", "behavior": "return_none"}}
+        }
+      },
+      "functions": {
+        "load_workbook": {"params": "filename, *args, **kwargs", "behavior": "return_fresh", "target_class": "Workbook"}
+      }
+    },
+    "soundfile": {
+      "functions": {
+        "read": {"params": "file, *args, **kwargs", "behavior": "return_tuple"},
+        "write": {"params": "file, data, samplerate, *args, **kwargs", "behavior": "return_none"}
+      }
+    },
+    "defusedxml.ElementTree": {
+      "classes": {
+        "Element": {"init": "self.tag = tag\nself.attrib = {}"}
+      },
+      "functions": {
+        "fromstring": {"params": "text, *args, **kwargs", "behavior": "return_fresh", "target_class": "Element"},
+        "parse": {"params": "source, *args, **kwargs", "behavior": "return_fresh"}
+      }
+    },
+    "defusedxml": {
+      "reexports": {"ElementTree": "defusedxml.ElementTree"}
+    },
+    "psutil": {
+      "classes": {
+        "Process": {
+          "init": "self.pid = pid",
+          "methods": {
+            "memory_info": {"params": "self", "behavior": "return_fresh"},
+            "cpu_percent": {"params": "self, interval=None", "behavior": "return_float"},
+            "kill": {"params": "self", "behavior": "return_none"},
+            "terminate": {"params": "self", "behavior": "return_none"}
+          }
+        }
+      },
+      "functions": {
+        "cpu_count": {"params": "logical=True", "behavior": "return_int"},
+        "virtual_memory": {"params": "", "behavior": "return_fresh"},
+        "disk_usage": {"params": "path", "behavior": "return_fresh"},
+        "process_iter": {"params": "attrs=None, ad_value=None", "behavior": "return_list"}
+      }
+    },
+    "setuptools": {
+      "classes": {
+        "Extension": {"init": "self.name = name\nself.sources = sources"}
+      },
+      "functions": {
+        "setup": {"params": "**attrs", "behavior": "return_none"},
+        "find_packages": {"params": "where='.', exclude=(), include=('*',)", "behavior": "return_list"},
+        "find_namespace_packages": {"params": "where='.', exclude=(), include=('*',)", "behavior": "return_list"}
+      }
+    },
+    "IPython.display": {
+      "classes": {
+        "HTML": {"init": "self.data = data"},
+        "Markdown": {"init": "self.data = data"},
+        "Image": {"init": "self.data = data"}
+      },
+      "functions": {
+        "display": {"params": "*objs, **kwargs", "behavior": "return_none"}
+      }
+    },
+    "IPython": {
+      "functions": {
+        "get_ipython": {"params": "", "behavior": "return_none"}
+      },
+      "reexports": {"display": "IPython.display"}
+    },
+    "dateutil.parser": {
+      "functions": {
+        "parse": {"params": "timestr, *args, **kwargs", "behavior": "return_fresh"}
+      }
+    },
+    "dateutil.relativedelta": {
+      "classes": {
+        "relativedelta": {"init": "*args, **kwargs"}
+      }
+    },
+    "dateutil": {
+      "reexports": {
+        "parser": "dateutil.parser",
+        "relativedelta": "dateutil.relativedelta"
+      }
+    },
+    "anthropic": {
+      "classes": {
+        "_Messages": {
+          "methods": {"create": {"params": "self, *args, **kwargs", "behavior": "return_fresh"}}
+        },
+        "_AsyncMessages": {
+          "methods": {"create": {"params": "self, *args, **kwargs", "is_async": true, "behavior": "return_fresh"}}
+        },
+        "Anthropic": {
+          "init": "self.messages = _Messages()",
+          "context_manager": "self"
+        },
+        "AsyncAnthropic": {
+          "init": "self.messages = _AsyncMessages()",
+          "context_manager": "async_self"
+        }
+      }
+    },
+    "litellm": {
+      "functions": {
+        "completion": {"params": "*args, **kwargs", "behavior": "return_fresh"},
+        "acompletion": {"params": "*args, **kwargs", "is_async": true, "behavior": "return_fresh"},
+        "embedding": {"params": "*args, **kwargs", "behavior": "return_dict"}
+      }
+    },
+    "playwright.sync_api": {
+      "classes": {
+        "Page": {
+          "methods": {
+            "goto": {"params": "self, url, **kwargs", "behavior": "return_none"},
+            "content": {"params": "self", "behavior": "return_str"},
+            "close": {"params": "self", "behavior": "return_none"}
+          }
+        },
+        "Browser": {
+          "methods": {
+            "new_page": {"params": "self, **kwargs", "behavior": "return_fresh", "target_class": "Page"},
+            "close": {"params": "self", "behavior": "return_none"}
+          }
+        },
+        "_Chromium": {
+          "methods": {"launch": {"params": "self, **kwargs", "behavior": "return_fresh", "target_class": "Browser"}}
+        },
+        "_Playwright": {"init": "self.chromium = _Chromium()"}
+      },
+      "functions": {
+        "sync_playwright": {"params": "", "behavior": "return_fresh", "target_class": "_Playwright"}
+      }
+    },
+    "playwright.async_api": {
+      "classes": {
+        "Page": {
+          "methods": {
+            "goto": {"params": "self, url, **kwargs", "is_async": true, "behavior": "return_none"},
+            "content": {"params": "self", "is_async": true, "behavior": "return_str"},
+            "close": {"params": "self", "is_async": true, "behavior": "return_none"}
+          }
+        },
+        "Browser": {
+          "methods": {
+            "new_page": {"params": "self, **kwargs", "is_async": true, "behavior": "return_fresh", "target_class": "Page"},
+            "close": {"params": "self", "is_async": true, "behavior": "return_none"}
+          }
+        },
+        "_Chromium": {
+          "methods": {"launch": {"params": "self, **kwargs", "is_async": true, "behavior": "return_fresh", "target_class": "Browser"}}
+        },
+        "_Playwright": {
+          "init": "self.chromium = _Chromium()",
+          "context_manager": "async_self"
+        }
+      },
+      "functions": {
+        "async_playwright": {"params": "", "behavior": "return_fresh", "target_class": "_Playwright"}
+      }
+    },
+    "playwright": {
+      "reexports": {
+        "sync_api": "playwright.sync_api",
+        "async_api": "playwright.async_api"
+      }
+    },
+    "colorama": {
+      "classes": {
+        "_AnsiCodes": {"attributes": {"RED": "''", "GREEN": "''", "RESET": "''", "BRIGHT": "''"}}
+      },
+      "globals": {
+        "Fore": "_AnsiCodes()",
+        "Back": "_AnsiCodes()",
+        "Style": "_AnsiCodes()"
+      },
+      "functions": {
+        "init": {"params": "*args, **kwargs", "behavior": "return_none"}
+      }
+    }
+  }
+}

@@ -1,0 +1,580 @@
+{
+  "schema_version": 1,
+  "framework": "ml_ops_cloud_docs",
+  "version": "1.0",
+  "description": "Pointer models for omegaconf, hydra, einops, accelerate, peft, tokenizers, nltk, git (GitPython), azure, chromadb, wandb, triton, pydub, and docutils.",
+  "packages": [
+    "omegaconf",
+    "hydra",
+    "einops",
+    "accelerate",
+    "peft",
+    "tokenizers",
+    "nltk",
+    "git",
+    "azure",
+    "chromadb",
+    "wandb",
+    "triton",
+    "pydub",
+    "docutils"
+  ],
+  "derive_from_configs": [],
+  "modules": {
+    "omegaconf": {
+      "globals": {
+        "MISSING": "'???'"
+      },
+      "classes": {
+        "DictConfig": {
+          "bases": ["dict"],
+          "init": "self.update(content or {})",
+          "methods": {
+            "__getattr__": {"params": "self, key", "behavior": "custom", "body": ["return self.get(key)"]}
+          }
+        },
+        "ListConfig": {
+          "bases": ["list"],
+          "init": "self.extend(content or [])"
+        },
+        "OmegaConf": {
+          "classmethods": {
+            "create": {"params": "cls, obj=None, *args, **kwargs", "behavior": "return_fresh", "target_class": "DictConfig"},
+            "load": {"params": "cls, file_", "behavior": "return_fresh", "target_class": "DictConfig"},
+            "merge": {"params": "cls, *configs", "behavior": "return_fresh", "target_class": "DictConfig"},
+            "structured": {"params": "cls, obj, *args, **kwargs", "behavior": "return_fresh", "target_class": "DictConfig"},
+            "from_cli": {"params": "cls, args_list=None", "behavior": "return_fresh", "target_class": "DictConfig"},
+            "from_dotlist": {"params": "cls, dotlist", "behavior": "return_fresh", "target_class": "DictConfig"},
+            "to_container": {"params": "cls, cfg, *args, **kwargs", "behavior": "return_dict"},
+            "to_object": {"params": "cls, cfg", "behavior": "return_arg", "arg_index": 0},
+            "to_yaml": {"params": "cls, cfg, *args, **kwargs", "behavior": "return_str"},
+            "select": {"params": "cls, cfg, key, default=None, *args, **kwargs", "behavior": "return_arg", "arg_index": 2},
+            "update": {"params": "cls, cfg, key, value=None, *args, **kwargs", "behavior": "return_none"},
+            "set_struct": {"params": "cls, conf, value", "behavior": "return_none"},
+            "read_write": {"params": "cls, conf", "behavior": "decorator_passthrough"},
+            "is_missing": {"params": "cls, cfg, key=None", "behavior": "return_bool"},
+            "is_config": {"params": "cls, obj", "behavior": "return_bool"}
+          }
+        }
+      },
+      "functions": {
+        "read_write": {"params": "conf", "behavior": "decorator_passthrough"},
+        "open_dict": {"params": "config", "behavior": "decorator_passthrough"}
+      }
+    },
+    "hydra": {
+      "imports": ["from omegaconf import DictConfig"],
+      "functions": {
+        "main": {
+          "params": "config_path=None, config_name=None, version_base=None",
+          "behavior": "custom",
+          "body": [
+            "cfg = DictConfig()",
+            "def _wrap_hydra(fn):",
+            "    def _inner(cfg_override=None):",
+            "        return fn(cfg_override if cfg_override is not None else cfg)",
+            "    _inner.__wrapped__ = fn",
+            "    return _inner",
+            "return _wrap_hydra"
+          ]
+        },
+        "compose": {"params": "config_name=None, overrides=None, return_hydra_config=False", "behavior": "return_fresh", "target_class": "DictConfig"},
+        "initialize": {"params": "config_path=None, *args, **kwargs", "behavior": "decorator_wrapper"},
+        "initialize_config_dir": {"params": "config_dir, *args, **kwargs", "behavior": "decorator_wrapper"}
+      },
+      "reexports": {
+        "utils": "hydra.utils",
+        "core": "hydra.core"
+      }
+    },
+    "hydra.utils": {
+      "functions": {
+        "instantiate": {"params": "config, *args, **kwargs", "behavior": "return_fresh"},
+        "call": {"params": "config, *args, **kwargs", "behavior": "return_fresh"},
+        "get_class": {"params": "path", "behavior": "return_fresh"},
+        "get_method": {"params": "path", "behavior": "return_fresh"},
+        "get_original_cwd": {"params": "", "behavior": "return_str"},
+        "to_absolute_path": {"params": "path", "behavior": "return_str"}
+      }
+    },
+    "hydra.core": {
+      "reexports": {"config_store": "hydra.core.config_store"}
+    },
+    "hydra.core.config_store": {
+      "classes": {
+        "ConfigStore": {
+          "classmethods": {
+            "instance": {"params": "cls, *args, **kwargs", "behavior": "return_fresh", "target_class": "ConfigStore"}
+          },
+          "methods": {
+            "store": {"params": "self, name, node, group=None, package=None", "behavior": "return_none"}
+          }
+        }
+      }
+    },
+    "einops": {
+      "functions": {
+        "rearrange": {"params": "tensor, pattern, **axes_lengths", "behavior": "return_arg", "arg_index": 0},
+        "repeat": {"params": "tensor, pattern, **axes_lengths", "behavior": "return_arg", "arg_index": 0},
+        "reduce": {"params": "tensor, pattern, reduction, **axes_lengths", "behavior": "return_arg", "arg_index": 0},
+        "einsum": {"params": "*tensors_and_pattern", "behavior": "return_arg", "arg_index": 0},
+        "pack": {"params": "tensors, pattern", "behavior": "return_tuple"},
+        "unpack": {"params": "tensor, packed_shapes, pattern", "behavior": "return_list"},
+        "parse_shape": {"params": "x, pattern", "behavior": "return_dict"},
+        "asnumpy": {"params": "tensor", "behavior": "return_fresh"}
+      },
+      "reexports": {
+        "layers": "einops.layers"
+      }
+    },
+    "einops.layers": {
+      "reexports": {"torch": "einops.layers.torch"}
+    },
+    "einops.layers.torch": {
+      "classes": {
+        "Rearrange": {
+          "init": "self.pattern = pattern",
+          "methods": {"__call__": {"params": "self, x", "behavior": "return_arg", "arg_index": 0}}
+        },
+        "Reduce": {
+          "init": "self.pattern = pattern\nself.reduction = reduction",
+          "methods": {"__call__": {"params": "self, x", "behavior": "return_arg", "arg_index": 0}}
+        },
+        "EinMix": {
+          "init": "*args, **kwargs",
+          "methods": {"__call__": {"params": "self, x", "behavior": "return_arg", "arg_index": 0}}
+        }
+      }
+    },
+    "accelerate": {
+      "classes": {
+        "Accelerator": {
+          "init": "self.device = None\nself.is_main_process = True\nself.process_index = 0\nself.num_processes = 1",
+          "methods": {
+            "prepare": {
+              "params": "self, *args, **kwargs",
+              "behavior": "custom",
+              "body": [
+                "if len(args) == 1:",
+                "    return args[0]",
+                "return tuple(args)"
+              ]
+            },
+            "prepare_model": {"params": "self, model, *args, **kwargs", "behavior": "return_arg", "arg_index": 0},
+            "prepare_optimizer": {"params": "self, optimizer, *args, **kwargs", "behavior": "return_arg", "arg_index": 0},
+            "prepare_data_loader": {"params": "self, data_loader, *args, **kwargs", "behavior": "return_arg", "arg_index": 0},
+            "unwrap_model": {"params": "self, model, *args, **kwargs", "behavior": "return_arg", "arg_index": 0},
+            "backward": {"params": "self, loss, **kwargs", "behavior": "return_none"},
+            "wait_for_everyone": {"params": "self", "behavior": "return_none"},
+            "save": {"params": "self, obj, f, *args, **kwargs", "behavior": "return_none"},
+            "save_state": {"params": "self, output_dir=None, *args, **kwargs", "behavior": "return_none"},
+            "load_state": {"params": "self, input_dir=None, *args, **kwargs", "behavior": "return_none"},
+            "gather": {"params": "self, tensor", "behavior": "return_arg", "arg_index": 0},
+            "print": {"params": "self, *args, **kwargs", "behavior": "return_none"},
+            "autocast": {"params": "self, *args, **kwargs", "behavior": "return_self"},
+            "__enter__": {"params": "self", "behavior": "return_self"},
+            "__exit__": {"params": "self, *args", "behavior": "return_none"}
+          }
+        }
+      }
+    },
+    "peft": {
+      "prelude": [
+        "def _default_base_model(*args, **kwargs):",
+        "    return None"
+      ],
+      "classes": {
+        "TaskType": {
+          "attributes": {"CAUSAL_LM": "'CAUSAL_LM'", "SEQ_2_SEQ_LM": "'SEQ_2_SEQ_LM'"}
+        },
+        "PeftConfig": {"init": "*args, **kwargs"},
+        "LoraConfig": {"bases": ["PeftConfig"]},
+        "PeftModel": {
+          "init": "self.base_model = model or _default_base_model\nself.peft_config = peft_config",
+          "classmethods": {
+            "from_pretrained": {"params": "cls, model, model_id, *args, **kwargs", "behavior": "return_fresh", "target_class": "PeftModel"}
+          },
+          "methods": {
+            "__call__": {
+              "params": "self, *args, **kwargs",
+              "behavior": "custom",
+              "body": [
+                "return self.base_model(*args, **kwargs)"
+              ]
+            },
+            "generate": {"params": "self, *args, **kwargs", "behavior": "return_fresh"},
+            "save_pretrained": {"params": "self, save_directory, *args, **kwargs", "behavior": "return_none"},
+            "merge_and_unload": {"params": "self, *args, **kwargs", "behavior": "custom", "body": ["return self.base_model"]},
+            "print_trainable_parameters": {"params": "self", "behavior": "return_none"}
+          }
+        }
+      },
+      "functions": {
+        "get_peft_model": {
+          "params": "model, peft_config, *args, **kwargs",
+          "behavior": "custom",
+          "body": ["return PeftModel(model=model, peft_config=peft_config)"]
+        },
+        "prepare_model_for_kbit_training": {"params": "model, *args, **kwargs", "behavior": "return_arg", "arg_index": 0}
+      }
+    },
+    "tokenizers": {
+      "classes": {
+        "Encoding": {
+          "init": "self.ids = []\nself.tokens = []\nself.offsets = []\nself.attention_mask = []"
+        },
+        "Tokenizer": {
+          "init": "self.model = model",
+          "classmethods": {
+            "from_file": {"params": "cls, path", "behavior": "return_fresh", "target_class": "Tokenizer"},
+            "from_pretrained": {"params": "cls, identifier, *args, **kwargs", "behavior": "return_fresh", "target_class": "Tokenizer"},
+            "from_str": {"params": "cls, json_str", "behavior": "return_fresh", "target_class": "Tokenizer"}
+          },
+          "methods": {
+            "encode": {"params": "self, sequence, *args, **kwargs", "behavior": "return_fresh", "target_class": "Encoding"},
+            "encode_batch": {"params": "self, inputs, *args, **kwargs", "behavior": "return_list"},
+            "decode": {"params": "self, ids, skip_special_tokens=True", "behavior": "return_str"},
+            "decode_batch": {"params": "self, sequences, skip_special_tokens=True", "behavior": "return_list"},
+            "save": {"params": "self, path, pretty=False", "behavior": "return_none"},
+            "train": {"params": "self, files, trainer=None", "behavior": "return_none"}
+          }
+        }
+      },
+      "reexports": {
+        "models": "tokenizers.models",
+        "pre_tokenizers": "tokenizers.pre_tokenizers",
+        "trainers": "tokenizers.trainers",
+        "normalizers": "tokenizers.normalizers",
+        "decoders": "tokenizers.decoders"
+      }
+    },
+    "tokenizers.models": {
+      "classes": {"Model": {}, "BPE": {"bases": ["Model"]}, "WordPiece": {"bases": ["Model"]}, "Unigram": {"bases": ["Model"]}}
+    },
+    "tokenizers.pre_tokenizers": {
+      "classes": {"PreTokenizer": {}, "Whitespace": {"bases": ["PreTokenizer"]}, "ByteLevel": {"bases": ["PreTokenizer"]}}
+    },
+    "tokenizers.trainers": {
+      "classes": {"Trainer": {}, "BpeTrainer": {"bases": ["Trainer"]}, "WordPieceTrainer": {"bases": ["Trainer"]}}
+    },
+    "tokenizers.normalizers": {
+      "classes": {"Normalizer": {}, "NFKC": {"bases": ["Normalizer"]}, "Lowercase": {"bases": ["Normalizer"]}}
+    },
+    "tokenizers.decoders": {
+      "classes": {"Decoder": {}, "ByteLevel": {"bases": ["Decoder"]}}
+    },
+    "nltk": {
+      "functions": {
+        "word_tokenize": {"params": "text, language='english', preserve_line=False", "behavior": "return_list"},
+        "sent_tokenize": {"params": "text, language='english'", "behavior": "return_list"},
+        "pos_tag": {"params": "tokens, *args, **kwargs", "behavior": "return_list"},
+        "download": {"params": "info_or_id=None, *args, **kwargs", "behavior": "return_bool"}
+      },
+      "reexports": {
+        "data": "nltk.data",
+        "stem": "nltk.stem",
+        "corpus": "nltk.corpus",
+        "tokenize": "nltk.tokenize"
+      }
+    },
+    "nltk.data": {
+      "functions": {
+        "find": {"params": "resource_name, paths=None", "behavior": "return_str"},
+        "load": {"params": "resource_url, *args, **kwargs", "behavior": "return_fresh"}
+      }
+    },
+    "nltk.stem": {
+      "classes": {
+        "PorterStemmer": {"methods": {"stem": {"params": "self, word", "behavior": "return_str"}}},
+        "WordNetLemmatizer": {"methods": {"lemmatize": {"params": "self, word, pos='n'", "behavior": "return_str"}}}
+      }
+    },
+    "nltk.corpus": {
+      "classes": {
+        "_WordListCorpus": {"methods": {"words": {"params": "self, fileids=None", "behavior": "return_list"}}}
+      },
+      "globals": {"stopwords": "_WordListCorpus()"}
+    },
+    "nltk.tokenize": {
+      "imports": ["from nltk import sent_tokenize, word_tokenize"],
+      "classes": {
+        "RegexpTokenizer": {"init": "self.pattern = pattern", "methods": {"tokenize": {"params": "self, text", "behavior": "return_list"}}}
+      },
+      "all": ["RegexpTokenizer", "sent_tokenize", "word_tokenize"]
+    },
+    "git": {
+      "classes": {
+        "GitCommandError": {"bases": ["Exception"]},
+        "Commit": {"init": "self.hexsha = ''\nself.message = ''\nself.author = None"},
+        "Head": {"init": "self.name = 'main'\nself.commit = Commit()"},
+        "TagReference": {"init": "self.name = ''\nself.commit = Commit()"},
+        "Remote": {
+          "init": "self.name = name\nself.url = ''",
+          "methods": {
+            "fetch": {"params": "self, *args, **kwargs", "behavior": "return_list"},
+            "pull": {"params": "self, *args, **kwargs", "behavior": "return_list"},
+            "push": {"params": "self, *args, **kwargs", "behavior": "return_list"}
+          }
+        },
+        "IndexFile": {
+          "methods": {
+            "add": {"params": "self, items, *args, **kwargs", "behavior": "return_list"},
+            "commit": {"params": "self, message, *args, **kwargs", "behavior": "return_fresh", "target_class": "Commit"}
+          }
+        },
+        "Repo": {
+          "init": "self.working_dir = path or '.'\nself.working_tree_dir = self.working_dir\nself.active_branch = Head()\nself.head = Head()\nself.index = IndexFile()\nself.remotes = [Remote(name='origin')]\nself.tags = []",
+          "context_manager": "self",
+          "classmethods": {
+            "clone_from": {"params": "cls, url, to_path, *args, **kwargs", "behavior": "return_fresh", "target_class": "Repo"},
+            "init": {"params": "cls, path=None, *args, **kwargs", "behavior": "return_fresh", "target_class": "Repo"}
+          },
+          "methods": {
+            "remote": {"params": "self, name='origin'", "behavior": "return_fresh", "target_class": "Remote"},
+            "iter_commits": {"params": "self, *args, **kwargs", "behavior": "return_list"},
+            "is_dirty": {"params": "self, *args, **kwargs", "behavior": "return_bool"},
+            "close": {"params": "self", "behavior": "return_none"}
+          }
+        }
+      },
+      "reexports": {"exc": "git.exc"}
+    },
+    "git.exc": {
+      "imports": ["from git import GitCommandError"],
+      "classes": {"InvalidGitRepositoryError": {"bases": ["Exception"]}},
+      "all": ["GitCommandError", "InvalidGitRepositoryError"]
+    },
+    "azure": {
+      "reexports": {
+        "core": "azure.core",
+        "identity": "azure.identity",
+        "storage": "azure.storage"
+      }
+    },
+    "azure.core": {
+      "reexports": {"exceptions": "azure.core.exceptions"}
+    },
+    "azure.core.exceptions": {
+      "classes": {
+        "AzureError": {"bases": ["Exception"]},
+        "HttpResponseError": {"bases": ["AzureError"]},
+        "ResourceNotFoundError": {"bases": ["HttpResponseError"]},
+        "ClientAuthenticationError": {"bases": ["HttpResponseError"]}
+      }
+    },
+    "azure.identity": {
+      "classes": {
+        "_Token": {"init": "self.token = ''\nself.expires_on = 0"},
+        "_TokenCredential": {"methods": {"get_token": {"params": "self, *scopes, **kwargs", "behavior": "return_fresh", "target_class": "_Token"}}},
+        "DefaultAzureCredential": {"bases": ["_TokenCredential"]},
+        "ClientSecretCredential": {"bases": ["_TokenCredential"]},
+        "ManagedIdentityCredential": {"bases": ["_TokenCredential"]}
+      }
+    },
+    "azure.storage": {
+      "reexports": {"blob": "azure.storage.blob"}
+    },
+    "azure.storage.blob": {
+      "classes": {
+        "_DownloadStream": {"methods": {"readall": {"params": "self", "behavior": "return_bytes"}}},
+        "BlobClient": {
+          "init": "*args, **kwargs",
+          "methods": {
+            "upload_blob": {"params": "self, data, *args, **kwargs", "behavior": "return_dict"},
+            "download_blob": {"params": "self, *args, **kwargs", "behavior": "return_fresh", "target_class": "_DownloadStream"},
+            "delete_blob": {"params": "self, *args, **kwargs", "behavior": "return_none"},
+            "exists": {"params": "self", "behavior": "return_bool"}
+          }
+        },
+        "ContainerClient": {
+          "init": "*args, **kwargs",
+          "methods": {
+            "get_blob_client": {"params": "self, blob, *args, **kwargs", "behavior": "return_fresh", "target_class": "BlobClient"},
+            "upload_blob": {"params": "self, name, data, *args, **kwargs", "behavior": "return_fresh", "target_class": "BlobClient"},
+            "list_blobs": {"params": "self, *args, **kwargs", "behavior": "return_list"}
+          }
+        },
+        "BlobServiceClient": {
+          "init": "*args, **kwargs",
+          "classmethods": {
+            "from_connection_string": {"params": "cls, conn_str, *args, **kwargs", "behavior": "return_fresh", "target_class": "BlobServiceClient"}
+          },
+          "methods": {
+            "get_container_client": {"params": "self, container", "behavior": "return_fresh", "target_class": "ContainerClient"},
+            "get_blob_client": {"params": "self, container, blob", "behavior": "return_fresh", "target_class": "BlobClient"},
+            "create_container": {"params": "self, name, *args, **kwargs", "behavior": "return_fresh", "target_class": "ContainerClient"}
+          }
+        }
+      }
+    },
+    "chromadb": {
+      "classes": {
+        "Collection": {
+          "init": "self.name = name",
+          "methods": {
+            "add": {"params": "self, ids, *args, **kwargs", "behavior": "return_none"},
+            "upsert": {"params": "self, ids, *args, **kwargs", "behavior": "return_none"},
+            "update": {"params": "self, ids, *args, **kwargs", "behavior": "return_none"},
+            "delete": {"params": "self, *args, **kwargs", "behavior": "return_none"},
+            "get": {"params": "self, *args, **kwargs", "behavior": "return_dict"},
+            "query": {"params": "self, *args, **kwargs", "behavior": "return_dict"},
+            "count": {"params": "self", "behavior": "return_int"}
+          }
+        },
+        "_ChromaClient": {
+          "init": "*args, **kwargs",
+          "methods": {
+            "get_or_create_collection": {"params": "self, name, *args, **kwargs", "behavior": "return_fresh", "target_class": "Collection"},
+            "create_collection": {"params": "self, name, *args, **kwargs", "behavior": "return_fresh", "target_class": "Collection"},
+            "get_collection": {"params": "self, name, *args, **kwargs", "behavior": "return_fresh", "target_class": "Collection"},
+            "delete_collection": {"params": "self, name", "behavior": "return_none"},
+            "list_collections": {"params": "self", "behavior": "return_list"}
+          }
+        },
+        "Client": {"bases": ["_ChromaClient"]},
+        "PersistentClient": {"bases": ["_ChromaClient"]},
+        "HttpClient": {"bases": ["_ChromaClient"]},
+        "EphemeralClient": {"bases": ["_ChromaClient"]}
+      },
+      "reexports": {"config": "chromadb.config"}
+    },
+    "chromadb.config": {
+      "classes": {"Settings": {"init": "*args, **kwargs"}}
+    },
+    "wandb": {
+      "classes": {
+        "_Config": {"bases": ["dict"]},
+        "Artifact": {
+          "init": "self.name = name\nself.type = type",
+          "methods": {
+            "add_file": {"params": "self, local_path, *args, **kwargs", "behavior": "return_none"},
+            "add_dir": {"params": "self, local_path, *args, **kwargs", "behavior": "return_none"},
+            "download": {"params": "self, root=None", "behavior": "return_str"}
+          }
+        },
+        "Table": {"init": "self.columns = columns or []\nself.data = data or []"},
+        "Image": {"init": "self.image = data_or_path"},
+        "Run": {
+          "init": "self.id = ''\nself.name = ''\nself.dir = ''\nself.config = _Config()",
+          "context_manager": "self",
+          "methods": {
+            "log": {"params": "self, data, *args, **kwargs", "behavior": "return_none"},
+            "log_artifact": {"params": "self, artifact_or_path, *args, **kwargs", "behavior": "return_fresh", "target_class": "Artifact"},
+            "finish": {"params": "self, exit_code=None, quiet=None", "behavior": "return_none"},
+            "watch": {"params": "self, models, *args, **kwargs", "behavior": "return_none"}
+          }
+        },
+        "Api": {
+          "methods": {
+            "run": {"params": "self, path=''", "behavior": "return_fresh", "target_class": "Run"},
+            "runs": {"params": "self, path=None, *args, **kwargs", "behavior": "return_list"}
+          }
+        }
+      },
+      "globals": {
+        "config": "_Config()",
+        "run": "Run()"
+      },
+      "functions": {
+        "init": {"params": "*args, **kwargs", "behavior": "return_fresh", "target_class": "Run"},
+        "log": {"params": "data, *args, **kwargs", "behavior": "return_none"},
+        "finish": {"params": "exit_code=None, quiet=None", "behavior": "return_none"},
+        "login": {"params": "*args, **kwargs", "behavior": "return_bool"},
+        "watch": {"params": "models, *args, **kwargs", "behavior": "return_none"}
+      }
+    },
+    "triton": {
+      "functions": {
+        "_wrap_triton_jit": {"params": "fn", "behavior": "decorator_passthrough"},
+        "jit": {"params": "fn=None, **kwargs", "behavior": "custom", "body": ["return _wrap_triton_jit"]},
+        "autotune": {"params": "configs, key, *args, **kwargs", "behavior": "decorator_wrapper"},
+        "heuristics": {"params": "values", "behavior": "decorator_wrapper"},
+        "cdiv": {"params": "x, div", "behavior": "return_int"},
+        "next_power_of_2": {"params": "n", "behavior": "return_int"}
+      },
+      "reexports": {"language": "triton.language"}
+    },
+    "triton.language": {
+      "classes": {"constexpr": {"init": "self.value = value"}},
+      "functions": {
+        "program_id": {"params": "axis", "behavior": "return_int"},
+        "num_programs": {"params": "axis", "behavior": "return_int"},
+        "arange": {"params": "start, end", "behavior": "return_fresh"},
+        "zeros": {"params": "shape, dtype", "behavior": "return_fresh"},
+        "load": {"params": "pointer, mask=None, other=None, *args, **kwargs", "behavior": "return_fresh"},
+        "store": {"params": "pointer, value, mask=None, *args, **kwargs", "behavior": "return_none"},
+        "dot": {"params": "input, other, *args, **kwargs", "behavior": "return_fresh"},
+        "sum": {"params": "input, axis=None", "behavior": "return_fresh"},
+        "max": {"params": "input, axis=None", "behavior": "return_fresh"},
+        "where": {"params": "condition, x, y", "behavior": "return_arg", "arg_index": 1}
+      }
+    },
+    "pydub": {
+      "classes": {
+        "AudioSegment": {
+          "init": "*args, **kwargs",
+          "classmethods": {
+            "from_file": {"params": "cls, file, *args, **kwargs", "behavior": "return_fresh", "target_class": "AudioSegment"},
+            "from_mp3": {"params": "cls, file, parameters=None", "behavior": "return_fresh", "target_class": "AudioSegment"},
+            "from_wav": {"params": "cls, file, parameters=None", "behavior": "return_fresh", "target_class": "AudioSegment"},
+            "silent": {"params": "cls, duration=1000, frame_rate=11025", "behavior": "return_fresh", "target_class": "AudioSegment"},
+            "empty": {"params": "cls", "behavior": "return_fresh", "target_class": "AudioSegment"}
+          },
+          "methods": {
+            "export": {"params": "self, out_f=None, format='mp3', *args, **kwargs", "behavior": "return_arg", "arg_index": 0},
+            "overlay": {"params": "self, seg, *args, **kwargs", "behavior": "return_fresh", "target_class": "AudioSegment"},
+            "append": {"params": "self, seg, crossfade=100", "behavior": "return_fresh", "target_class": "AudioSegment"},
+            "__len__": {"params": "self", "behavior": "return_int"},
+            "__add__": {"params": "self, arg", "behavior": "return_fresh", "target_class": "AudioSegment"}
+          }
+        }
+      },
+      "reexports": {"effects": "pydub.effects", "playback": "pydub.playback"}
+    },
+    "pydub.effects": {
+      "functions": {"normalize": {"params": "seg, headroom=0.1", "behavior": "return_arg", "arg_index": 0}}
+    },
+    "pydub.playback": {
+      "functions": {"play": {"params": "audio_segment", "behavior": "return_none"}}
+    },
+    "docutils": {
+      "reexports": {"core": "docutils.core", "nodes": "docutils.nodes", "parsers": "docutils.parsers", "utils": "docutils.utils"}
+    },
+    "docutils.nodes": {
+      "classes": {
+        "Node": {"methods": {"astext": {"params": "self", "behavior": "return_str"}}},
+        "Element": {"bases": ["Node", "list"]},
+        "Text": {"bases": ["Node", "str"]},
+        "document": {"bases": ["Element"]},
+        "section": {"bases": ["Element"]},
+        "paragraph": {"bases": ["Element"]},
+        "NodeVisitor": {"init": "self.document = document"}
+      }
+    },
+    "docutils.core": {
+      "imports": ["from docutils.nodes import document"],
+      "functions": {
+        "publish_parts": {"params": "source, *args, **kwargs", "behavior": "return_dict"},
+        "publish_string": {"params": "source, *args, **kwargs", "behavior": "return_bytes"},
+        "publish_doctree": {"params": "source, *args, **kwargs", "behavior": "return_fresh", "target_class": "document"}
+      }
+    },
+    "docutils.parsers": {
+      "reexports": {"rst": "docutils.parsers.rst"}
+    },
+    "docutils.parsers.rst": {
+      "classes": {
+        "Directive": {"init": "*args, **kwargs", "methods": {"run": {"params": "self", "behavior": "return_list"}}}
+      },
+      "reexports": {"directives": "docutils.parsers.rst.directives"}
+    },
+    "docutils.parsers.rst.directives": {
+      "functions": {
+        "register_directive": {"params": "name, directive", "behavior": "return_none"}
+      }
+    },
+    "docutils.utils": {
+      "classes": {"Reporter": {"init": "*args, **kwargs"}}
+    }
+  }
+}

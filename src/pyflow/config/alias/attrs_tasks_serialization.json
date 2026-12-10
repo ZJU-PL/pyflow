@@ -1,0 +1,527 @@
+{
+  "schema_version": 1,
+  "framework": "attrs_tasks_serialization",
+  "version": "1.0",
+  "description": "Pointer, dataclass-like descriptor, task-queue, logging, TOML, and fast JSON/MsgPack serialization models for attrs, attr, cattrs, celery, orjson, msgpack, structlog, and tomli.",
+  "packages": [
+    "attrs",
+    "attr",
+    "cattrs",
+    "celery",
+    "orjson",
+    "msgpack",
+    "structlog",
+    "tomli"
+  ],
+  "derive_from_configs": [
+    "taint:serialization"
+  ],
+  "modules": {
+    "attrs": {
+      "prelude": [
+        "class _NothingType:",
+        "    pass",
+        "class _MissingFactory:",
+        "    def __call__(self):",
+        "        return None",
+        "_MISSING = _MissingFactory()"
+      ],
+      "globals": {
+        "NOTHING": "_NothingType()"
+      },
+      "classes": {
+        "Attribute": {
+          "init": "self.name = name\nself.default = default\nself.factory = factory",
+          "methods": {
+            "__get__": {
+              "params": "self, instance, owner=None",
+              "behavior": "custom",
+              "body": [
+                "if instance is None:",
+                "    return self",
+                "if self.factory is not _MISSING:",
+                "    return self.factory()",
+                "return self.default"
+              ]
+            }
+          }
+        },
+        "Factory": {
+          "init": "self.factory = factory\nself.takes_self = takes_self",
+          "methods": {
+            "__call__": {
+              "params": "self, inst=None",
+              "behavior": "custom",
+              "body": [
+                "if self.takes_self:",
+                "    return self.factory(inst)",
+                "return self.factory()"
+              ]
+            }
+          }
+        }
+      },
+      "functions": {
+        "_wrap_attrs_cls": {"params": "cls", "behavior": "decorator_passthrough"},
+        "define": {
+          "params": "maybe_cls=None, **kwargs",
+          "behavior": "custom",
+          "body": ["return _wrap_attrs_cls"]
+        },
+        "frozen": {
+          "params": "maybe_cls=None, **kwargs",
+          "behavior": "custom",
+          "body": ["return _wrap_attrs_cls"]
+        },
+        "mutable": {
+          "params": "maybe_cls=None, **kwargs",
+          "behavior": "custom",
+          "body": ["return _wrap_attrs_cls"]
+        },
+        "field": {
+          "params": "*, default=_MISSING, factory=_MISSING, validator=None, repr=True, eq=True, order=None, hash=None, init=True, metadata=None, type=None, converter=None, kw_only=False, inherited=False, on_setattr=None, alias=None",
+          "behavior": "custom",
+          "body": ["return Attribute(name=alias or '', default=default, factory=factory)"]
+        },
+        "fields": {
+          "params": "cls",
+          "behavior": "custom",
+          "body": ["return getattr(cls, '__attrs_attrs__', ())"]
+        },
+        "fields_dict": {
+          "params": "cls",
+          "behavior": "return_dict"
+        },
+        "asdict": {
+          "params": "inst, recurse=True, filter=None, dict_factory=dict, retain_collection_types=False, value_serializer=None",
+          "behavior": "custom",
+          "body": [
+            "out = dict(getattr(inst, '__dict__', {}))",
+            "return out"
+          ]
+        },
+        "astuple": {
+          "params": "inst, recurse=True, filter=None, tuple_factory=tuple, retain_collection_types=False",
+          "behavior": "return_tuple"
+        },
+        "evolve": {
+          "params": "inst, **changes",
+          "behavior": "custom",
+          "body": [
+            "if hasattr(inst, '__dict__'):",
+            "    inst.__dict__.update(changes)",
+            "return inst"
+          ]
+        },
+        "assoc": {
+          "params": "inst, **changes",
+          "behavior": "custom",
+          "body": [
+            "if hasattr(inst, '__dict__'):",
+            "    inst.__dict__.update(changes)",
+            "return inst"
+          ]
+        },
+        "has": {"params": "cls", "behavior": "return_bool"},
+        "validate": {"params": "inst", "behavior": "return_none"},
+        "make_class": {"params": "name, attrs, bases=(object,), **attributes", "behavior": "return_fresh"}
+      },
+      "reexports": {
+        "converters": "attrs.converters",
+        "validators": "attrs.validators",
+        "exceptions": "attrs.exceptions"
+      }
+    },
+    "attrs.converters": {
+      "functions": {
+        "optional": {"params": "converter", "behavior": "return_arg", "arg_index": 0},
+        "default_if_none": {"params": "default=None, factory=None", "behavior": "decorator_wrapper"},
+        "pipe": {"params": "*converters", "behavior": "decorator_wrapper"}
+      }
+    },
+    "attrs.validators": {
+      "functions": {
+        "instance_of": {"params": "type", "behavior": "decorator_wrapper"},
+        "optional": {"params": "validator", "behavior": "return_arg", "arg_index": 0},
+        "in_": {"params": "options", "behavior": "decorator_wrapper"},
+        "and_": {"params": "*validators", "behavior": "decorator_wrapper"}
+      }
+    },
+    "attrs.exceptions": {
+      "classes": {
+        "AttrsAttributeNotFoundError": {"bases": ["ValueError"]},
+        "FrozenInstanceError": {"bases": ["AttributeError"]},
+        "NotAnAttrsClassError": {"bases": ["ValueError"]}
+      }
+    },
+    "attr": {
+      "imports": [
+        "from attrs import NOTHING, Attribute, Factory, _wrap_attrs_cls, asdict, assoc, astuple, define, evolve, field, fields, fields_dict, frozen, has, make_class, mutable, validate"
+      ],
+      "globals": {
+        "s": "define",
+        "attrs": "define",
+        "ib": "field",
+        "attrib": "field"
+      },
+      "reexports": {
+        "converters": "attrs.converters",
+        "validators": "attrs.validators",
+        "exceptions": "attrs.exceptions"
+      },
+      "all": [
+        "NOTHING",
+        "Attribute",
+        "Factory",
+        "asdict",
+        "assoc",
+        "astuple",
+        "attrib",
+        "attrs",
+        "converters",
+        "define",
+        "evolve",
+        "exceptions",
+        "field",
+        "fields",
+        "fields_dict",
+        "frozen",
+        "has",
+        "ib",
+        "make_class",
+        "mutable",
+        "s",
+        "validate",
+        "validators"
+      ]
+    },
+    "cattrs": {
+      "classes": {
+        "Converter": {
+          "init": "*args, **kwargs",
+          "methods": {
+            "structure": {"params": "self, obj, cl", "behavior": "return_arg", "arg_index": 0},
+            "unstructure": {"params": "self, obj, unstructure_as=None", "behavior": "return_arg", "arg_index": 0},
+            "register_structure_hook": {"params": "self, cl, func", "behavior": "return_none"},
+            "register_unstructure_hook": {"params": "self, cl, func", "behavior": "return_none"}
+          }
+        },
+        "GenConverter": {"bases": ["Converter"]}
+      },
+      "globals": {
+        "global_converter": "Converter()"
+      },
+      "functions": {
+        "structure": {"params": "obj, cl", "behavior": "return_arg", "arg_index": 0},
+        "unstructure": {"params": "obj, unstructure_as=None", "behavior": "return_arg", "arg_index": 0},
+        "register_structure_hook": {"params": "cl, func", "behavior": "return_none"},
+        "register_unstructure_hook": {"params": "cl, func", "behavior": "return_none"}
+      }
+    },
+    "celery": {
+      "prelude": [
+        "def _default_task_fn(*args, **kwargs):",
+        "    return None"
+      ],
+      "classes": {
+        "AsyncResult": {
+          "init": "self.id = id or ''\nself.result = result",
+          "methods": {
+            "get": {
+              "params": "self, timeout=None, propagate=True, interval=0.5, *args, **kwargs",
+              "behavior": "custom",
+              "body": ["return self.result"]
+            },
+            "ready": {"params": "self", "behavior": "return_bool"},
+            "successful": {"params": "self", "behavior": "return_bool"},
+            "failed": {"params": "self", "behavior": "return_bool"},
+            "revoke": {"params": "self, *args, **kwargs", "behavior": "return_none"}
+          }
+        },
+        "GroupResult": {
+          "init": "self.results = list(results or [])",
+          "methods": {
+            "get": {
+              "params": "self, *args, **kwargs",
+              "behavior": "custom",
+              "body": ["return [r.get() for r in self.results]"]
+            },
+            "ready": {"params": "self", "behavior": "return_bool"}
+          }
+        },
+        "Task": {
+          "init": "self._fn = fn or _default_task_fn\nself.__wrapped__ = fn\nself.name = name or getattr(fn, '__name__', '')",
+          "methods": {
+            "__call__": {
+              "params": "self, *args, **kwargs",
+              "behavior": "custom",
+              "body": [
+                "return self._fn(*args, **kwargs)"
+              ]
+            },
+            "delay": {
+              "params": "self, *args, **kwargs",
+              "behavior": "custom",
+              "body": [
+                "res = self(*args, **kwargs)",
+                "return AsyncResult(result=res)"
+              ]
+            },
+            "apply_async": {
+              "params": "self, args=None, kwargs=None, *pargs, **options",
+              "behavior": "custom",
+              "body": [
+                "_args = args or ()",
+                "_kwargs = kwargs or {}",
+                "res = self(*_args, **_kwargs)",
+                "return AsyncResult(result=res)"
+              ]
+            },
+            "s": {
+              "params": "self, *args, **kwargs",
+              "behavior": "custom",
+              "body": [
+                "return Signature(self, args=args, kwargs=kwargs)"
+              ]
+            },
+            "si": {
+              "params": "self, *args, **kwargs",
+              "behavior": "custom",
+              "body": [
+                "return Signature(self, args=args, kwargs=kwargs)"
+              ]
+            },
+            "retry": {"params": "self, *args, **kwargs", "behavior": "return_none"}
+          }
+        },
+        "Signature": {
+          "init": "self.task = task\nself.args = args or ()\nself.kwargs = kwargs or {}",
+          "methods": {
+            "delay": {
+              "params": "self, *args, **kwargs",
+              "behavior": "custom",
+              "body": [
+                "t = self.task if self.task is not None else current_task",
+                "return t.delay(*(args or self.args), **(kwargs or self.kwargs))"
+              ]
+            },
+            "apply_async": {
+              "params": "self, args=None, kwargs=None, **options",
+              "behavior": "custom",
+              "body": [
+                "t = self.task if self.task is not None else current_task",
+                "return t.apply_async(args=args or self.args, kwargs=kwargs or self.kwargs)"
+              ]
+            }
+          }
+        },
+        "Celery": {
+          "init": "self.main = main\nself.conf = {}\nself.tasks = {}",
+          "methods": {
+            "_wrap_task": {
+              "params": "self, fn",
+              "behavior": "custom",
+              "body": [
+                "task_obj = Task(fn=fn)",
+                "self.tasks[task_obj.name] = task_obj",
+                "return task_obj"
+              ]
+            },
+            "task": {
+              "params": "self, *args, **opts",
+              "behavior": "custom",
+              "body": [
+                "return self._wrap_task"
+              ]
+            },
+            "send_task": {"params": "self, name, args=None, kwargs=None, **options", "behavior": "return_fresh", "target_class": "AsyncResult"},
+            "config_from_object": {"params": "self, obj, *args, **kwargs", "behavior": "return_none"},
+            "autodiscover_tasks": {"params": "self, packages=None, *args, **kwargs", "behavior": "return_none"}
+          }
+        }
+      },
+      "globals": {
+        "current_task": "Task(fn=_default_task_fn)"
+      },
+      "functions": {
+        "_wrap_shared_task": {
+          "params": "fn",
+          "behavior": "custom",
+          "body": ["return Task(fn=fn)"]
+        },
+        "shared_task": {
+          "params": "*args, **kwargs",
+          "behavior": "custom",
+          "body": ["return _wrap_shared_task"]
+        },
+        "chain": {"params": "*tasks", "behavior": "return_fresh", "target_class": "Signature"},
+        "group": {"params": "*tasks", "behavior": "return_fresh", "target_class": "Signature"},
+        "chord": {"params": "header, body=None, **options", "behavior": "return_fresh", "target_class": "Signature"},
+        "signature": {"params": "varies, *args, **kwargs", "behavior": "return_fresh", "target_class": "Signature"}
+      },
+      "reexports": {
+        "result": "celery.result",
+        "utils": "celery.utils"
+      }
+    },
+    "celery.result": {
+      "imports": ["from celery import AsyncResult, GroupResult"],
+      "all": ["AsyncResult", "GroupResult"]
+    },
+    "celery.utils": {
+      "reexports": {
+        "log": "celery.utils.log"
+      }
+    },
+    "celery.utils.log": {
+      "prelude": ["import logging"],
+      "functions": {
+        "get_task_logger": {
+          "params": "name",
+          "behavior": "custom",
+          "body": ["return logging.getLogger(name)"]
+        }
+      }
+    },
+    "orjson": {
+      "classes": {
+        "JSONDecodeError": {"bases": ["ValueError"]},
+        "JSONEncodeError": {"bases": ["TypeError"]},
+        "Fragment": {"init": "self.contents = contents"}
+      },
+      "globals": {
+        "OPT_INDENT_2": "1",
+        "OPT_SORT_KEYS": "2",
+        "OPT_NON_STR_KEYS": "4",
+        "OPT_SERIALIZE_NUMPY": "8",
+        "OPT_NAIVE_UTC": "16",
+        "OPT_UTC_Z": "32"
+      },
+      "functions": {
+        "loads": {"params": "__obj", "behavior": "return_dict"},
+        "dumps": {"params": "__obj, default=None, option=None", "behavior": "return_bytes"}
+      }
+    },
+    "msgpack": {
+      "classes": {
+        "ExtType": {"init": "self.code = code\nself.data = data"},
+        "Packer": {
+          "init": "*args, **kwargs",
+          "methods": {
+            "pack": {"params": "self, obj", "behavior": "return_bytes"},
+            "pack_map_header": {"params": "self, n", "behavior": "return_bytes"},
+            "pack_array_header": {"params": "self, n", "behavior": "return_bytes"}
+          }
+        },
+        "Unpacker": {
+          "init": "*args, **kwargs",
+          "iterable": "self",
+          "methods": {
+            "feed": {"params": "self, next_bytes", "behavior": "return_none"},
+            "unpack": {"params": "self", "behavior": "return_dict"}
+          }
+        }
+      },
+      "functions": {
+        "pack": {"params": "o, stream, **kwargs", "behavior": "return_none"},
+        "packb": {"params": "o, **kwargs", "behavior": "return_bytes"},
+        "unpack": {"params": "stream, **kwargs", "behavior": "return_dict"},
+        "unpackb": {"params": "packed, **kwargs", "behavior": "return_dict"},
+        "loads": {"params": "packed, **kwargs", "behavior": "return_dict"},
+        "dumps": {"params": "o, **kwargs", "behavior": "return_bytes"}
+      },
+      "reexports": {
+        "exceptions": "msgpack.exceptions"
+      }
+    },
+    "msgpack.exceptions": {
+      "classes": {
+        "UnpackException": {"bases": ["Exception"]},
+        "ExtraData": {"bases": ["UnpackException"]}
+      }
+    },
+    "structlog": {
+      "classes": {
+        "BoundLogger": {
+          "init": "self._context = dict(initial_values or {})",
+          "methods": {
+            "bind": {"params": "self, **new_values", "behavior": "return_self"},
+            "unbind": {"params": "self, *keys", "behavior": "return_self"},
+            "new": {"params": "self, **new_values", "behavior": "return_fresh", "target_class": "BoundLogger"},
+            "info": {"params": "self, event=None, *args, **kw", "behavior": "return_none"},
+            "warning": {"params": "self, event=None, *args, **kw", "behavior": "return_none"},
+            "warn": {"params": "self, event=None, *args, **kw", "behavior": "return_none"},
+            "error": {"params": "self, event=None, *args, **kw", "behavior": "return_none"},
+            "exception": {"params": "self, event=None, *args, **kw", "behavior": "return_none"},
+            "debug": {"params": "self, event=None, *args, **kw", "behavior": "return_none"},
+            "critical": {"params": "self, event=None, *args, **kw", "behavior": "return_none"}
+          }
+        },
+        "PrintLogger": {"bases": ["BoundLogger"]},
+        "PrintLoggerFactory": {
+          "init": "self.file = file",
+          "methods": {"__call__": {"params": "self, *args", "behavior": "return_fresh", "target_class": "PrintLogger"}}
+        }
+      },
+      "functions": {
+        "get_logger": {"params": "*args, **initial_values", "behavior": "return_fresh", "target_class": "BoundLogger"},
+        "getLogger": {"params": "*args, **initial_values", "behavior": "return_fresh", "target_class": "BoundLogger"},
+        "configure": {"params": "*args, **kwargs", "behavior": "return_none"},
+        "configure_once": {"params": "*args, **kwargs", "behavior": "return_none"},
+        "is_configured": {"params": "", "behavior": "return_bool"},
+        "reset_defaults": {"params": "", "behavior": "return_none"}
+      },
+      "reexports": {
+        "processors": "structlog.processors",
+        "contextvars": "structlog.contextvars",
+        "stdlib": "structlog.stdlib",
+        "dev": "structlog.dev"
+      }
+    },
+    "structlog.processors": {
+      "classes": {
+        "TimeStamper": {"init": "*args, **kwargs", "methods": {"__call__": {"params": "self, logger, name, event_dict", "behavior": "return_arg", "arg_index": 2}}},
+        "JSONRenderer": {"init": "*args, **kwargs", "methods": {"__call__": {"params": "self, logger, name, event_dict", "behavior": "return_str"}}},
+        "StackInfoRenderer": {"init": "*args, **kwargs", "methods": {"__call__": {"params": "self, logger, name, event_dict", "behavior": "return_arg", "arg_index": 2}}}
+      },
+      "functions": {
+        "format_exc_info": {"params": "logger, name, event_dict", "behavior": "return_arg", "arg_index": 2},
+        "add_log_level": {"params": "logger, name, event_dict", "behavior": "return_arg", "arg_index": 2}
+      }
+    },
+    "structlog.contextvars": {
+      "functions": {
+        "bind_contextvars": {"params": "**kw", "behavior": "return_none"},
+        "unbind_contextvars": {"params": "*keys", "behavior": "return_none"},
+        "clear_contextvars": {"params": "", "behavior": "return_none"},
+        "get_contextvars": {"params": "", "behavior": "return_dict"}
+      }
+    },
+    "structlog.stdlib": {
+      "imports": ["from structlog import BoundLogger, get_logger"],
+      "classes": {
+        "LoggerFactory": {"methods": {"__call__": {"params": "self, *args", "behavior": "return_fresh", "target_class": "BoundLogger"}}}
+      },
+      "functions": {
+        "add_log_level": {"params": "logger, name, event_dict", "behavior": "return_arg", "arg_index": 2},
+        "add_logger_name": {"params": "logger, name, event_dict", "behavior": "return_arg", "arg_index": 2},
+        "ProcessorFormatter": {"params": "*args, **kwargs", "behavior": "return_fresh"}
+      },
+      "all": ["BoundLogger", "LoggerFactory", "ProcessorFormatter", "add_log_level", "add_logger_name", "get_logger"]
+    },
+    "structlog.dev": {
+      "classes": {
+        "ConsoleRenderer": {"init": "*args, **kwargs", "methods": {"__call__": {"params": "self, logger, name, event_dict", "behavior": "return_str"}}}
+      }
+    },
+    "tomli": {
+      "classes": {
+        "TOMLDecodeError": {"bases": ["ValueError"]}
+      },
+      "functions": {
+        "load": {"params": "__fp, *, parse_float=float", "behavior": "return_dict"},
+        "loads": {"params": "__s, *, parse_float=float", "behavior": "return_dict"}
+      }
+    }
+  }
+}

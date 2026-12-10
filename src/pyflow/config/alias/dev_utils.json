@@ -1,0 +1,518 @@
+{
+  "schema_version": 1,
+  "framework": "dev_utils",
+  "version": "1.0",
+  "description": "Pointer and decorator models for pytest, PyYAML, Jinja2, MarkupSafe, Rich, tqdm, dotenv, loguru, bs4, boto3, packaging, and sibling taint ecosystems.",
+  "packages": [
+    "pytest",
+    "yaml",
+    "jinja2",
+    "markupsafe",
+    "rich",
+    "tqdm",
+    "dotenv",
+    "loguru",
+    "bs4",
+    "boto3",
+    "packaging",
+    "dill",
+    "cloudpickle",
+    "lxml",
+    "redis",
+    "pymongo",
+    "aiofiles",
+    "openpyxl"
+  ],
+  "derive_from_configs": [
+    "taint:injection",
+    "taint:cloud",
+    "taint:serialization",
+    "taint:xml",
+    "taint:nosql",
+    "taint:sql"
+  ],
+  "modules": {
+    "pytest": {
+      "classes": {
+        "_RaisesContext": {
+          "init": "self.value = None",
+          "context_manager": "self"
+        },
+        "_Mark": {
+          "methods": {
+            "parametrize": {"params": "self, *args, **kwargs", "behavior": "decorator_wrapper"},
+            "skip": {"params": "self, *args, **kwargs", "behavior": "decorator_wrapper"},
+            "skipif": {"params": "self, *args, **kwargs", "behavior": "decorator_wrapper"},
+            "xfail": {"params": "self, *args, **kwargs", "behavior": "decorator_wrapper"},
+            "asyncio": {"params": "self, *args, **kwargs", "behavior": "decorator_wrapper"},
+            "usefixtures": {"params": "self, *args, **kwargs", "behavior": "decorator_wrapper"},
+            "__getattr__": {
+              "params": "self, name",
+              "behavior": "custom",
+              "body": [
+                "def _mark_dec(*args, **kwargs):",
+                "    if len(args) == 1 and callable(args[0]) and not kwargs:",
+                "        return args[0]",
+                "    def _inner(fn):",
+                "        return fn",
+                "    return _inner",
+                "return _mark_dec"
+              ]
+            }
+          }
+        },
+        "MonkeyPatch": {
+          "methods": {
+            "setattr": {"params": "self, target, name, value=None, raising=True", "behavior": "return_none"},
+            "setenv": {"params": "self, name, value, prepend=None", "behavior": "return_none"},
+            "delenv": {"params": "self, name, raising=True", "behavior": "return_none"},
+            "chdir": {"params": "self, path", "behavior": "return_none"}
+          }
+        }
+      },
+      "globals": {
+        "mark": "_Mark()"
+      },
+      "functions": {
+        "_wrap_fixture": {"params": "fn", "behavior": "decorator_passthrough"},
+        "fixture": {
+          "params": "fixture_function=None, *args, **kwargs",
+          "behavior": "custom",
+          "body": ["return _wrap_fixture"]
+        },
+        "raises": {"params": "expected_exception, *args, **kwargs", "behavior": "return_fresh", "target_class": "_RaisesContext"},
+        "warns": {"params": "expected_warning=Warning, *args, **kwargs", "behavior": "return_fresh", "target_class": "_RaisesContext"},
+        "param": {"params": "*values, marks=(), id=None", "behavior": "return_tuple"},
+        "skip": {"params": "reason=''", "behavior": "return_none"},
+        "fail": {"params": "reason='', pytrace=True", "behavior": "return_none"},
+        "xfail": {"params": "reason=''", "behavior": "return_none"},
+        "approx": {"params": "expected, rel=None, abs=None, nan_ok=False", "behavior": "return_arg", "arg_index": 0},
+        "importorskip": {"params": "modname, minversion=None, reason=None", "behavior": "return_fresh"}
+      }
+    },
+    "yaml": {
+      "classes": {
+        "YAMLError": {"bases": ["Exception"]},
+        "SafeLoader": {},
+        "FullLoader": {},
+        "UnsafeLoader": {}
+      },
+      "functions": {
+        "safe_load": {"params": "stream", "behavior": "return_dict"},
+        "load": {"params": "stream, Loader=None", "behavior": "return_dict"},
+        "full_load": {"params": "stream", "behavior": "return_dict"},
+        "unsafe_load": {"params": "stream", "behavior": "return_dict"},
+        "safe_load_all": {"params": "stream", "behavior": "return_list"},
+        "load_all": {"params": "stream, Loader=None", "behavior": "return_list"},
+        "safe_dump": {"params": "data, stream=None, **kwargs", "behavior": "return_str"},
+        "dump": {"params": "data, stream=None, **kwargs", "behavior": "return_str"}
+      }
+    },
+    "markupsafe": {
+      "classes": {
+        "Markup": {
+          "bases": ["str"],
+          "classmethods": {
+            "escape": {"params": "cls, s", "behavior": "return_arg", "arg_index": 0}
+          }
+        }
+      },
+      "functions": {
+        "escape": {"params": "s", "behavior": "return_arg", "arg_index": 0},
+        "soft_str": {"params": "s", "behavior": "return_arg", "arg_index": 0}
+      }
+    },
+    "jinja2": {
+      "classes": {
+        "StrictUndefined": {},
+        "FileSystemLoader": {"init": "self.searchpath = searchpath"},
+        "PackageLoader": {"init": "self.package_name = package_name"},
+        "DictLoader": {"init": "self.mapping = mapping"},
+        "Template": {
+          "init": "self.source = source",
+          "methods": {
+            "render": {"params": "self, *args, **kwargs", "behavior": "return_str"}
+          }
+        },
+        "Environment": {
+          "init": "self.loader = loader\nself.globals = {}\nself.filters = {}",
+          "methods": {
+            "get_template": {"params": "self, name, *args, **kwargs", "behavior": "return_fresh", "target_class": "Template"},
+            "from_string": {"params": "self, source, *args, **kwargs", "behavior": "return_fresh", "target_class": "Template"}
+          }
+        }
+      },
+      "functions": {
+        "select_autoescape": {"params": "*args, **kwargs", "behavior": "return_bool"},
+        "pass_context": {"params": "f", "behavior": "decorator_passthrough"}
+      }
+    },
+    "rich": {
+      "functions": {
+        "print": {"params": "*objects, **kwargs", "behavior": "return_none"}
+      },
+      "reexports": {
+        "console": "rich.console",
+        "table": "rich.table",
+        "panel": "rich.panel",
+        "progress": "rich.progress",
+        "logging": "rich.logging",
+        "text": "rich.text",
+        "prompt": "rich.prompt",
+        "live": "rich.live",
+        "markdown": "rich.markdown",
+        "align": "rich.align",
+        "syntax": "rich.syntax",
+        "tree": "rich.tree",
+        "rule": "rich.rule",
+        "cells": "rich.cells"
+      }
+    },
+    "rich.text": {
+      "classes": {
+        "Text": {
+          "init": "self.plain = text",
+          "methods": {"append": {"params": "self, text, style=None", "behavior": "return_self"}}
+        }
+      }
+    },
+    "rich.prompt": {
+      "classes": {
+        "Prompt": {"classmethods": {"ask": {"params": "cls, *args, **kwargs", "behavior": "return_str"}}},
+        "Confirm": {"classmethods": {"ask": {"params": "cls, *args, **kwargs", "behavior": "return_bool"}}},
+        "IntPrompt": {"classmethods": {"ask": {"params": "cls, *args, **kwargs", "behavior": "return_int"}}}
+      }
+    },
+    "rich.live": {
+      "classes": {
+        "Live": {
+          "init": "*args, **kwargs",
+          "context_manager": "self",
+          "methods": {"update": {"params": "self, renderable, *args, **kwargs", "behavior": "return_none"}}
+        }
+      }
+    },
+    "rich.markdown": {"classes": {"Markdown": {"init": "self.markup = markup"}}},
+    "rich.align": {"classes": {"Align": {"init": "self.renderable = renderable"}}},
+    "rich.syntax": {"classes": {"Syntax": {"init": "self.code = code"}}},
+    "rich.tree": {"classes": {"Tree": {"init": "self.label = label", "methods": {"add": {"params": "self, label, *args, **kwargs", "behavior": "return_fresh", "target_class": "Tree"}}}}},
+    "rich.rule": {"classes": {"Rule": {"init": "self.title = title"}}},
+    "rich.cells": {"functions": {"cell_len": {"params": "text", "behavior": "return_int"}}},
+    "rich.console": {
+      "classes": {
+        "Console": {
+          "init": "*args, **kwargs",
+          "methods": {
+            "print": {"params": "self, *objects, **kwargs", "behavior": "return_none"},
+            "log": {"params": "self, *objects, **kwargs", "behavior": "return_none"},
+            "status": {"params": "self, status, **kwargs", "behavior": "return_self"}
+          },
+          "context_manager": "self"
+        }
+      }
+    },
+    "rich.table": {
+      "classes": {
+        "Table": {
+          "init": "*args, **kwargs",
+          "methods": {
+            "add_column": {"params": "self, *args, **kwargs", "behavior": "return_none"},
+            "add_row": {"params": "self, *args, **kwargs", "behavior": "return_none"}
+          }
+        }
+      }
+    },
+    "rich.panel": {
+      "classes": {
+        "Panel": {"init": "self.renderable = renderable"}
+      }
+    },
+    "rich.progress": {
+      "classes": {
+        "Progress": {
+          "init": "*args, **kwargs",
+          "context_manager": "self",
+          "methods": {
+            "add_task": {"params": "self, description, *args, **kwargs", "behavior": "return_int"},
+            "update": {"params": "self, task_id, *args, **kwargs", "behavior": "return_none"}
+          }
+        }
+      },
+      "functions": {
+        "track": {"params": "sequence, *args, **kwargs", "behavior": "yield_arg_items", "arg_index": 0}
+      }
+    },
+    "rich.logging": {
+      "classes": {
+        "RichHandler": {"init": "*args, **kwargs"}
+      }
+    },
+    "tqdm": {
+      "functions": {
+        "tqdm": {"params": "iterable=None, *args, **kwargs", "behavior": "yield_arg_items", "arg_index": 0},
+        "trange": {"params": "*args, **kwargs", "behavior": "return_list"}
+      },
+      "reexports": {
+        "auto": "tqdm.auto"
+      }
+    },
+    "tqdm.auto": {
+      "imports": ["from tqdm import tqdm, trange"],
+      "all": ["tqdm", "trange"]
+    },
+    "dotenv": {
+      "functions": {
+        "load_dotenv": {"params": "dotenv_path=None, *args, **kwargs", "behavior": "return_bool"},
+        "dotenv_values": {"params": "dotenv_path=None, *args, **kwargs", "behavior": "return_dict"},
+        "find_dotenv": {"params": "*args, **kwargs", "behavior": "return_str"},
+        "set_key": {"params": "dotenv_path, key_to_set, value_to_set, *args, **kwargs", "behavior": "return_tuple"},
+        "get_key": {"params": "dotenv_path, key_to_get", "behavior": "return_str"}
+      }
+    },
+    "loguru": {
+      "classes": {
+        "_Logger": {
+          "methods": {
+            "debug": {"params": "self, __message, *args, **kwargs", "behavior": "return_none"},
+            "info": {"params": "self, __message, *args, **kwargs", "behavior": "return_none"},
+            "warning": {"params": "self, __message, *args, **kwargs", "behavior": "return_none"},
+            "error": {"params": "self, __message, *args, **kwargs", "behavior": "return_none"},
+            "exception": {"params": "self, __message, *args, **kwargs", "behavior": "return_none"},
+            "critical": {"params": "self, __message, *args, **kwargs", "behavior": "return_none"},
+            "add": {"params": "self, sink, *args, **kwargs", "behavior": "return_int"},
+            "remove": {"params": "self, handler_id=None", "behavior": "return_none"},
+            "bind": {"params": "self, **kwargs", "behavior": "return_self"},
+            "contextualize": {"params": "self, **kwargs", "behavior": "return_self"},
+            "catch": {"params": "self, *args, **kwargs", "behavior": "decorator_wrapper"}
+          },
+          "context_manager": "self"
+        }
+      },
+      "globals": {
+        "logger": "_Logger()"
+      }
+    },
+    "bs4": {
+      "classes": {
+        "NavigableString": {"bases": ["str"]},
+        "Tag": {
+          "init": "self.name = name\nself.attrs = {}",
+          "iterable": "self",
+          "methods": {
+            "find": {"params": "self, *args, **kwargs", "behavior": "return_fresh", "target_class": "Tag"},
+            "find_all": {"params": "self, *args, **kwargs", "behavior": "return_list"},
+            "select": {"params": "self, selector, *args, **kwargs", "behavior": "return_list"},
+            "select_one": {"params": "self, selector, *args, **kwargs", "behavior": "return_fresh", "target_class": "Tag"},
+            "get_text": {"params": "self, *args, **kwargs", "behavior": "return_str"},
+            "get": {"params": "self, key, default=None", "behavior": "return_arg", "arg_index": 2}
+          }
+        },
+        "BeautifulSoup": {
+          "bases": ["Tag"],
+          "init": "self.markup = markup\nself.attrs = {}"
+        }
+      }
+    },
+    "boto3": {
+      "classes": {
+        "_ServiceClient": {
+          "methods": {
+            "upload_file": {"params": "self, Filename, Bucket, Key, *args, **kwargs", "behavior": "return_none"},
+            "upload_fileobj": {"params": "self, Fileobj, Bucket, Key, *args, **kwargs", "behavior": "return_none"},
+            "download_file": {"params": "self, Bucket, Key, Filename, *args, **kwargs", "behavior": "return_none"},
+            "get_object": {"params": "self, *args, **kwargs", "behavior": "return_dict"},
+            "put_object": {"params": "self, *args, **kwargs", "behavior": "return_dict"},
+            "list_objects_v2": {"params": "self, *args, **kwargs", "behavior": "return_dict"},
+            "invoke": {"params": "self, *args, **kwargs", "behavior": "return_dict"},
+            "get_item": {"params": "self, *args, **kwargs", "behavior": "return_dict"},
+            "put_item": {"params": "self, *args, **kwargs", "behavior": "return_dict"},
+            "update_item": {"params": "self, *args, **kwargs", "behavior": "return_dict"}
+          }
+        },
+        "Session": {
+          "init": "*args, **kwargs",
+          "methods": {
+            "client": {"params": "self, service_name, *args, **kwargs", "behavior": "return_fresh", "target_class": "_ServiceClient"},
+            "resource": {"params": "self, service_name, *args, **kwargs", "behavior": "return_fresh", "target_class": "_ServiceClient"}
+          }
+        }
+      },
+      "functions": {
+        "client": {"params": "service_name, *args, **kwargs", "behavior": "return_fresh", "target_class": "_ServiceClient"},
+        "resource": {"params": "service_name, *args, **kwargs", "behavior": "return_fresh", "target_class": "_ServiceClient"}
+      },
+      "reexports": {
+        "session": "boto3.session"
+      }
+    },
+    "boto3.session": {
+      "imports": ["from boto3 import Session"],
+      "all": ["Session"]
+    },
+    "packaging": {
+      "reexports": {
+        "version": "packaging.version",
+        "specifiers": "packaging.specifiers",
+        "requirements": "packaging.requirements"
+      }
+    },
+    "packaging.version": {
+      "classes": {
+        "InvalidVersion": {"bases": ["ValueError"]},
+        "Version": {
+          "init": "self._version = str(version)",
+          "attributes": {"major": "0", "minor": "0", "micro": "0"}
+        }
+      },
+      "functions": {
+        "parse": {"params": "version", "behavior": "return_fresh", "target_class": "Version"}
+      }
+    },
+    "packaging.specifiers": {
+      "classes": {
+        "SpecifierSet": {
+          "init": "self._specs = specifiers",
+          "methods": {"__contains__": {"params": "self, item", "behavior": "return_bool"}}
+        }
+      }
+    },
+    "packaging.requirements": {
+      "classes": {
+        "Requirement": {"init": "self.name = str(requirement_string)\nself.specifier = None"}
+      }
+    },
+    "redis": {
+      "classes": {
+        "Pipeline": {
+          "init": "self._commands = []",
+          "context_manager": "self",
+          "methods": {
+            "get": {"params": "self, name", "behavior": "return_self"},
+            "set": {"params": "self, name, value, *args, **kwargs", "behavior": "return_self"},
+            "delete": {"params": "self, *names", "behavior": "return_self"},
+            "execute": {"params": "self, raise_on_error=True", "behavior": "return_list"}
+          }
+        },
+        "PubSub": {
+          "init": "*args, **kwargs",
+          "context_manager": "self",
+          "methods": {
+            "subscribe": {"params": "self, *args, **kwargs", "behavior": "return_none"},
+            "get_message": {"params": "self, *args, **kwargs", "behavior": "return_dict"},
+            "listen": {"params": "self", "behavior": "return_list"},
+            "close": {"params": "self", "behavior": "return_none"}
+          }
+        },
+        "ConnectionPool": {
+          "init": "*args, **kwargs",
+          "classmethods": {
+            "from_url": {"params": "cls, url, **kwargs", "behavior": "return_fresh", "target_class": "ConnectionPool"}
+          },
+          "methods": {
+            "disconnect": {"params": "self, inuse_connections=True", "behavior": "return_none"}
+          }
+        },
+        "Redis": {
+          "init": "*args, **kwargs",
+          "context_manager": "self",
+          "classmethods": {
+            "from_url": {"params": "cls, url, **kwargs", "behavior": "return_fresh", "target_class": "Redis"}
+          },
+          "methods": {
+            "get": {"params": "self, name", "behavior": "return_bytes"},
+            "set": {"params": "self, name, value, *args, **kwargs", "behavior": "return_bool"},
+            "delete": {"params": "self, *names", "behavior": "return_int"},
+            "exists": {"params": "self, *names", "behavior": "return_int"},
+            "keys": {"params": "self, pattern='*'", "behavior": "return_list"},
+            "hget": {"params": "self, name, key", "behavior": "return_bytes"},
+            "hset": {"params": "self, name, key=None, value=None, mapping=None", "behavior": "return_int"},
+            "hgetall": {"params": "self, name", "behavior": "return_dict"},
+            "lpush": {"params": "self, name, *values", "behavior": "return_int"},
+            "rpush": {"params": "self, name, *values", "behavior": "return_int"},
+            "lrange": {"params": "self, name, start, end", "behavior": "return_list"},
+            "sadd": {"params": "self, name, *values", "behavior": "return_int"},
+            "smembers": {"params": "self, name", "behavior": "return_list"},
+            "expire": {"params": "self, name, time, *args, **kwargs", "behavior": "return_bool"},
+            "ttl": {"params": "self, name", "behavior": "return_int"},
+            "incr": {"params": "self, name, amount=1", "behavior": "return_int"},
+            "decr": {"params": "self, name, amount=1", "behavior": "return_int"},
+            "publish": {"params": "self, channel, message", "behavior": "return_int"},
+            "pipeline": {"params": "self, transaction=True, shard_hint=None", "behavior": "return_fresh", "target_class": "Pipeline"},
+            "pubsub": {"params": "self, **kwargs", "behavior": "return_fresh", "target_class": "PubSub"},
+            "ping": {"params": "self", "behavior": "return_bool"},
+            "close": {"params": "self", "behavior": "return_none"}
+          }
+        },
+        "StrictRedis": {"bases": ["Redis"]}
+      },
+      "functions": {
+        "from_url": {"params": "url, **kwargs", "behavior": "return_fresh", "target_class": "Redis"}
+      },
+      "reexports": {
+        "asyncio": "redis.asyncio",
+        "client": "redis.client",
+        "exceptions": "redis.exceptions"
+      }
+    },
+    "redis.client": {
+      "imports": ["from redis import Pipeline, PubSub, Redis, StrictRedis"],
+      "all": ["Pipeline", "PubSub", "Redis", "StrictRedis"]
+    },
+    "redis.exceptions": {
+      "classes": {
+        "RedisError": {"bases": ["Exception"]},
+        "ConnectionError": {"bases": ["RedisError"]},
+        "TimeoutError": {"bases": ["RedisError"]},
+        "ResponseError": {"bases": ["RedisError"]}
+      }
+    },
+    "redis.asyncio": {
+      "classes": {
+        "Pipeline": {
+          "init": "self._commands = []",
+          "context_manager": "async_self",
+          "methods": {
+            "get": {"params": "self, name", "behavior": "return_self"},
+            "set": {"params": "self, name, value, *args, **kwargs", "behavior": "return_self"},
+            "delete": {"params": "self, *names", "behavior": "return_self"},
+            "execute": {"params": "self, raise_on_error=True", "is_async": true, "behavior": "return_list"}
+          }
+        },
+        "ConnectionPool": {
+          "init": "*args, **kwargs",
+          "classmethods": {
+            "from_url": {"params": "cls, url, **kwargs", "behavior": "return_fresh", "target_class": "ConnectionPool"}
+          },
+          "methods": {
+            "disconnect": {"params": "self, *args, **kwargs", "is_async": true, "behavior": "return_none"}
+          }
+        },
+        "Redis": {
+          "init": "*args, **kwargs",
+          "context_manager": "async_self",
+          "classmethods": {
+            "from_url": {"params": "cls, url, **kwargs", "behavior": "return_fresh", "target_class": "Redis"}
+          },
+          "methods": {
+            "get": {"params": "self, name", "is_async": true, "behavior": "return_bytes"},
+            "set": {"params": "self, name, value, *args, **kwargs", "is_async": true, "behavior": "return_bool"},
+            "delete": {"params": "self, *names", "is_async": true, "behavior": "return_int"},
+            "exists": {"params": "self, *names", "is_async": true, "behavior": "return_int"},
+            "keys": {"params": "self, pattern='*'", "is_async": true, "behavior": "return_list"},
+            "hget": {"params": "self, name, key", "is_async": true, "behavior": "return_bytes"},
+            "hset": {"params": "self, name, key=None, value=None, mapping=None", "is_async": true, "behavior": "return_int"},
+            "hgetall": {"params": "self, name", "is_async": true, "behavior": "return_dict"},
+            "publish": {"params": "self, channel, message", "is_async": true, "behavior": "return_int"},
+            "pipeline": {"params": "self, transaction=True, shard_hint=None", "behavior": "return_fresh", "target_class": "Pipeline"},
+            "ping": {"params": "self", "is_async": true, "behavior": "return_bool"},
+            "close": {"params": "self", "is_async": true, "behavior": "return_none"},
+            "aclose": {"params": "self", "is_async": true, "behavior": "return_none"}
+          }
+        }
+      },
+      "functions": {
+        "from_url": {"params": "url, **kwargs", "behavior": "return_fresh", "target_class": "Redis"}
+      }
+    }
+  }
+}

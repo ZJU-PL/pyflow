@@ -126,9 +126,13 @@ def _scope_filename(scope: Any) -> str:
     return ""
 
 
+def _is_stub_location(loc: str) -> bool:
+    return "/kcfa/stubs/" in loc or "stubs/stdlib" in loc
+
+
 def _is_stub_scope(scope: Any) -> bool:
     filename = _scope_filename(scope).replace("\\", "/")
-    return "/kcfa/stubs/" in filename or "stubs/stdlib/" in filename
+    return _is_stub_location(filename)
 
 
 def _scope_qualname(scope: Any) -> str:
@@ -604,7 +608,7 @@ def _evaluate_call_graph(
         if kind not in ("callee_empty", "callee_non_callable"):
             continue
         loc = str(detail.get("location") or "")
-        if exclude_stubs and ("stubs/stdlib" in loc or "/kcfa/stubs/" in loc):
+        if exclude_stubs and _is_stub_location(loc):
             continue
         unresolved_locs.add(loc)
 
@@ -907,7 +911,7 @@ def _evaluate_call_binding_and_isinstance(
             str(d.get("location") or "")
             for d in result.unknown_details()
             if d.get("kind") == "callee_non_callable"
-            and (not exclude_stubs or "stubs/stdlib" not in str(d.get("location") or ""))
+            and (not exclude_stubs or not _is_stub_location(str(d.get("location") or "")))
         }
     )
     checked = len(call_binding_states)

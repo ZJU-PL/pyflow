@@ -75,6 +75,7 @@ class World:
             config.library_paths,
             mock_libs=config.mock_libs,
             prefer_mock_libs=config.prefer_mock_libs,
+            framework_stub_roots=getattr(config, "framework_stub_paths", None),
         )
 
     def set_entry_module(self, module: IRModule):

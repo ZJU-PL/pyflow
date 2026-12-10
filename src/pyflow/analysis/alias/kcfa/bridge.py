@@ -16,6 +16,7 @@ import tempfile
 import tokenize
 from dataclasses import dataclass
 from enum import Enum
+from functools import lru_cache
 from pathlib import Path
 from typing import Sequence
 
@@ -152,6 +153,27 @@ _DEFAULT_NATIVE_EFFECTS = (
         "exhaustive": True,
     },
 )
+
+
+@lru_cache(maxsize=1)
+def _merged_default_native_effects() -> tuple[dict, ...]:
+    """Combine built-in native effect rules with config-derived framework effects."""
+    from pyflow.analysis.alias.kcfa.stubs.generator import compile_native_effects
+
+    merged: list[dict] = []
+    seen: set[tuple[str, str, tuple[object, ...]]] = set()
+    for effect in (*_DEFAULT_NATIVE_EFFECTS, *compile_native_effects()):
+        key = (
+            str(effect["access_path"]),
+            str(effect["kind"]),
+            tuple(effect.get("arguments", ())),
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        merged.append(dict(effect))
+    return tuple(merged)
+
 
 __all__ = [
     "AliasStatus",
@@ -562,6 +584,7 @@ class PointerAnalysis:
         modular_summaries: bool = True,
         summary_max_iterations: int = DEFAULT_SUMMARY_MAX_ITERATIONS,
         lazy_builtins: bool = True,
+        framework_stub_paths: Sequence[str | Path] = (),
     ) -> None:
         """Configure an analysis over ``source`` with call-string depth ``k``.
 
@@ -580,7 +603,7 @@ class PointerAnalysis:
         self._k = k
         self._context_policy = context_policy or f"{k}-cfa"
         self._native_effects = tuple(
-            dict(effect) for effect in (*_DEFAULT_NATIVE_EFFECTS, *native_effects)
+            dict(effect) for effect in (*_merged_default_native_effects(), *native_effects)
         )
         self._max_iterations = max_iterations
         self._max_points_to_size = max_points_to_size
@@ -596,6 +619,9 @@ class PointerAnalysis:
         self._entry_file: Path | None = None
         self._project_path: Path | None = None
         self._library_paths: tuple[Path, ...] = ()
+        self._framework_stub_paths: tuple[Path, ...] = tuple(
+            Path(path).resolve() for path in framework_stub_paths
+        )
         self._import_level = -1
 
     @classmethod
@@ -621,6 +647,7 @@ class PointerAnalysis:
         modular_summaries: bool = True,
         summary_max_iterations: int = DEFAULT_SUMMARY_MAX_ITERATIONS,
         lazy_builtins: bool = True,
+        framework_stub_paths: Sequence[str | Path] = (),
     ) -> "PointerAnalysis":
         """Configure analysis of a real project and its reachable imports.
 
@@ -660,6 +687,7 @@ class PointerAnalysis:
             modular_summaries=modular_summaries,
             summary_max_iterations=summary_max_iterations,
             lazy_builtins=lazy_builtins,
+            framework_stub_paths=framework_stub_paths,
         )
         analysis._entry_file = entry
         resolved_project, discovered_libs = cls._resolve_project_roots(
@@ -890,6 +918,7 @@ class PointerAnalysis:
                 "filename": str(entry_path),
                 "project_path": str(project_path),
                 "library_paths": [str(path) for path in self._library_paths],
+                "framework_stub_paths": [str(path) for path in self._framework_stub_paths],
                 "mock_libs": True,
                 "prefer_mock_libs": True,
                 "lazy_ir_construction": False,

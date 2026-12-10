@@ -1,0 +1,289 @@
+{
+  "schema_version": 1,
+  "framework": "http_clients",
+  "version": "1.0",
+  "description": "Pointer and context-manager models for requests, httpx, aiohttp, and urllib3.",
+  "packages": ["requests", "httpx", "aiohttp", "urllib3"],
+  "derive_from_configs": ["taint:requests", "taint:aiohttp", "typestate:requests"],
+  "modules": {
+    "requests": {
+      "classes": {
+        "Response": {
+          "init": "self.status_code = 200\nself.ok = True\nself.text = ''\nself.content = b''\nself.headers = {}\nself.cookies = {}\nself.url = ''\nself.encoding = 'utf-8'",
+          "context_manager": "self",
+          "methods": {
+            "json": {"params": "self, **kwargs", "behavior": "return_dict"},
+            "raise_for_status": {"params": "self", "behavior": "return_none"},
+            "iter_content": {"params": "self, chunk_size=1, decode_unicode=False", "behavior": "return_list"},
+            "iter_lines": {"params": "self, *args, **kwargs", "behavior": "return_list"},
+            "close": {"params": "self", "behavior": "return_none"}
+          }
+        },
+        "Request": {
+          "init": "self.method = method\nself.url = url\nself.headers = headers or {}\nself.data = data\nself.json = json"
+        },
+        "PreparedRequest": {
+          "init": "self.method = None\nself.url = None\nself.headers = {}\nself.body = None"
+        },
+        "Session": {
+          "init": "self.headers = {}\nself.cookies = {}\nself.params = {}",
+          "context_manager": "self",
+          "methods": {
+            "request": {"params": "self, method, url, *args, **kwargs", "behavior": "return_fresh", "target_class": "Response"},
+            "get": {"params": "self, url, *args, **kwargs", "behavior": "return_fresh", "target_class": "Response"},
+            "post": {"params": "self, url, *args, **kwargs", "behavior": "return_fresh", "target_class": "Response"},
+            "put": {"params": "self, url, *args, **kwargs", "behavior": "return_fresh", "target_class": "Response"},
+            "patch": {"params": "self, url, *args, **kwargs", "behavior": "return_fresh", "target_class": "Response"},
+            "delete": {"params": "self, url, *args, **kwargs", "behavior": "return_fresh", "target_class": "Response"},
+            "head": {"params": "self, url, *args, **kwargs", "behavior": "return_fresh", "target_class": "Response"},
+            "options": {"params": "self, url, *args, **kwargs", "behavior": "return_fresh", "target_class": "Response"},
+            "send": {"params": "self, request, **kwargs", "behavior": "return_fresh", "target_class": "Response"},
+            "prepare_request": {"params": "self, request", "behavior": "return_fresh", "target_class": "PreparedRequest"},
+            "mount": {"params": "self, prefix, adapter", "behavior": "return_none"},
+            "close": {"params": "self", "behavior": "return_none"}
+          }
+        }
+      },
+      "functions": {
+        "session": {"params": "", "behavior": "return_fresh", "target_class": "Session"},
+        "request": {"params": "method, url, **kwargs", "behavior": "return_fresh", "target_class": "Response"},
+        "get": {"params": "url, params=None, **kwargs", "behavior": "return_fresh", "target_class": "Response"},
+        "post": {"params": "url, data=None, json=None, **kwargs", "behavior": "return_fresh", "target_class": "Response"},
+        "put": {"params": "url, data=None, **kwargs", "behavior": "return_fresh", "target_class": "Response"},
+        "patch": {"params": "url, data=None, **kwargs", "behavior": "return_fresh", "target_class": "Response"},
+        "delete": {"params": "url, **kwargs", "behavior": "return_fresh", "target_class": "Response"},
+        "head": {"params": "url, **kwargs", "behavior": "return_fresh", "target_class": "Response"},
+        "options": {"params": "url, **kwargs", "behavior": "return_fresh", "target_class": "Response"}
+      },
+      "reexports": {
+        "exceptions": "requests.exceptions",
+        "utils": "requests.utils",
+        "models": "requests.models",
+        "sessions": "requests.sessions",
+        "adapters": "requests.adapters",
+        "auth": "requests.auth"
+      }
+    },
+    "requests.exceptions": {
+      "classes": {
+        "RequestException": {"bases": ["IOError"]},
+        "HTTPError": {"bases": ["RequestException"]},
+        "ConnectionError": {"bases": ["RequestException"]},
+        "Timeout": {"bases": ["RequestException"]},
+        "ConnectTimeout": {"bases": ["ConnectionError", "Timeout"]},
+        "ReadTimeout": {"bases": ["Timeout"]}
+      }
+    },
+    "requests.utils": {
+      "functions": {
+        "quote": {"params": "s, safe='/'", "behavior": "return_arg", "arg_index": 0},
+        "unquote": {"params": "s", "behavior": "return_arg", "arg_index": 0}
+      }
+    },
+    "requests.models": {
+      "imports": ["from requests import PreparedRequest, Request, Response"],
+      "all": ["PreparedRequest", "Request", "Response"]
+    },
+    "requests.sessions": {
+      "imports": ["from requests import Session"],
+      "all": ["Session"]
+    },
+    "requests.adapters": {
+      "classes": {
+        "HTTPAdapter": {"init": "*args, **kwargs"}
+      }
+    },
+    "requests.auth": {
+      "classes": {
+        "AuthBase": {},
+        "HTTPBasicAuth": {"bases": ["AuthBase"], "init": "self.username = username\nself.password = password"}
+      }
+    },
+    "httpx": {
+      "classes": {
+        "HTTPError": {"bases": ["Exception"]},
+        "HTTPStatusError": {"bases": ["HTTPError"]},
+        "ConnectError": {"bases": ["HTTPError"]},
+        "TimeoutException": {"bases": ["HTTPError"]},
+        "URL": {"init": "self._url = url"},
+        "Headers": {"bases": ["dict"]},
+        "Timeout": {"init": "self.timeout = timeout"},
+        "Limits": {"init": "*args, **kwargs"},
+        "Request": {"init": "self.method = method\nself.url = url\nself.headers = headers or {}"},
+        "Response": {
+          "init": "self.status_code = 200\nself.text = ''\nself.content = b''\nself.headers = {}\nself.cookies = {}",
+          "context_manager": "both",
+          "methods": {
+            "json": {"params": "self, **kwargs", "behavior": "return_dict"},
+            "raise_for_status": {"params": "self", "behavior": "return_self"},
+            "read": {"params": "self", "behavior": "return_bytes"},
+            "aread": {"params": "self", "is_async": true, "behavior": "return_bytes"},
+            "iter_bytes": {"params": "self, chunk_size=None", "behavior": "return_list"},
+            "iter_lines": {"params": "self", "behavior": "return_list"},
+            "close": {"params": "self", "behavior": "return_none"},
+            "aclose": {"params": "self", "is_async": true, "behavior": "return_none"}
+          }
+        },
+        "Client": {
+          "init": "self.headers = {}\nself.cookies = {}\nself.base_url = ''",
+          "context_manager": "self",
+          "methods": {
+            "with_options": {"params": "self, **kwargs", "behavior": "return_fresh", "target_class": "Client"},
+            "request": {"params": "self, method, url, *args, **kwargs", "behavior": "return_fresh", "target_class": "Response"},
+            "get": {"params": "self, url, *args, **kwargs", "behavior": "return_fresh", "target_class": "Response"},
+            "post": {"params": "self, url, *args, **kwargs", "behavior": "return_fresh", "target_class": "Response"},
+            "put": {"params": "self, url, *args, **kwargs", "behavior": "return_fresh", "target_class": "Response"},
+            "patch": {"params": "self, url, *args, **kwargs", "behavior": "return_fresh", "target_class": "Response"},
+            "delete": {"params": "self, url, *args, **kwargs", "behavior": "return_fresh", "target_class": "Response"},
+            "head": {"params": "self, url, *args, **kwargs", "behavior": "return_fresh", "target_class": "Response"},
+            "options": {"params": "self, url, *args, **kwargs", "behavior": "return_fresh", "target_class": "Response"},
+            "send": {"params": "self, request, *args, **kwargs", "behavior": "return_fresh", "target_class": "Response"},
+            "build_request": {"params": "self, method, url, *args, **kwargs", "behavior": "return_fresh", "target_class": "Request"},
+            "close": {"params": "self", "behavior": "return_none"}
+          }
+        },
+        "AsyncClient": {
+          "init": "self.headers = {}\nself.cookies = {}\nself.base_url = ''",
+          "context_manager": "async_self",
+          "methods": {
+            "with_options": {"params": "self, **kwargs", "behavior": "return_fresh", "target_class": "AsyncClient"},
+            "request": {"params": "self, method, url, *args, **kwargs", "is_async": true, "behavior": "return_fresh", "target_class": "Response"},
+            "get": {"params": "self, url, *args, **kwargs", "is_async": true, "behavior": "return_fresh", "target_class": "Response"},
+            "post": {"params": "self, url, *args, **kwargs", "is_async": true, "behavior": "return_fresh", "target_class": "Response"},
+            "put": {"params": "self, url, *args, **kwargs", "is_async": true, "behavior": "return_fresh", "target_class": "Response"},
+            "patch": {"params": "self, url, *args, **kwargs", "is_async": true, "behavior": "return_fresh", "target_class": "Response"},
+            "delete": {"params": "self, url, *args, **kwargs", "is_async": true, "behavior": "return_fresh", "target_class": "Response"},
+            "head": {"params": "self, url, *args, **kwargs", "is_async": true, "behavior": "return_fresh", "target_class": "Response"},
+            "options": {"params": "self, url, *args, **kwargs", "is_async": true, "behavior": "return_fresh", "target_class": "Response"},
+            "send": {"params": "self, request, *args, **kwargs", "is_async": true, "behavior": "return_fresh", "target_class": "Response"},
+            "build_request": {"params": "self, method, url, *args, **kwargs", "behavior": "return_fresh", "target_class": "Request"},
+            "aclose": {"params": "self", "is_async": true, "behavior": "return_none"}
+          }
+        }
+      },
+      "functions": {
+        "request": {"params": "method, url, **kwargs", "behavior": "return_fresh", "target_class": "Response"},
+        "get": {"params": "url, **kwargs", "behavior": "return_fresh", "target_class": "Response"},
+        "post": {"params": "url, **kwargs", "behavior": "return_fresh", "target_class": "Response"},
+        "put": {"params": "url, **kwargs", "behavior": "return_fresh", "target_class": "Response"},
+        "patch": {"params": "url, **kwargs", "behavior": "return_fresh", "target_class": "Response"},
+        "delete": {"params": "url, **kwargs", "behavior": "return_fresh", "target_class": "Response"},
+        "head": {"params": "url, **kwargs", "behavior": "return_fresh", "target_class": "Response"},
+        "options": {"params": "url, **kwargs", "behavior": "return_fresh", "target_class": "Response"}
+      }
+    },
+    "aiohttp": {
+      "classes": {
+        "ClientTimeout": {"init": "*args, **kwargs"},
+        "TCPConnector": {"init": "*args, **kwargs"},
+        "FormData": {
+          "init": "self._fields = []",
+          "methods": {
+            "add_field": {"params": "self, name, value, **kwargs", "behavior": "noop"}
+          }
+        },
+        "ClientResponse": {
+          "init": "self.status = 200\nself.headers = {}\nself.cookies = {}",
+          "context_manager": "async_self",
+          "methods": {
+            "json": {"params": "self, *args, **kwargs", "is_async": true, "behavior": "return_dict"},
+            "text": {"params": "self, *args, **kwargs", "is_async": true, "behavior": "return_str"},
+            "read": {"params": "self", "is_async": true, "behavior": "return_bytes"},
+            "raise_for_status": {"params": "self", "behavior": "return_none"}
+          }
+        },
+        "_RequestContextManager": {
+          "init": "self._resp = ClientResponse()",
+          "methods": {
+            "__aenter__": {"params": "self", "is_async": true, "behavior": "custom", "body": ["return self._resp"]},
+            "__aexit__": {"params": "self, exc_type, exc_val, exc_tb", "is_async": true, "behavior": "return_none"}
+          }
+        },
+        "ClientSession": {
+          "init": "self.headers = {}\nself.cookies = {}",
+          "context_manager": "async_self",
+          "methods": {
+            "request": {"params": "self, method, url, **kwargs", "behavior": "return_fresh", "target_class": "_RequestContextManager"},
+            "get": {"params": "self, url, **kwargs", "behavior": "return_fresh", "target_class": "_RequestContextManager"},
+            "post": {"params": "self, url, **kwargs", "behavior": "return_fresh", "target_class": "_RequestContextManager"},
+            "put": {"params": "self, url, **kwargs", "behavior": "return_fresh", "target_class": "_RequestContextManager"},
+            "patch": {"params": "self, url, **kwargs", "behavior": "return_fresh", "target_class": "_RequestContextManager"},
+            "delete": {"params": "self, url, **kwargs", "behavior": "return_fresh", "target_class": "_RequestContextManager"},
+            "head": {"params": "self, url, **kwargs", "behavior": "return_fresh", "target_class": "_RequestContextManager"},
+            "options": {"params": "self, url, **kwargs", "behavior": "return_fresh", "target_class": "_RequestContextManager"},
+            "ws_connect": {"params": "self, url, **kwargs", "behavior": "return_fresh", "target_class": "_RequestContextManager"},
+            "close": {"params": "self", "is_async": true, "behavior": "return_none"}
+          }
+        }
+      },
+      "functions": {
+        "request": {"params": "method, url, **kwargs", "behavior": "return_fresh", "target_class": "_RequestContextManager"}
+      },
+      "reexports": {
+        "web": "aiohttp.web"
+      }
+    },
+    "aiohttp.web": {
+      "classes": {
+        "Request": {
+          "init": "self.headers = {}\nself.cookies = {}\nself.query = {}\nself.match_info = {}\nself.app = {}",
+          "methods": {
+            "json": {"params": "self", "is_async": true, "behavior": "return_dict"},
+            "text": {"params": "self", "is_async": true, "behavior": "return_str"},
+            "read": {"params": "self", "is_async": true, "behavior": "return_bytes"}
+          }
+        },
+        "Response": {
+          "init": "self.body = body\nself.text = text\nself.status = status\nself.headers = headers or {}"
+        },
+        "Application": {
+          "bases": ["dict"],
+          "init": "self.router = RouteTableDef()",
+          "methods": {
+            "add_routes": {"params": "self, routes", "behavior": "noop"}
+          }
+        },
+        "RouteTableDef": {
+          "bases": ["list"],
+          "methods": {
+            "get": {"params": "self, path, **kwargs", "behavior": "decorator_route"},
+            "post": {"params": "self, path, **kwargs", "behavior": "decorator_route"},
+            "put": {"params": "self, path, **kwargs", "behavior": "decorator_route"},
+            "delete": {"params": "self, path, **kwargs", "behavior": "decorator_route"},
+            "route": {"params": "self, method, path, **kwargs", "behavior": "decorator_route"}
+          }
+        }
+      },
+      "functions": {
+        "json_response": {"params": "data=None, **kwargs", "behavior": "return_fresh", "target_class": "Response"},
+        "run_app": {"params": "app, **kwargs", "behavior": "return_none"}
+      }
+    },
+    "urllib3": {
+      "classes": {
+        "HTTPResponse": {
+          "init": "self.status = 200\nself.data = b''\nself.headers = {}",
+          "methods": {
+            "read": {"params": "self, amt=None", "behavior": "return_bytes"},
+            "json": {"params": "self", "behavior": "return_dict"},
+            "close": {"params": "self", "behavior": "return_none"}
+          }
+        },
+        "PoolManager": {
+          "init": "*args, **kwargs",
+          "context_manager": "self",
+          "methods": {
+            "request": {"params": "self, method, url, *args, **kwargs", "behavior": "return_fresh", "target_class": "HTTPResponse"},
+            "urlopen": {"params": "self, method, url, *args, **kwargs", "behavior": "return_fresh", "target_class": "HTTPResponse"},
+            "clear": {"params": "self", "behavior": "return_none"}
+          }
+        },
+        "Retry": {"init": "*args, **kwargs"},
+        "Timeout": {"init": "*args, **kwargs"}
+      },
+      "functions": {
+        "request": {"params": "method, url, *args, **kwargs", "behavior": "return_fresh", "target_class": "HTTPResponse"}
+      }
+    }
+  }
+}

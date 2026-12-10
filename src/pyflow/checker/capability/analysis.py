@@ -561,6 +561,7 @@ class DefensiveCapabilityAnalysis:
         """
         state = pointer_result.state
         identities: dict = {}
+        self._return_identities = identities
         self._return_capabilities = {}
         for event in pointer_result.semantic_events:
             if event.kind is not PointerEventKind.CALL:

@@ -3,7 +3,7 @@
 import ast
 import os
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 from pyflow.analysis.alias.kcfa.ir import IRImport
 from pyflow.analysis.alias.kcfa.utils.common import (
@@ -149,6 +149,7 @@ class NamespaceManager:
     ns2path: Dict[Namespace, str]
     resolved_paths: Dict[str, Optional[str]]
     mock_root: Path
+    framework_stub_roots: Tuple[Path, ...]
     mock_libs: bool
     prefer_mock_libs: bool
 
@@ -158,8 +159,9 @@ class NamespaceManager:
         paths: Optional[List[str]],
         mock_libs: bool = True,
         prefer_mock_libs: bool = False,
+        framework_stub_roots: Optional[Sequence[str | Path]] = None,
     ):
-        """Initialize search roots, caches, and standard-library stub policy."""
+        """Initialize search roots, caches, and standard-library/framework stub policy."""
         self.homepath = homepath
         self.paths = [homepath] + (paths or [])
         self.names2path = {}
@@ -167,7 +169,13 @@ class NamespaceManager:
         self.resolved_paths = {}
         self.mock_libs = mock_libs
         self.prefer_mock_libs = prefer_mock_libs
-        self.mock_root = Path(__file__).resolve().parents[1] / "stubs" / "stdlib"
+        stubs_root = Path(__file__).resolve().parents[1] / "stubs"
+        self.mock_root = stubs_root / "stdlib"
+        default_frameworks_root = stubs_root / "frameworks"
+        configured_roots = [Path(root) for root in (framework_stub_roots or ())]
+        if default_frameworks_root not in configured_roots:
+            configured_roots.append(default_frameworks_root)
+        self.framework_stub_roots = tuple(configured_roots)
 
     # path to namespace
     def get_module(self, filepath: str) -> Namespace:
@@ -206,16 +214,48 @@ class NamespaceManager:
         self.resolved_paths[ns.to_str()] = path
         return path
 
+    @staticmethod
+    def _has_exact_case_path(rootpath: str, parts: Sequence[str]) -> bool:
+        """Verify relative path components match on-disk casing (avoids macOS/Windows collisions)."""
+        current = rootpath
+        try:
+            for part in parts:
+                if part not in os.listdir(current):
+                    return False
+                current = os.path.join(current, part)
+        except OSError:
+            return False
+        return True
+
     def find_ns_in_path(self, paths: List[str], ns: Namespace) -> Optional[str]:
+        file_parts = [*ns.names[:-1], f"{ns.names[-1]}.py"]
+        dir_parts = [*ns.names, "__init__.py"]
         for path in paths:
-            if os.path.isfile(ns.to_filepath(rootpath=path)):
-                mod_path = ns.to_filepath(path)
-                return self._cache_ns_path(ns, mod_path)
-            elif os.path.isfile(ns.to_dirpath(rootpath=path)):
-                mod_path = ns.to_dirpath(path)
-                return self._cache_ns_path(ns, mod_path)
+            file_path = ns.to_filepath(rootpath=path)
+            if os.path.isfile(file_path) and self._has_exact_case_path(path, file_parts):
+                return self._cache_ns_path(ns, file_path)
+            dir_path = ns.to_dirpath(rootpath=path)
+            if os.path.isfile(dir_path) and self._has_exact_case_path(path, dir_parts):
+                return self._cache_ns_path(ns, dir_path)
         if ns.base() in builtin_module_names():
             return self._cache_ns_path(ns, f"__builtin__.{ns.base()}")
+        return None
+
+    @classmethod
+    def _find_stub_in_root(cls, stub_root: Path, ns: Namespace) -> Optional[str]:
+        if not stub_root.exists():
+            return None
+        root_str = str(stub_root)
+        file_path = ns.to_filepath(rootpath=root_str)
+        if os.path.isfile(file_path) and cls._has_exact_case_path(
+            root_str, [*ns.names[:-1], f"{ns.names[-1]}.py"]
+        ):
+            return file_path
+        dir_path = ns.to_dirpath(rootpath=root_str)
+        if os.path.isfile(dir_path) and cls._has_exact_case_path(
+            root_str, [*ns.names, "__init__.py"]
+        ):
+            return dir_path
         return None
 
     def _find_mock_path(self, ns: Namespace) -> Optional[str]:
@@ -225,12 +265,15 @@ class NamespaceManager:
             return None
         if ns.to_str() == "os.path":
             return str(self.mock_root / "posixpath.py")
-        file_path = ns.to_filepath(rootpath=str(self.mock_root))
-        if os.path.isfile(file_path):
-            return file_path
-        dir_path = ns.to_dirpath(rootpath=str(self.mock_root))
-        if os.path.isfile(dir_path):
-            return dir_path
+        return self._find_stub_in_root(self.mock_root, ns)
+
+    def _find_framework_stub_path(self, ns: Namespace) -> Optional[str]:
+        if not self.mock_libs:
+            return None
+        for stub_root in self.framework_stub_roots:
+            matched = self._find_stub_in_root(stub_root, ns)
+            if matched is not None:
+                return matched
         return None
 
     def _resolve_import_path(self, ns: Namespace) -> Optional[str]:
@@ -251,6 +294,13 @@ class NamespaceManager:
             if result is None:
                 mock_path = self._find_mock_path(ns)
                 result = self._cache_ns_path(ns, mock_path) if mock_path is not None else None
+
+        # Third-party framework stubs only act as fallbacks when neither the
+        # analyzed project/library paths nor stdlib stubs provide the module.
+        if result is None and self.mock_libs:
+            fw_path = self._find_framework_stub_path(ns)
+            if fw_path is not None:
+                result = self._cache_ns_path(ns, fw_path)
 
         # Negative results are stable because a manager's search roots and
         # stub policy do not change during a pipeline run.

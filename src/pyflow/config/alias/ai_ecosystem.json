@@ -1,0 +1,282 @@
+{
+  "schema_version": 1,
+  "framework": "ai_ecosystem",
+  "version": "1.0",
+  "description": "Pointer and client models for openai, transformers, huggingface_hub, tiktoken, and langchain_core.",
+  "packages": ["openai", "transformers", "huggingface_hub", "tiktoken", "langchain_core"],
+  "derive_from_configs": [],
+  "modules": {
+    "openai": {
+      "classes": {
+        "_ChatMessage": {
+          "init": "self.content = ''\nself.role = 'assistant'\nself.tool_calls = []"
+        },
+        "_ChatChoice": {
+          "init": "self.message = _ChatMessage()\nself.index = 0"
+        },
+        "_ChatCompletion": {
+          "init": "self.choices = [_ChatChoice()]\nself.id = ''"
+        },
+        "_ChatCompletions": {
+          "methods": {
+            "create": {"params": "self, *args, **kwargs", "behavior": "return_fresh", "target_class": "_ChatCompletion"}
+          }
+        },
+        "_Chat": {
+          "init": "self.completions = _ChatCompletions()"
+        },
+        "_Embeddings": {
+          "methods": {
+            "create": {"params": "self, *args, **kwargs", "behavior": "return_fresh"}
+          }
+        },
+        "_AsyncChatCompletions": {
+          "methods": {
+            "create": {"params": "self, *args, **kwargs", "is_async": true, "behavior": "return_fresh", "target_class": "_ChatCompletion"}
+          }
+        },
+        "_AsyncChat": {
+          "init": "self.completions = _AsyncChatCompletions()"
+        },
+        "OpenAI": {
+          "init": "self.api_key = api_key\nself.chat = _Chat()\nself.embeddings = _Embeddings()",
+          "context_manager": "self",
+          "methods": {
+            "close": {"params": "self", "behavior": "return_none"}
+          }
+        },
+        "AsyncOpenAI": {
+          "init": "self.api_key = api_key\nself.chat = _AsyncChat()",
+          "context_manager": "async_self",
+          "methods": {
+            "close": {"params": "self", "is_async": true, "behavior": "return_none"}
+          }
+        }
+      }
+    },
+    "transformers": {
+      "classes": {
+        "PreTrainedModel": {
+          "methods": {
+            "from_pretrained": {"params": "*args, **kwargs", "behavior": "return_fresh"},
+            "generate": {"params": "self, *args, **kwargs", "behavior": "return_list"},
+            "to": {"params": "self, *args, **kwargs", "behavior": "return_self"},
+            "eval": {"params": "self", "behavior": "return_self"},
+            "save_pretrained": {"params": "self, *args, **kwargs", "behavior": "return_none"},
+            "__call__": {"params": "self, *args, **kwargs", "behavior": "return_dict"}
+          }
+        },
+        "PreTrainedTokenizer": {
+          "methods": {
+            "encode": {"params": "self, text, *args, **kwargs", "behavior": "return_list"},
+            "decode": {"params": "self, token_ids, *args, **kwargs", "behavior": "return_str"},
+            "batch_decode": {"params": "self, sequences, *args, **kwargs", "behavior": "return_list"},
+            "apply_chat_template": {"params": "self, conversation, *args, **kwargs", "behavior": "return_str"},
+            "__call__": {"params": "self, *args, **kwargs", "behavior": "return_dict"}
+          }
+        },
+        "AutoModel": {
+          "classmethods": {
+            "from_pretrained": {"params": "cls, *args, **kwargs", "behavior": "return_fresh", "target_class": "PreTrainedModel"}
+          }
+        },
+        "AutoModelForCausalLM": {
+          "classmethods": {
+            "from_pretrained": {"params": "cls, *args, **kwargs", "behavior": "return_fresh", "target_class": "PreTrainedModel"}
+          }
+        },
+        "AutoTokenizer": {
+          "classmethods": {
+            "from_pretrained": {"params": "cls, *args, **kwargs", "behavior": "return_fresh", "target_class": "PreTrainedTokenizer"}
+          }
+        },
+        "AutoConfig": {
+          "classmethods": {
+            "from_pretrained": {"params": "cls, *args, **kwargs", "behavior": "return_dict"}
+          }
+        },
+        "GenerationConfig": {"init": "*args, **kwargs"},
+        "TrainingArguments": {"init": "*args, **kwargs"},
+        "Trainer": {
+          "init": "*args, **kwargs",
+          "methods": {
+            "train": {"params": "self, *args, **kwargs", "behavior": "return_fresh"},
+            "evaluate": {"params": "self, *args, **kwargs", "behavior": "return_dict"},
+            "save_model": {"params": "self, *args, **kwargs", "behavior": "return_none"}
+          }
+        }
+      },
+      "functions": {
+        "pipeline": {"params": "task=None, *args, **kwargs", "behavior": "return_fresh"}
+      }
+    },
+    "huggingface_hub": {
+      "classes": {
+        "HfApi": {"init": "*args, **kwargs"}
+      },
+      "functions": {
+        "hf_hub_download": {"params": "*args, **kwargs", "behavior": "return_str"},
+        "snapshot_download": {"params": "*args, **kwargs", "behavior": "return_str"},
+        "login": {"params": "*args, **kwargs", "behavior": "return_none"}
+      }
+    },
+    "tiktoken": {
+      "classes": {
+        "Encoding": {
+          "methods": {
+            "encode": {"params": "self, text, *args, **kwargs", "behavior": "return_list"},
+            "decode": {"params": "self, tokens, *args, **kwargs", "behavior": "return_str"}
+          }
+        }
+      },
+      "functions": {
+        "get_encoding": {"params": "encoding_name", "behavior": "return_fresh", "target_class": "Encoding"},
+        "encoding_for_model": {"params": "model_name", "behavior": "return_fresh", "target_class": "Encoding"}
+      }
+    },
+    "langchain_core": {
+      "reexports": {
+        "messages": "langchain_core.messages",
+        "runnables": "langchain_core.runnables",
+        "prompts": "langchain_core.prompts",
+        "tools": "langchain_core.tools",
+        "documents": "langchain_core.documents",
+        "callbacks": "langchain_core.callbacks",
+        "outputs": "langchain_core.outputs",
+        "exceptions": "langchain_core.exceptions",
+        "output_parsers": "langchain_core.output_parsers",
+        "prompt_values": "langchain_core.prompt_values",
+        "utils": "langchain_core.utils"
+      }
+    },
+    "langchain_core.documents": {
+      "classes": {
+        "Document": {
+          "init": "self.page_content = page_content\nself.metadata = dict(metadata or {})"
+        }
+      }
+    },
+    "langchain_core.messages.base": {
+      "classes": {
+        "BaseMessage": {"init": "self.content = content\nself.additional_kwargs = {}"}
+      }
+    },
+    "langchain_core.messages": {
+      "imports": ["from langchain_core.messages.base import BaseMessage"],
+      "classes": {
+        "HumanMessage": {"bases": ["BaseMessage"]},
+        "AIMessage": {"bases": ["BaseMessage"]},
+        "SystemMessage": {"bases": ["BaseMessage"]},
+        "ToolMessage": {"bases": ["BaseMessage"]}
+      },
+      "reexports": {"base": "langchain_core.messages.base"}
+    },
+    "langchain_core.runnables.config": {
+      "classes": {
+        "RunnableConfig": {"bases": ["dict"]}
+      }
+    },
+    "langchain_core.runnables.utils": {
+      "classes": {
+        "Input": {},
+        "Output": {}
+      }
+    },
+    "langchain_core.runnables.base": {
+      "classes": {
+        "Runnable": {
+          "methods": {
+            "invoke": {"params": "self, input, *args, **kwargs", "behavior": "return_arg", "arg_index": 0},
+            "ainvoke": {"params": "self, input, *args, **kwargs", "is_async": true, "behavior": "return_arg", "arg_index": 0},
+            "__or__": {"params": "self, other", "behavior": "return_self"}
+          }
+        },
+        "RunnableLambda": {
+          "bases": ["Runnable"],
+          "init": "self.func = func",
+          "methods": {
+            "invoke": {"params": "self, input, *args, **kwargs", "behavior": "custom", "body": ["return self.func(input)"]}
+          }
+        },
+        "RunnableSerializable": {"bases": ["Runnable"]}
+      }
+    },
+    "langchain_core.runnables": {
+      "imports": ["from langchain_core.runnables.base import Runnable, RunnableLambda, RunnableSerializable"],
+      "reexports": {
+        "base": "langchain_core.runnables.base",
+        "config": "langchain_core.runnables.config",
+        "utils": "langchain_core.runnables.utils"
+      },
+      "all": ["Runnable", "RunnableLambda", "RunnableSerializable", "base", "config", "utils"]
+    },
+    "langchain_core.callbacks.manager": {
+      "classes": {
+        "CallbackManagerForLLMRun": {"init": "*args, **kwargs"},
+        "AsyncCallbackManagerForLLMRun": {"init": "*args, **kwargs"}
+      }
+    },
+    "langchain_core.callbacks": {
+      "classes": {
+        "BaseCallbackHandler": {}
+      },
+      "reexports": {"manager": "langchain_core.callbacks.manager"}
+    },
+    "langchain_core.outputs": {
+      "classes": {
+        "Generation": {"init": "self.text = text"},
+        "ChatGeneration": {"bases": ["Generation"], "init": "self.message = message"},
+        "LLMResult": {"init": "self.generations = generations or []\nself.llm_output = {}"}
+      }
+    },
+    "langchain_core.exceptions": {
+      "classes": {
+        "LangChainException": {"bases": ["Exception"]},
+        "OutputParserException": {"bases": ["LangChainException"]}
+      }
+    },
+    "langchain_core.prompt_values": {
+      "classes": {
+        "PromptValue": {
+          "methods": {
+            "to_string": {"params": "self", "behavior": "return_str"},
+            "to_messages": {"params": "self", "behavior": "return_list"}
+          }
+        },
+        "StringPromptValue": {"bases": ["PromptValue"], "init": "self.text = text"},
+        "ChatPromptValue": {"bases": ["PromptValue"], "init": "self.messages = messages"}
+      }
+    },
+    "langchain_core.output_parsers": {
+      "imports": ["from langchain_core.runnables import Runnable"],
+      "classes": {
+        "StrOutputParser": {"bases": ["Runnable"]},
+        "JsonOutputParser": {"bases": ["Runnable"]}
+      }
+    },
+    "langchain_core.utils.pydantic": {
+      "imports": ["from pydantic import BaseModel, Field"]
+    },
+    "langchain_core.utils": {
+      "reexports": {"pydantic": "langchain_core.utils.pydantic"}
+    },
+    "langchain_core.prompts": {
+      "classes": {
+        "ChatPromptTemplate": {
+          "classmethods": {
+            "from_messages": {"params": "cls, messages", "behavior": "return_fresh", "target_class": "ChatPromptTemplate"},
+            "from_template": {"params": "cls, template", "behavior": "return_fresh", "target_class": "ChatPromptTemplate"}
+          },
+          "methods": {
+            "format_messages": {"params": "self, **kwargs", "behavior": "return_list"}
+          }
+        }
+      }
+    },
+    "langchain_core.tools": {
+      "functions": {
+        "tool": {"params": "*args, **kwargs", "behavior": "decorator_wrapper"}
+      }
+    }
+  }
+}

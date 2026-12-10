@@ -1,6 +1,6 @@
 """Configuration loading and analysis dependency ordering for the pipeline."""
 
-from typing import Set, Dict, List
+from typing import Set, Dict, List, Optional
 from queue import Queue
 import json as _json
 
@@ -32,6 +32,7 @@ class Config:
     time_count: bool
     mock_libs: bool
     prefer_mock_libs: bool
+    framework_stub_paths: List[str]
 
     def __init__(
         self,
@@ -42,6 +43,7 @@ class Config:
         time_count: bool = False,
         mock_libs: bool = True,
         prefer_mock_libs: bool = False,
+        framework_stub_paths: Optional[List[str]] = None,
     ):
         self.filename = filename
         self.project_path = project_path
@@ -53,6 +55,7 @@ class Config:
         self.time_count = time_count
         self.mock_libs = mock_libs
         self.prefer_mock_libs = prefer_mock_libs
+        self.framework_stub_paths = list(framework_stub_paths or ())
 
     @classmethod
     def from_dict(cls, info: Dict):
@@ -60,12 +63,14 @@ class Config:
         lazy_ir = info.get("lazy_ir_construction", False)
         mock_libs = info.get("mock_libs", True)
         prefer_mock_libs = info.get("prefer_mock_libs", False)
+        framework_stub_paths = info.get("framework_stub_paths", ())
         conf = cls(
             info["filename"],
             info["project_path"],
             lazy_ir_construction=lazy_ir,
             mock_libs=mock_libs,
             prefer_mock_libs=prefer_mock_libs,
+            framework_stub_paths=list(framework_stub_paths),
         )
         for anal_info in info["analysis"]:
             inter_procedure = anal_info.get("inter_procedure", False)

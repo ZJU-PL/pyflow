@@ -1,0 +1,836 @@
+"""Tests for declarative framework model specs, stub generation, and k-CFA integration."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from pyflow.analysis.alias.kcfa import PointerAnalysis
+from pyflow.analysis.alias.kcfa.stubs.generator import (
+    check_framework_stubs_up_to_date,
+    compile_native_effects,
+    generate_framework_stubs,
+    synthesize_framework_modules,
+)
+
+
+def _points(result, name: str) -> set[str]:
+    return result.points_to_name_union(name)
+
+
+def test_generated_framework_stubs_are_up_to_date_with_configs() -> None:
+    assert check_framework_stubs_up_to_date()
+
+
+def test_generator_harvests_sibling_configs_without_corrupting_api_shapes() -> None:
+    modules = synthesize_framework_modules()
+    assert "boto3" in modules
+    assert "client" in modules["boto3"].functions
+    assert "boto3.client.s3" not in modules
+    assert "_HTTPMove" in modules["aiohttp.web_exceptions"].classes
+
+    effects = compile_native_effects()
+    paths = {entry["access_path"]: entry for entry in effects}
+    assert paths["typing_extensions.cast"]["exhaustive"] is True
+    # Derived from taint config propagations cleanly as non-exhaustive flow rules.
+    assert "json.loads" in paths
+    assert paths["json.loads"].get("exhaustive", False) is False
+
+
+def test_custom_framework_spec_generation_and_loading(tmp_path: Path) -> None:
+    cfg_root = tmp_path / "config"
+    (cfg_root / "alias").mkdir(parents=True)
+    (cfg_root / "alias" / "custompkg.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "framework": "custompkg",
+                "version": "1.0",
+                "modules": {
+                    "custompkg": {
+                        "functions": {
+                            "identity_wrap": {
+                                "params": "val",
+                                "behavior": "return_arg",
+                                "arg_index": 0,
+                            }
+                        }
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    stub_dir = tmp_path / "stubs"
+    manifest = generate_framework_stubs(
+        stub_dir, config_root=cfg_root, include_sibling_configs=False
+    )
+    assert manifest["module_count"] == 1
+
+    entry = tmp_path / "app.py"
+    entry.write_text(
+        "from custompkg import identity_wrap\n"
+        "class Marker: pass\n"
+        "m = Marker()\n"
+        "out = identity_wrap(m)\n",
+        encoding="utf-8",
+    )
+    result = PointerAnalysis.from_project(
+        entry,
+        project_path=tmp_path,
+        framework_stub_paths=[stub_dir],
+    ).run()
+    assert result.complete
+    assert _points(result, "m") <= _points(result, "out")
+
+
+def test_workspace_module_takes_precedence_over_framework_stub(tmp_path: Path) -> None:
+    pkg = tmp_path / "requests"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text(
+        "class LocalSentinel: pass\n" "def custom_local():\n" "    return LocalSentinel()\n",
+        encoding="utf-8",
+    )
+    entry = tmp_path / "entry.py"
+    entry.write_text(
+        "import requests\n" "out = requests.custom_local()\n",
+        encoding="utf-8",
+    )
+    result = PointerAnalysis.from_project(entry, project_path=tmp_path).run()
+    assert any("LocalSentinel" in obj for obj in _points(result, "out"))
+
+
+def test_fastapi_routes_depends_and_star_import() -> None:
+    result = PointerAnalysis("""
+from fastapi import *
+
+app = FastAPI()
+
+class DB: pass
+db_inst = DB()
+
+def get_db():
+    return db_inst
+
+@app.get("/items")
+async def read_items(request: Request, db=Depends(get_db)):
+    q = request.query_params.get("q")
+    return db
+""").run()
+
+    assert result.complete
+    assert not result.unknown_details()
+    callees = {callee for _, callee in result.call_edges()}
+    assert any("get_db" in c for c in callees)
+    assert any("read_items" in c for c in callees)
+
+
+def test_flask_and_django_web_models() -> None:
+    flask_result = PointerAnalysis("""
+from flask import Flask, request, jsonify
+
+app = Flask(__name__)
+
+@app.route("/hello")
+def hello():
+    val = request.args.get("x")
+    return jsonify({"v": val})
+""").run()
+    assert flask_result.complete
+    assert any("hello" in callee for _, callee in flask_result.call_edges())
+
+    django_result = PointerAnalysis("""
+from django.http import HttpRequest
+from django.shortcuts import render
+from django.db import models
+
+class Item(models.Model):
+    pass
+
+def index(req: HttpRequest):
+    first_item = Item.objects.filter(active=True).first()
+    return render(req, "index.html", {"item": first_item})
+
+resp = index(HttpRequest())
+""").run()
+    assert django_result.complete
+    assert django_result.points_to("resp")
+
+
+def test_pydantic_basemodel_field_default_factory_and_validator() -> None:
+    result = PointerAnalysis("""
+from pydantic import BaseModel, Field, field_validator
+
+class Marker: pass
+m = Marker()
+
+class User(BaseModel):
+    name: str
+    item: object = Field(default_factory=lambda: m)
+
+    @field_validator("name")
+    @classmethod
+    def check_name(cls, v):
+        return v
+
+u = User(name="alice")
+it = u.item
+d = u.model_dump()
+""").run()
+
+    assert result.complete
+    assert not result.unknown_details()
+    assert _points(result, "m") <= _points(result, "it")
+    assert result.points_to("d")
+
+
+def test_click_command_group_and_bare_decorator() -> None:
+    result = PointerAnalysis("""
+import click
+
+class Marker: pass
+x = Marker()
+
+@click.command()
+@click.option("--name", default="world")
+def greet(name):
+    return name
+
+@click.group()
+def cli():
+    return "root"
+
+@cli.command()
+@click.option("--flag")
+def sub(flag):
+    return flag
+
+@click.command
+def bare():
+    return x
+
+res = greet(x)
+cli()
+sub()
+bare_res = bare()
+""").run()
+
+    assert result.complete
+    assert not result.unknown_details()
+    assert _points(result, "x") <= _points(result, "res")
+    assert _points(result, "x") <= _points(result, "bare_res")
+
+
+def test_http_clients_context_managers() -> None:
+    result = PointerAnalysis("""
+import requests
+import httpx
+import aiohttp
+
+with requests.Session() as s:
+    r = s.get("https://example.com")
+    data = r.json()
+
+async def fetch():
+    async with httpx.AsyncClient() as hc:
+        resp = await hc.get("https://example.com")
+        j1 = resp.json()
+    async with aiohttp.ClientSession() as ac:
+        async with ac.get("https://example.com") as aresp:
+            j2 = await aresp.json()
+    return j1, j2
+
+out = fetch()
+""").run()
+
+    assert result.complete
+    assert not result.unknown_details()
+    assert result.points_to("data")
+
+
+def test_sqlalchemy_and_torch_nn_module_forward() -> None:
+    result = PointerAnalysis("""
+import torch
+import torch.nn as nn
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session, declarative_base
+
+Base = declarative_base()
+class Row(Base):
+    pass
+
+engine = create_engine("sqlite://")
+with Session(engine) as session:
+    rows = session.query(Row).filter().all()
+
+class Net(nn.Module):
+    def forward(self, x):
+        return x
+
+class Marker: pass
+m = Marker()
+net = Net()
+out = net(m)
+""").run()
+
+    assert result.complete
+    assert not result.unknown_details()
+    assert result.points_to("rows")
+    assert _points(result, "m") <= _points(result, "out")
+    assert any("forward" in callee for _, callee in result.call_edges())
+
+
+def test_ecosystem_utilities_data_and_pytest() -> None:
+    result = PointerAnalysis("""
+import numpy as np
+import pandas as pd
+import pytest
+import yaml
+from PIL import Image
+from tqdm import tqdm
+from typing_extensions import Annotated, cast, dataclass_transform
+
+class Marker: pass
+m = Marker()
+
+arr = np.zeros((2, 2))
+df = pd.read_csv("data.csv")
+cfg = yaml.safe_load("a: 1")
+with Image.open("img.png") as img:
+    converted = img.convert("RGB")
+
+for item in tqdm([m]):
+    looped = item
+
+@dataclass_transform()
+class BaseDC: pass
+
+@pytest.mark.parametrize("v", [1])
+def test_sample(v):
+    with pytest.raises(ValueError):
+        pass
+
+casted = cast(Annotated[Marker, "tag"], m)
+""").run()
+
+    assert result.complete
+    assert not result.unknown_details()
+    assert result.points_to("arr")
+    assert result.points_to("df")
+    assert result.points_to("cfg")
+    assert result.points_to("converted")
+    assert _points(result, "m") <= _points(result, "looped")
+    assert _points(result, "m") <= _points(result, "casted")
+
+
+def test_pyi_stub_ingestion_synthesizes_executable_kcfa_stubs(tmp_path: Path) -> None:
+    cfg_root = tmp_path / "config"
+    (cfg_root / "alias").mkdir(parents=True)
+    pyi_root = tmp_path / "pyi"
+    pyi_root.mkdir()
+    (pyi_root / "typedlib.pyi").write_text(
+        "from typing import Self\n"
+        "class Client:\n"
+        "    def __init__(self, endpoint: str) -> None: ...\n"
+        "    def configure(self, timeout: int) -> Self: ...\n"
+        "    def fetch_map(self) -> dict[str, str]: ...\n"
+        "def make_client(endpoint: str) -> Client: ...\n",
+        encoding="utf-8",
+    )
+    stub_dir = tmp_path / "stubs"
+    manifest = generate_framework_stubs(
+        stub_dir,
+        config_root=cfg_root,
+        include_sibling_configs=False,
+        pyi_roots=[pyi_root],
+    )
+    assert "typedlib" in manifest["modules"]
+
+    entry = tmp_path / "app.py"
+    entry.write_text(
+        "from typedlib import make_client\n"
+        "client = make_client('https://example.test')\n"
+        "configured = client.configure(5)\n"
+        "payload = configured.fetch_map()\n",
+        encoding="utf-8",
+    )
+    result = PointerAnalysis.from_project(
+        entry,
+        project_path=tmp_path,
+        framework_stub_paths=[stub_dir],
+    ).run()
+    assert result.complete
+    assert _points(result, "client") <= _points(result, "configured")
+    assert result.points_to("payload")
+
+
+def test_async_cli_tools_anyio_typer_mcp_and_tenacity() -> None:
+    result = PointerAnalysis("""
+import anyio
+import typer
+from mcp.server.fastmcp import FastMCP
+from tenacity import retry, stop_after_attempt
+
+class Marker: pass
+m = Marker()
+
+seen = []
+
+async def worker(val):
+    seen.append(val)
+    return val
+
+def sync_job(val):
+    return val
+
+async def orchestrate():
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(worker, m)
+    return await anyio.to_thread.run_sync(sync_job, m)
+
+cli = typer.Typer()
+
+@cli.command()
+def greet(name: str):
+    return name
+
+mcp = FastMCP("demo")
+
+@mcp.tool()
+def echo_tool(val):
+    return val
+
+@retry
+def flaky_bare(val):
+    return val
+
+@retry(stop=stop_after_attempt(2))
+def flaky_opts(val):
+    return val
+
+async_out = orchestrate()
+cmd_out = greet(m)
+cli()
+tool_out = echo_tool(m)
+bare_out = flaky_bare(m)
+opts_out = flaky_opts(m)
+""").run()
+
+    assert result.complete
+    assert not result.unknown_details()
+    assert _points(result, "m") <= _points(result, "cmd_out")
+    assert _points(result, "m") <= _points(result, "tool_out")
+    assert _points(result, "m") <= _points(result, "bare_out")
+    assert _points(result, "m") <= _points(result, "opts_out")
+    callees = {callee for _, callee in result.call_edges()}
+    assert any("worker" in c for c in callees)
+    assert any("sync_job" in c for c in callees)
+
+
+def test_scientific_ui_cloud_security_and_extended_submodules() -> None:
+    result = PointerAnalysis("""
+import matplotlib.pyplot as plt
+import torch.distributed as dist
+import torch.nn.init as init
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+from datasets import load_dataset
+from torchvision import transforms
+from langchain_core.documents import Document
+from langchain_core.output_parsers import StrOutputParser
+from rich.text import Text
+from rich.prompt import Prompt
+from sqlalchemy.exc import IntegrityError
+from django.core.exceptions import ValidationError
+from django.views.decorators.csrf import csrf_exempt
+from pydantic.v1 import BaseModel as V1Model
+from fastapi.exceptions import HTTPException
+from PIL import ImageDraw, Image
+from cryptography.fernet import Fernet
+import jwt
+from pypdf import PdfReader
+import psutil
+from anthropic import Anthropic
+from google import genai
+import aiofiles
+
+class Marker: pass
+m = Marker()
+
+fig, ax = plt.subplots()
+pipe = make_pipeline(StandardScaler())
+scaled = pipe.fit_transform(m)
+ds = load_dataset("demo")
+tx = transforms.Compose([transforms.ToTensor()])
+tx_out = tx(m)
+doc = Document(page_content="hi", metadata={})
+parser = StrOutputParser()
+parsed = parser.invoke("ok")
+t = Text("hello").append(" world")
+img = Image.new("RGB", (10, 10))
+draw = ImageDraw.Draw(img)
+token = Fernet(b"key").encrypt(b"data")
+decoded = jwt.decode(token, "k")
+reader = PdfReader("a.pdf")
+pdf_text = reader.pages[0].extract_text()
+cpus = psutil.cpu_count()
+gclient = genai.Client()
+aclient = Anthropic()
+
+@csrf_exempt
+def view(req):
+    return m
+
+dist.is_initialized()
+v_out = view(m)
+init_out = init.zeros_(m)
+
+async def read_async():
+    async with aiofiles.open("x.txt") as f:
+        return await f.read()
+
+a_out = read_async()
+""").run()
+
+    assert result.complete
+    assert not result.unknown_details()
+    assert _points(result, "m") <= _points(result, "scaled")
+    assert _points(result, "m") <= _points(result, "tx_out")
+    assert _points(result, "m") <= _points(result, "v_out")
+    assert _points(result, "m") <= _points(result, "init_out")
+    assert result.points_to("decoded")
+    assert result.points_to("pdf_text")
+    assert result.points_to("fig")
+    assert result.points_to("ax")
+
+
+def test_fastapi_depends_sync_async_and_generator_providers() -> None:
+    result = PointerAnalysis("""
+from fastapi import Depends, Security
+
+class SyncVal: pass
+class AsyncVal: pass
+class YieldVal: pass
+class SecVal: pass
+
+sv = SyncVal()
+av = AsyncVal()
+yv = YieldVal()
+secv = SecVal()
+
+def get_sync():
+    return sv
+
+async def get_async():
+    return av
+
+def get_yield():
+    try:
+        yield yv
+    finally:
+        pass
+
+async def get_sec():
+    return secv
+
+s_out = Depends(get_sync)
+a_out = Depends(get_async)
+y_out = Depends(get_yield)
+sec_out = Security(get_sec)
+empty_out = Depends()
+""").run()
+
+    assert result.complete
+    assert not result.unknown_details()
+    assert _points(result, "sv") <= _points(result, "s_out")
+    assert _points(result, "av") <= _points(result, "a_out")
+    assert _points(result, "yv") <= _points(result, "y_out")
+    assert _points(result, "secv") <= _points(result, "sec_out")
+    assert result.points_to("empty_out")
+
+
+def test_bare_method_decorators_click_typer_fastmcp_and_celery() -> None:
+    result = PointerAnalysis("""
+import click
+import typer
+from celery import Celery
+from mcp.server.fastmcp import FastMCP
+
+class Marker: pass
+m = Marker()
+
+@click.group
+def cli():
+    pass
+
+@cli.command
+def subcmd(x):
+    return x
+
+@cli.group
+def subgroup():
+    pass
+
+tapp = typer.Typer()
+
+@tapp.command
+def tcmd(x):
+    return x
+
+mcp = FastMCP("demo")
+
+@mcp.tool
+def tool_fn(x):
+    return x
+
+capp = Celery("worker")
+
+@capp.task
+def bg_job(x):
+    return x
+
+sub_out = subcmd(m)
+tcmd_out = tcmd(m)
+tool_out = tool_fn(m)
+bg_out = bg_job.delay(m).get()
+""").run()
+
+    assert result.complete
+    assert not result.unknown_details()
+    assert _points(result, "m") <= _points(result, "sub_out")
+    assert _points(result, "m") <= _points(result, "tcmd_out")
+    assert _points(result, "m") <= _points(result, "tool_out")
+    assert _points(result, "m") <= _points(result, "bg_out")
+
+
+def test_vendored_mypy_extensions_pyi_ingestion() -> None:
+    result = PointerAnalysis("""
+from mypy_extensions import Arg, FlexibleAlias, TypedDict, i64, mypyc_attr, trait
+
+class Marker: pass
+m = Marker()
+
+@trait
+class Mixin:
+    def keep(self, x):
+        return x
+
+@mypyc_attr(serializable=True)
+class Model:
+    def run(self, x):
+        return x
+
+alias_ty = FlexibleAlias[int, str]
+num = i64(1) + i64(2)
+td = TypedDict("User", {"id": int})
+arg_ty = Arg(Marker, "m")
+res_m = Model().run(m)
+res_t = Mixin().keep(m)
+""").run()
+
+    assert result.complete
+    assert not result.unknown_details()
+    assert result.points_to("alias_ty")
+    assert result.points_to("num")
+    assert result.points_to("td")
+    assert _points(result, "Marker") <= _points(result, "arg_ty")
+    assert _points(result, "m") <= _points(result, "res_m")
+    assert _points(result, "m") <= _points(result, "res_t")
+
+
+def test_attrs_celery_redis_serialization_and_structlog() -> None:
+    result = PointerAnalysis("""
+import attr
+import attrs
+import cattrs
+import msgpack
+import orjson
+import redis
+import redis.asyncio as aioredis
+import structlog
+import tomli
+from celery import Celery, shared_task
+
+class Marker: pass
+m = Marker()
+
+def make_marker():
+    return m
+
+@attrs.define
+class Item:
+    items = attrs.field(factory=make_marker)
+
+@attr.s(auto_attribs=True)
+class LegacyItem:
+    val = attr.ib(default=m)
+
+inst = Item()
+field_val = inst.items
+evolved = attrs.evolve(inst, tag="ok")
+cat_out = cattrs.structure(m, Item)
+
+capp = Celery("tasks")
+
+@capp.task(bind=False)
+def add_item(x):
+    return x
+
+@shared_task
+def shared_job(x):
+    return x
+
+delayed = add_item.apply_async(args=(m,)).get()
+shared_out = shared_job.delay(m).get()
+
+r = redis.Redis.from_url("redis://localhost:6379/0")
+r_val = r.get("k")
+
+async def async_redis():
+    ar = aioredis.from_url("redis://localhost:6379/0")
+    return await ar.hgetall("h")
+
+ar_out = async_redis()
+oj = orjson.loads(orjson.dumps({"a": 1}))
+mp = msgpack.unpackb(msgpack.packb({"a": 1}))
+tm = tomli.loads("a = 1")
+log = structlog.get_logger("app").bind(k="v")
+log.info("ok")
+""").run()
+
+    assert result.complete
+    assert not result.unknown_details()
+    assert _points(result, "m") <= _points(result, "field_val")
+    assert _points(result, "inst") <= _points(result, "evolved")
+    assert _points(result, "m") <= _points(result, "cat_out")
+    assert _points(result, "m") <= _points(result, "delayed")
+    assert _points(result, "m") <= _points(result, "shared_out")
+    assert result.points_to("r_val")
+    assert result.points_to("oj")
+    assert result.points_to("mp")
+    assert result.points_to("tm")
+
+
+def test_ml_ops_cloud_docs_and_new_submodules() -> None:
+    result = PointerAnalysis("""
+import numpy as np
+import pandas as pd
+import torch
+import triton
+import wandb
+from accelerate import Accelerator
+from azure.identity import DefaultAzureCredential
+from azure.storage.blob import BlobServiceClient
+import chromadb
+from docutils.core import publish_parts
+import einops
+import git
+import hydra
+import nltk
+from omegaconf import OmegaConf
+from peft import LoraConfig, get_peft_model
+from pydantic.networks import HttpUrl
+from pydantic.types import SecretStr
+from pydub import AudioSegment
+from starlette.concurrency import run_in_threadpool
+from tokenizers import Tokenizer
+
+class Marker: pass
+m = Marker()
+
+cfg = OmegaConf.create({"lr": 1e-3})
+seen_cfg = []
+
+@hydra.main(config_path="conf", config_name="cfg")
+def run_hydra(c):
+    seen_cfg.append(c)
+    return c
+
+h_out = run_hydra()
+
+@triton.jit
+def kernel(x):
+    return x
+
+k_out = kernel(m)
+ein_out = einops.rearrange(m, "b c -> c b")
+
+acc = Accelerator()
+prep_single = acc.prepare(m)
+prep_a, prep_b = acc.prepare(m, cfg)
+
+class BaseM:
+    def __call__(self, x):
+        return x
+
+peft_m = get_peft_model(BaseM(), LoraConfig())
+peft_out = peft_m(m)
+
+fft_arr = np.fft.fft(np.zeros((4,)))
+is_num = pd.api.types.is_numeric_dtype(fft_arr)
+
+@torch.jit.script
+def scripted_fn(x):
+    return x
+
+jit_out = scripted_fn(m)
+
+def sync_work(x):
+    return x
+
+async def call_pool():
+    return await run_in_threadpool(sync_work, m)
+
+pool_out = call_pool()
+secret = SecretStr("tok").get_secret_value()
+url = HttpUrl("https://example.com")
+tok = Tokenizer.from_pretrained("bert-base-uncased").encode("hello")
+tokens = nltk.word_tokenize("hello world")
+repo = git.Repo(".")
+blob_client = BlobServiceClient.from_connection_string("cs").get_blob_client("c", "b")
+cred = DefaultAzureCredential().get_token("scope")
+chroma_res = chromadb.Client().get_or_create_collection("docs").query(query_texts=["hi"])
+wb = wandb.init(project="demo")
+seg = AudioSegment.silent(duration=100)
+parts = publish_parts("*hi*")
+""").run()
+
+    assert result.complete
+    assert not result.unknown_details()
+    assert result.points_to("h_out")
+    assert _points(result, "m") <= _points(result, "k_out")
+    assert _points(result, "m") <= _points(result, "ein_out")
+    assert _points(result, "m") <= _points(result, "prep_single")
+    assert _points(result, "m") <= _points(result, "prep_a")
+    assert _points(result, "m") <= _points(result, "peft_out")
+    assert _points(result, "m") <= _points(result, "jit_out")
+    assert result.points_to("fft_arr")
+    assert result.points_to("secret")
+    assert result.points_to("url")
+    assert result.points_to("tok")
+    assert result.points_to("tokens")
+    assert result.points_to("repo")
+    assert result.points_to("blob_client")
+    assert result.points_to("cred")
+    assert result.points_to("chroma_res")
+    assert result.points_to("wb")
+    assert result.points_to("seg")
+    assert result.points_to("parts")
+
+
+def test_from_import_exact_case_not_shadowed_by_submodule() -> None:
+    result = PointerAnalysis("""
+from boto3 import Session
+from fastapi import Security
+
+async def get_user():
+    return "u"
+
+sess = Session()
+sec = Security(get_user)
+""").run()
+
+    assert result.complete
+    assert not result.unknown_details()
+    assert result.points_to("sess")
+    assert result.points_to("sec")

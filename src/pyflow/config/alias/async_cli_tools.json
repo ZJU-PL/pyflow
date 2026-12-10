@@ -1,0 +1,283 @@
+{
+  "schema_version": 1,
+  "framework": "async_cli_tools",
+  "version": "1.0",
+  "description": "Pointer, callback, and decorator models for mcp, typer, anyio, tenacity, websockets, and aiofiles.",
+  "packages": ["mcp", "typer", "anyio", "tenacity", "websockets", "aiofiles"],
+  "derive_from_configs": [],
+  "modules": {
+    "mcp.types": {
+      "classes": {
+        "Tool": {"init": "self.name = name\nself.description = description"},
+        "TextContent": {"init": "self.type = type\nself.text = text"},
+        "ImageContent": {"init": "self.type = type\nself.data = data"},
+        "CallToolResult": {"init": "self.content = content or []\nself.isError = False"},
+        "ListToolsResult": {"init": "self.tools = tools or []"}
+      }
+    },
+    "mcp.server.fastmcp": {
+      "classes": {
+        "Context": {"init": "*args, **kwargs"},
+        "FastMCP": {
+          "init": "self.name = name\nself._tools = []",
+          "methods": {
+            "tool": {
+              "params": "self, *args, **kwargs",
+              "behavior": "custom",
+              "body": [
+                "return self._wrap_tool"
+              ]
+            },
+            "_wrap_tool": {
+              "params": "self, fn",
+              "behavior": "custom",
+              "body": [
+                "self._tools.append(fn)",
+                "return fn"
+              ]
+            },
+            "resource": {
+              "params": "self, uri, *args, **kwargs",
+              "behavior": "decorator_wrapper"
+            },
+            "prompt": {
+              "params": "self, *args, **kwargs",
+              "behavior": "decorator_wrapper"
+            },
+            "run": {"params": "self, transport='stdio', **kwargs", "behavior": "return_none"}
+          }
+        }
+      }
+    },
+    "mcp.server": {
+      "reexports": {"fastmcp": "mcp.server.fastmcp"}
+    },
+    "mcp.client.stdio": {
+      "classes": {
+        "StdioServerParameters": {"init": "self.command = command\nself.args = args or []"},
+        "_StdioContext": {
+          "methods": {
+            "__aenter__": {"params": "self", "is_async": true, "behavior": "custom", "body": ["return (object(), object())"]},
+            "__aexit__": {"params": "self, exc_type, exc_val, exc_tb", "is_async": true, "behavior": "return_none"}
+          }
+        }
+      },
+      "functions": {
+        "stdio_client": {"params": "server, *args, **kwargs", "behavior": "return_fresh", "target_class": "_StdioContext"}
+      }
+    },
+    "mcp.client.sse": {
+      "classes": {
+        "_SseContext": {
+          "methods": {
+            "__aenter__": {"params": "self", "is_async": true, "behavior": "custom", "body": ["return (object(), object())"]},
+            "__aexit__": {"params": "self, exc_type, exc_val, exc_tb", "is_async": true, "behavior": "return_none"}
+          }
+        }
+      },
+      "functions": {
+        "sse_client": {"params": "url, *args, **kwargs", "behavior": "return_fresh", "target_class": "_SseContext"}
+      }
+    },
+    "mcp.client": {
+      "reexports": {
+        "stdio": "mcp.client.stdio",
+        "sse": "mcp.client.sse"
+      }
+    },
+    "mcp": {
+      "imports": ["from mcp.types import CallToolResult, ListToolsResult, TextContent, Tool"],
+      "classes": {
+        "ClientSession": {
+          "init": "self.read_stream = read_stream\nself.write_stream = write_stream",
+          "context_manager": "async_self",
+          "methods": {
+            "initialize": {"params": "self", "is_async": true, "behavior": "return_none"},
+            "list_tools": {"params": "self", "is_async": true, "behavior": "return_fresh", "target_class": "ListToolsResult"},
+            "call_tool": {"params": "self, name, arguments=None", "is_async": true, "behavior": "return_fresh", "target_class": "CallToolResult"}
+          }
+        }
+      },
+      "reexports": {
+        "types": "mcp.types",
+        "server": "mcp.server",
+        "client": "mcp.client"
+      }
+    },
+    "typer": {
+      "classes": {
+        "Exit": {"bases": ["SystemExit"], "init": "self.code = code"},
+        "Context": {"init": "self.obj = obj\nself.params = {}"},
+        "_TyperCommand": {
+          "init": "self.callback = callback\nself.__wrapped__ = callback",
+          "methods": {
+            "__call__": {
+              "params": "self, *args, **kwargs",
+              "behavior": "custom",
+              "body": [
+                "if self.callback is not None:",
+                "    if args or kwargs:",
+                "        return self.callback(*args, **kwargs)",
+                "    _argv = []",
+                "    _kw = {}",
+                "    return self.callback(*_argv, **_kw)",
+                "return None"
+              ]
+            }
+          }
+        },
+        "Typer": {
+          "init": "self.registered_commands = []",
+          "methods": {
+            "command": {
+              "params": "self, *args, **kwargs",
+              "behavior": "custom",
+              "body": [
+                "return self._wrap_typer_command"
+              ]
+            },
+            "_wrap_typer_command": {
+              "params": "self, fn",
+              "behavior": "custom",
+              "body": [
+                "cmd = _TyperCommand(callback=fn)",
+                "self.registered_commands.append(cmd)",
+                "return cmd"
+              ]
+            },
+            "callback": {
+              "params": "self, *args, **kwargs",
+              "behavior": "decorator_wrapper"
+            },
+            "add_typer": {"params": "self, typer_instance, *args, **kwargs", "behavior": "return_none"},
+            "__call__": {"params": "self, *args, **kwargs", "behavior": "return_none"}
+          }
+        }
+      },
+      "functions": {
+        "Option": {"params": "default=None, *param_decls, **kwargs", "behavior": "return_arg", "arg_index": 0},
+        "Argument": {"params": "default=None, *param_decls, **kwargs", "behavior": "return_arg", "arg_index": 0},
+        "run": {
+          "params": "function",
+          "behavior": "custom",
+          "body": [
+            "_argv = []",
+            "_kw = {}",
+            "return function(*_argv, **_kw)"
+          ]
+        },
+        "echo": {"params": "message=None, **kwargs", "behavior": "return_none"}
+      }
+    },
+    "anyio": {
+      "classes": {
+        "TaskGroup": {
+          "context_manager": "async_self",
+          "methods": {
+            "start_soon": {"params": "self, func, *args, **kwargs", "behavior": "call_arg", "arg_index": 0},
+            "start": {"params": "self, func, *args, **kwargs", "is_async": true, "behavior": "call_arg", "arg_index": 0}
+          }
+        },
+        "Lock": {
+          "context_manager": "async_self",
+          "methods": {
+            "acquire": {"params": "self", "is_async": true, "behavior": "return_none"},
+            "release": {"params": "self", "behavior": "return_none"}
+          }
+        },
+        "Event": {
+          "methods": {
+            "set": {"params": "self", "behavior": "return_none"},
+            "wait": {"params": "self", "is_async": true, "behavior": "return_none"}
+          }
+        }
+      },
+      "functions": {
+        "create_task_group": {"params": "", "behavior": "return_fresh", "target_class": "TaskGroup"},
+        "run": {"params": "func, *args, **kwargs", "behavior": "call_arg", "arg_index": 0},
+        "sleep": {"params": "delay", "is_async": true, "behavior": "return_none"}
+      },
+      "reexports": {
+        "to_thread": "anyio.to_thread"
+      }
+    },
+    "anyio.to_thread": {
+      "functions": {
+        "run_sync": {"params": "func, *args, **kwargs", "is_async": true, "behavior": "custom", "body": ["return func(*args)"]}
+      }
+    },
+    "tenacity": {
+      "classes": {
+        "RetryError": {"bases": ["Exception"]},
+        "Retrying": {
+          "init": "*args, **kwargs",
+          "context_manager": "self",
+          "methods": {
+            "call": {"params": "self, fn, *args, **kwargs", "behavior": "call_arg", "arg_index": 0},
+            "__iter__": {"params": "self", "behavior": "return_list"}
+          }
+        },
+        "AsyncRetrying": {
+          "init": "*args, **kwargs",
+          "context_manager": "async_self",
+          "methods": {
+            "call": {"params": "self, fn, *args, **kwargs", "is_async": true, "behavior": "call_arg", "arg_index": 0}
+          }
+        }
+      },
+      "functions": {
+        "_wrap_retry": {"params": "fn", "behavior": "decorator_passthrough"},
+        "retry": {
+          "params": "*dargs, **dkw",
+          "behavior": "custom",
+          "body": ["return _wrap_retry"]
+        },
+        "stop_after_attempt": {"params": "max_attempt_number", "behavior": "return_fresh"},
+        "stop_after_delay": {"params": "max_delay", "behavior": "return_fresh"},
+        "wait_exponential": {"params": "*args, **kwargs", "behavior": "return_fresh"},
+        "wait_fixed": {"params": "wait", "behavior": "return_fresh"},
+        "retry_if_exception_type": {"params": "*exception_types", "behavior": "return_fresh"}
+      }
+    },
+    "websockets": {
+      "classes": {
+        "WebSocketClientProtocol": {
+          "context_manager": "async_self",
+          "methods": {
+            "send": {"params": "self, message", "is_async": true, "behavior": "return_none"},
+            "recv": {"params": "self", "is_async": true, "behavior": "return_str"},
+            "close": {"params": "self, code=1000, reason=''", "is_async": true, "behavior": "return_none"}
+          }
+        }
+      },
+      "functions": {
+        "connect": {"params": "uri, *args, **kwargs", "behavior": "return_fresh", "target_class": "WebSocketClientProtocol"},
+        "serve": {"params": "ws_handler, *args, **kwargs", "behavior": "return_fresh"}
+      },
+      "reexports": {"exceptions": "websockets.exceptions"}
+    },
+    "websockets.exceptions": {
+      "classes": {
+        "WebSocketException": {"bases": ["Exception"]},
+        "ConnectionClosed": {"bases": ["WebSocketException"]}
+      }
+    },
+    "aiofiles": {
+      "classes": {
+        "_AsyncFile": {
+          "context_manager": "async_self",
+          "methods": {
+            "read": {"params": "self, size=-1", "is_async": true, "behavior": "return_str"},
+            "readline": {"params": "self, size=-1", "is_async": true, "behavior": "return_str"},
+            "readlines": {"params": "self, hint=-1", "is_async": true, "behavior": "return_list"},
+            "write": {"params": "self, data", "is_async": true, "behavior": "return_int"},
+            "close": {"params": "self", "is_async": true, "behavior": "return_none"}
+          }
+        }
+      },
+      "functions": {
+        "open": {"params": "file, mode='r', *args, **kwargs", "behavior": "return_fresh", "target_class": "_AsyncFile"}
+      }
+    }
+  }
+}

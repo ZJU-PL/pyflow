@@ -1,0 +1,213 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pyflow.dev/schemas/alias-framework-model-v1.json",
+  "title": "PyFlow Pointer/Alias Framework Model Specification v1",
+  "type": "object",
+  "required": ["schema_version", "framework", "version", "modules"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "framework": {"type": "string", "minLength": 1},
+    "version": {"type": "string", "minLength": 1},
+    "description": {"type": "string"},
+    "packages": {
+      "type": "array",
+      "items": {"type": "string", "minLength": 1}
+    },
+    "derive_from_configs": {
+      "type": "array",
+      "items": {"type": "string", "minLength": 1},
+      "description": "Sibling config specs to harvest API paths and effects from, formatted as '<family>:<name>' (e.g. 'taint:fastapi', 'typestate:requests')."
+    },
+    "derive_from_pyi": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["path", "module"],
+        "properties": {
+          "path": {"type": "string", "minLength": 1},
+          "module": {"type": "string", "minLength": 1}
+        },
+        "additionalProperties": false
+      },
+      "description": "Optional PEP 484 .pyi stub files/directories relative to src/pyflow/stubs/ to synthesize fallback declarations from."
+    },
+    "native_effects": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/nativeEffect"}
+    },
+    "modules": {
+      "type": "object",
+      "additionalProperties": {"$ref": "#/$defs/moduleSpec"}
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "nativeEffect": {
+      "type": "object",
+      "required": ["access_path", "kind"],
+      "properties": {
+        "access_path": {"type": "string", "minLength": 1},
+        "kind": {
+          "enum": [
+            "return_argument",
+            "return_receiver",
+            "return_fresh",
+            "return_native",
+            "return_sequence",
+            "await_argument",
+            "await_sequence",
+            "wrap_await_argument",
+            "call_in_awaitable",
+            "write_argument_field",
+            "escape_argument",
+            "invoke_callback",
+            "spawn_callback",
+            "retain_argument",
+            "serialize_argument"
+          ]
+        },
+        "arguments": {
+          "type": "array",
+          "items": {"type": ["integer", "string"]}
+        },
+        "values": {
+          "type": "array",
+          "items": {"type": ["integer", "string"]}
+        },
+        "field": {"type": "string"},
+        "alloc_kind": {"type": "string"},
+        "exhaustive": {"type": "boolean"}
+      },
+      "additionalProperties": false
+    },
+    "funcSpec": {
+      "type": "object",
+      "properties": {
+        "params": {"type": "string"},
+        "is_async": {"type": "boolean"},
+        "behavior": {
+          "enum": [
+            "noop",
+            "identity",
+            "return_arg",
+            "return_self",
+            "return_fresh",
+            "return_dict",
+            "return_list",
+            "return_tuple",
+            "return_str",
+            "return_bool",
+            "return_int",
+            "return_float",
+            "return_bytes",
+            "return_none",
+            "yield_arg_items",
+            "decorator_passthrough",
+            "decorator_wrapper",
+            "decorator_validator",
+            "decorator_route",
+            "decorator_callable_class",
+            "call_arg",
+            "async_call_arg",
+            "depends",
+            "container_wrapper",
+            "custom"
+          ]
+        },
+        "arg_index": {"type": "integer", "minimum": 0},
+        "arg_name": {"type": "string"},
+        "target_class": {"type": "string"},
+        "attr_name": {"type": "string"},
+        "wrapper_class": {"type": "string"},
+        "body": {
+          "type": "array",
+          "items": {"type": "string"}
+        }
+      },
+      "additionalProperties": false
+    },
+    "classSpec": {
+      "type": "object",
+      "properties": {
+        "bases": {
+          "type": "array",
+          "items": {"type": "string"}
+        },
+        "init": {"type": "string"},
+        "init_attrs_from_kwargs": {"type": "boolean"},
+        "store_args": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["param", "attr"],
+            "properties": {
+              "param": {"type": "string"},
+              "attr": {"type": "string"}
+            },
+            "additionalProperties": false
+          }
+        },
+        "context_manager": {"enum": ["self", "async_self", "both"]},
+        "call_forward": {"type": "string"},
+        "iterable": {"type": "string"},
+        "subscript": {"enum": ["self", "dict", "list", "any"]},
+        "class_getitem": {"type": "boolean"},
+        "attributes": {
+          "type": "object",
+          "additionalProperties": {"type": "string"}
+        },
+        "properties": {
+          "type": "object",
+          "additionalProperties": {"$ref": "#/$defs/funcSpec"}
+        },
+        "methods": {
+          "type": "object",
+          "additionalProperties": {"$ref": "#/$defs/funcSpec"}
+        },
+        "classmethods": {
+          "type": "object",
+          "additionalProperties": {"$ref": "#/$defs/funcSpec"}
+        },
+        "staticmethods": {
+          "type": "object",
+          "additionalProperties": {"$ref": "#/$defs/funcSpec"}
+        }
+      },
+      "additionalProperties": false
+    },
+    "moduleSpec": {
+      "type": "object",
+      "properties": {
+        "imports": {
+          "type": "array",
+          "items": {"type": "string"}
+        },
+        "prelude": {
+          "type": "array",
+          "items": {"type": "string"}
+        },
+        "reexports": {
+          "type": "object",
+          "additionalProperties": {"type": "string"}
+        },
+        "globals": {
+          "type": "object",
+          "additionalProperties": {"type": "string"}
+        },
+        "classes": {
+          "type": "object",
+          "additionalProperties": {"$ref": "#/$defs/classSpec"}
+        },
+        "functions": {
+          "type": "object",
+          "additionalProperties": {"$ref": "#/$defs/funcSpec"}
+        },
+        "all": {
+          "type": "array",
+          "items": {"type": "string"}
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

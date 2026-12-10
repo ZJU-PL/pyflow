@@ -1,0 +1,619 @@
+{
+  "schema_version": 1,
+  "framework": "ml_data",
+  "version": "1.0",
+  "description": "Pointer, nn.Module forward dispatch, and array/dataframe/image models for torch, numpy, pandas, scipy, PIL, and cv2.",
+  "packages": ["torch", "numpy", "pandas", "scipy", "PIL", "cv2"],
+  "derive_from_configs": ["taint:pandas"],
+  "modules": {
+    "torch": {
+      "classes": {
+        "device": {"init": "self.type = type"},
+        "dtype": {},
+        "Size": {"bases": ["tuple"]},
+        "Tensor": {
+          "init": "*args, **kwargs",
+          "methods": {
+            "to": {"params": "self, *args, **kwargs", "behavior": "return_self"},
+            "cpu": {"params": "self", "behavior": "return_self"},
+            "cuda": {"params": "self, device=None", "behavior": "return_self"},
+            "detach": {"params": "self", "behavior": "return_self"},
+            "clone": {"params": "self", "behavior": "return_fresh", "target_class": "Tensor"},
+            "contiguous": {"params": "self", "behavior": "return_self"},
+            "view": {"params": "self, *shape", "behavior": "return_self"},
+            "reshape": {"params": "self, *shape", "behavior": "return_self"},
+            "permute": {"params": "self, *dims", "behavior": "return_self"},
+            "transpose": {"params": "self, dim0, dim1", "behavior": "return_self"},
+            "squeeze": {"params": "self, dim=None", "behavior": "return_self"},
+            "unsqueeze": {"params": "self, dim", "behavior": "return_self"},
+            "float": {"params": "self", "behavior": "return_self"},
+            "half": {"params": "self", "behavior": "return_self"},
+            "long": {"params": "self", "behavior": "return_self"},
+            "int": {"params": "self", "behavior": "return_self"},
+            "bool": {"params": "self", "behavior": "return_self"},
+            "backward": {"params": "self, *args, **kwargs", "behavior": "return_none"},
+            "item": {"params": "self", "behavior": "return_float"},
+            "tolist": {"params": "self", "behavior": "return_list"},
+            "numpy": {"params": "self", "behavior": "return_fresh"},
+            "size": {"params": "self, dim=None", "behavior": "return_tuple"},
+            "shape": {"params": "self", "behavior": "return_tuple"},
+            "__getitem__": {"params": "self, idx", "behavior": "return_self"}
+          }
+        },
+        "_NoGrad": {
+          "context_manager": "self",
+          "methods": {
+            "__call__": {"params": "self, fn", "behavior": "decorator_passthrough"}
+          }
+        }
+      },
+      "globals": {
+        "float32": "dtype()",
+        "float16": "dtype()",
+        "bfloat16": "dtype()",
+        "int64": "dtype()",
+        "int32": "dtype()",
+        "bool": "dtype()"
+      },
+      "functions": {
+        "tensor": {"params": "data, *args, **kwargs", "behavior": "return_fresh", "target_class": "Tensor"},
+        "as_tensor": {"params": "data, *args, **kwargs", "behavior": "return_fresh", "target_class": "Tensor"},
+        "from_numpy": {"params": "ndarray", "behavior": "return_fresh", "target_class": "Tensor"},
+        "zeros": {"params": "*size, **kwargs", "behavior": "return_fresh", "target_class": "Tensor"},
+        "zeros_like": {"params": "input, **kwargs", "behavior": "return_fresh", "target_class": "Tensor"},
+        "ones": {"params": "*size, **kwargs", "behavior": "return_fresh", "target_class": "Tensor"},
+        "ones_like": {"params": "input, **kwargs", "behavior": "return_fresh", "target_class": "Tensor"},
+        "empty": {"params": "*size, **kwargs", "behavior": "return_fresh", "target_class": "Tensor"},
+        "randn": {"params": "*size, **kwargs", "behavior": "return_fresh", "target_class": "Tensor"},
+        "rand": {"params": "*size, **kwargs", "behavior": "return_fresh", "target_class": "Tensor"},
+        "arange": {"params": "*args, **kwargs", "behavior": "return_fresh", "target_class": "Tensor"},
+        "linspace": {"params": "*args, **kwargs", "behavior": "return_fresh", "target_class": "Tensor"},
+        "cat": {"params": "tensors, dim=0, **kwargs", "behavior": "return_fresh", "target_class": "Tensor"},
+        "stack": {"params": "tensors, dim=0, **kwargs", "behavior": "return_fresh", "target_class": "Tensor"},
+        "matmul": {"params": "input, other, **kwargs", "behavior": "return_fresh", "target_class": "Tensor"},
+        "no_grad": {"params": "", "behavior": "return_fresh", "target_class": "_NoGrad"},
+        "inference_mode": {"params": "mode=True", "behavior": "return_fresh", "target_class": "_NoGrad"},
+        "load": {"params": "f, *args, **kwargs", "behavior": "return_dict"},
+        "save": {"params": "obj, f, *args, **kwargs", "behavior": "return_none"},
+        "manual_seed": {"params": "seed", "behavior": "return_none"}
+      },
+      "reexports": {
+        "nn": "torch.nn",
+        "optim": "torch.optim",
+        "utils": "torch.utils",
+        "cuda": "torch.cuda",
+        "distributed": "torch.distributed",
+        "autograd": "torch.autograd",
+        "amp": "torch.amp",
+        "hub": "torch.hub",
+        "jit": "torch.jit",
+        "onnx": "torch.onnx",
+        "_C": "torch._C"
+      }
+    },
+    "torch.hub": {
+      "imports": ["from torch import Tensor"],
+      "functions": {
+        "load": {"params": "repo_or_dir, model, *args, **kwargs", "behavior": "return_fresh"},
+        "load_state_dict_from_url": {"params": "url, *args, **kwargs", "behavior": "return_dict"},
+        "download_url_to_file": {"params": "url, dst, *args, **kwargs", "behavior": "return_none"},
+        "get_dir": {"params": "", "behavior": "return_str"},
+        "set_dir": {"params": "d", "behavior": "return_none"},
+        "list": {"params": "github, *args, **kwargs", "behavior": "return_list"},
+        "help": {"params": "github, model, *args, **kwargs", "behavior": "return_str"}
+      }
+    },
+    "torch.jit": {
+      "imports": ["from torch.nn import Module"],
+      "classes": {
+        "ScriptModule": {
+          "bases": ["Module"]
+        },
+        "ScriptFunction": {
+          "init": "self.fn = fn",
+          "methods": {
+            "__call__": {"params": "self, *args, **kwargs", "behavior": "return_fresh"}
+          }
+        }
+      },
+      "functions": {
+        "script": {"params": "obj, optimize=None, _frames_up=0, _rcb=None, example_inputs=None", "behavior": "decorator_passthrough"},
+        "trace": {"params": "func, example_inputs=None, *args, **kwargs", "behavior": "decorator_passthrough"},
+        "freeze": {"params": "mod, preserved_attrs=None, optimize_numerics=True", "behavior": "return_arg", "arg_index": 0},
+        "optimize_for_inference": {"params": "mod, other_methods=None", "behavior": "return_arg", "arg_index": 0},
+        "load": {"params": "f, map_location=None, _extra_files=None", "behavior": "return_fresh", "target_class": "ScriptModule"},
+        "save": {"params": "m, f, _extra_files=None", "behavior": "return_none"},
+        "_wrap_ignore": {"params": "fn", "behavior": "decorator_passthrough"},
+        "ignore": {"params": "drop=False, **kwargs", "behavior": "custom", "body": ["return _wrap_ignore"]},
+        "unused": {"params": "fn", "behavior": "decorator_passthrough"},
+        "export": {"params": "fn", "behavior": "decorator_passthrough"}
+      }
+    },
+    "torch.onnx": {
+      "classes": {
+        "OperatorExportTypes": {},
+        "TrainingMode": {}
+      },
+      "functions": {
+        "export": {"params": "model, args, f, *pargs, **kwargs", "behavior": "return_none"}
+      }
+    },
+    "torch._C": {
+      "classes": {
+        "Generator": {"init": "*args, **kwargs"}
+      },
+      "functions": {
+        "_has_cuda": {"params": "", "behavior": "return_bool"}
+      }
+    },
+    "torch.amp": {
+      "classes": {
+        "autocast": {
+          "init": "*args, **kwargs",
+          "context_manager": "self",
+          "methods": {
+            "__call__": {"params": "self, func", "behavior": "decorator_passthrough"}
+          }
+        },
+        "GradScaler": {
+          "init": "*args, **kwargs",
+          "methods": {
+            "scale": {"params": "self, outputs", "behavior": "return_arg", "arg_index": 0},
+            "step": {"params": "self, optimizer, *args, **kwargs", "behavior": "return_none"},
+            "update": {"params": "self, new_scale=None", "behavior": "return_none"}
+          }
+        }
+      }
+    },
+    "torch.cuda.amp": {
+      "imports": ["from torch.amp import GradScaler, autocast"],
+      "all": ["GradScaler", "autocast"]
+    },
+    "torch.autograd": {
+      "imports": ["from torch import Tensor"],
+      "classes": {
+        "Function": {
+          "classmethods": {
+            "apply": {"params": "cls, *args, **kwargs", "behavior": "return_fresh", "target_class": "Tensor"}
+          }
+        },
+        "Variable": {"bases": ["Tensor"]}
+      },
+      "functions": {
+        "grad": {"params": "outputs, inputs, *args, **kwargs", "behavior": "return_tuple"}
+      }
+    },
+    "torch.distributed": {
+      "functions": {
+        "init_process_group": {"params": "backend=None, *args, **kwargs", "behavior": "return_none"},
+        "destroy_process_group": {"params": "group=None", "behavior": "return_none"},
+        "is_initialized": {"params": "", "behavior": "return_bool"},
+        "get_rank": {"params": "group=None", "behavior": "return_int"},
+        "get_world_size": {"params": "group=None", "behavior": "return_int"},
+        "barrier": {"params": "group=None, *args, **kwargs", "behavior": "return_none"},
+        "all_reduce": {"params": "tensor, *args, **kwargs", "behavior": "return_none"},
+        "all_gather": {"params": "tensor_list, tensor, *args, **kwargs", "behavior": "return_none"},
+        "broadcast": {"params": "tensor, src, *args, **kwargs", "behavior": "return_none"}
+      }
+    },
+    "torch.utils.checkpoint": {
+      "functions": {
+        "checkpoint": {
+          "params": "function, *args, **kwargs",
+          "behavior": "custom",
+          "body": ["return function(*args, **kwargs)"]
+        }
+      }
+    },
+    "torch.nn.init": {
+      "functions": {
+        "xavier_uniform_": {"params": "tensor, gain=1.0", "behavior": "return_arg", "arg_index": 0},
+        "xavier_normal_": {"params": "tensor, gain=1.0", "behavior": "return_arg", "arg_index": 0},
+        "kaiming_uniform_": {"params": "tensor, *args, **kwargs", "behavior": "return_arg", "arg_index": 0},
+        "kaiming_normal_": {"params": "tensor, *args, **kwargs", "behavior": "return_arg", "arg_index": 0},
+        "normal_": {"params": "tensor, mean=0.0, std=1.0", "behavior": "return_arg", "arg_index": 0},
+        "uniform_": {"params": "tensor, a=0.0, b=1.0", "behavior": "return_arg", "arg_index": 0},
+        "zeros_": {"params": "tensor", "behavior": "return_arg", "arg_index": 0},
+        "ones_": {"params": "tensor", "behavior": "return_arg", "arg_index": 0}
+      }
+    },
+    "torch.cuda": {
+      "functions": {
+        "is_available": {"params": "", "behavior": "return_bool"},
+        "device_count": {"params": "", "behavior": "return_int"},
+        "empty_cache": {"params": "", "behavior": "return_none"}
+      }
+    },
+    "torch.nn": {
+      "imports": ["from torch import Tensor"],
+      "classes": {
+        "Parameter": {
+          "bases": ["Tensor"],
+          "init": "self.data = data\nself.requires_grad = requires_grad"
+        },
+        "Module": {
+          "init": "self._modules = {}\nself._parameters = {}\nself._buffers = {}",
+          "call_forward": "forward",
+          "methods": {
+            "forward": {"params": "self, *args, **kwargs", "behavior": "return_fresh", "target_class": "Tensor"},
+            "to": {"params": "self, *args, **kwargs", "behavior": "return_self"},
+            "cuda": {"params": "self, device=None", "behavior": "return_self"},
+            "cpu": {"params": "self", "behavior": "return_self"},
+            "eval": {"params": "self", "behavior": "return_self"},
+            "train": {"params": "self, mode=True", "behavior": "return_self"},
+            "requires_grad_": {"params": "self, requires_grad=True", "behavior": "return_self"},
+            "zero_grad": {"params": "self, set_to_none=True", "behavior": "return_none"},
+            "parameters": {"params": "self, recurse=True", "behavior": "return_list"},
+            "named_parameters": {"params": "self, prefix='', recurse=True", "behavior": "return_list"},
+            "modules": {"params": "self", "behavior": "return_list"},
+            "named_modules": {"params": "self, memo=None, prefix=''", "behavior": "return_list"},
+            "state_dict": {"params": "self, *args, **kwargs", "behavior": "return_dict"},
+            "load_state_dict": {"params": "self, state_dict, strict=True, assign=False", "behavior": "return_tuple"},
+            "register_buffer": {"params": "self, name, tensor, persistent=True", "behavior": "custom", "body": ["self._buffers[name] = tensor"]},
+            "register_parameter": {"params": "self, name, param", "behavior": "custom", "body": ["self._parameters[name] = param"]}
+          }
+        },
+        "Linear": {"bases": ["Module"], "init": "super().__init__()"},
+        "Conv1d": {"bases": ["Module"], "init": "super().__init__()"},
+        "Conv2d": {"bases": ["Module"], "init": "super().__init__()"},
+        "LayerNorm": {"bases": ["Module"], "init": "super().__init__()"},
+        "BatchNorm1d": {"bases": ["Module"], "init": "super().__init__()"},
+        "BatchNorm2d": {"bases": ["Module"], "init": "super().__init__()"},
+        "Embedding": {"bases": ["Module"], "init": "super().__init__()"},
+        "Dropout": {"bases": ["Module"], "init": "super().__init__()"},
+        "ReLU": {"bases": ["Module"], "init": "super().__init__()"},
+        "GELU": {"bases": ["Module"], "init": "super().__init__()"},
+        "SiLU": {"bases": ["Module"], "init": "super().__init__()"},
+        "Softmax": {"bases": ["Module"], "init": "super().__init__()"},
+        "MultiheadAttention": {"bases": ["Module"], "init": "super().__init__()"},
+        "TransformerEncoderLayer": {"bases": ["Module"], "init": "super().__init__()"},
+        "CrossEntropyLoss": {"bases": ["Module"], "init": "super().__init__()"},
+        "MSELoss": {"bases": ["Module"], "init": "super().__init__()"},
+        "BCEWithLogitsLoss": {"bases": ["Module"], "init": "super().__init__()"},
+        "Sequential": {
+          "bases": ["Module"],
+          "init": "super().__init__()\nself._layers = list(args)",
+          "iterable": "self._layers",
+          "methods": {
+            "forward": {
+              "params": "self, input",
+              "behavior": "custom",
+              "body": [
+                "x = input",
+                "for layer in self._layers:",
+                "    x = layer(x)",
+                "return x"
+              ]
+            }
+          }
+        },
+        "ModuleList": {
+          "bases": ["Module", "list"],
+          "init": "super().__init__()\nself._items = list(modules or ())"
+        },
+        "ModuleDict": {
+          "bases": ["Module", "dict"],
+          "init": "super().__init__()\nself.update(modules or {})"
+        }
+      },
+      "reexports": {
+        "functional": "torch.nn.functional",
+        "init": "torch.nn.init"
+      }
+    },
+    "torch.nn.functional": {
+      "imports": ["from torch import Tensor"],
+      "functions": {
+        "relu": {"params": "input, inplace=False", "behavior": "return_arg", "arg_index": 0},
+        "gelu": {"params": "input, approximate='none'", "behavior": "return_arg", "arg_index": 0},
+        "silu": {"params": "input, inplace=False", "behavior": "return_arg", "arg_index": 0},
+        "softmax": {"params": "input, dim=None, **kwargs", "behavior": "return_fresh", "target_class": "Tensor"},
+        "log_softmax": {"params": "input, dim=None, **kwargs", "behavior": "return_fresh", "target_class": "Tensor"},
+        "linear": {"params": "input, weight, bias=None", "behavior": "return_fresh", "target_class": "Tensor"},
+        "dropout": {"params": "input, p=0.5, training=True, inplace=False", "behavior": "return_arg", "arg_index": 0},
+        "cross_entropy": {"params": "input, target, *args, **kwargs", "behavior": "return_fresh", "target_class": "Tensor"},
+        "mse_loss": {"params": "input, target, *args, **kwargs", "behavior": "return_fresh", "target_class": "Tensor"},
+        "normalize": {"params": "input, p=2.0, dim=1, eps=1e-12", "behavior": "return_fresh", "target_class": "Tensor"},
+        "pad": {"params": "input, pad, mode='constant', value=None", "behavior": "return_fresh", "target_class": "Tensor"},
+        "interpolate": {"params": "input, *args, **kwargs", "behavior": "return_fresh", "target_class": "Tensor"},
+        "scaled_dot_product_attention": {"params": "query, key, value, *args, **kwargs", "behavior": "return_fresh", "target_class": "Tensor"}
+      }
+    },
+    "torch.optim": {
+      "classes": {
+        "Optimizer": {
+          "init": "self.param_groups = []",
+          "methods": {
+            "zero_grad": {"params": "self, set_to_none=True", "behavior": "return_none"},
+            "step": {"params": "self, closure=None", "behavior": "return_none"},
+            "state_dict": {"params": "self", "behavior": "return_dict"},
+            "load_state_dict": {"params": "self, state_dict", "behavior": "return_none"}
+          }
+        },
+        "Adam": {"bases": ["Optimizer"], "init": "super().__init__()"},
+        "AdamW": {"bases": ["Optimizer"], "init": "super().__init__()"},
+        "SGD": {"bases": ["Optimizer"], "init": "super().__init__()"}
+      }
+    },
+    "torch.utils.data": {
+      "classes": {
+        "Dataset": {
+          "methods": {
+            "__getitem__": {"params": "self, index", "behavior": "return_fresh"},
+            "__len__": {"params": "self", "behavior": "return_int"}
+          }
+        },
+        "IterableDataset": {
+          "iterable": "self"
+        },
+        "DataLoader": {
+          "init": "self.dataset = dataset",
+          "methods": {
+            "__iter__": {
+              "params": "self",
+              "behavior": "custom",
+              "body": [
+                "return iter([self.dataset[0]])"
+              ]
+            },
+            "__len__": {"params": "self", "behavior": "return_int"}
+          }
+        }
+      }
+    },
+    "numpy": {
+      "classes": {
+        "dtype": {"init": "self.name = str(dtype)"},
+        "ndarray": {
+          "init": "*args, **kwargs",
+          "methods": {
+            "reshape": {"params": "self, *shape, **kwargs", "behavior": "return_self"},
+            "astype": {"params": "self, dtype, **kwargs", "behavior": "return_fresh", "target_class": "ndarray"},
+            "copy": {"params": "self, order='C'", "behavior": "return_fresh", "target_class": "ndarray"},
+            "tolist": {"params": "self", "behavior": "return_list"},
+            "mean": {"params": "self, *args, **kwargs", "behavior": "return_float"},
+            "sum": {"params": "self, *args, **kwargs", "behavior": "return_float"},
+            "max": {"params": "self, *args, **kwargs", "behavior": "return_float"},
+            "min": {"params": "self, *args, **kwargs", "behavior": "return_float"},
+            "transpose": {"params": "self, *axes", "behavior": "return_self"},
+            "__getitem__": {"params": "self, item", "behavior": "return_self"}
+          }
+        }
+      },
+      "globals": {
+        "float32": "dtype('float32')",
+        "float64": "dtype('float64')",
+        "int64": "dtype('int64')",
+        "int32": "dtype('int32')",
+        "uint8": "dtype('uint8')",
+        "bool_": "dtype('bool')",
+        "pi": "3.141592653589793"
+      },
+      "functions": {
+        "array": {"params": "object, dtype=None, **kwargs", "behavior": "return_fresh", "target_class": "ndarray"},
+        "asarray": {"params": "a, dtype=None, **kwargs", "behavior": "return_fresh", "target_class": "ndarray"},
+        "zeros": {"params": "shape, dtype=None, **kwargs", "behavior": "return_fresh", "target_class": "ndarray"},
+        "ones": {"params": "shape, dtype=None, **kwargs", "behavior": "return_fresh", "target_class": "ndarray"},
+        "empty": {"params": "shape, dtype=None, **kwargs", "behavior": "return_fresh", "target_class": "ndarray"},
+        "arange": {"params": "*args, **kwargs", "behavior": "return_fresh", "target_class": "ndarray"},
+        "linspace": {"params": "*args, **kwargs", "behavior": "return_fresh", "target_class": "ndarray"},
+        "concatenate": {"params": "arrays, axis=0, **kwargs", "behavior": "return_fresh", "target_class": "ndarray"},
+        "stack": {"params": "arrays, axis=0, **kwargs", "behavior": "return_fresh", "target_class": "ndarray"},
+        "vstack": {"params": "tup, **kwargs", "behavior": "return_fresh", "target_class": "ndarray"},
+        "hstack": {"params": "tup, **kwargs", "behavior": "return_fresh", "target_class": "ndarray"},
+        "dot": {"params": "a, b, **kwargs", "behavior": "return_fresh", "target_class": "ndarray"},
+        "matmul": {"params": "x1, x2, **kwargs", "behavior": "return_fresh", "target_class": "ndarray"},
+        "load": {"params": "file, *args, **kwargs", "behavior": "return_fresh", "target_class": "ndarray"},
+        "save": {"params": "file, arr, *args, **kwargs", "behavior": "return_none"}
+      },
+      "reexports": {
+        "linalg": "numpy.linalg",
+        "random": "numpy.random",
+        "typing": "numpy.typing",
+        "fft": "numpy.fft",
+        "ma": "numpy.ma"
+      }
+    },
+    "numpy.fft": {
+      "imports": ["from numpy import ndarray"],
+      "functions": {
+        "fft": {"params": "a, *args, **kwargs", "behavior": "return_fresh", "target_class": "ndarray"},
+        "ifft": {"params": "a, *args, **kwargs", "behavior": "return_fresh", "target_class": "ndarray"},
+        "rfft": {"params": "a, *args, **kwargs", "behavior": "return_fresh", "target_class": "ndarray"},
+        "irfft": {"params": "a, *args, **kwargs", "behavior": "return_fresh", "target_class": "ndarray"},
+        "fftn": {"params": "a, *args, **kwargs", "behavior": "return_fresh", "target_class": "ndarray"},
+        "ifftn": {"params": "a, *args, **kwargs", "behavior": "return_fresh", "target_class": "ndarray"},
+        "fftshift": {"params": "x, axes=None", "behavior": "return_fresh", "target_class": "ndarray"},
+        "ifftshift": {"params": "x, axes=None", "behavior": "return_fresh", "target_class": "ndarray"},
+        "fftfreq": {"params": "n, d=1.0", "behavior": "return_fresh", "target_class": "ndarray"},
+        "rfftfreq": {"params": "n, d=1.0", "behavior": "return_fresh", "target_class": "ndarray"}
+      }
+    },
+    "numpy.ma": {
+      "imports": ["from numpy import ndarray"],
+      "classes": {
+        "MaskedArray": {
+          "bases": ["ndarray"]
+        }
+      },
+      "globals": {
+        "masked": "MaskedArray()"
+      },
+      "functions": {
+        "masked_array": {"params": "data, mask=False, **kwargs", "behavior": "return_fresh", "target_class": "MaskedArray"},
+        "masked_where": {"params": "condition, a, copy=True", "behavior": "return_fresh", "target_class": "MaskedArray"},
+        "masked_invalid": {"params": "a, copy=True", "behavior": "return_fresh", "target_class": "MaskedArray"}
+      }
+    },
+    "numpy.typing": {
+      "classes": {
+        "NDArray": {"class_getitem": true}
+      }
+    },
+    "numpy.linalg": {
+      "imports": ["from numpy import ndarray"],
+      "functions": {
+        "norm": {"params": "x, *args, **kwargs", "behavior": "return_float"},
+        "inv": {"params": "a", "behavior": "return_fresh", "target_class": "ndarray"},
+        "solve": {"params": "a, b", "behavior": "return_fresh", "target_class": "ndarray"}
+      }
+    },
+    "numpy.random": {
+      "imports": ["from numpy import ndarray"],
+      "functions": {
+        "rand": {"params": "*args", "behavior": "return_fresh", "target_class": "ndarray"},
+        "randn": {"params": "*args", "behavior": "return_fresh", "target_class": "ndarray"},
+        "randint": {"params": "low, high=None, size=None, **kwargs", "behavior": "return_int"},
+        "seed": {"params": "seed=None", "behavior": "return_none"}
+      }
+    },
+    "pandas": {
+      "classes": {
+        "Index": {"bases": ["list"]},
+        "MultiIndex": {"bases": ["Index"]},
+        "Series": {
+          "init": "*args, **kwargs",
+          "methods": {
+            "tolist": {"params": "self", "behavior": "return_list"},
+            "to_dict": {"params": "self", "behavior": "return_dict"},
+            "fillna": {"params": "self, *args, **kwargs", "behavior": "return_self"},
+            "dropna": {"params": "self, *args, **kwargs", "behavior": "return_self"},
+            "apply": {"params": "self, func, *args, **kwargs", "behavior": "return_self"},
+            "map": {"params": "self, arg, *args, **kwargs", "behavior": "return_self"}
+          }
+        },
+        "DataFrame": {
+          "init": "*args, **kwargs",
+          "methods": {
+            "head": {"params": "self, n=5", "behavior": "return_self"},
+            "tail": {"params": "self, n=5", "behavior": "return_self"},
+            "copy": {"params": "self, deep=True", "behavior": "return_fresh", "target_class": "DataFrame"},
+            "fillna": {"params": "self, *args, **kwargs", "behavior": "return_self"},
+            "dropna": {"params": "self, *args, **kwargs", "behavior": "return_self"},
+            "rename": {"params": "self, *args, **kwargs", "behavior": "return_self"},
+            "sort_values": {"params": "self, by, *args, **kwargs", "behavior": "return_self"},
+            "groupby": {"params": "self, *args, **kwargs", "behavior": "return_self"},
+            "merge": {"params": "self, right, *args, **kwargs", "behavior": "return_fresh", "target_class": "DataFrame"},
+            "to_dict": {"params": "self, *args, **kwargs", "behavior": "return_dict"},
+            "to_csv": {"params": "self, path_or_buf=None, *args, **kwargs", "behavior": "return_str"},
+            "to_json": {"params": "self, *args, **kwargs", "behavior": "return_str"},
+            "to_sql": {"params": "self, name, con, *args, **kwargs", "behavior": "return_none"},
+            "iterrows": {"params": "self", "behavior": "return_list"},
+            "__getitem__": {"params": "self, key", "behavior": "return_fresh", "target_class": "Series"}
+          }
+        }
+      },
+      "functions": {
+        "read_csv": {"params": "filepath_or_buffer, *args, **kwargs", "behavior": "return_fresh", "target_class": "DataFrame"},
+        "read_json": {"params": "path_or_buf, *args, **kwargs", "behavior": "return_fresh", "target_class": "DataFrame"},
+        "read_excel": {"params": "io, *args, **kwargs", "behavior": "return_fresh", "target_class": "DataFrame"},
+        "read_parquet": {"params": "path, *args, **kwargs", "behavior": "return_fresh", "target_class": "DataFrame"},
+        "read_sql": {"params": "sql, con, *args, **kwargs", "behavior": "return_fresh", "target_class": "DataFrame"},
+        "concat": {"params": "objs, *args, **kwargs", "behavior": "return_fresh", "target_class": "DataFrame"},
+        "merge": {"params": "left, right, *args, **kwargs", "behavior": "return_fresh", "target_class": "DataFrame"},
+        "to_datetime": {"params": "arg, *args, **kwargs", "behavior": "return_arg", "arg_index": 0},
+        "isna": {"params": "obj", "behavior": "return_bool"},
+        "notna": {"params": "obj", "behavior": "return_bool"}
+      },
+      "reexports": {
+        "testing": "pandas.testing",
+        "api": "pandas.api"
+      }
+    },
+    "pandas.testing": {
+      "functions": {
+        "assert_frame_equal": {"params": "left, right, *args, **kwargs", "behavior": "return_none"},
+        "assert_series_equal": {"params": "left, right, *args, **kwargs", "behavior": "return_none"},
+        "assert_index_equal": {"params": "left, right, *args, **kwargs", "behavior": "return_none"}
+      }
+    },
+    "pandas.api": {
+      "reexports": {
+        "types": "pandas.api.types"
+      }
+    },
+    "pandas.api.types": {
+      "functions": {
+        "is_numeric_dtype": {"params": "arr_or_dtype", "behavior": "return_bool"},
+        "is_string_dtype": {"params": "arr_or_dtype", "behavior": "return_bool"},
+        "is_datetime64_any_dtype": {"params": "arr_or_dtype", "behavior": "return_bool"},
+        "is_bool_dtype": {"params": "arr_or_dtype", "behavior": "return_bool"},
+        "is_integer_dtype": {"params": "arr_or_dtype", "behavior": "return_bool"},
+        "is_float_dtype": {"params": "arr_or_dtype", "behavior": "return_bool"},
+        "is_object_dtype": {"params": "arr_or_dtype", "behavior": "return_bool"},
+        "is_list_like": {"params": "obj, allow_sets=True", "behavior": "return_bool"},
+        "is_dict_like": {"params": "obj", "behavior": "return_bool"},
+        "is_scalar": {"params": "val", "behavior": "return_bool"}
+      }
+    },
+    "scipy": {
+      "classes": {},
+      "functions": {}
+    },
+    "PIL.Image": {
+      "classes": {
+        "Image": {
+          "init": "self.size = (0, 0)\nself.mode = 'RGB'",
+          "context_manager": "self",
+          "methods": {
+            "convert": {"params": "self, mode=None, *args, **kwargs", "behavior": "return_fresh", "target_class": "Image"},
+            "resize": {"params": "self, size, *args, **kwargs", "behavior": "return_fresh", "target_class": "Image"},
+            "crop": {"params": "self, box=None", "behavior": "return_fresh", "target_class": "Image"},
+            "rotate": {"params": "self, angle, *args, **kwargs", "behavior": "return_fresh", "target_class": "Image"},
+            "copy": {"params": "self", "behavior": "return_fresh", "target_class": "Image"},
+            "thumbnail": {"params": "self, size, *args, **kwargs", "behavior": "return_none"},
+            "save": {"params": "self, fp, format=None, **params", "behavior": "return_none"},
+            "close": {"params": "self", "behavior": "return_none"}
+          }
+        }
+      },
+      "functions": {
+        "open": {"params": "fp, mode='r', formats=None", "behavior": "return_fresh", "target_class": "Image"},
+        "new": {"params": "mode, size, color=0", "behavior": "return_fresh", "target_class": "Image"},
+        "fromarray": {"params": "obj, mode=None", "behavior": "return_fresh", "target_class": "Image"}
+      }
+    },
+    "PIL.ImageDraw": {
+      "classes": {
+        "ImageDraw": {
+          "init": "self.im = im",
+          "methods": {
+            "rectangle": {"params": "self, xy, *args, **kwargs", "behavior": "return_none"},
+            "text": {"params": "self, xy, text, *args, **kwargs", "behavior": "return_none"},
+            "line": {"params": "self, xy, *args, **kwargs", "behavior": "return_none"}
+          }
+        }
+      },
+      "functions": {
+        "Draw": {"params": "im, mode=None", "behavior": "return_fresh", "target_class": "ImageDraw"}
+      }
+    },
+    "PIL.ImageFilter": {
+      "classes": {
+        "Filter": {},
+        "GaussianBlur": {"bases": ["Filter"], "init": "self.radius = radius"}
+      }
+    },
+    "PIL.ImageOps": {
+      "functions": {
+        "exif_transpose": {"params": "image, *args, **kwargs", "behavior": "return_arg", "arg_index": 0}
+      }
+    },
+    "PIL": {
+      "reexports": {
+        "Image": "PIL.Image",
+        "ImageDraw": "PIL.ImageDraw",
+        "ImageFilter": "PIL.ImageFilter",
+        "ImageOps": "PIL.ImageOps"
+      }
+    },
+    "cv2": {
+      "functions": {
+        "imread": {"params": "filename, *args, **kwargs", "behavior": "return_fresh"},
+        "imwrite": {"params": "filename, img, *args, **kwargs", "behavior": "return_bool"},
+        "cvtColor": {"params": "src, code, *args, **kwargs", "behavior": "return_arg", "arg_index": 0},
+        "resize": {"params": "src, dsize, *args, **kwargs", "behavior": "return_fresh"}
+      }
+    }
+  }
+}
