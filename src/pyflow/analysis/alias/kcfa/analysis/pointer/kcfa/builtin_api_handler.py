@@ -471,17 +471,26 @@ class BuiltinAPIHandler:
             "__floordiv__": self._handle_container_binop,
             "__mod__": self._handle_container_binop,
             "__pow__": self._handle_container_binop,
+            "__and__": self._handle_container_binop,
             "__or__": self._handle_container_binop,
+            "__xor__": self._handle_container_binop,
+            "__lshift__": self._handle_container_binop,
+            "__rshift__": self._handle_container_binop,
             "__iadd__": self._handle_container_inplace_binop,
             "__imul__": self._handle_container_inplace_binop,
             "__ior__": self._handle_container_inplace_binop,
+            "__neg__": self._handle_container_binop,
+            "__pos__": self._handle_container_binop,
+            "__abs__": self._handle_container_binop,
+            "__invert__": self._handle_container_binop,
             "copy": self._handle_container_binop,
             "union": self._handle_container_binop,
             "pop": self._handle_container_pop,
             "send": self._handle_generator_send,
             "throw": self._handle_generic_method,
             "sort": self._handle_list_sort,
-            "reverse": self._handle_generic_method,
+            "reverse": self._handle_no_effect_method,
+            "clear": self._handle_no_effect_method,
             "fromkeys": self._handle_dict_fromkeys,
             "asend": self._handle_async_generator_send,
             # Dict methods
@@ -2667,6 +2676,26 @@ class BuiltinAPIHandler:
             key_var,
             dispatch_key_fn,
         )
+
+    def _handle_no_effect_method(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        method_obj: "BuiltinMethodObject",
+    ) -> List["Constraint"]:
+        """Handle sound in-place container methods returning ``None`` (``clear``, ``reverse``)."""
+        if call.target:
+            none_ctx = self.state.get_variable(scope, context, call.target)
+            none_obj = ConstantObject(context, AllocSite(call.stmt, AllocKind.CONSTANT), None)
+            self.state._worklist.add(
+                (
+                    scope,
+                    NormalNode(none_ctx),
+                    PointsToSet.singleton(none_obj, arena=self.state.arena),
+                )
+            )
+        return []
 
     def _handle_list_sort(
         self,

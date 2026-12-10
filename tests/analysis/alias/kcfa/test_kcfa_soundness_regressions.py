@@ -1958,3 +1958,78 @@ e_for = [c.value for c in Color][0]
         pts = _points(res, name)
         assert any("Tag1()" in obj for obj in pts), name
         assert any("Tag2()" in obj for obj in pts), name
+
+
+def test_simultaneous_swap_and_try_finally_break_continue_ssa():
+    res = PointerAnalysis("""
+class Tag1: pass
+class Tag2: pass
+class Tag3: pass
+
+def swap_locals():
+    a = Tag1()
+    b = Tag2()
+    a, b = b, a
+    return (a, b)
+
+sw = swap_locals()
+sw_a = sw[0]
+sw_b = sw[1]
+
+def break_in_try_finally(flag):
+    x = Tag1()
+    for _ in [1]:
+        try:
+            if flag:
+                x = Tag2()
+                break
+        finally:
+            seen = x
+        x = Tag3()
+    return (seen, x)
+
+bf = break_in_try_finally(True)
+bf_seen = bf[0]
+bf_x = bf[1]
+
+def continue_in_try_finally(flag):
+    x = Tag1()
+    seen = Tag1()
+    for _ in [1, 2]:
+        try:
+            if flag:
+                x = Tag2()
+                continue
+        finally:
+            seen = x
+    return seen
+
+cf_seen = continue_in_try_finally(True)
+""").run()
+
+    assert res.complete is True
+    assert any("Tag2()" in obj for obj in _points(res, "sw_a"))
+    assert any("Tag1()" in obj for obj in _points(res, "sw_b"))
+    assert any("Tag2()" in obj for obj in _points(res, "bf_seen"))
+    assert any("Tag2()" in obj for obj in _points(res, "bf_x"))
+    assert any("Tag2()" in obj for obj in _points(res, "cf_seen"))
+
+
+def test_clear_reverse_and_numeric_unary_bitwise_ops():
+    res = PointerAnalysis("""
+class Tag1: pass
+
+xs = [Tag1()]
+c_res = xs.clear()
+r_res = xs.reverse()
+inv_v = ~5
+neg_v = -5
+pos_v = +5
+bit_v = (3 & 6) | (1 ^ 2) << 1
+""").run()
+
+    assert res.complete is True
+    assert _points(res, "inv_v")
+    assert _points(res, "neg_v")
+    assert _points(res, "pos_v")
+    assert _points(res, "bit_v")

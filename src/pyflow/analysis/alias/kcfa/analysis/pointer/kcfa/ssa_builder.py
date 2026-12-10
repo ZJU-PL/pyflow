@@ -494,6 +494,10 @@ def _build_exception_aware_cfg(
         if isinstance(stmt, Goto):
             if stmt.label is not None:
                 deferred_edges.append((cur_blk, stmt.label))
+                tgt_pos = label_pos.get(stmt.label)
+                for s_pos, e_pos, fin_label in finally_ranges:
+                    if s_pos <= i < e_pos and (tgt_pos is None or not (s_pos <= tgt_pos < e_pos)):
+                        deferred_edges.append((cur_blk, fin_label))
             block_end_kind[cur_blk.idx] = "goto"
             cur_blk = start_next_block(None)
         elif isinstance(stmt, (JumpIfTrue, JumpIfFalse)):

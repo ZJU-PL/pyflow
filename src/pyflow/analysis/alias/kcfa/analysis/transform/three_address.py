@@ -156,23 +156,29 @@ class ThreeAddressTransformer(NodeTransformer):
             and len(texp.elts) == len(value.elts)
             and not has_star(value)
         ):
-            for t, v in zip(texp.elts, value.elts):
+            # Evaluate all RHS elements into fresh temporaries before writing any
+            # LHS target so swaps like ``a, b = b, a`` do not clobber ``a``.
+            staged = []
+            for v in value.elts:
+                tmp_l, tmp_s = self.tmp_gen()
+                ins_rhs = ast.Assign(targets=[tmp_s], value=v)
+                ast.copy_location(ins_rhs, stmt)
+                ass_blk.append(ins_rhs)
+                staged.append(tmp_l)
+            for t, tmp_l in zip(texp.elts, staged):
                 if isinstance(t, ast.Name):
-                    ins = ast.Assign(targets=[t], value=v)
+                    ins = ast.Assign(targets=[t], value=tmp_l)
                     ast.copy_location(ins, stmt)
                     ass_blk.append(ins)
                 elif isinstance(t, ast.Starred):
-                    v = ast.List(elts=[update_ctx(v, Load())], ctx=Load())
-                    ins = ast.Assign(targets=[t.value], value=v)
+                    v_list = ast.List(elts=[update_ctx(tmp_l, Load())], ctx=Load())
+                    ins = ast.Assign(targets=[t.value], value=v_list)
                     ast.copy_location(ins, stmt)
                     ass_blk.append(ins)
                 else:
-                    tmp_l, tmp_s = self.tmp_gen()
-                    ins1 = ast.Assign(targets=[tmp_s], value=v)
-                    ast.copy_location(ins1, stmt)
-                    ins2 = ast.Assign(targets=[t], value=tmp_l)
-                    ast.copy_location(ins2, stmt)
-                    ass_blk.extend([ins1, ins2])
+                    ins = ast.Assign(targets=[t], value=tmp_l)
+                    ast.copy_location(ins, stmt)
+                    ass_blk.append(ins)
         elif destructable(texp):
             if not isinstance(value, ast.Name):
                 v_blk, v_elt = self.split_expr(value)
