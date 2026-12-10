@@ -2038,7 +2038,7 @@ class PointerSolver:
         before = self.state.class_variants(class_obj)
         self.state.refresh_class_variants(class_obj)
         if self.state.class_variants(class_obj) != before:
-            self.state.dependencies.notify_growth(("class-variants", class_obj))
+            self.state.notify_class_variants_growth(class_obj)
         self.state.release_class_binding_if_feasible(class_obj)
         for variant in self.state.class_variants(class_obj):
             self._install_class_variant_hooks(scope, context, class_obj, result_var, variant)
@@ -3143,7 +3143,7 @@ class PointerSolver:
             if track_hydrated:
                 self._hydrated_class_variants[cls_obj].update(variants)
             if state._class_variants[cls_obj] != before:
-                state.dependencies.notify_growth(("class-variants", cls_obj))
+                state.notify_class_variants_growth(cls_obj)
 
         for cls_obj, variants in payload.invalid_class_variants.items():
             state._invalid_class_variants[cls_obj].update(variants)

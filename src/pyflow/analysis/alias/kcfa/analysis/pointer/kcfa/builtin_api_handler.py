@@ -537,6 +537,7 @@ class BuiltinAPIHandler:
             "clear": self._handle_no_effect_method,
             "fromkeys": self._handle_dict_fromkeys,
             "asend": self._handle_async_generator_send,
+            "__subclasses__": self._handle_class_subclasses,
             # Dict methods
             "get": self._handle_dict_get,
             "setdefault": self._handle_dict_setdefault,
@@ -778,6 +779,60 @@ class BuiltinAPIHandler:
                 constraints = self._handle_generic_method(scope, context, call, builtin_obj)
 
         return constraints
+
+    def _handle_class_subclasses(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        method_obj: "BuiltinMethodObject",
+    ) -> List["Constraint"]:
+        """Model ``cls.__subclasses__()`` as a reactive list of direct subclasses."""
+        if not call.target:
+            return []
+        base_cls = getattr(method_obj, "receiver", None)
+        if not isinstance(base_cls, ClassObject):
+            return [
+                AllocConstraint(
+                    target=call.target, alloc_site=AllocSite(stmt=call.stmt, kind=AllocKind.LIST)
+                )
+            ]
+        solver = self._solver
+        if solver is None:
+            return [
+                AllocConstraint(
+                    target=call.target, alloc_site=AllocSite(stmt=call.stmt, kind=AllocKind.LIST)
+                )
+            ]
+
+        target_ctx = self.state.get_variable(scope, context, call.target)
+        list_obj = ListObject(context, AllocSite(stmt=call.stmt, kind=AllocKind.LIST))
+        solver.handle_new_points_to(
+            target_ctx, scope, PointsToSet.singleton(list_obj, arena=self.state.arena)
+        )
+        elem_var = self.state.get_field(scope, context, list_obj, elem())
+        elem_only_var = self.state.get_field(scope, context, list_obj, elem_only())
+
+        def sync() -> None:
+            for candidate, variants in tuple(self.state._class_variants.items()):
+                if candidate is base_cls:
+                    continue
+                if any(
+                    ref.kind is TypeRefKind.USER and ref.target == base_cls
+                    for variant in variants
+                    for ref in variant.effective_bases
+                ):
+                    pts = PointsToSet.singleton(candidate, arena=self.state.arena)
+                    solver.handle_new_points_to(elem_var, scope, pts)
+                    solver.handle_new_points_to(elem_only_var, scope, pts)
+
+        self.state.dependencies.subscribe(
+            ("class-subclasses", scope, context, call, base_cls),
+            (("class-variants-any",),),
+            sync,
+            run_initial=True,
+        )
+        return []
 
     # ===== Container Constructors =====
 

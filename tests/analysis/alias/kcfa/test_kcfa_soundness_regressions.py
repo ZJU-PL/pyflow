@@ -2753,3 +2753,37 @@ if False:
     assert any("AllocKind.STRING" in obj for obj in _points(res, "val"))
     assert any("AllocKind.STRING" in obj for obj in _points(res, "stripped"))
     assert not res.unknown_details()
+
+
+def test_class_subclasses_discovers_direct_subclasses_monotonically():
+    res = PointerAnalysis("""
+class Tag1: pass
+class Tag2: pass
+
+class Base:
+    def m(self):
+        return None
+
+all_subs = Base.__subclasses__()
+
+class First(Base):
+    def m(self):
+        return Tag1()
+
+class Second(Base):
+    def m(self):
+        return Tag2()
+
+first_item = Base.__subclasses__()[0]
+res_indexed = first_item().m()
+res_loop = None
+for sub_cls in all_subs:
+    res_loop = sub_cls().m()
+""").run()
+
+    assert res.complete is True
+    assert not res.unknown_details()
+    for var_name in ("res_indexed", "res_loop"):
+        pts = _points(res, var_name)
+        assert any("Tag1()" in obj for obj in pts), var_name
+        assert any("Tag2()" in obj for obj in pts), var_name

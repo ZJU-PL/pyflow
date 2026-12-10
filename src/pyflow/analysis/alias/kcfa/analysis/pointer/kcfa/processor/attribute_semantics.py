@@ -160,6 +160,24 @@ class AttributeResolver(Processor):
             )
             return True
         if isinstance(base_obj, ClassObject):
+            if field.kind is FieldKind.ATTRIBUTE and field.name == "__subclasses__":
+                solver.handle_new_points_to(
+                    target_ctx,
+                    scope,
+                    PointsToSet.singleton(
+                        BuiltinMethodObject(
+                            context=base_obj.context,
+                            alloc_site=AllocSite(
+                                stmt=f"<builtin_method:__subclasses__:{stable_token(base_obj)}>",
+                                kind=AllocKind.BUILTIN,
+                            ),
+                            method_name="__subclasses__",
+                            receiver=base_obj,
+                        ),
+                        arena=state.arena,
+                    ),
+                )
+                return True
             if field.kind is FieldKind.ATTRIBUTE and field.name in {"__bases__", "__mro__"}:
                 self._install_class_hierarchy_tuple(solver, scope, base_obj, field.name, target_ctx)
                 return True

@@ -904,6 +904,11 @@ class PointerAnalysisState:
         """Compatibility facade for the extracted class service."""
         self.classes.refresh_variants(owner)
 
+    def notify_class_variants_growth(self, owner: "ClassObject") -> None:
+        """Notify owner-specific and global class-hierarchy subscribers."""
+        self.dependencies.notify_growth(("class-variants", owner))
+        self.dependencies.notify_growth(("class-variants-any",))
+
     def class_variants(self, owner: "ClassObject") -> FrozenSet[ClassVariant]:
         """Compatibility facade; semantic clients should use ``classes``."""
         return self.classes.variants(owner)
@@ -1016,7 +1021,7 @@ class PointerAnalysisState:
 
         self._update_singleton_class_hierarchy(owner)
         self.refresh_class_variants(owner)
-        self.dependencies.notify_growth(("class-variants", owner))
+        self.notify_class_variants_growth(owner)
 
         if position < len(owner.effective_base_variables):
             effective_var = owner.effective_base_variables[position]

@@ -115,7 +115,7 @@ class ClassSemantics:
             before = state.class_variants(owner)
             self.refresh_variants(owner)
             if state.class_variants(owner) != before:
-                state.dependencies.notify_growth(("class-variants", owner))
+                state.notify_class_variants_growth(owner)
             state.release_class_binding_if_feasible(owner)
 
         for ref in metaclass_refs:
