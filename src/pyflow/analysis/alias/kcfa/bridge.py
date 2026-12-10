@@ -127,6 +127,30 @@ _DEFAULT_NATIVE_EFFECTS = (
         "arguments": ["*"],
         "exhaustive": True,
     },
+    {
+        # ``asyncio.wait_for(aw, timeout=...)`` returns a coroutine whose awaited
+        # result is ``aw``'s awaited value.
+        "access_path": "asyncio.wait_for",
+        "kind": "wrap_await_argument",
+        "arguments": [0],
+        "exhaustive": True,
+    },
+    {
+        # ``asyncio.shield(aw)`` returns a future whose awaited result is
+        # ``aw``'s awaited value.
+        "access_path": "asyncio.shield",
+        "kind": "wrap_await_argument",
+        "arguments": [0],
+        "exhaustive": True,
+    },
+    {
+        # ``asyncio.to_thread(func, *args, **kwargs)`` runs ``func(*args, **kwargs)``
+        # and returns a coroutine whose awaited value is the call's return value.
+        "access_path": "asyncio.to_thread",
+        "kind": "call_in_awaitable",
+        "arguments": [0],
+        "exhaustive": True,
+    },
 )
 
 __all__ = [

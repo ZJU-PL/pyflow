@@ -71,9 +71,11 @@ from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.pointer_flow_graph import 
     NormalNode,
 )
 from pyflow.analysis.alias.kcfa.ir.ir_statements import (
+    Goto,
     IRAssign,
     IRCall,
     JumpIfFalse,
+    Label,
 )
 from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.points_to_set import PointsToSet
 from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.variable import (
@@ -664,6 +666,9 @@ class BuiltinAPIHandler:
             "callable": self._handle_callable,
             # Side-effect-only functions whose result carries no capability
             "print": self._handle_print,
+            "input": self._handle_input,
+            "exit": self._handle_generic_precise,
+            "quit": self._handle_generic_precise,
             # Scalar helpers whose results never carry a capability
             "sum": self._handle_sum,
             "min": self._handle_min_max,
@@ -2626,6 +2631,37 @@ class BuiltinAPIHandler:
                 and candidate.test.id == guard_name
             ):
                 return True
+            elif (
+                guard_name is not None
+                and isinstance(candidate, Goto)
+                and candidate.label is not None
+            ):
+                # Loop-back ``next(..., sentinel)`` ends with ``goto loop_head``
+                # right back to the ``Label`` before ``if not guard goto exit``.
+                target_idx = getattr(candidate.label, "idx", None)
+                label_pos = next(
+                    (
+                        i
+                        for i, stmt in enumerate(statements)
+                        if isinstance(stmt, Label)
+                        and (
+                            stmt is candidate.label
+                            or (target_idx is not None and stmt.idx == target_idx)
+                        )
+                    ),
+                    None,
+                )
+                if label_pos is not None:
+                    for follow in statements[label_pos + 1 : label_pos + 4]:
+                        if isinstance(follow, Label):
+                            continue
+                        if (
+                            isinstance(follow, JumpIfFalse)
+                            and isinstance(follow.test, ast.Name)
+                            and follow.test.id == guard_name
+                        ):
+                            return True
+                        break
         return False
 
     def _handle_enumerate(
@@ -3679,6 +3715,19 @@ class BuiltinAPIHandler:
     ) -> List["Constraint"]:
         """Handle print(*args): its result is ``None`` and carries no capability."""
         return self._handle_generic_builtin(scope, context, call, "print")
+
+    def _handle_input(
+        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
+    ) -> List["Constraint"]:
+        """Handle ``input(prompt=...)`` returning a ``str``."""
+        constraints: List["Constraint"] = []
+        if call.args:
+            self._install_user_special_method_call(scope, context, call, call.args[0], "__str__")
+            self._install_user_special_method_call(scope, context, call, call.args[0], "__repr__")
+        if call.target:
+            alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.STRING)
+            constraints.append(AllocConstraint(target=call.target, alloc_site=alloc_site))
+        return constraints
 
     def _handle_sum(
         self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"

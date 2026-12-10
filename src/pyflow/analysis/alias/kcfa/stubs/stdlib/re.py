@@ -36,6 +36,10 @@ class Match:
     def expand(self, template):
         return template
 
+    @classmethod
+    def __class_getitem__(cls, item):
+        return cls
+
 
 class Pattern:
     def __init__(self, pattern, flags=0):
@@ -73,6 +77,10 @@ class Pattern:
     def subn(self, repl, string, count=0):
         result = self.sub(repl, string, count)
         return (result, 1)
+
+    @classmethod
+    def __class_getitem__(cls, item):
+        return cls
 
 
 def compile(pattern, flags=0):

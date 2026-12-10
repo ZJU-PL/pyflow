@@ -1866,11 +1866,12 @@ cnt = collections.Counter(["x"])
 """).run()
 
     assert res.complete is True
-    for name in ("cm_a", "cm_b", "cm_vals"):
-        pts = _points(res, name)
-        assert any("Tag1()" in obj for obj in pts), name
-        assert any("Tag2()" in obj for obj in pts), name
-        assert any("Tag3()" in obj for obj in pts), name
+    assert any("Tag1()" in obj for obj in _points(res, "cm_a"))
+    assert any("Tag2()" in obj for obj in _points(res, "cm_b"))
+    cm_vals_pts = _points(res, "cm_vals")
+    assert any("Tag1()" in obj for obj in cm_vals_pts)
+    assert any("Tag2()" in obj for obj in cm_vals_pts)
+    assert any("Tag3()" in obj for obj in cm_vals_pts)
 
 
 def test_zip_map_and_min_max_preserve_starred_iterable_elements():
@@ -2584,3 +2585,171 @@ r_q2 = urllib.parse.urlencode([("k", "v")])
     assert any("AllocKind.CONSTANT" in obj for obj in _points(res, "r_tm_fold"))
     assert any("AllocKind.STRING" in obj for obj in _points(res, "r_q1"))
     assert any("AllocKind.STRING" in obj for obj in _points(res, "r_q2"))
+
+
+def test_for_loop_sentinel_does_not_leak_none_or_trigger_spurious_callee_empty():
+    res = PointerAnalysis("""
+try:
+    from nonexistent_pkg import option
+except ImportError:
+    option = lambda name: (lambda fn: fn)
+
+def id_fn(v):
+    return v
+
+def apply(f):
+    decorators = [option("a"), option("b")]
+    for d in decorators:
+        f = d(f)
+    return f
+
+@apply
+def g():
+    return id_fn
+
+for item in [id_fn]:
+    loop_res = item
+
+after_res = g()
+""").run()
+
+    loop_pts = _points(res, "loop_res")
+    assert any("id_fn" in obj for obj in loop_pts)
+    assert not any("= None@" in obj for obj in loop_pts)
+    assert not [u for u in res.unknown_details() if u.get("kind") == "callee_empty"]
+
+
+def test_class_bases_and_mro_attributes_resolve_hierarchies():
+    res = PointerAnalysis("""
+class Base:
+    pass
+
+class Mid(Base):
+    pass
+
+class Leaf(Mid):
+    pass
+
+class MyStr(str):
+    pass
+
+class Plain:
+    pass
+
+leaf_b0 = Leaf.__bases__[0]
+leaf_m1 = Leaf.__mro__[1]
+leaf_mro_all = [c for c in Leaf.__mro__][0]
+mystr_b0 = MyStr.__bases__[0]
+plain_b0 = Plain.__bases__[0]
+""").run()
+
+    assert res.complete is True
+    assert any("class Mid" in obj for obj in _points(res, "leaf_b0"))
+    assert any("class Mid" in obj for obj in _points(res, "leaf_m1"))
+    mro_all = _points(res, "leaf_mro_all")
+    assert any("class Leaf" in obj for obj in mro_all)
+    assert any("class Mid" in obj for obj in mro_all)
+    assert any("class Base" in obj for obj in mro_all)
+    assert any("<builtin_function 'str'>" in obj for obj in _points(res, "mystr_b0"))
+    assert any("<builtin_function 'object'>" in obj for obj in _points(res, "plain_b0"))
+
+
+def test_contextlib_abstract_managers_nullcontext_and_re_class_getitem():
+    res = PointerAnalysis("""
+import contextlib
+import re
+
+class Tag1: pass
+class Tag2: pass
+
+Pat = re.Pattern[str]
+Mat = re.Match[str]
+
+class MyCM(contextlib.AbstractContextManager):
+    def __enter__(self):
+        return Tag1()
+
+with MyCM() as cm_val:
+    pass
+
+with contextlib.nullcontext(Tag2()) as nc_val:
+    pass
+
+class MyACM(contextlib.AbstractAsyncContextManager):
+    async def __aenter__(self):
+        return Tag1()
+
+async def run_async():
+    async with MyACM() as acm_val:
+        return acm_val
+
+async_coro = run_async()
+""").run()
+
+    assert res.complete is True
+    assert any("Tag1()" in obj for obj in _points(res, "cm_val"))
+    assert any("Tag2()" in obj for obj in _points(res, "nc_val"))
+    assert not res.unknown_details()
+
+
+def test_asyncio_gather_starred_wait_for_shield_and_to_thread():
+    res = PointerAnalysis("""
+import asyncio
+
+class Tag1: pass
+class Tag2: pass
+class Tag3: pass
+
+def worker(fn, arg):
+    return fn(arg)
+
+def cb(v):
+    return v
+
+async def c1():
+    return Tag1()
+
+async def c2():
+    return Tag2()
+
+async def main():
+    coros = [c1(), c2()]
+    g = await asyncio.gather(*coros)
+    g_elem = g[0]
+    wf = await asyncio.wait_for(c1(), timeout=1.0)
+    sh = await asyncio.shield(c2())
+    th = await asyncio.to_thread(worker, cb, Tag3())
+    return g_elem, wf, sh, th
+
+res_tuple = asyncio.run(main())
+""").run()
+
+    assert res.complete is True
+    g_pts = _points(res, "g_elem")
+    assert any("Tag1()" in obj for obj in g_pts)
+    assert any("Tag2()" in obj for obj in g_pts)
+    assert any("Tag1()" in obj for obj in _points(res, "wf"))
+    assert any("Tag2()" in obj for obj in _points(res, "sh"))
+    assert any("Tag3()" in obj for obj in _points(res, "th"))
+
+
+def test_input_exit_and_quit_builtins_are_modeled():
+    res = PointerAnalysis("""
+class Prompt:
+    def __init__(self, label):
+        self.label = label
+
+    def __str__(self):
+        return self.label
+
+val = input(Prompt("name: "))
+stripped = val.strip()
+if False:
+    exit(0)
+    quit(1)
+""").run()
+
+    assert res.complete is True
+    assert any("AllocKind.STRING" in obj for obj in _points(res, "val"))
+    assert any("AllocKind.STRING" in obj for obj in _points(res, "stripped"))
+    assert not res.unknown_details()

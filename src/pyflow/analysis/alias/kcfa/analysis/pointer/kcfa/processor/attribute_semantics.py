@@ -6,7 +6,7 @@ the interception hooks used by ``__getattribute__``, ``__getattr__``, and
 """
 
 import ast
-from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Optional, Set, Tuple
 
 from .processor import Processor
 from ..constraints import (
@@ -25,7 +25,9 @@ from ..heap_model import (
     FieldKind,
     attr,
     dynamic_attr,
+    elem,
     is_dunder_name,
+    key,
     unknown,
 )
 from ..object import (
@@ -43,10 +45,11 @@ from ..object import (
     NativeObject,
     SlotDescriptorObject,
     SuperObject,
+    TupleObject,
 )
 from ..points_to_set import PointsToSet
 from ..builtin_types import BUILTIN_EXCEPTION_NAMES
-from ..type_ref import TypeRefKind
+from ..type_ref import TypeRef, TypeRefKind
 from ..stable_key import stable_token
 from ..pointer_flow_graph import (
     ClassBindingNode,
@@ -107,6 +110,8 @@ class AttributeResolver(Processor):
         self._active_getters = set()
         self._pending_getter_callbacks = {}
         self._descriptor_magic_watchers = {}
+        self._class_hierarchy_tuples: Dict[Tuple[ClassObject, str], TupleObject] = {}
+        self._class_hierarchy_tuple_subscriptions: Set[Tuple[ClassObject, str]] = set()
 
     def handle_field_read(
         self,
@@ -155,6 +160,9 @@ class AttributeResolver(Processor):
             )
             return True
         if isinstance(base_obj, ClassObject):
+            if field.kind is FieldKind.ATTRIBUTE and field.name in {"__bases__", "__mro__"}:
+                self._install_class_hierarchy_tuple(solver, scope, base_obj, field.name, target_ctx)
+                return True
             if field.kind is FieldKind.ATTRIBUTE and self._install_metadata(
                 solver, scope, base_obj, field, target_ctx
             ):
@@ -302,6 +310,81 @@ class AttributeResolver(Processor):
             PointsToSet.singleton(const, arena=solver.state.arena),
         )
         return True
+
+    def _resolve_type_ref_object(
+        self, solver: "PointerSolver", base_obj: ClassObject, type_ref: TypeRef
+    ) -> Optional["AbstractObject"]:
+        if type_ref.kind is TypeRefKind.USER and isinstance(type_ref.target, ClassObject):
+            return type_ref.target
+        if type_ref.target is not None:
+            return type_ref.target
+        if type_ref.kind is TypeRefKind.BUILTIN and type_ref.name:
+            if type_ref.name in solver.BUILTIN_FUNCTIONS:
+                return ObjectFactory.create_builtin_function(type_ref.name, base_obj.context)
+            return ObjectFactory.create_builtin_class(type_ref.name, base_obj.context)
+        return None
+
+    def _install_class_hierarchy_tuple(
+        self,
+        solver: "PointerSolver",
+        scope: "Scope",
+        base_obj: ClassObject,
+        attr_name: str,
+        target_ctx: "Ctx[Any]",
+    ) -> None:
+        """Expose ``cls.__bases__`` and ``cls.__mro__`` as reactive tuples."""
+        state = solver.state
+        cache_key = (base_obj, attr_name)
+        tuple_obj = self._class_hierarchy_tuples.get(cache_key)
+        if tuple_obj is None:
+            tuple_obj = TupleObject(
+                base_obj.context,
+                AllocSite(f"<class-{attr_name}:{stable_token(base_obj)}>", AllocKind.TUPLE),
+            )
+            self._class_hierarchy_tuples[cache_key] = tuple_obj
+
+        solver.handle_new_points_to(
+            target_ctx,
+            scope,
+            PointsToSet.singleton(tuple_obj, arena=state.arena),
+        )
+
+        if cache_key in self._class_hierarchy_tuple_subscriptions:
+            return
+        self._class_hierarchy_tuple_subscriptions.add(cache_key)
+        elem_var = state.get_field(base_obj.container_scope, base_obj.context, tuple_obj, elem())
+
+        def sync() -> None:
+            state.classes.refresh_variants(base_obj)
+            variants = state.classes.variants(base_obj)
+            sequences = []
+            for variant in variants:
+                if attr_name == "__mro__":
+                    sequences.append(variant.mro)
+                elif variant.effective_bases:
+                    sequences.append(variant.effective_bases)
+                elif not base_obj.base_variables:
+                    sequences.append((TypeRef.builtin("object"),))
+            if not sequences and attr_name == "__mro__":
+                sequences.append((TypeRef.user(base_obj), TypeRef.builtin("object")))
+            for sequence in sequences:
+                for index, ref in enumerate(sequence):
+                    obj = self._resolve_type_ref_object(solver, base_obj, ref)
+                    if obj is None:
+                        continue
+                    pts = PointsToSet.singleton(obj, arena=state.arena)
+                    idx_var = state.get_field(
+                        base_obj.container_scope, base_obj.context, tuple_obj, key(index)
+                    )
+                    solver.handle_new_points_to(idx_var, base_obj.container_scope, pts)
+                    solver.handle_new_points_to(elem_var, base_obj.container_scope, pts)
+
+        state.dependencies.subscribe(
+            ("class-hierarchy-tuple", base_obj, attr_name),
+            (("class-variants", base_obj),),
+            sync,
+            run_initial=True,
+        )
 
     @staticmethod
     def _class_declares(class_obj: ClassObject, name: str) -> bool:

@@ -222,6 +222,8 @@ class PointerSolver:
         "super",
         "print",
         "input",
+        "exit",
+        "quit",
         "open",
         "eval",
         "exec",
@@ -4289,25 +4291,56 @@ class PointerSolver:
                         alloc_site=AllocSite(call.call_site.statement, AllocKind.LIST),
                     ),
                 )
-                for index, argument in enumerate(self._native_effect_variables(call, effect)):
+                seq_args = []
+                selectors = effect.get("arguments", ())
+                if "*" in selectors:
+                    seq_args.extend(call.iter_args())
+                    seq_args.extend(
+                        (variable, kw_name is None) for kw_name, variable in call.kwargs
+                    )
+                else:
+                    seq_args.extend(
+                        (arg, False) for arg in self._native_effect_variables(call, effect)
+                    )
+                for index, (argument, is_starred) in enumerate(seq_args):
                     elem_var = self.variable_factory.make_variable(
                         f"$await_seq@{call.call_site.short_id()}@{index}",
                         VariableKind.TEMPORARY,
                     )
-                    self.add_constraint(
-                        scope,
-                        context,
-                        LoadConstraint(
-                            base=argument,
-                            field=attr("$await_result"),
-                            target=elem_var,
-                        ),
-                    )
-                    self.add_constraint(
-                        scope,
-                        context,
-                        LoadConstraint(base=argument, field=elem(), target=elem_var),
-                    )
+                    if is_starred:
+                        star_item_var = self.variable_factory.make_variable(
+                            f"$await_star@{call.call_site.short_id()}@{index}",
+                            VariableKind.TEMPORARY,
+                        )
+                        self.add_constraint(
+                            scope,
+                            context,
+                            LoadConstraint(base=argument, field=elem(), target=star_item_var),
+                        )
+                        self.add_constraint(
+                            scope,
+                            context,
+                            LoadConstraint(
+                                base=star_item_var,
+                                field=attr("$await_result"),
+                                target=elem_var,
+                            ),
+                        )
+                    else:
+                        self.add_constraint(
+                            scope,
+                            context,
+                            LoadConstraint(
+                                base=argument,
+                                field=attr("$await_result"),
+                                target=elem_var,
+                            ),
+                        )
+                        self.add_constraint(
+                            scope,
+                            context,
+                            LoadConstraint(base=argument, field=elem(), target=elem_var),
+                        )
                     self.add_constraint(
                         scope,
                         context,
@@ -4322,6 +4355,94 @@ class PointerSolver:
                         source=results_var,
                     ),
                 )
+            elif kind == "wrap_await_argument" and call.target is not None:
+                self.add_constraint(
+                    scope,
+                    context,
+                    AllocConstraint(
+                        target=call.target,
+                        alloc_site=AllocSite(call.call_site.statement, AllocKind.COROUTINE),
+                    ),
+                )
+                for index, argument in enumerate(self._native_effect_variables(call, effect)):
+                    wrapped_var = self.variable_factory.make_variable(
+                        f"$wrap_await@{call.call_site.short_id()}@{index}",
+                        VariableKind.TEMPORARY,
+                    )
+                    self.add_constraint(
+                        scope,
+                        context,
+                        LoadConstraint(
+                            base=argument,
+                            field=attr("$await_result"),
+                            target=wrapped_var,
+                        ),
+                    )
+                    self.add_constraint(
+                        scope,
+                        context,
+                        StoreConstraint(
+                            base=call.target,
+                            field=attr("$await_result"),
+                            source=wrapped_var,
+                        ),
+                    )
+            elif kind == "call_in_awaitable" and call.args:
+                func_var = call.args[0]
+                is_first_starred = bool(call.starred and call.starred[0])
+                forwarded_args = call.args[1:] if not is_first_starred else ()
+                forwarded_starred = call.starred[1:] if not is_first_starred else ()
+                result_var = (
+                    self.variable_factory.make_variable(
+                        f"$to_thread_res@{call.call_site.short_id()}",
+                        VariableKind.TEMPORARY,
+                    )
+                    if call.target is not None
+                    else None
+                )
+                if is_first_starred:
+                    callee_elem = self.variable_factory.make_variable(
+                        f"$to_thread_callee@{call.call_site.short_id()}",
+                        VariableKind.TEMPORARY,
+                    )
+                    self.add_constraint(
+                        scope,
+                        context,
+                        LoadConstraint(base=func_var, field=elem(), target=callee_elem),
+                    )
+                    func_var = callee_elem
+                    forwarded_args = call.args
+                    forwarded_starred = call.starred
+                self.add_constraint(
+                    scope,
+                    context,
+                    CallConstraint(
+                        callee=func_var,
+                        args=forwarded_args,
+                        kwargs=call.kwargs,
+                        target=result_var,
+                        call_site=call.call_site,
+                        starred=forwarded_starred,
+                    ),
+                )
+                if call.target is not None and result_var is not None:
+                    self.add_constraint(
+                        scope,
+                        context,
+                        AllocConstraint(
+                            target=call.target,
+                            alloc_site=AllocSite(call.call_site.statement, AllocKind.COROUTINE),
+                        ),
+                    )
+                    self.add_constraint(
+                        scope,
+                        context,
+                        StoreConstraint(
+                            base=call.target,
+                            field=attr("$await_result"),
+                            source=result_var,
+                        ),
+                    )
             elif kind == "await_argument" and target is not None:
                 # ``asyncio.run(coro)`` returns the awaited coroutine value.
                 for argument in self._native_effect_variables(call, effect):
