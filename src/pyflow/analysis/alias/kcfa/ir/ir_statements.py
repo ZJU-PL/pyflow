@@ -47,7 +47,7 @@ def _ensure_locations(node: ast.AST) -> None:
         ast.fix_missing_locations(node)
 
 
-class IRStatement(ABC):
+class IRStatement:
     """Abstract base for every normalized IR node emitted after TAC lowering."""
 
     @abstractmethod
@@ -1459,7 +1459,7 @@ class IRPhi(AbstractIRAssign):
             self.lval = renamer.visit(self.lval)
 
 
-class IRScope(ABC):
+class IRScope:
     """Base scope metadata shared by modules, classes, and functions."""
 
     _is_ir_scope = True

@@ -421,11 +421,13 @@ class PointerSolver:
         self._installed_class_owner_hooks = set()
         self._published_type_new = set()
         self._scheduled_optional_calls = set()
+        self._dead_guarded_vars = set()
         self._installed_slot_descriptors = set()
         self._expanded_dynamic_code = set()
         self._widened_points_to_nodes = set()
         self._enum_members_installed = set()
         self._enum_bound_classes = set()
+        self._opaque_isinstance_classes = set()
         self._enum_member_names = defaultdict(set)
         self._dataclass_field_names = defaultdict(set)
         self._native_effects_ref = None
@@ -606,6 +608,8 @@ class PointerSolver:
         self.processor.handle_new_constraint(self, scope, constraint)
 
         if isinstance(constraint, CopyConstraint):
+            self.state._static_constraints.append((scope, context, constraint))
+        elif isinstance(constraint, GuardNarrowConstraint):
             self.state._static_constraints.append((scope, context, constraint))
         elif isinstance(constraint, AllocConstraint):
             self.state._static_constraints.append((scope, context, constraint))
@@ -959,6 +963,27 @@ class PointerSolver:
         bases = attribute_bases.get(constraint.callee.name)
         return bool(bases) and bool(bases & super_names)
 
+    def _is_guard_pruned_callee(
+        self, scope: "Scope", constraint: "CallConstraint", callee: Ctx[Any]
+    ) -> bool:
+        """Return True when ``callee`` stems from a branch guard proven false in ``scope``."""
+        if not self._dead_guarded_vars:
+            return False
+        if callee in self._dead_guarded_vars:
+            return True
+        for sc, c in self.state.constraints.all():
+            if sc is not scope:
+                continue
+            if isinstance(c, AttrReadConstraint) and c.target == constraint.callee:
+                base_ctx = self.state.get_variable(scope, scope.context, c.base)
+                if base_ctx in self._dead_guarded_vars:
+                    return True
+            elif isinstance(c, CopyConstraint) and c.target == constraint.callee:
+                src_ctx = self.state.get_variable(scope, scope.context, c.source)
+                if src_ctx in self._dead_guarded_vars:
+                    return True
+        return False
+
     def _record_empty_callees(self) -> None:
         """Make unresolved calls fail-visible after the points-to fixpoint."""
         seen = set()
@@ -986,6 +1011,8 @@ class PointerSolver:
                 continue
             callee = self.state.get_variable(scope, scope.context, constraint.callee)
             if not self.state.get_points_to(callee).is_empty():
+                continue
+            if self._is_guard_pruned_callee(scope, constraint, callee):
                 continue
             key = (scope, constraint)
             if key in seen:
@@ -1222,6 +1249,8 @@ class PointerSolver:
             self._apply_alloc(scope, context, constraint)
         elif isinstance(constraint, CopyConstraint):
             self._apply_copy(scope, context, constraint)
+        elif isinstance(constraint, GuardNarrowConstraint):
+            self._apply_guard_narrow(scope, context, constraint)
 
     def _apply_constraint(
         self, scope: "Scope", variable: Ctx[Any], constraint: "Constraint", diff: "PointsToSet"
@@ -1244,6 +1273,212 @@ class PointerSolver:
         src = self.state.get_variable(scope, context, c.source)
         tgt = self.state.get_variable(scope, context, c.target)
         self.state._add_var_points_flow(src, tgt)
+
+    def _object_matches_guard_types(
+        self, obj: AbstractObject, allowed_types: Tuple[AbstractObject, ...]
+    ) -> bool:
+        """Conservatively test whether ``obj`` can satisfy ``isinstance(obj, allowed_types)``."""
+        if not allowed_types:
+            return True
+        if not all(isinstance(t, (ClassObject, BuiltinClassObject)) for t in allowed_types):
+            return True
+        if not isinstance(
+            obj,
+            (
+                InstanceObject,
+                BuiltinInstanceObject,
+                ConstantObject,
+                ListObject,
+                TupleObject,
+                DictObject,
+                SetObject,
+            ),
+        ):
+            # Preserve NativeObject, AllocKind.UNKNOWN, AbstractObject, functions, etc.
+            return True
+        builtin_names = {t.builtin_name for t in allowed_types if isinstance(t, BuiltinClassObject)}
+        class_objs = {t for t in allowed_types if isinstance(t, ClassObject)}
+        if "object" in builtin_names:
+            return True
+
+        if isinstance(obj, InstanceObject):
+            for cls_obj in class_objs:
+                if cls_obj in self._opaque_isinstance_classes:
+                    return True
+                if getattr(getattr(cls_obj.ir, "stmt", None), "_pyflow_protocol", False):
+                    return True
+                for variant in self.state.class_variants(cls_obj):
+                    if variant.widened or variant.metaclass.is_opaque:
+                        return True
+                    if variant.metaclass.kind is TypeRefKind.USER and isinstance(
+                        variant.metaclass.target, ClassObject
+                    ):
+                        for m_var in self.state.class_variants(variant.metaclass.target):
+                            for m_ref in m_var.mro:
+                                if (
+                                    m_ref.kind is TypeRefKind.USER
+                                    and isinstance(m_ref.target, ClassObject)
+                                    and "__instancecheck__"
+                                    in m_ref.target.ir.get_definitely_declared_names()
+                                ):
+                                    return True
+                    for ref in variant.mro:
+                        if getattr(
+                            getattr(getattr(ref, "target", None), "ir", None), "stmt", None
+                        ) is not None and getattr(ref.target.ir.stmt, "_pyflow_protocol", False):
+                            return True
+                        ref_name = (
+                            ref.target.ir.get_qualname()
+                            if ref.target is not None and hasattr(ref.target, "ir")
+                            else ref.name
+                        )
+                        if ref_name and ref_name.rsplit(".", 1)[-1] == "Protocol":
+                            return True
+            variants = self.state.class_variants(obj.class_obj)
+            if not variants:
+                return True
+            for variant in variants:
+                for ref in variant.mro:
+                    if ref.target in class_objs:
+                        return True
+                    if ref.kind.name == "BUILTIN" and ref.name in builtin_names:
+                        return True
+            return False
+
+        obj_builtin: Optional[str] = None
+        if isinstance(obj, BuiltinInstanceObject):
+            obj_builtin = obj.builtin_type
+        elif isinstance(obj, ConstantObject):
+            obj_builtin = type(obj.value).__name__
+        elif isinstance(obj, ListObject):
+            obj_builtin = "list"
+        elif isinstance(obj, TupleObject):
+            obj_builtin = "tuple"
+        elif isinstance(obj, DictObject):
+            obj_builtin = "dict"
+        elif isinstance(obj, SetObject):
+            obj_builtin = "set"
+
+        if obj_builtin is None:
+            return True
+        if obj_builtin in builtin_names:
+            return True
+        if obj_builtin == "bool" and "int" in builtin_names:
+            return True
+        return False
+
+    def _is_callable_object(self, obj: AbstractObject) -> bool:
+        """Conservatively test whether ``obj`` can satisfy ``callable(obj)``."""
+        if isinstance(
+            obj,
+            (
+                ConstantObject,
+                ListObject,
+                TupleObject,
+                DictObject,
+                SetObject,
+            ),
+        ):
+            return False
+        if isinstance(obj, BuiltinInstanceObject):
+            return obj.builtin_type not in {
+                "str",
+                "int",
+                "float",
+                "bool",
+                "bytes",
+                "slice",
+                "range",
+                "frozenset",
+            }
+        if isinstance(obj, InstanceObject):
+            if self.state._field_accesses.get((obj.class_obj, attr("__call__"))) is not None:
+                return True
+            variants = self.state.class_variants(obj.class_obj)
+            if not variants:
+                return True
+            for variant in variants:
+                if variant.widened or variant.metaclass.is_opaque:
+                    return True
+                if variant.metaclass.kind is TypeRefKind.USER and isinstance(
+                    variant.metaclass.target, ClassObject
+                ):
+                    for m_var in self.state.class_variants(variant.metaclass.target):
+                        if m_var.widened:
+                            return True
+                        for m_ref in m_var.mro:
+                            if (
+                                m_ref.kind is TypeRefKind.USER
+                                and isinstance(m_ref.target, ClassObject)
+                                and "__call__" in m_ref.target.ir.get_definitely_declared_names()
+                            ):
+                                return True
+                for ref in variant.mro:
+                    if ref.target is not None and isinstance(ref.target, ClassObject):
+                        if "__call__" in ref.target.ir.get_definitely_declared_names():
+                            return True
+                    elif ref.kind.name == "BUILTIN":
+                        if ref.name in {"type", "function"}:
+                            return True
+                    else:
+                        return True
+            return False
+        return True
+
+    def _apply_guard_narrow(
+        self, scope: "Scope", context: "AbstractContext", c: "GuardNarrowConstraint"
+    ) -> None:
+        """Propagate source objects through a dominated branch guard filter."""
+        src = self.state.get_variable(scope, context, c.source)
+        tgt = self.state.get_variable(scope, context, c.target)
+        if not c.exclude_none and not c.type_vars and not c.require_callable:
+            self.state._add_var_points_flow(src, tgt)
+            return
+
+        type_ctxs = tuple(self.state.get_variable(scope, context, tv) for tv in c.type_vars)
+        seen_forwarded: Set[AbstractObject] = set()
+
+        def forward() -> None:
+            src_pts = self.state.get_points_to(src)
+            if not src_pts:
+                return
+            allowed: List[AbstractObject] = []
+            types_ready = True
+            for t_ctx in type_ctxs:
+                t_pts = self.state.get_points_to(t_ctx)
+                if not t_pts:
+                    types_ready = False
+                    break
+                allowed.extend(t_pts)
+            allowed_tuple = tuple(allowed) if types_ready else ()
+
+            batch: List[AbstractObject] = []
+            for obj in src_pts:
+                if obj in seen_forwarded:
+                    continue
+                if c.exclude_none and isinstance(obj, ConstantObject) and obj.value is None:
+                    continue
+                if c.require_callable and not self._is_callable_object(obj):
+                    continue
+                if allowed_tuple and not self._object_matches_guard_types(obj, allowed_tuple):
+                    continue
+                seen_forwarded.add(obj)
+                batch.append(obj)
+            if batch:
+                self._dead_guarded_vars.discard(tgt)
+                self.handle_new_points_to(
+                    tgt, scope, PointsToSet.from_objects(batch, arena=self.state.arena)
+                )
+            elif not seen_forwarded:
+                self._dead_guarded_vars.add(tgt)
+
+        deps = (src, *type_ctxs) if type_ctxs else (src,)
+        self.state.dependencies.subscribe(
+            ("guard-narrow", scope, context, c),
+            deps,
+            forward,
+            run_initial=True,
+        )
 
     def _apply_alloc(self, scope: "Scope", context: "AbstractContext", c: "AllocConstraint"):
         """Apply allocation constraint: target = new Object."""

@@ -46,7 +46,7 @@ from ..stable_key import stable_token
 from ..type_ref import ClassConstructionKind, TypeRefKind
 from ..builtin_types import BUILTIN_EXCEPTION_NAMES
 from pyflow.analysis.alias.kcfa.graph.call_graph import CallEdge, CallKind
-from pyflow.analysis.alias.kcfa.ir.ir_statements import IRFunc, IRAssign
+from pyflow.analysis.alias.kcfa.ir.ir_statements import IRFunc, IRAssign, IRRaise, IRCatchException
 
 if TYPE_CHECKING:
     from ..pointer_flow_graph import NormalNode
@@ -176,7 +176,7 @@ class PythonCallService(Processor):
             and builtin_name == "__class_getitem__"
             and isinstance(
                 getattr(builtin_obj, "receiver", None),
-                (BuiltinClassObject, BuiltinFunctionObject),
+                (BuiltinClassObject, BuiltinFunctionObject, ClassObject),
             )
         ):
             precise = True
@@ -1488,6 +1488,76 @@ class PythonCallService(Processor):
             parts.append(remainder)
         return ".".join(part for part in parts if part)
 
+    def _connect_call_return_target(
+        self,
+        solver: "PointerSolver",
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        ret_var: Ctx[Any],
+    ) -> None:
+        """Connect ``ret_var`` to ``call.target``, unwrapping bare stub ``_decorator`` closures."""
+        target_var = solver.state.get_variable(scope, context, call.target)
+        if not (
+            call.target is not None
+            and "_bare_decorated@" in call.target.name
+            and len(call.args) == 1
+        ):
+            solver.state._add_var_points_flow(ret_var, target_var)
+            return
+
+        state = solver.state
+        unwrap_var = solver.variable_factory.make_variable(
+            f"$bare_dec_closure@{call.call_site.short_id()}"
+        )
+        unwrap_ctx = state.get_variable(scope, context, unwrap_var)
+        seen_rets: set = set()
+
+        def route_bare_decorator_return() -> None:
+            passthrough: list = []
+            wrappers: list = []
+            for obj in state.get_points_to(ret_var):
+                if obj in seen_rets:
+                    continue
+                seen_rets.add(obj)
+                if (
+                    isinstance(obj, FunctionObject)
+                    and obj.ir.name == "_decorator"
+                    and len(getattr(obj.ir.args, "args", ())) == 1
+                ):
+                    wrappers.append(obj)
+                else:
+                    passthrough.append(obj)
+            if passthrough:
+                solver.handle_new_points_to(
+                    target_var, scope, PointsToSet.from_objects(passthrough, arena=state.arena)
+                )
+            if wrappers:
+                solver.handle_new_points_to(
+                    unwrap_ctx, scope, PointsToSet.from_objects(wrappers, arena=state.arena)
+                )
+                unwrap_key = ("bare-dec-closure-unwrap", scope, context, call)
+                if unwrap_key not in solver._scheduled_optional_calls:
+                    solver._scheduled_optional_calls.add(unwrap_key)
+                    solver.add_constraint(
+                        scope,
+                        context,
+                        CallConstraint(
+                            callee=unwrap_var,
+                            args=(call.args[0],),
+                            kwargs=(),
+                            target=call.target,
+                            call_site=call.call_site,
+                        ),
+                    )
+
+        state.dependencies.subscribe(
+            ("bare-dec-return-route", scope, context, call, ret_var),
+            (ret_var,),
+            route_bare_decorator_return,
+            run_initial=True,
+        )
+
     @staticmethod
     def _connect_raised_exception(
         solver, caller_scope, caller_context, callee_scope, callee_context
@@ -1503,11 +1573,36 @@ class PythonCallService(Processor):
         caller_caught_var = solver.state.get_variable(caller_scope, caller_context, caller_caught)
         solver.state._add_var_points_flow(callee_raised_var, caller_caught_var)
 
+        caller_ir = getattr(caller_scope, "stmt", None)
+        callee_ir = getattr(callee_scope, "stmt", None)
+        scope_mgr = getattr(solver.state, "scope_manager", None)
+        if caller_ir is not None and scope_mgr is not None:
+            caller_has_catch = any(
+                isinstance(st, IRCatchException) for st in scope_mgr.get_ir(caller_ir, "ir") or ()
+            )
+            if not caller_has_catch:
+                caller_raised = solver.variable_factory.make_variable(
+                    "$raised_exception", VariableKind.TEMPORARY
+                )
+                caller_raised_var = solver.state.get_variable(
+                    caller_scope, caller_context, caller_raised
+                )
+                solver.state._add_var_points_flow(callee_raised_var, caller_raised_var)
+
         callee_caught = solver.variable_factory.make_variable(
             "$caught_exception", VariableKind.TEMPORARY
         )
-        callee_caught_var = solver.state.get_variable(callee_scope, callee_context, callee_caught)
-        solver.state._add_var_points_flow(caller_caught_var, callee_caught_var)
+        has_bare_raise = False
+        if callee_ir is not None and scope_mgr is not None:
+            for st in scope_mgr.get_ir(callee_ir, "ir") or ():
+                if isinstance(st, IRRaise) and st.exc is None:
+                    has_bare_raise = True
+                    break
+        if has_bare_raise:
+            callee_caught_var = solver.state.get_variable(
+                callee_scope, callee_context, callee_caught
+            )
+            solver.state._add_var_points_flow(caller_caught_var, callee_caught_var)
 
     def _handle_method_call(
         self,
@@ -1554,6 +1649,12 @@ class PythonCallService(Processor):
             lambda: self._handle_method_call(solver, scope, context, call, method_obj),
         ):
             return True
+
+        if isinstance(holder_obj, ClassObject) and func_ir.get_qualname() in {
+            "abc.ABCMeta.register",
+            "abc.ABC.register",
+        }:
+            solver._opaque_isinstance_classes.add(holder_obj)
 
         if self._handle_bare_method_decorator_call(
             solver, scope, context, call, method_obj, holder_obj
@@ -1647,8 +1748,7 @@ class PythonCallService(Processor):
         if call.target:
             ret = solver.variable_factory.make_variable("$return", VariableKind.TEMPORARY)
             ret_var = solver.state.get_variable(callee_scope, call_context, ret)
-            target_var = solver.state.get_variable(scope, context, call.target)
-            solver.state._add_var_points_flow(ret_var, target_var)
+            self._connect_call_return_target(solver, scope, context, call, ret_var)
 
         self._connect_raised_exception(solver, scope, context, callee_scope, call_context)
 
@@ -1802,7 +1902,7 @@ class PythonCallService(Processor):
                     f"  Target var scope (result): {target_var.scope.stmt.get_qualname() if hasattr(target_var.scope.stmt, 'get_qualname') else target_var.scope.stmt}, context={target_var.context}"
                 )
                 logger.info(f"  Call target var: {call.target.name}, kind={call.target.kind}")
-            solver.state._add_var_points_flow(ret_var, target_var)
+            self._connect_call_return_target(solver, scope, context, call, ret_var)
 
         self._connect_raised_exception(solver, scope, context, callee_scope, call_context)
 

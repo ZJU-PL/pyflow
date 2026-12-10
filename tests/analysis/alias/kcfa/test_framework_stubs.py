@@ -7,8 +7,10 @@ from pathlib import Path
 
 from pyflow.analysis.alias.kcfa import PointerAnalysis
 from pyflow.analysis.alias.kcfa.stubs.generator import (
+    DEFAULT_CONFIG_ROOT,
     check_framework_stubs_up_to_date,
     compile_native_effects,
+    extract_alias_spec_from_package,
     generate_framework_stubs,
     synthesize_framework_modules,
 )
@@ -834,3 +836,103 @@ sec = Security(get_user)
     assert not result.unknown_details()
     assert result.points_to("sess")
     assert result.points_to("sec")
+
+
+def test_manimlib_star_import_and_scene_methods() -> None:
+    result = PointerAnalysis("""
+from manimlib.imports import *
+
+class Intro(Scene):
+    def construct(self):
+        sq = Square().shift(UP).set_color(BLUE)
+        self.play(ShowCreation(sq))
+        return sq
+
+res = Intro().construct()
+""").run()
+
+    assert result.complete
+    assert not result.unknown_details()
+    assert result.points_to("res")
+
+
+def test_pyi_container_union_and_relative_imports(tmp_path: Path) -> None:
+    cfg_root = tmp_path / "config"
+    (cfg_root / "alias").mkdir(parents=True)
+    pyi_pkg = tmp_path / "pyi" / "pkg"
+    pyi_pkg.mkdir(parents=True)
+    (pyi_pkg / "__init__.pyi").write_text("", encoding="utf-8")
+    (pyi_pkg / "models.pyi").write_text(
+        "class Item:\n" "    def tag(self) -> str: ...\n",
+        encoding="utf-8",
+    )
+    (pyi_pkg / "client.pyi").write_text(
+        "from typing import Optional\n"
+        "from .models import Item\n"
+        "class LocalBox:\n"
+        "    def ping(self) -> str: ...\n"
+        "class Session:\n"
+        "    def get_boxes(self) -> list[LocalBox] | None: ...\n"
+        "    def get_box_map(self) -> dict[str, LocalBox]: ...\n"
+        "def maybe_box() -> Optional[LocalBox]: ...\n"
+        "def make_item() -> Item | None: ...\n"
+        "def make_items() -> list[Item]: ...\n",
+        encoding="utf-8",
+    )
+    stub_dir = tmp_path / "stubs"
+    generate_framework_stubs(
+        stub_dir,
+        config_root=cfg_root,
+        include_sibling_configs=False,
+        pyi_roots=[tmp_path / "pyi"],
+    )
+    entry = tmp_path / "app.py"
+    entry.write_text(
+        "from pkg.client import Session, make_items, maybe_box\n"
+        "s = Session()\n"
+        "boxes = s.get_boxes()\n"
+        "first_tag = boxes[0].ping()\n"
+        "bmap = s.get_box_map()\n"
+        "mapped_tag = bmap['k'].ping()\n"
+        "single = maybe_box()\n"
+        "single_tag = single.ping()\n"
+        "item_tag = make_items()[0].tag()\n",
+        encoding="utf-8",
+    )
+    result = PointerAnalysis.from_project(
+        entry,
+        project_path=tmp_path,
+        framework_stub_paths=[stub_dir],
+    ).run()
+
+    assert result.complete
+    assert not result.unknown_details()
+    assert result.points_to("first_tag")
+    assert result.points_to("mapped_tag")
+    assert result.points_to("single_tag")
+    assert result.points_to("item_tag")
+
+
+def test_extract_alias_spec_from_package(tmp_path: Path) -> None:
+    import jsonschema
+
+    pkg = tmp_path / "samplelib"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text(
+        "class Service:\n"
+        "    def __enter__(self):\n"
+        "        return self\n"
+        "    def __exit__(self, *args):\n"
+        "        return None\n"
+        "    def run(self) -> str:\n"
+        "        return 'ok'\n"
+        "def connect(url: str) -> Service:\n"
+        "    return Service()\n",
+        encoding="utf-8",
+    )
+    spec = extract_alias_spec_from_package(pkg, "samplelib")
+    schema = json.loads((DEFAULT_CONFIG_ROOT / "alias" / "framework-model.schema.json").read_text())
+    jsonschema.validate(instance=spec, schema=schema)
+    mod = spec["modules"]["samplelib"]
+    assert mod["classes"]["Service"]["context_manager"] == "self"
+    assert mod["functions"]["connect"]["target_class"] == "Service"

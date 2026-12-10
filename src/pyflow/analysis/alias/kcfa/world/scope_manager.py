@@ -149,6 +149,13 @@ class ScopeManager:
             # also implies that this exact filename was cached.
             self.file2mod[filename] = existing
             return existing
+        if os.path.isdir(filename):
+            m_ast = ast.Module(body=[], type_ignores=[])
+            mod = IRModule(ns.to_str(), m_ast, ns.get_name(), filename)
+            self.scopes.add(mod)
+            self.names2scope[mod.get_qualname()] = mod
+            self.file2mod[filename] = mod
+            return mod
         if not os.path.isfile(filename):
             return None
         from pyflow.frontend.source import read_python_source

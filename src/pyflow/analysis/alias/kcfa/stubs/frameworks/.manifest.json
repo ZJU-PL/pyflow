@@ -1,6 +1,6 @@
 {
-  "config_digest": "91210b2ea3326461df90a21d856763dff1e30334631542ebb1a26bb31e391fe0",
-  "module_count": 396,
+  "config_digest": "662ea9db4045279d4fbaeb18c2043f55fd7fd6b5572fc4265a4ac1e1f3bd14a8",
+  "module_count": 399,
   "modules": {
     "IPython": "IPython/__init__.py",
     "IPython.display": "IPython/display.py",
@@ -199,6 +199,9 @@
     "loguru": "loguru.py",
     "lxml": "lxml/__init__.py",
     "lxml.etree": "lxml/etree.py",
+    "manimlib": "manimlib/__init__.py",
+    "manimlib.constants": "manimlib/constants.py",
+    "manimlib.imports": "manimlib/imports.py",
     "markupsafe": "markupsafe.py",
     "matplotlib": "matplotlib/__init__.py",
     "matplotlib.axes": "matplotlib/axes.py",

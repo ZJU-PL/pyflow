@@ -227,6 +227,27 @@ class NamespaceManager:
             return False
         return True
 
+    @staticmethod
+    def _is_pep420_package_dir(rootpath: str, parts: Sequence[str]) -> bool:
+        """Return whether ``rootpath/parts`` is a PEP 420 namespace package directory."""
+        if not parts:
+            return False
+        dir_path = os.path.join(rootpath, *parts)
+        if not os.path.isdir(dir_path) or not NamespaceManager._has_exact_case_path(
+            rootpath, parts
+        ):
+            return False
+        try:
+            for entry in os.listdir(dir_path):
+                if entry.startswith(".") or entry == "__pycache__":
+                    continue
+                full = os.path.join(dir_path, entry)
+                if entry.endswith(".py") or os.path.isdir(full):
+                    return True
+        except OSError:
+            return False
+        return False
+
     def find_ns_in_path(self, paths: List[str], ns: Namespace) -> Optional[str]:
         file_parts = [*ns.names[:-1], f"{ns.names[-1]}.py"]
         dir_parts = [*ns.names, "__init__.py"]
@@ -237,6 +258,9 @@ class NamespaceManager:
             dir_path = ns.to_dirpath(rootpath=path)
             if os.path.isfile(dir_path) and self._has_exact_case_path(path, dir_parts):
                 return self._cache_ns_path(ns, dir_path)
+        for path in paths:
+            if self._is_pep420_package_dir(path, ns.names):
+                return self._cache_ns_path(ns, os.path.join(path, *ns.names))
         if ns.base() in builtin_module_names():
             return self._cache_ns_path(ns, f"__builtin__.{ns.base()}")
         return None
@@ -359,28 +383,45 @@ class NamespaceManager:
         Returns:
             Tuple[Namespace, str]: Namespace and path of the imported module
         """
-        if self.ns2path[cur_ns].endswith("__init__.py"):
+        if self.ns2path[cur_ns].endswith("__init__.py") or os.path.isdir(self.ns2path[cur_ns]):
             level -= 1
         rel_ns = cur_ns.relative_ns(module.split("."), level)
         root_path = get_root(self.ns2path[cur_ns], cur_ns.names)
         rel_ns_file = rel_ns.to_filepath(root_path)
-        if os.path.isfile(rel_ns_file):
+        if os.path.isfile(rel_ns_file) and self._has_exact_case_path(
+            root_path, [*rel_ns.names[:-1], f"{rel_ns.names[-1]}.py"]
+        ):
             return rel_ns, self._cache_ns_path(rel_ns, rel_ns_file)
 
         rel_ns_dir_init = rel_ns.to_dirpath(root_path)
         rel_ns_dir = os.path.dirname(rel_ns_dir_init)
-        if os.path.isfile(rel_ns_dir_init) or (name and os.path.isdir(rel_ns_dir)):
+        has_rel_init = os.path.isfile(rel_ns_dir_init) and self._has_exact_case_path(
+            root_path, [*rel_ns.names, "__init__.py"]
+        )
+        has_rel_pep420 = self._is_pep420_package_dir(root_path, rel_ns.names)
+        if has_rel_init or (name and (has_rel_pep420 or os.path.isdir(rel_ns_dir))):
             succ_rel_ns = rel_ns.next_ns([name])
             succ_file = succ_rel_ns.to_filepath(root_path)
-            if os.path.isfile(succ_file):
+            if os.path.isfile(succ_file) and self._has_exact_case_path(
+                root_path, [*succ_rel_ns.names[:-1], f"{succ_rel_ns.names[-1]}.py"]
+            ):
                 return succ_rel_ns, self._cache_ns_path(succ_rel_ns, succ_file)
 
             succ_init = succ_rel_ns.to_dirpath(root_path)
-            if os.path.isfile(succ_init):
+            if os.path.isfile(succ_init) and self._has_exact_case_path(
+                root_path, [*succ_rel_ns.names, "__init__.py"]
+            ):
                 return succ_rel_ns, self._cache_ns_path(succ_rel_ns, succ_init)
 
-            if os.path.isfile(rel_ns_dir_init):
+            if self._is_pep420_package_dir(root_path, succ_rel_ns.names):
+                return succ_rel_ns, self._cache_ns_path(
+                    succ_rel_ns, os.path.join(root_path, *succ_rel_ns.names)
+                )
+
+            if has_rel_init:
                 return rel_ns, self._cache_ns_path(rel_ns, rel_ns_dir_init)
+            if has_rel_pep420:
+                return rel_ns, self._cache_ns_path(rel_ns, os.path.join(root_path, *rel_ns.names))
 
         return None
 

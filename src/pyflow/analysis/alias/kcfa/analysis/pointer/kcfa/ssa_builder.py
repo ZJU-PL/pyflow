@@ -355,6 +355,9 @@ class _SSABlock:
     is_exit: bool = False
     is_return_exit: bool = False
     reachable: bool = False
+    branch_true: Optional["_SSABlock"] = None
+    branch_false: Optional["_SSABlock"] = None
+    branch_stmt: Optional[IRStatement] = None
 
     def __hash__(self) -> int:
         return self.idx
@@ -392,6 +395,9 @@ class SSAScopePlan:
     phi_copies: Tuple[Tuple[Variable, Variable, Optional[IRStatement]], ...]
     module_publish_copies: Tuple[Tuple[Variable, Variable, Optional[IRStatement]], ...]
     live_variables: Dict[str, FrozenSet[Variable]]
+    guard_copies: Tuple[
+        Tuple[Variable, Variable, bool, Tuple[Variable, ...], bool, Optional[IRStatement]], ...
+    ] = ()
 
 
 def _build_exception_aware_cfg(
@@ -449,6 +455,7 @@ def _build_exception_aware_cfg(
 
     block_end_kind: Dict[int, str] = {}
     deferred_edges: List[Tuple[_SSABlock, Label]] = []
+    deferred_branches: List[Tuple[_SSABlock, bool, Label, _SSABlock, IRStatement]] = []
 
     def link(src: _SSABlock, tgt: _SSABlock) -> None:
         if tgt not in src.succs:
@@ -501,9 +508,14 @@ def _build_exception_aware_cfg(
             block_end_kind[cur_blk.idx] = "goto"
             cur_blk = start_next_block(None)
         elif isinstance(stmt, (JumpIfTrue, JumpIfFalse)):
+            branch_src = cur_blk
             if stmt.label is not None:
                 deferred_edges.append((cur_blk, stmt.label))
             cur_blk = start_next_block(cur_blk)
+            if stmt.label is not None:
+                deferred_branches.append(
+                    (branch_src, isinstance(stmt, JumpIfTrue), stmt.label, cur_blk, stmt)
+                )
         elif isinstance(stmt, IRReturn):
             cur_blk.is_return_exit = True
             cur_blk.is_exit = True
@@ -528,6 +540,16 @@ def _build_exception_aware_cfg(
         tgt_blk = label_to_block.get(tgt_label)
         if tgt_blk is not None:
             link(src_blk, tgt_blk)
+    for src_blk, is_jump_true, tgt_label, fallthrough_blk, b_stmt in deferred_branches:
+        tgt_blk = label_to_block.get(tgt_label)
+        if tgt_blk is not None and tgt_blk is not fallthrough_blk:
+            if is_jump_true:
+                src_blk.branch_true = tgt_blk
+                src_blk.branch_false = fallthrough_blk
+            else:
+                src_blk.branch_true = fallthrough_blk
+                src_blk.branch_false = tgt_blk
+            src_blk.branch_stmt = b_stmt
 
     # Compute reachability & Reverse Postorder from entry_blk.
     visited: Set[_SSABlock] = set()
@@ -556,6 +578,48 @@ def _build_exception_aware_cfg(
         blk.succs = [s for s in blk.succs if s in visited]
 
     return rpo_blocks, entry_blk
+
+
+_MODULE_CONST_CACHE: Dict[Tuple[int, int], Tuple[FrozenSet[str], Dict[str, Tuple[str, ...]]]] = {}
+
+
+def _extract_module_const_info(
+    mod_scope: IRModule, scope_manager
+) -> Tuple[FrozenSet[str], Dict[str, Tuple[str, ...]]]:
+    mod_stmts = scope_manager.get_ir(mod_scope, "ir") or ()
+    cache_key = (id(mod_scope), len(mod_stmts))
+    cached = _MODULE_CONST_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    assign_counts: Dict[str, int] = defaultdict(int)
+    for st in mod_stmts:
+        for s_name in _statement_stores(st, mod_scope, scope_manager):
+            assign_counts[s_name] += 1
+    none_consts: Set[str] = set()
+    tuple_consts: Dict[str, Tuple[str, ...]] = {}
+    for st in mod_stmts:
+        if not isinstance(st, IRAssign):
+            continue
+        targets = st.get_lvals() if hasattr(st, "get_lvals") else getattr(st.stmt, "targets", ())
+        if len(targets) != 1 or not isinstance(targets[0], ast.Name):
+            continue
+        lhs = targets[0].id
+        if assign_counts.get(lhs, 0) != 1:
+            continue
+        rval = st.get_rval()
+        if isinstance(rval, ast.Constant) and rval.value is None:
+            none_consts.add(lhs)
+        elif (
+            isinstance(rval, ast.Tuple)
+            and rval.elts
+            and all(isinstance(e, ast.Name) for e in rval.elts)
+        ):
+            tuple_consts[lhs] = tuple(e.id for e in rval.elts)
+    result = (frozenset(none_consts), tuple_consts)
+    if len(_MODULE_CONST_CACHE) > 256:
+        _MODULE_CONST_CACHE.clear()
+    _MODULE_CONST_CACHE[cache_key] = result
+    return result
 
 
 def build_ssa_scope_plan(
@@ -855,10 +919,216 @@ def build_ssa_scope_plan(
                         frames.append(("resolve", pred))
                 _run_var_stack(var_name, frames)
 
+    none_const_names: Set[str] = set()
+    tuple_class_names: Dict[str, Tuple[str, ...]] = {}
+    if not is_module and scope_manager is not None:
+        parent = getattr(scope_manager, "father", {}).get(scope)
+        while parent is not None and not isinstance(parent, IRModule):
+            parent = getattr(scope_manager, "father", {}).get(parent)
+        if isinstance(parent, IRModule):
+            mod_nones, mod_tuples = _extract_module_const_info(parent, scope_manager)
+            none_const_names.update(mod_nones)
+            tuple_class_names.update(mod_tuples)
+
+    assign_counts: Dict[str, int] = defaultdict(int)
+    for st in statements:
+        for s_name in _statement_stores(st, scope, scope_manager):
+            assign_counts[s_name] += 1
+    for st in statements:
+        if not isinstance(st, IRAssign):
+            continue
+        targets = st.get_lvals() if hasattr(st, "get_lvals") else getattr(st.stmt, "targets", ())
+        if len(targets) != 1 or not isinstance(targets[0], ast.Name):
+            continue
+        lhs = targets[0].id
+        if assign_counts.get(lhs, 0) != 1:
+            continue
+        rval = st.get_rval()
+        if isinstance(rval, ast.Constant) and rval.value is None:
+            none_const_names.add(lhs)
+        elif (
+            isinstance(rval, ast.Tuple)
+            and rval.elts
+            and all(isinstance(e, ast.Name) for e in rval.elts)
+        ):
+            tuple_class_names[lhs] = tuple(e.id for e in rval.elts)
+
+    def _is_none_expr(expr: ast.expr) -> bool:
+        return (isinstance(expr, ast.Constant) and expr.value is None) or (
+            isinstance(expr, ast.Name) and expr.id in none_const_names
+        )
+
+    def _merge_guard_maps(
+        base_map: Dict[Tuple[str, int], Tuple[bool, Tuple[Tuple[str, int], ...], bool]],
+        extra_map: Dict[Tuple[str, int], Tuple[bool, Tuple[Tuple[str, int], ...], bool]],
+    ) -> Dict[Tuple[str, int], Tuple[bool, Tuple[Tuple[str, int], ...], bool]]:
+        merged = dict(base_map)
+        for gk, (g_excl, g_types, g_call) in extra_map.items():
+            if gk in merged:
+                p_excl, p_types, p_call = merged[gk]
+                merged[gk] = (
+                    p_excl or g_excl,
+                    g_types if g_types else p_types,
+                    p_call or g_call,
+                )
+            else:
+                merged[gk] = (g_excl, g_types, g_call)
+        return merged
+
+    def _extract_edge_branch_guards(
+        blk: _SSABlock,
+    ) -> Tuple[
+        Dict[Tuple[str, int], Tuple[bool, Tuple[Tuple[str, int], ...], bool]],
+        Dict[Tuple[str, int], Tuple[bool, Tuple[Tuple[str, int], ...], bool]],
+        Optional[str],
+    ]:
+        if (
+            blk.branch_stmt is None
+            or blk.branch_true is None
+            or blk.branch_false is None
+            or blk.branch_true is blk.branch_false
+        ):
+            return {}, {}, None
+        test_expr = getattr(blk.branch_stmt, "test", None)
+        if not isinstance(test_expr, ast.Name):
+            return {}, {}, None
+        cond_name = test_expr.id
+
+        def _guard_entry(
+            var_name: str,
+            search_blk: _SSABlock,
+            excl_none: bool,
+            cls_names: Tuple[str, ...],
+            req_callable: bool = False,
+        ) -> Dict[Tuple[str, int], Tuple[bool, Tuple[Tuple[str, int], ...], bool]]:
+            if var_name not in eligible_vars:
+                return {}
+            var_ver = resolve_ver(var_name, read_variable(var_name, search_blk))
+            if var_ver == UNDEF:
+                return {}
+            type_vers: List[Tuple[str, int]] = []
+            for cn in cls_names:
+                if cn in eligible_vars:
+                    tv = resolve_ver(cn, read_variable(cn, search_blk))
+                    if tv == UNDEF:
+                        return {}
+                    type_vers.append((cn, tv))
+                else:
+                    type_vers.append((cn, ENTRY_VER))
+            return {(var_name, var_ver): (excl_none, tuple(type_vers), req_callable)}
+
+        def _guards_from_var(var_sym: str, search_blk: _SSABlock, depth: int = 0) -> Tuple[
+            Dict[Tuple[str, int], Tuple[bool, Tuple[Tuple[str, int], ...], bool]],
+            Dict[Tuple[str, int], Tuple[bool, Tuple[Tuple[str, int], ...], bool]],
+        ]:
+            if depth > 4:
+                return {}, {}
+            def_stmt: Optional[IRStatement] = None
+            stmts_slice = search_blk.stmts[:-1] if search_blk is blk else search_blk.stmts
+            for idx_s, cand in reversed(stmts_slice):
+                if var_sym in raw_rpo_stmts_stores.get(idx_s, ()):
+                    def_stmt = cand
+                    break
+
+            if def_stmt is None:
+                # Handle short-circuit ``and`` join blocks where one pred failed on var_sym.
+                if (
+                    search_blk is blk
+                    and len(blk.preds) > 1
+                    and all(p in processed_blocks for p in blk.preds)
+                ):
+                    non_false_preds = [
+                        p for p in blk.preds if var_sym not in edge_false_vars.get((p, blk), ())
+                    ]
+                    if len(non_false_preds) == 1:
+                        pred = non_false_preds[0]
+                        pred_t, _ = _guards_from_var(var_sym, pred, depth + 1)
+                        # Only keep predicates from block_guards[pred] (plus pred edge)
+                        # since blk's active_guards already dropped them at merge.
+                        inherited = dict(block_guards.get(pred, {}))
+                        if (pred, blk) in edge_guards:
+                            inherited = _merge_guard_maps(inherited, edge_guards[(pred, blk)])
+                        return _merge_guard_maps(inherited, pred_t), {}
+                return _guard_entry(var_sym, search_blk, True, ()), {}
+
+            if isinstance(def_stmt, IRCopy):
+                src_expr = def_stmt.get_rval() if hasattr(def_stmt, "get_rval") else None
+                if isinstance(src_expr, ast.Name):
+                    return _guards_from_var(src_expr.id, search_blk, depth + 1)
+                return {}, {}
+
+            if isinstance(def_stmt, IRAssign):
+                rval = def_stmt.get_rval()
+                if (
+                    isinstance(rval, ast.Compare)
+                    and len(rval.ops) == 1
+                    and len(rval.comparators) == 1
+                ):
+                    op = rval.ops[0]
+                    left, right = rval.left, rval.comparators[0]
+                    target_name: Optional[str] = None
+                    if isinstance(left, ast.Name) and _is_none_expr(right):
+                        target_name = left.id
+                    elif isinstance(right, ast.Name) and _is_none_expr(left):
+                        target_name = right.id
+                    if target_name is not None:
+                        if isinstance(op, ast.IsNot):
+                            return _guard_entry(target_name, search_blk, True, ()), {}
+                        if isinstance(op, ast.Is):
+                            return {}, _guard_entry(target_name, search_blk, True, ())
+                elif isinstance(rval, ast.UnaryOp) and isinstance(rval.op, ast.Not):
+                    if isinstance(rval.operand, ast.Name):
+                        sub_t, sub_f = _guards_from_var(rval.operand.id, search_blk, depth + 1)
+                        return sub_f, sub_t
+            elif (
+                isinstance(def_stmt, IRCall)
+                and def_stmt.get_func_name() == "isinstance"
+                and "isinstance" not in eligible_vars
+            ):
+                call_args = def_stmt.get_args()
+                if len(call_args) == 2 and not call_args[0][1] and not call_args[1][1]:
+                    var_name, cls_arg = call_args[0][0], call_args[1][0]
+                    if not (var_name.startswith("<Constant: ") and var_name.endswith(">")):
+                        if cls_arg in tuple_class_names:
+                            return (
+                                _guard_entry(
+                                    var_name, search_blk, False, tuple_class_names[cls_arg]
+                                ),
+                                {},
+                            )
+                        if cls_arg.isidentifier() and cls_arg not in none_const_names:
+                            return _guard_entry(var_name, search_blk, False, (cls_arg,)), {}
+            elif (
+                isinstance(def_stmt, IRCall)
+                and def_stmt.get_func_name() == "callable"
+                and "callable" not in eligible_vars
+            ):
+                call_args = def_stmt.get_args()
+                if len(call_args) == 1 and not call_args[0][1]:
+                    var_name = call_args[0][0]
+                    if not (var_name.startswith("<Constant: ") and var_name.endswith(">")):
+                        return _guard_entry(var_name, search_blk, True, (), req_callable=True), {}
+            return {}, {}
+
+        t_map, f_map = _guards_from_var(cond_name, blk)
+        return t_map, f_map, cond_name
+
     processed_blocks: Set[_SSABlock] = set()
     raw_stmt_reads: Dict[int, Dict[str, int]] = {}
     raw_stmt_writes: Dict[int, Dict[str, int]] = {}
+    raw_guard_reads: Dict[
+        Tuple[int, str],
+        Tuple[int, bool, Tuple[Tuple[str, int], ...], bool, Optional[IRStatement]],
+    ] = {}
     raw_module_escapes: List[Tuple[str, int, IRStatement]] = []
+    block_guards: Dict[
+        _SSABlock, Dict[Tuple[str, int], Tuple[bool, Tuple[Tuple[str, int], ...], bool]]
+    ] = {}
+    edge_guards: Dict[
+        Tuple[_SSABlock, _SSABlock],
+        Dict[Tuple[str, int], Tuple[bool, Tuple[Tuple[str, int], ...], bool]],
+    ] = {}
+    edge_false_vars: Dict[Tuple[_SSABlock, _SSABlock], Set[str]] = defaultdict(set)
 
     def _irfunc_reads_scope_on_def(func_stmt: IRFunc) -> bool:
         if func_stmt.decorator_list:
@@ -876,11 +1146,47 @@ def build_ssa_scope_plan(
     for blk in rpo_blocks:
         if all(p in processed_blocks for p in blk.preds):
             seal_block(blk)
+        active_guards: Dict[Tuple[str, int], Tuple[bool, Tuple[Tuple[str, int], ...], bool]] = {}
+        if blk.preds and all(p in processed_blocks for p in blk.preds):
+            incoming_maps: List[
+                Dict[Tuple[str, int], Tuple[bool, Tuple[Tuple[str, int], ...], bool]]
+            ] = []
+            for p in blk.preds:
+                merged = _merge_guard_maps(block_guards.get(p, {}), edge_guards.get((p, blk), {}))
+                incoming_maps.append(merged)
+            if len(incoming_maps) == 1:
+                active_guards = incoming_maps[0]
+            elif incoming_maps:
+                common_keys = set(incoming_maps[0]).intersection(*incoming_maps[1:])
+                for gk in common_keys:
+                    c_excl = all(m[gk][0] for m in incoming_maps)
+                    first_types = incoming_maps[0][gk][1]
+                    c_types = (
+                        first_types
+                        if all(m[gk][1] == first_types for m in incoming_maps[1:])
+                        else ()
+                    )
+                    c_call = all(m[gk][2] for m in incoming_maps)
+                    if c_excl or c_types or c_call:
+                        active_guards[gk] = (c_excl, c_types, c_call)
+        block_guards[blk] = active_guards
+
         for stmt_idx, stmt in blk.stmts:
             reads_here: Dict[str, int] = {}
             for load_name in raw_rpo_stmts_loads[stmt_idx]:
                 if load_name in eligible_vars:
-                    reads_here[load_name] = read_variable(load_name, blk)
+                    read_ver = read_variable(load_name, blk)
+                    reads_here[load_name] = read_ver
+                    r_ver = resolve_ver(load_name, read_ver)
+                    g_fact = active_guards.get((load_name, r_ver))
+                    if g_fact is not None:
+                        raw_guard_reads[(stmt_idx, load_name)] = (
+                            read_ver,
+                            g_fact[0],
+                            g_fact[1],
+                            g_fact[2],
+                            stmt,
+                        )
             if reads_here:
                 raw_stmt_reads[stmt_idx] = reads_here
 
@@ -941,6 +1247,14 @@ def build_ssa_scope_plan(
             if writes_here:
                 raw_stmt_writes[stmt_idx] = writes_here
 
+        if blk.branch_true is not None and blk.branch_false is not None:
+            t_guard, f_guard, cond_sym = _extract_edge_branch_guards(blk)
+            if t_guard:
+                edge_guards[(blk, blk.branch_true)] = t_guard
+            if f_guard:
+                edge_guards[(blk, blk.branch_false)] = f_guard
+            if cond_sym is not None:
+                edge_false_vars[(blk, blk.branch_false)].add(cond_sym)
         processed_blocks.add(blk)
 
     for blk in rpo_blocks:
@@ -1020,6 +1334,48 @@ def build_ssa_scope_plan(
         stmt_reads[stmt_idx] = {
             name: make_ssa_var(name, resolve_ver(name, ver)) for name, ver in reads.items()
         }
+
+    guard_copies_list: List[
+        Tuple[Variable, Variable, bool, Tuple[Variable, ...], bool, Optional[IRStatement]]
+    ] = []
+    guard_var_cache: Dict[Tuple[Variable, bool, Tuple[Variable, ...], bool], Variable] = {}
+    for (stmt_idx, name), (
+        raw_ver,
+        excl_none,
+        type_vers,
+        req_callable,
+        site,
+    ) in raw_guard_reads.items():
+        ver = resolve_ver(name, raw_ver)
+        if ver == UNDEF:
+            continue
+        src_var = make_ssa_var(name, ver)
+        resolved_types: List[Variable] = []
+        valid_types = True
+        for t_name, t_ver in type_vers:
+            if t_name in eligible_vars:
+                rtv = resolve_ver(t_name, t_ver)
+                if rtv == UNDEF:
+                    valid_types = False
+                    break
+                resolved_types.append(make_ssa_var(t_name, rtv))
+            else:
+                resolved_types.append(variable_factory.make_variable(t_name, resolve_kind(t_name)))
+        type_tuple = tuple(resolved_types) if valid_types else ()
+        if not excl_none and not type_tuple and not req_callable:
+            continue
+        cache_key = (src_var, excl_none, type_tuple, req_callable)
+        tgt_var = guard_var_cache.get(cache_key)
+        if tgt_var is None:
+            tgt_var = variable_factory.make_variable(
+                f"$guard@{name}@{len(guard_var_cache)}",
+                eligible_vars[name],
+                ssa_version=None,
+            )
+            guard_var_cache[cache_key] = tgt_var
+            guard_copies_list.append((src_var, tgt_var, excl_none, type_tuple, req_callable, site))
+        if stmt_idx in stmt_reads and name in stmt_reads[stmt_idx]:
+            stmt_reads[stmt_idx][name] = tgt_var
 
     stmt_writes: Dict[int, Dict[str, Variable]] = {}
     for stmt_idx, writes in raw_stmt_writes.items():
@@ -1121,4 +1477,5 @@ def build_ssa_scope_plan(
         phi_copies=tuple(phi_copies_list),
         module_publish_copies=tuple(module_publish_list),
         live_variables=live_variables,
+        guard_copies=tuple(guard_copies_list),
     )

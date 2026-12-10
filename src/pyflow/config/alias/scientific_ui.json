@@ -11,7 +11,8 @@
     "safetensors",
     "onnxruntime",
     "gradio",
-    "streamlit"
+    "streamlit",
+    "manimlib"
   ],
   "derive_from_configs": [],
   "modules": {
@@ -243,6 +244,111 @@
         "cache_data": {"params": "func=None, *args, **kwargs", "behavior": "decorator_wrapper"},
         "cache_resource": {"params": "func=None, *args, **kwargs", "behavior": "decorator_wrapper"}
       }
+    },
+    "manimlib": {
+      "globals": {
+        "UP": "0.0",
+        "DOWN": "0.0",
+        "LEFT": "0.0",
+        "RIGHT": "0.0",
+        "ORIGIN": "0.0",
+        "IN": "0.0",
+        "OUT": "0.0",
+        "PI": "3.141592653589793",
+        "TAU": "6.283185307179586",
+        "DEGREES": "0.017453292519943295",
+        "BLUE": "'#58C4DD'",
+        "RED": "'#FC6255'",
+        "GREEN": "'#83C167'",
+        "YELLOW": "'#FFFF00'",
+        "WHITE": "'#FFFFFF'",
+        "BLACK": "'#000000'"
+      },
+      "classes": {
+        "Mobject": {
+          "init": "*args, **kwargs",
+          "methods": {
+            "shift": {"params": "self, *vectors", "behavior": "return_self"},
+            "move_to": {"params": "self, point_or_mobject, *args, **kwargs", "behavior": "return_self"},
+            "next_to": {"params": "self, mobject_or_point, *args, **kwargs", "behavior": "return_self"},
+            "scale": {"params": "self, scale_factor, **kwargs", "behavior": "return_self"},
+            "rotate": {"params": "self, angle, *args, **kwargs", "behavior": "return_self"},
+            "set_color": {"params": "self, color, *args, **kwargs", "behavior": "return_self"},
+            "set_fill": {"params": "self, color=None, opacity=None, *args, **kwargs", "behavior": "return_self"},
+            "set_stroke": {"params": "self, color=None, width=None, *args, **kwargs", "behavior": "return_self"},
+            "copy": {"params": "self", "behavior": "return_self"},
+            "add": {"params": "self, *mobjects", "behavior": "return_self"},
+            "remove": {"params": "self, *mobjects", "behavior": "return_self"}
+          }
+        },
+        "VMobject": {"bases": ["Mobject"]},
+        "Group": {"bases": ["Mobject"]},
+        "VGroup": {"bases": ["VMobject"]},
+        "Dot": {"bases": ["VMobject"]},
+        "Line": {"bases": ["VMobject"]},
+        "Arrow": {"bases": ["Line"]},
+        "Circle": {"bases": ["VMobject"]},
+        "Square": {"bases": ["VMobject"]},
+        "Rectangle": {"bases": ["VMobject"]},
+        "Text": {"bases": ["VMobject"]},
+        "Tex": {"bases": ["VMobject"]},
+        "TexText": {"bases": ["VMobject"]},
+        "MathTex": {"bases": ["VMobject"]},
+        "Animation": {"init": "self.mobject = mobject"},
+        "FadeIn": {"bases": ["Animation"]},
+        "FadeOut": {"bases": ["Animation"]},
+        "Write": {"bases": ["Animation"]},
+        "ShowCreation": {"bases": ["Animation"]},
+        "Create": {"bases": ["Animation"]},
+        "Transform": {"bases": ["Animation"]},
+        "ReplacementTransform": {"bases": ["Animation"]},
+        "Scene": {
+          "init": "*args, **kwargs",
+          "methods": {
+            "construct": {"params": "self", "behavior": "return_none"},
+            "play": {"params": "self, *args, **kwargs", "behavior": "return_none"},
+            "wait": {"params": "self, duration=1.0, *args, **kwargs", "behavior": "return_none"},
+            "add": {"params": "self, *mobjects", "behavior": "return_none"},
+            "remove": {"params": "self, *mobjects", "behavior": "return_none"},
+            "clear": {"params": "self", "behavior": "return_none"}
+          }
+        },
+        "ThreeDScene": {"bases": ["Scene"]}
+      },
+      "reexports": {
+        "constants": "manimlib.constants",
+        "imports": "manimlib.imports"
+      },
+      "all": [
+        "Animation", "Arrow", "BLACK", "BLUE", "Circle", "Create", "DEGREES",
+        "DOWN", "Dot", "FadeIn", "FadeOut", "GREEN", "Group", "IN", "LEFT",
+        "Line", "MathTex", "Mobject", "ORIGIN", "OUT", "PI", "RED",
+        "Rectangle", "ReplacementTransform", "RIGHT", "Scene", "ShowCreation",
+        "Square", "TAU", "Tex", "TexText", "Text", "ThreeDScene", "Transform",
+        "UP", "VGroup", "VMobject", "WHITE", "Write", "YELLOW"
+      ]
+    },
+    "manimlib.constants": {
+      "imports": [
+        "from manimlib import BLACK, BLUE, DEGREES, DOWN, GREEN, IN, LEFT, ORIGIN, OUT, PI, RED, RIGHT, TAU, UP, WHITE, YELLOW"
+      ],
+      "all": [
+        "BLACK", "BLUE", "DEGREES", "DOWN", "GREEN", "IN", "LEFT",
+        "ORIGIN", "OUT", "PI", "RED", "RIGHT", "TAU", "UP", "WHITE", "YELLOW"
+      ]
+    },
+    "manimlib.imports": {
+      "imports": [
+        "from manimlib import Animation, Arrow, BLACK, BLUE, Circle, Create, DEGREES, DOWN, Dot, FadeIn, FadeOut, GREEN, Group, IN, LEFT, Line, MathTex, Mobject, ORIGIN, OUT, PI, RED, Rectangle, ReplacementTransform, RIGHT, Scene, ShowCreation, Square, TAU, Tex, TexText, Text, ThreeDScene, Transform, UP, VGroup, VMobject, WHITE, Write, YELLOW"
+      ],
+      "all": [
+        "Animation", "Arrow", "BLACK", "BLUE", "Circle", "Create", "DEGREES",
+        "DOWN", "Dot", "FadeIn", "FadeOut", "GREEN", "Group", "IN", "LEFT",
+        "Line", "MathTex", "Mobject", "ORIGIN", "OUT", "PI", "RED",
+        "Rectangle", "ReplacementTransform", "RIGHT", "Scene", "ShowCreation",
+        "Square", "TAU", "Tex", "TexText", "Text", "ThreeDScene", "Transform",
+        "UP", "VGroup", "VMobject", "WHITE", "Write", "YELLOW"
+      ]
     }
   }
 }

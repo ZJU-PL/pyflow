@@ -40,6 +40,7 @@ __all__ = [
     "SuperResolveConstraint",
     "YieldConstraint",
     "AwaitConstraint",
+    "GuardNarrowConstraint",
     "ConstraintManager",
 ]
 
@@ -804,6 +805,27 @@ class AwaitConstraint(Constraint):
         if self.target:
             return f"AwaitConstraint: {self.target} = await {self.awaitable}"
         return f"AwaitConstraint: await {self.awaitable}"
+
+
+@dataclass(frozen=True)
+class GuardNarrowConstraint(Constraint):
+    """Filter points-to sets across a dominated ``is not None`` / ``isinstance`` / ``callable`` guard."""
+
+    source: "Variable"
+    target: "Variable"
+    exclude_none: bool = False
+    type_vars: Tuple["Variable", ...] = ()
+    require_callable: bool = False
+    site: Optional["IRStatement"] = None
+
+    def variables(self) -> Set["Variable"]:
+        """Get variables involved."""
+        vars_ = {self.source, self.target}
+        vars_.update(self.type_vars)
+        return vars_
+
+    def __str__(self) -> str:
+        return f"GuardNarrowConstraint: {self.target} = guard({self.source})"
 
 
 class ConstraintManager:

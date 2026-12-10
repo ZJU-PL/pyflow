@@ -453,6 +453,48 @@ _PYI_SKIP_IMPORT_ROOTS = frozenset(
 )
 
 
+_PYI_LIST_CONTAINERS = frozenset(
+    {"list", "List", "Sequence", "Iterable", "Iterator", "Collection", "MutableSequence"}
+)
+_PYI_SET_CONTAINERS = frozenset({"set", "Set", "frozenset", "AbstractSet", "MutableSet"})
+_PYI_DICT_CONTAINERS = frozenset({"dict", "Dict", "Mapping", "MutableMapping"})
+_PYI_TUPLE_CONTAINERS = frozenset({"tuple", "Tuple"})
+
+
+def _unwrap_annotation_expr(expr: Optional[ast.expr]) -> Optional[ast.expr]:
+    """Unwrap ``Optional[T]``, ``Annotated[T, ...]``, and ``T | None``."""
+    cur = expr
+    while cur is not None:
+        if isinstance(cur, ast.Subscript) and isinstance(cur.value, ast.Name):
+            base = cur.value.id
+            if base == "Optional":
+                cur = cur.slice
+                continue
+            if base == "Annotated" and isinstance(cur.slice, ast.Tuple) and cur.slice.elts:
+                cur = cur.slice.elts[0]
+                continue
+            if base == "Union" and isinstance(cur.slice, ast.Tuple):
+                non_none = [
+                    elt
+                    for elt in cur.slice.elts
+                    if not (isinstance(elt, ast.Constant) and elt.value is None)
+                ]
+                if len(non_none) == 1:
+                    cur = non_none[0]
+                    continue
+        elif isinstance(cur, ast.BinOp) and isinstance(cur.op, ast.BitOr):
+            left_none = isinstance(cur.left, ast.Constant) and cur.left.value is None
+            right_none = isinstance(cur.right, ast.Constant) and cur.right.value is None
+            if left_none and not right_none:
+                cur = cur.right
+                continue
+            if right_none and not left_none:
+                cur = cur.left
+                continue
+        break
+    return cur
+
+
 def _infer_behavior_from_return_annotation(
     returns: Optional[ast.expr],
     known_classes: Set[str],
@@ -463,23 +505,76 @@ def _infer_behavior_from_return_annotation(
         return {"behavior": "return_fresh"}
     if isinstance(returns, ast.Constant) and returns.value is None:
         return {"behavior": "return_none"}
+    unwrapped = _unwrap_annotation_expr(returns)
+    if unwrapped is None:
+        return {"behavior": "return_fresh"}
+    if isinstance(unwrapped, ast.Constant) and unwrapped.value is None:
+        return {"behavior": "return_none"}
     if (
         first_param_annotation is not None
-        and ast.dump(returns) == ast.dump(first_param_annotation)
-        and isinstance(returns, ast.Name)
-        and returns.id not in _PYI_RETURN_TYPE_BEHAVIORS
-        and returns.id not in known_classes
+        and ast.dump(unwrapped) == ast.dump(first_param_annotation)
+        and isinstance(unwrapped, ast.Name)
+        and unwrapped.id not in _PYI_RETURN_TYPE_BEHAVIORS
+        and unwrapped.id not in known_classes
     ):
         return {"behavior": "return_arg", "arg_index": 0}
-    if isinstance(returns, ast.Name):
-        if returns.id in _PYI_RETURN_TYPE_BEHAVIORS:
-            return {"behavior": _PYI_RETURN_TYPE_BEHAVIORS[returns.id]}
-        if returns.id == "IdentityFunction":
+    if isinstance(unwrapped, ast.Name):
+        if unwrapped.id in _PYI_RETURN_TYPE_BEHAVIORS:
+            return {"behavior": _PYI_RETURN_TYPE_BEHAVIORS[unwrapped.id]}
+        if unwrapped.id == "IdentityFunction":
             return {"behavior": "return_arg", "arg_index": 0}
-        if returns.id in known_classes:
-            return {"behavior": "return_fresh", "target_class": returns.id}
-    if isinstance(returns, ast.Subscript) and isinstance(returns.value, ast.Name):
-        base_name = returns.value.id
+        if unwrapped.id in known_classes:
+            return {"behavior": "return_fresh", "target_class": unwrapped.id}
+    if isinstance(unwrapped, ast.Subscript) and isinstance(unwrapped.value, ast.Name):
+        base_name = unwrapped.value.id
+        slc = unwrapped.slice
+        if base_name in _PYI_LIST_CONTAINERS:
+            elem_expr = _unwrap_annotation_expr(slc)
+            if isinstance(elem_expr, ast.Name) and elem_expr.id in known_classes:
+                return {"behavior": "custom", "body": [f"return [{elem_expr.id}()]"]}
+        elif base_name in _PYI_SET_CONTAINERS:
+            elem_expr = _unwrap_annotation_expr(slc)
+            if isinstance(elem_expr, ast.Name) and elem_expr.id in known_classes:
+                return {"behavior": "custom", "body": [f"return {{{elem_expr.id}()}}"]}
+        elif (
+            base_name in _PYI_DICT_CONTAINERS and isinstance(slc, ast.Tuple) and len(slc.elts) == 2
+        ):
+            val_expr = _unwrap_annotation_expr(slc.elts[1])
+            if isinstance(val_expr, ast.Name) and val_expr.id in known_classes:
+                return {"behavior": "custom", "body": [f"return {{'k': {val_expr.id}()}}"]}
+        elif base_name in _PYI_TUPLE_CONTAINERS:
+            if isinstance(slc, ast.Tuple) and slc.elts:
+                if (
+                    len(slc.elts) == 2
+                    and isinstance(slc.elts[1], ast.Constant)
+                    and slc.elts[1].value is Ellipsis
+                ):
+                    elem_expr = _unwrap_annotation_expr(slc.elts[0])
+                    if isinstance(elem_expr, ast.Name) and elem_expr.id in known_classes:
+                        return {"behavior": "custom", "body": [f"return ({elem_expr.id}(),)"]}
+                else:
+                    rendered_elts: List[str] = []
+                    for elt in slc.elts:
+                        unw = _unwrap_annotation_expr(elt)
+                        if isinstance(unw, ast.Name) and unw.id in known_classes:
+                            rendered_elts.append(f"{unw.id}()")
+                        elif isinstance(unw, ast.Name) and unw.id in {
+                            "str",
+                            "int",
+                            "float",
+                            "bool",
+                        }:
+                            rendered_elts.append(
+                                {"str": "''", "int": "0", "float": "0.0", "bool": "False"}[unw.id]
+                            )
+                        else:
+                            rendered_elts = []
+                            break
+                    if rendered_elts:
+                        return {
+                            "behavior": "custom",
+                            "body": [f"return ({', '.join(rendered_elts)},)"],
+                        }
         if base_name in _PYI_RETURN_TYPE_BEHAVIORS:
             return {"behavior": _PYI_RETURN_TYPE_BEHAVIORS[base_name]}
         if base_name in {"Callable", "collections.abc.Callable"}:
@@ -519,15 +614,53 @@ def _pyi_func_spec(
     return spec
 
 
-def load_pyi_module_spec(pyi_path: Path, module_name: str) -> ModuleSpec:
+def _resolve_relative_import_module(
+    module_name: str,
+    is_package_init: bool,
+    import_module: Optional[str],
+    level: int,
+) -> Optional[str]:
+    if level <= 0:
+        return import_module
+    parts = module_name.split(".")
+    anchor = parts if is_package_init else parts[:-1]
+    climb = level - 1
+    if climb > len(anchor):
+        return None
+    base = anchor[: len(anchor) - climb] if climb else anchor
+    if import_module:
+        base = [*base, *import_module.split(".")]
+    return ".".join(p for p in base if p) or None
+
+
+def load_pyi_module_spec(
+    pyi_path: Path,
+    module_name: str,
+    *,
+    available_modules: Optional[Set[str]] = None,
+) -> ModuleSpec:
     """Parse a PEP 484 ``.pyi`` stub file into a pointer ``ModuleSpec``."""
     tree = ast.parse(pyi_path.read_text(encoding="utf-8"), filename=str(pyi_path))
+    is_pkg_init = pyi_path.stem == "__init__"
     imported_names: Set[str] = set()
     kept_imports: List[str] = []
     for node in tree.body:
-        if isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
-            root = node.module.split(".")[0]
-            if root in _PYI_SKIP_IMPORT_ROOTS or root.startswith("_"):
+        if isinstance(node, ast.ImportFrom):
+            resolved_mod = _resolve_relative_import_module(
+                module_name, is_pkg_init, node.module, node.level
+            )
+            if not resolved_mod:
+                continue
+            root = resolved_mod.split(".")[0]
+            if root in _PYI_SKIP_IMPORT_ROOTS or any(
+                part.startswith("_") for part in resolved_mod.split(".")
+            ):
+                continue
+            if (
+                node.level > 0
+                and available_modules is not None
+                and resolved_mod not in available_modules
+            ):
                 continue
             names = [a for a in node.names if a.name != "*"]
             if not names:
@@ -537,7 +670,7 @@ def load_pyi_module_spec(pyi_path: Path, module_name: str) -> ModuleSpec:
             rendered_names = ", ".join(
                 f"{a.name} as {a.asname}" if a.asname else a.name for a in names
             )
-            kept_imports.append(f"from {node.module} import {rendered_names}")
+            kept_imports.append(f"from {resolved_mod} import {rendered_names}")
 
     known_classes = {
         node.name
@@ -546,12 +679,13 @@ def load_pyi_module_spec(pyi_path: Path, module_name: str) -> ModuleSpec:
         and "type_check_only" not in {d.id for d in node.decorator_list if isinstance(d, ast.Name)}
     }
     allowed_bases = known_classes | imported_names | _PYI_BUILTIN_BASES
+    instantiable_classes = known_classes | {name for name in imported_names if name[:1].isupper()}
     mod_spec = ModuleSpec(imports=kept_imports)
     overload_counts: Dict[str, int] = {}
 
     def record_func(target_map: Dict[str, Dict[str, Any]], fn_node, *, is_method: bool) -> None:
         key_name = fn_node.name
-        fspec = _pyi_func_spec(fn_node, known_classes, is_method=is_method)
+        fspec = _pyi_func_spec(fn_node, instantiable_classes, is_method=is_method)
         overload_counts[key_name] = overload_counts.get(key_name, 0) + 1
         if key_name not in target_map:
             target_map[key_name] = fspec
@@ -654,6 +788,9 @@ def _merge_pyi_spec_additive(target: ModuleSpec, pyi_spec: ModuleSpec) -> None:
     for func_name, func_raw in pyi_spec.functions.items():
         if not _callable_member_exists(target, func_name):
             target.functions[func_name] = func_raw
+    for imp in pyi_spec.imports:
+        if imp not in target.imports:
+            target.imports.append(imp)
 
 
 def synthesize_framework_modules(
@@ -676,15 +813,26 @@ def synthesize_framework_modules(
             _merge_module_spec(target, mod_raw)
 
     # Ingest explicit .pyi stub mappings from alias specs and optional PEP 561 / stubgen dirs.
+    pyi_entries: List[Tuple[Path, str]] = []
+    pyi_available_modules: Set[str] = set(modules.keys())
     for spec in specs:
         for entry in spec.get("derive_from_pyi", ()):
             rel = Path(entry["path"])
             candidate = rel if rel.is_absolute() else DEFAULT_STUBS_SOURCE_ROOT / rel
+            base_mod = entry["module"]
             if candidate.is_file():
-                mod_name = entry["module"]
-                known_packages.add(mod_name.split(".")[0])
-                pyi_spec = load_pyi_module_spec(candidate, mod_name)
-                _merge_pyi_spec_additive(modules.setdefault(mod_name, ModuleSpec()), pyi_spec)
+                pyi_available_modules.add(base_mod)
+                pyi_entries.append((candidate, base_mod))
+            elif candidate.is_dir():
+                for pyi_file in sorted(candidate.rglob("*.pyi")):
+                    rel_parts = pyi_file.relative_to(candidate).with_suffix("").parts
+                    if rel_parts and rel_parts[-1] == "__init__":
+                        rel_parts = rel_parts[:-1]
+                    if any(not part.isidentifier() or part.startswith("_") for part in rel_parts):
+                        continue
+                    mod_name = ".".join((base_mod, *rel_parts)) if rel_parts else base_mod
+                    pyi_available_modules.add(mod_name)
+                    pyi_entries.append((pyi_file, mod_name))
 
     for pyi_root in pyi_roots or ():
         pyi_base = Path(pyi_root)
@@ -697,9 +845,13 @@ def synthesize_framework_modules(
             if not rel_parts or any(not part.isidentifier() for part in rel_parts):
                 continue
             mod_name = ".".join(rel_parts)
-            known_packages.add(rel_parts[0])
-            pyi_spec = load_pyi_module_spec(pyi_file, mod_name)
-            _merge_pyi_spec_additive(modules.setdefault(mod_name, ModuleSpec()), pyi_spec)
+            pyi_available_modules.add(mod_name)
+            pyi_entries.append((pyi_file, mod_name))
+
+    for pyi_file, mod_name in pyi_entries:
+        known_packages.add(mod_name.split(".")[0])
+        pyi_spec = load_pyi_module_spec(pyi_file, mod_name, available_modules=pyi_available_modules)
+        _merge_pyi_spec_additive(modules.setdefault(mod_name, ModuleSpec()), pyi_spec)
 
     if include_sibling_configs:
         for _ref, pack in _resolve_sibling_packs(root, specs):
@@ -1169,6 +1321,8 @@ def compute_config_digest(config_root: Optional[Path] = None) -> str:
                     candidate = rel if rel.is_absolute() else DEFAULT_STUBS_SOURCE_ROOT / rel
                     if candidate.is_file():
                         pyi_files.add(candidate)
+                    elif candidate.is_dir():
+                        pyi_files.update(candidate.rglob("*.pyi"))
     for pyi_path in sorted(pyi_files):
         hasher.update(pyi_path.name.encode("utf-8"))
         hasher.update(pyi_path.read_bytes())
@@ -1243,6 +1397,78 @@ def check_framework_stubs_up_to_date(
     return True
 
 
+def extract_alias_spec_from_package(
+    package_dir: Path,
+    package_name: str,
+    *,
+    include_private: bool = False,
+) -> Dict[str, Any]:
+    """Extract a draft declarative alias JSON specification from a source/stub tree."""
+    pkg_root = Path(package_dir)
+    if not pkg_root.is_dir():
+        raise FileNotFoundError(f"Package directory not found: {pkg_root}")
+
+    src_entries: List[Tuple[Path, str]] = []
+    seen_mods: Set[str] = set()
+    for pattern in ("*.pyi", "*.py"):
+        for src_file in sorted(pkg_root.rglob(pattern)):
+            rel_parts = src_file.relative_to(pkg_root).with_suffix("").parts
+            if rel_parts and rel_parts[-1] == "__init__":
+                rel_parts = rel_parts[:-1]
+            if any(
+                not part.isidentifier() or (not include_private and part.startswith("_"))
+                for part in rel_parts
+            ):
+                continue
+            mod_name = ".".join((package_name, *rel_parts)) if rel_parts else package_name
+            if mod_name in seen_mods:
+                continue
+            seen_mods.add(mod_name)
+            src_entries.append((src_file, mod_name))
+
+    modules_out: Dict[str, Dict[str, Any]] = {}
+    for src_file, mod_name in src_entries:
+        try:
+            spec = load_pyi_module_spec(src_file, mod_name, available_modules=seen_mods)
+        except SyntaxError:
+            continue
+        entry: Dict[str, Any] = {}
+        if spec.imports:
+            entry["imports"] = spec.imports
+        if spec.classes:
+            classes_filtered: Dict[str, Any] = {}
+            for cname, cdata in spec.classes.items():
+                if not include_private and cname.startswith("_"):
+                    continue
+                methods = cdata.get("methods", {})
+                if "__aenter__" in methods:
+                    cdata["context_manager"] = "async_self"
+                elif "__enter__" in methods:
+                    cdata["context_manager"] = "self"
+                classes_filtered[cname] = cdata
+            if classes_filtered:
+                entry["classes"] = classes_filtered
+        if spec.functions:
+            funcs_filtered = {
+                fn: fdata
+                for fn, fdata in spec.functions.items()
+                if include_private or not fn.startswith("_")
+            }
+            if funcs_filtered:
+                entry["functions"] = funcs_filtered
+        modules_out[mod_name] = entry
+
+    return {
+        "schema_version": 1,
+        "framework": package_name,
+        "version": "1.0",
+        "description": f"Auto-extracted pointer model draft for {package_name}.",
+        "packages": [package_name],
+        "derive_from_configs": [],
+        "modules": modules_out,
+    }
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description="Generate or verify k-CFA third-party framework stubs."
@@ -1262,7 +1488,29 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         action="store_true",
         help="Verify that generated stubs match the current config specs.",
     )
+    parser.add_argument(
+        "--extract",
+        type=Path,
+        default=None,
+        help="Optional Python package directory to extract a draft alias JSON spec from.",
+    )
+    parser.add_argument(
+        "--extract-name",
+        type=str,
+        default=None,
+        help="Root package name for --extract (defaults to the directory name).",
+    )
     args = parser.parse_args(argv)
+    if args.extract is not None:
+        pkg_name = args.extract_name or args.extract.name
+        payload = extract_alias_spec_from_package(args.extract, pkg_name)
+        text = json.dumps(payload, indent=2, sort_keys=False) + "\n"
+        if args.output != DEFAULT_FRAMEWORKS_STUB_ROOT:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(text, encoding="utf-8")
+        else:
+            print(text)
+        return 0
     if args.check:
         ok = check_framework_stubs_up_to_date(args.output, config_root=args.config_root)
         return 0 if ok else 1

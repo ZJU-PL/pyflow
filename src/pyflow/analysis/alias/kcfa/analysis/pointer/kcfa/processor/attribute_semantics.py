@@ -130,6 +130,10 @@ class AttributeResolver(Processor):
         target_ctx = (
             target if isinstance(target, Ctx) else state.get_variable(scope, context, target)
         )
+        if getattr(target_ctx.content, "name", "").startswith(
+            "$optional_callee@fstr_"
+        ) and not isinstance(base_obj, InstanceObject):
+            return True
         if isinstance(base_obj, InstanceObject) and field.name == "__dict__":
             # ``obj.__dict__`` is a live view over the instance's attribute
             # cells, not an independent dictionary.  Redirecting reads and

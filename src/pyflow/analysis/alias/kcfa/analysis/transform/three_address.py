@@ -98,6 +98,7 @@ class ThreeAddressTransformer(NodeTransformer):
         self.typing_base_names = set()
         self.typing_namedtuple_names = set()
         self.typing_typeddict_names = set()
+        self.typing_protocol_names = set()
 
     def resolve_single_Assign(self, tgt, value, stmt):
         """
@@ -1815,10 +1816,19 @@ class ThreeAddressTransformer(NodeTransformer):
             and (base.id == "TypedDict" or base.id in self.typing_typeddict_names)
         ) or (isinstance(base, ast.Attribute) and base.attr == "TypedDict")
 
+    def _is_protocol_base(self, base) -> bool:
+        if isinstance(base, ast.Subscript):
+            base = base.value
+        return (
+            isinstance(base, ast.Name)
+            and (base.id == "Protocol" or base.id in self.typing_protocol_names)
+        ) or (isinstance(base, ast.Attribute) and base.attr == "Protocol")
+
     def visit_ClassDef(self, node):
         blk, bases, keywords = [], [], []
         is_namedtuple = any(self._is_namedtuple_base(base) for base in node.bases)
         is_typeddict = any(self._is_typeddict_base(base) for base in node.bases)
+        is_protocol = any(self._is_protocol_base(base) for base in node.bases)
         for base in node.bases:
             base = self._normalize_class_base(base)
             if base is None:
@@ -1908,6 +1918,10 @@ class ThreeAddressTransformer(NodeTransformer):
             # ``NamedTuple`` is erased as a runtime base.  Preserve its
             # semantic role for field installation during class construction.
             ins._pyflow_namedtuple = True
+        if is_protocol:
+            # ``Protocol`` is erased as a runtime base.  Preserve its
+            # structural subtyping role for ``isinstance`` guards.
+            ins._pyflow_protocol = True
         blk.append(ins)
         return blk
 
@@ -2123,6 +2137,8 @@ class ThreeAddressTransformer(NodeTransformer):
                         self.typing_namedtuple_names.add(alias.asname or alias.name)
                     if alias.name == "TypedDict":
                         self.typing_typeddict_names.add(alias.asname or alias.name)
+                    if alias.name == "Protocol":
+                        self.typing_protocol_names.add(alias.asname or alias.name)
             elif isinstance(statement, ast.Import):
                 for alias in statement.names:
                     if alias.name in {"typing", "typing_extensions"}:

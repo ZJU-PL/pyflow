@@ -538,6 +538,7 @@ class BuiltinAPIHandler:
             "fromkeys": self._handle_dict_fromkeys,
             "asend": self._handle_async_generator_send,
             "__subclasses__": self._handle_class_subclasses,
+            "__class_getitem__": self._handle_class_getitem,
             # Dict methods
             "get": self._handle_dict_get,
             "setdefault": self._handle_dict_setdefault,
@@ -835,6 +836,27 @@ class BuiltinAPIHandler:
             sync,
             run_initial=True,
         )
+        return []
+
+    def _handle_class_getitem(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        method_obj: "BuiltinMethodObject",
+    ) -> List["Constraint"]:
+        """Model builtin/generic ``cls[item]`` subscription returning ``cls``."""
+        if not call.target:
+            return []
+        if method_obj.receiver_var is not None:
+            return [CopyConstraint(source=method_obj.receiver_var, target=call.target)]
+        if method_obj.receiver is not None and self._solver is not None:
+            target_ctx = self.state.get_variable(scope, context, call.target)
+            self._solver.handle_new_points_to(
+                target_ctx,
+                scope,
+                PointsToSet.singleton(method_obj.receiver, arena=self.state.arena),
+            )
         return []
 
     # ===== Container Constructors =====

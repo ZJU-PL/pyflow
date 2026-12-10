@@ -205,6 +205,17 @@ class IRTranslator:
 
         for src_var, tgt_var, site in plan.phi_copies:
             constraints.append(CopyConstraint(source=src_var, target=tgt_var, site=site))
+        for src_var, tgt_var, excl_none, type_vars, req_callable, site in plan.guard_copies:
+            constraints.append(
+                GuardNarrowConstraint(
+                    source=src_var,
+                    target=tgt_var,
+                    exclude_none=excl_none,
+                    type_vars=type_vars,
+                    require_callable=req_callable,
+                    site=site,
+                )
+            )
         for src_var, tgt_var, site in plan.module_publish_copies:
             constraints.append(CopyConstraint(source=src_var, target=tgt_var, site=site))
 
@@ -234,17 +245,18 @@ class IRTranslator:
                 continue
             body = statements[start + 1 : end]
             for stmt in body:
-                if isinstance(stmt, IRRaise):
+                if isinstance(stmt, IRRaise) or may_raise_implicitly(stmt):
                     constraints.append(CopyConstraint(source=raised, target=caught))
             implicit_operations = [stmt for stmt in body if may_raise_implicitly(stmt)]
-            for stmt in implicit_operations:
+            if implicit_operations:
                 constraints.append(
                     AllocConstraint(
                         target=caught,
-                        alloc_site=AllocSite.from_ir_node(stmt, AllocKind.UNKNOWN),
+                        alloc_site=AllocSite.from_ir_node(
+                            implicit_operations[0], AllocKind.UNKNOWN
+                        ),
                     )
                 )
-            if implicit_operations:
                 constraints.append(
                     SemanticGapConstraint(
                         target=caught,
@@ -1039,7 +1051,7 @@ class IRTranslator:
                     args: Tuple[Variable, ...] = ()
                     if dunder == "__format__":
                         if empty_spec_var is None:
-                            empty_spec_name = f"$fstr_spec_{stable_token(stmt)}"
+                            empty_spec_name = "$fstr_spec_empty"
                             empty_spec_var = self._make_variable(empty_spec_name)
                             spec_assign = IRAssign(
                                 ast.Assign(
@@ -2045,8 +2057,9 @@ class IRTranslator:
                     )
                 )
                 decorator_var = factory_var
+            tag = "decorated" if call is not None else "bare_decorated"
             result_var = self._make_variable(
-                f"${owner_name}_decorated@{stable_token(site_stmt)}_{index}"
+                f"${owner_name}_{tag}@{stable_token(site_stmt)}_{index}"
             )
             constraints.append(
                 CallConstraint(
@@ -2120,6 +2133,18 @@ class IRTranslator:
             if isinstance(base, ast.Name):
                 base_variables.append(self._make_variable(base.id))
             elif isinstance(base, ast.Starred):
+                if isinstance(base.value, ast.Name):
+                    elem_var = self._make_variable(
+                        f"$class_base_elem@{stable_token(ir_cls)}@{len(base_variables)}"
+                    )
+                    constraints.append(
+                        LoadConstraint(
+                            base=self._make_variable(base.value.id),
+                            field=elem(),
+                            target=elem_var,
+                        )
+                    )
+                    base_variables.append(elem_var)
                 constraints.append(
                     SemanticGapConstraint(
                         kind="starred_class_base",
