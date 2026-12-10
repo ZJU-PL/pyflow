@@ -23,7 +23,7 @@ class JSONEncoder:
         sort_keys=False,
         indent=None,
         separators=None,
-        default=_default_identity,
+        default=None,
     ):
         self.skipkeys = skipkeys
         self.ensure_ascii = ensure_ascii
@@ -32,13 +32,15 @@ class JSONEncoder:
         self.sort_keys = sort_keys
         self.indent = indent
         self.separators = separators
-        self.default = default
+        if default is not None:
+            self.default = default
+
+    def default(self, o):
+        return o
 
     def encode(self, o):
-        if self.default is not None:
-            fallback = self.default(o)
-            return str(fallback)
-        return str(o)
+        fallback = self.default(o)
+        return str(fallback)
 
     def iterencode(self, o):
         return [self.encode(o)]
@@ -54,12 +56,14 @@ class JSONDecoder:
         strict=True,
         object_pairs_hook=_default_object_pairs_hook,
     ):
-        self.object_hook = object_hook
+        self.object_hook = object_hook if object_hook is not None else _default_identity
         self.parse_float = parse_float
         self.parse_int = parse_int
         self.parse_constant = parse_constant
         self.strict = strict
-        self.object_pairs_hook = object_pairs_hook
+        self.object_pairs_hook = (
+            object_pairs_hook if object_pairs_hook is not None else _default_object_pairs_hook
+        )
 
     def decode(self, s):
         data = {"_json_str": s}
@@ -70,7 +74,7 @@ class JSONDecoder:
         if self.parse_constant is not None:
             data["_const"] = self.parse_constant(s)
         if self.object_pairs_hook is not None:
-            return self.object_pairs_hook([("_json_str", s)])
+            data = self.object_pairs_hook([("_json_str", s)])
         if self.object_hook is not None:
             return self.object_hook(data)
         return data
@@ -106,7 +110,7 @@ def dumps(
     cls=JSONEncoder,
     indent=None,
     separators=None,
-    default=_default_identity,
+    default=None,
     sort_keys=False,
 ):
     encoder = cls(
@@ -155,7 +159,7 @@ def dump(
     cls=JSONEncoder,
     indent=None,
     separators=None,
-    default=_default_identity,
+    default=None,
     sort_keys=False,
 ):
     s = dumps(

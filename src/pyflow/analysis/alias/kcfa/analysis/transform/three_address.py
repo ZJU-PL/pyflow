@@ -99,6 +99,7 @@ class ThreeAddressTransformer(NodeTransformer):
         self.typing_namedtuple_names = set()
         self.typing_typeddict_names = set()
         self.typing_protocol_names = set()
+        self._func_depth = 0
 
     def resolve_single_Assign(self, tgt, value, stmt):
         """
@@ -167,6 +168,7 @@ class ThreeAddressTransformer(NodeTransformer):
                 ast.copy_location(ins_rhs, stmt)
                 ass_blk.append(ins_rhs)
                 staged.append(tmp_l)
+            unpack_blk = []
             for t, tmp_l in zip(texp.elts, staged):
                 if isinstance(t, ast.Name):
                     ins = ast.Assign(targets=[t], value=tmp_l)
@@ -176,11 +178,13 @@ class ThreeAddressTransformer(NodeTransformer):
                     v_list = ast.List(elts=[update_ctx(tmp_l, Load())], ctx=Load())
                     ins = ast.Assign(targets=[t.value], value=v_list)
                     ast.copy_location(ins, stmt)
-                    ass_blk.append(ins)
+                    unpack_blk.append(ins)
                 else:
                     ins = ast.Assign(targets=[t], value=tmp_l)
                     ast.copy_location(ins, stmt)
-                    ass_blk.append(ins)
+                    unpack_blk.append(ins)
+            if unpack_blk:
+                ass_blk.extend(self.visit_stmt_list(unpack_blk))
         elif destructable(texp):
             if not isinstance(value, ast.Name):
                 v_blk, v_elt = self.split_expr(value)
@@ -458,6 +462,27 @@ class ThreeAddressTransformer(NodeTransformer):
                 return True
         return False
 
+    @staticmethod
+    def _collect_genexp_walrus_names(node: ast.GeneratorExp) -> List[str]:
+        """Collect PEP 572 ``NamedExpr`` targets bound inside a generator expression."""
+        roots: List[ast.AST] = [node.elt]
+        for comp in node.generators:
+            roots.extend(getattr(comp, "ifs", ()))
+        names: List[str] = []
+        stack: List[ast.AST] = list(reversed(roots))
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                continue
+            if isinstance(cur, ast.NamedExpr) and isinstance(cur.target, ast.Name):
+                if cur.target.id not in names:
+                    names.append(cur.target.id)
+            for child in reversed(list(ast.iter_child_nodes(cur))):
+                if cur is not node and isinstance(cur, ast.GeneratorExp):
+                    continue
+                stack.append(child)
+        return names
+
     def visit_GeneratorExp(self, node):
         (fn_name,) = self.tmp_func_gen(ctxs=[Load()])
         is_async = (
@@ -469,13 +494,26 @@ class ThreeAddressTransformer(NodeTransformer):
                 for cond in getattr(comp, "ifs", ())
             )
         )
+        walrus_names = self._collect_genexp_walrus_names(node)
 
         body = [ast.Expr(value=ast.Yield(value=node.elt))]
         for idx in range(len(node.generators) - 1, -1, -1):
             comp = node.generators[idx]
             ins = self.trans_comp(comp, body)
             body = [ins]
-        blk = self.visit_stmt_list(body)
+        self._func_depth += 1
+        try:
+            blk = self.visit_stmt_list(body)
+        finally:
+            self._func_depth -= 1
+        if walrus_names:
+            scope_decl = (
+                ast.Nonlocal(names=walrus_names)
+                if self._func_depth > 0
+                else ast.Global(names=walrus_names)
+            )
+            ast.copy_location(scope_decl, node)
+            blk.insert(0, scope_decl)
         for ins in blk:
             ast.copy_location(ins, node)
         fn_cls = ast.AsyncFunctionDef if is_async else ast.FunctionDef
@@ -1943,10 +1981,15 @@ class ThreeAddressTransformer(NodeTransformer):
         if getattr(node, "lineno", None) is None:
             ast.fix_missing_locations(node)
         blk, args = self.visit_arguments(node.args)
+        self._func_depth += 1
+        try:
+            fn_body = self.visit_stmt_list(node.body)
+        finally:
+            self._func_depth -= 1
         ins = ast.FunctionDef(
             name=node.name,
             args=args,
-            body=self.visit_stmt_list(node.body),
+            body=fn_body,
             decorator_list=node.decorator_list,
             returns=node.returns,
             type_comment=node.type_comment,
@@ -1959,10 +2002,15 @@ class ThreeAddressTransformer(NodeTransformer):
 
     def visit_AsyncFunctionDef(self, node):
         blk, args = self.visit_arguments(node.args)
+        self._func_depth += 1
+        try:
+            fn_body = self.visit_stmt_list(node.body)
+        finally:
+            self._func_depth -= 1
         ins = ast.AsyncFunctionDef(
             name=node.name,
             args=args,
-            body=self.visit_stmt_list(node.body),
+            body=fn_body,
             decorator_list=node.decorator_list,
             returns=node.returns,
             type_comment=node.type_comment,

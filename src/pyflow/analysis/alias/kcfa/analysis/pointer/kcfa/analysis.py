@@ -7,7 +7,12 @@ import logging
 import sys
 from typing import Optional, List, Any, TYPE_CHECKING, Dict
 from pyflow.analysis.alias.kcfa.analysis import AnalysisDriver, AnalysisConfig
-from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.object import AllocKind, AllocSite
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.object import (
+    AllocKind,
+    AllocSite,
+    ClassObject,
+    InstanceObject,
+)
 from pyflow.analysis.alias.kcfa.ir import IRScope
 from .processor import *
 from .unknown_tracker import UnknownKind
@@ -301,6 +306,10 @@ class PointerAnalysis(AnalysisDriver):
                     self._seed_scope_functions(child, func_scope, module_scope, empty_context)
                     continue
                 self._seed_annotated_parameters(func_scope, child, empty_context)
+                if isinstance(scope_ir, IRClass) and parent_scope.parent is not None:
+                    self._seed_audit_class_receiver(
+                        scope_ir, parent_scope, func_scope, child, empty_context
+                    )
                 for constraint in self.translator.translate_function(child):
                     self.solver.add_constraint(func_scope, empty_context, constraint)
                 self._seed_scope_functions(child, func_scope, module_scope, empty_context)
@@ -309,6 +318,116 @@ class PointerAnalysis(AnalysisDriver):
                 # binds its methods; only method bodies need seeding here.
                 class_scope = Scope.new(None, module_scope, empty_context, child, parent_scope)
                 self._seed_scope_functions(child, class_scope, module_scope, empty_context)
+
+    def _seed_audit_class_receiver(
+        self, class_ir, class_scope, func_scope, func_ir, empty_context
+    ) -> None:
+        """Bind ``cls``/``self`` in uncalled audited class methods when the class is allocated."""
+        if getattr(func_ir, "is_static_method", False):
+            return
+        from pyflow.analysis.alias.kcfa.ir import IRFunc
+        from .points_to_set import PointsToSet
+        from .variable import Variable, VariableKind
+
+        params = [
+            *(getattr(func_ir.args, "posonlyargs", ()) or ()),
+            *func_ir.args.args,
+        ]
+        if not params:
+            return
+        owner_scope = class_scope.parent
+        owner_kind = (
+            VariableKind.LOCAL if isinstance(owner_scope.stmt, IRFunc) else VariableKind.GLOBAL
+        )
+        cls_var = self.solver.state.get_variable(
+            owner_scope, empty_context, Variable(class_ir.name, owner_kind)
+        )
+        param_ctx = self.solver.state.get_variable(
+            func_scope, empty_context, Variable(params[0].arg, VariableKind.LOCAL)
+        )
+        class_cell_ctx = self.solver.state.get_variable(
+            func_scope, empty_context, Variable("__class__", VariableKind.CELL)
+        )
+        is_class_receiver = getattr(func_ir, "is_class_method", False) or func_ir.name in {
+            "__new__",
+            "__init_subclass__",
+        }
+        cache = getattr(self, "_audit_class_instances", None)
+        if cache is None:
+            cache = {}
+            self._audit_class_instances = cache
+
+        def seed_from_class() -> None:
+            for cls_obj in self.solver.state.get_points_to(cls_var):
+                if not isinstance(cls_obj, ClassObject):
+                    continue
+                cls_pts = PointsToSet.singleton(cls_obj, arena=self.solver.state.arena)
+                self.solver.handle_new_points_to(
+                    class_cell_ctx,
+                    func_scope,
+                    cls_pts,
+                )
+                if is_class_receiver:
+                    self.solver.handle_new_points_to(
+                        param_ctx,
+                        func_scope,
+                        cls_pts,
+                    )
+                else:
+                    inst_key = (cls_obj, class_scope)
+                    inst = cache.get(inst_key)
+                    if inst is None:
+                        inst = InstanceObject(
+                            context=empty_context,
+                            alloc_site=AllocSite(stmt=class_ir, kind=AllocKind.INSTANCE),
+                            class_obj=cls_obj,
+                        )
+                        self.solver.state.obj_scope[inst] = class_scope
+                        cache[inst_key] = inst
+                    self.solver.handle_new_points_to(
+                        param_ctx,
+                        func_scope,
+                        PointsToSet.singleton(inst, arena=self.solver.state.arena),
+                    )
+
+        self.solver.state.dependencies.subscribe(
+            ("audit-class-receiver", class_scope, func_scope, func_ir),
+            (cls_var,),
+            seed_from_class,
+            run_initial=True,
+        )
+        if not is_class_receiver:
+            new_ir = next(
+                (
+                    sub
+                    for sub in self.world.scope_manager.get_subscopes(class_ir)
+                    if isinstance(sub, IRFunc) and sub.name == "__new__"
+                ),
+                None,
+            )
+            if new_ir is not None:
+                from .context import Scope
+
+                new_scope = Scope.new(None, func_scope.module, empty_context, new_ir, class_scope)
+                new_ret = self.solver.state.get_variable(
+                    new_scope, empty_context, Variable("$return", VariableKind.TEMPORARY)
+                )
+
+                def seed_from_new_return() -> None:
+                    for ret_obj in self.solver.state.get_points_to(new_ret):
+                        if isinstance(ret_obj, InstanceObject):
+                            self.solver.handle_new_points_to(
+                                param_ctx,
+                                func_scope,
+                                PointsToSet.singleton(ret_obj, arena=self.solver.state.arena),
+                            )
+
+                self.solver.state.dependencies.subscribe(
+                    ("audit-new-return-receiver", class_scope, func_scope, func_ir),
+                    (new_ret,),
+                    seed_from_new_return,
+                    run_initial=True,
+                )
 
     def _scope_has_audit_marker(self, func_ir) -> bool:
         """Cheaply decide whether an uncalled function is worth translating.

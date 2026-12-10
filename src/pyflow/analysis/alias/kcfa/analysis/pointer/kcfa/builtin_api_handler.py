@@ -2016,6 +2016,54 @@ class BuiltinAPIHandler:
                 if not points:
                     return
                 if any(isinstance(obj, DictObject) for obj in points):
+                    src_var_ctx = self.state.get_variable(scope, context, src_var)
+                    recv_ctx = self.state.get_variable(scope, context, recv_var)
+
+                    def sync_known_keys(
+                        src_ctx: "Ctx[Any]" = src_var_ctx, dst_ctx: "Ctx[Any]" = recv_ctx
+                    ) -> None:
+                        for src_obj in self.state.get_points_to(src_ctx):
+                            if not isinstance(src_obj, DictObject):
+                                continue
+                            keys_field = self.state.raw_field(scope, context, src_obj, dict_keys())
+
+                            def copy_keys(
+                                s_obj: DictObject = src_obj, k_ctx: "Ctx[Any]" = keys_field
+                            ) -> None:
+                                dst_objs = [
+                                    d_obj
+                                    for d_obj in self.state.get_points_to(dst_ctx)
+                                    if isinstance(d_obj, DictObject)
+                                ]
+                                if not dst_objs:
+                                    return
+                                for k_obj in self.state.get_points_to(k_ctx):
+                                    if not isinstance(k_obj, ConstantObject) or not isinstance(
+                                        k_obj.value, (str, int, float, bool)
+                                    ):
+                                        continue
+                                    src_kf = self.state.raw_field(
+                                        scope, context, s_obj, key(k_obj.value)
+                                    )
+                                    for dst_obj in dst_objs:
+                                        dst_kf = self.state.raw_field(
+                                            scope, context, dst_obj, key(k_obj.value)
+                                        )
+                                        self.state._add_var_points_flow(src_kf, dst_kf)
+
+                            self.state.dependencies.subscribe(
+                                ("dict-update-known-keys", scope, context, call, src_idx, src_obj),
+                                (keys_field, dst_ctx),
+                                copy_keys,
+                                run_initial=True,
+                            )
+
+                    self.state.dependencies.subscribe(
+                        ("dict-update-known-key-sources", scope, context, call, src_idx),
+                        (src_var_ctx, recv_ctx),
+                        sync_known_keys,
+                        run_initial=True,
+                    )
                     key_tmp = self._make_temp_var(f"dict_update_key_{src_idx}", call)
                     val_tmp = self._make_temp_var(f"dict_update_val_{src_idx}", call)
                     solver.add_constraint(
@@ -2362,6 +2410,24 @@ class BuiltinAPIHandler:
 
         if not call.target or len(call.args) == 0:
             return constraints
+
+        if len(call.args) >= 2:
+            # ``iter(callable, sentinel)`` invokes ``callable()`` repeatedly and
+            # yields its returned values until ``sentinel`` is seen.
+            alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.OBJECT)
+            elem_var = self._make_temp_var("iter_sentinel_elem", call)
+            return [
+                AllocConstraint(target=call.target, alloc_site=alloc_site),
+                CallConstraint(
+                    callee=call.args[0],
+                    args=(),
+                    kwargs=(),
+                    target=elem_var,
+                    call_site=call.call_site,
+                ),
+                StoreConstraint(base=call.target, field=elem(), source=elem_var),
+                StoreConstraint(base=call.target, field=elem_only(), source=elem_var),
+            ]
 
         iterable_var = call.args[0]
         alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.OBJECT)
@@ -2798,7 +2864,7 @@ class BuiltinAPIHandler:
         """
         constraints = []
 
-        if call.target and len(call.args) > 0:
+        if call.target and len(call.args) == 1:
             # Create enumerate iterator
             alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.OBJECT)
             constraints.append(AllocConstraint(target=call.target, alloc_site=alloc_site))
@@ -3149,7 +3215,7 @@ class BuiltinAPIHandler:
         """
         constraints = []
 
-        if call.target and len(call.args) > 0:
+        if call.target and len(call.args) == 1:
             sequence_var = call.args[0]
 
             # Create reverse iterator
@@ -3546,7 +3612,7 @@ class BuiltinAPIHandler:
         """Handle type(obj)."""
         constraints = []
 
-        if call.target and len(call.args) > 0:
+        if call.target and len(call.args) == 1:
             arg_var = call.args[0]
             arg_ctx = self.state.get_variable(scope, context, arg_var)
             target_ctx = self.state.get_variable(scope, context, call.target)

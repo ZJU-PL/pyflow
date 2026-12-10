@@ -65,12 +65,15 @@ class closing:
 class ExitStack:
     def __init__(self):
         self._stack = []
+        self._callbacks = []
+        self._exits = []
 
-    def callback(self, callback, *args, **kwargs):
-        self._stack.append(callback)
+    def callback(self, callback, /, *args, **kwargs):
+        self._callbacks.append((callback, args, kwargs))
+        return callback
 
     def push(self, exit):
-        self._stack.append(exit)
+        self._exits.append(exit)
         return exit
 
     def pop_all(self):
@@ -81,26 +84,76 @@ class ExitStack:
         self._stack.append(cm)
         return result
 
+    def close(self):
+        self.__exit__(None, None, None)
+
     def __enter__(self):
         return self
 
-    def __exit__(self, exc_type, exc, tb):
+    def __exit__(self, exc_type=None, exc=None, tb=None):
+        for cb, args, kwargs in self._callbacks:
+            cb(*args, **kwargs)
+        for item in self._exits:
+            getattr(item, "__exit__", item)(exc_type, exc, tb)
+        for cm in self._stack:
+            cm.__exit__(exc_type, exc, tb)
         return False
 
 
 class AsyncExitStack:
     def __init__(self):
         self._stack = []
+        self._callbacks = []
+        self._async_callbacks = []
+        self._exits = []
+        self._async_exits = []
+        self._sync_cms = []
+
+    def callback(self, callback, /, *args, **kwargs):
+        self._callbacks.append((callback, args, kwargs))
+        return callback
+
+    def push_async_callback(self, callback, /, *args, **kwargs):
+        self._async_callbacks.append((callback, args, kwargs))
+        return callback
+
+    def push(self, exit):
+        self._exits.append(exit)
+        return exit
+
+    def push_async_exit(self, exit):
+        self._async_exits.append(exit)
+        return exit
+
+    def enter_context(self, cm):
+        result = cm.__enter__()
+        self._sync_cms.append(cm)
+        return result
 
     async def enter_async_context(self, cm):
         result = await cm.__aenter__()
         self._stack.append(cm)
         return result
 
+    async def aclose(self):
+        await self.__aexit__(None, None, None)
+
     async def __aenter__(self):
         return self
 
-    async def __aexit__(self, exc_type, exc, tb):
+    async def __aexit__(self, exc_type=None, exc=None, tb=None):
+        for cb, args, kwargs in self._callbacks:
+            cb(*args, **kwargs)
+        for cb, args, kwargs in self._async_callbacks:
+            await cb(*args, **kwargs)
+        for item in self._exits:
+            getattr(item, "__exit__", item)(exc_type, exc, tb)
+        for item in self._async_exits:
+            await getattr(item, "__aexit__", item)(exc_type, exc, tb)
+        for cm in self._sync_cms:
+            cm.__exit__(exc_type, exc, tb)
+        for cm in self._stack:
+            await cm.__aexit__(exc_type, exc, tb)
         return False
 
 
@@ -108,7 +161,7 @@ class AbstractContextManager:
     def __enter__(self):
         return self
 
-    def __exit__(self, exc_type, exc_val, exc_tb):
+    def __exit__(self, exc_type=None, exc_val=None, exc_tb=None):
         return None
 
     @classmethod
@@ -120,7 +173,7 @@ class AbstractAsyncContextManager:
     async def __aenter__(self):
         return self
 
-    async def __aexit__(self, exc_type, exc_val, exc_tb):
+    async def __aexit__(self, exc_type=None, exc_val=None, exc_tb=None):
         return None
 
     @classmethod
@@ -172,57 +225,5 @@ class _AsyncContextManager:
     async def __aenter__(self):
         return await self._gen.__anext__()
 
-    async def __aexit__(self, exc_type, exc, tb):
+    async def __aexit__(self, exc_type=None, exc=None, tb=None):
         return False
-
-
-class AbstractContextManager:
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        return None
-
-    @classmethod
-    def __class_getitem__(cls, item):
-        return cls
-
-
-class AbstractAsyncContextManager:
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, exc_type, exc_val, exc_tb):
-        return None
-
-    @classmethod
-    def __class_getitem__(cls, item):
-        return cls
-
-
-class nullcontext(AbstractContextManager, AbstractAsyncContextManager):
-    def __init__(self, enter_result=None):
-        self.enter_result = enter_result
-
-    def __enter__(self):
-        return self.enter_result
-
-    def __exit__(self, *excinfo):
-        return None
-
-    async def __aenter__(self):
-        return self.enter_result
-
-    async def __aexit__(self, *excinfo):
-        return None
-
-
-class chdir(AbstractContextManager):
-    def __init__(self, path):
-        self.path = path
-
-    def __enter__(self):
-        return None
-
-    def __exit__(self, *excinfo):
-        return None

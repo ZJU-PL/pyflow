@@ -55,7 +55,7 @@ class Tensor:
     def view(self, *shape):
         return self
 
-    def reshape(self, *shape):
+    def reshape(self, *shape, **kwargs):
         return self
 
     def permute(self, *dims):
@@ -111,7 +111,7 @@ class _NoGrad:
     def __enter__(self):
         return self
 
-    def __exit__(self, exc_type, exc_val, exc_tb):
+    def __exit__(self, exc_type=None, exc_val=None, exc_tb=None):
         return False
 
     def __call__(self, fn):

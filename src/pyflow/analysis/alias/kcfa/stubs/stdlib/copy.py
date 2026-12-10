@@ -13,3 +13,10 @@ def deepcopy(obj, memo=None):
 
 
 Error = Exception
+
+
+def replace(obj, /, **changes):
+    """Approximate Python 3.13 ``copy.replace`` for instances and dataclasses."""
+    if hasattr(obj, "__replace__"):
+        return obj.__replace__(**changes)
+    return obj

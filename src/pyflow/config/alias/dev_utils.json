@@ -83,7 +83,7 @@
         "raises": {"params": "expected_exception, *args, **kwargs", "behavior": "return_fresh", "target_class": "_RaisesContext"},
         "warns": {"params": "expected_warning=Warning, *args, **kwargs", "behavior": "return_fresh", "target_class": "_RaisesContext"},
         "param": {"params": "*values, marks=(), id=None", "behavior": "return_tuple"},
-        "skip": {"params": "reason=''", "behavior": "return_none"},
+        "skip": {"params": "reason='', *, allow_module_level=False", "behavior": "return_none"},
         "fail": {"params": "reason='', pytrace=True", "behavior": "return_none"},
         "xfail": {"params": "reason=''", "behavior": "return_none"},
         "approx": {"params": "expected, rel=None, abs=None, nan_ok=False", "behavior": "return_arg", "arg_index": 0},

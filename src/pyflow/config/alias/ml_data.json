@@ -21,7 +21,7 @@
             "clone": {"params": "self", "behavior": "return_fresh", "target_class": "Tensor"},
             "contiguous": {"params": "self", "behavior": "return_self"},
             "view": {"params": "self, *shape", "behavior": "return_self"},
-            "reshape": {"params": "self, *shape", "behavior": "return_self"},
+            "reshape": {"params": "self, *shape, **kwargs", "behavior": "return_self"},
             "permute": {"params": "self, *dims", "behavior": "return_self"},
             "transpose": {"params": "self, dim0, dim1", "behavior": "return_self"},
             "squeeze": {"params": "self, dim=None", "behavior": "return_self"},
@@ -364,6 +364,10 @@
     "numpy": {
       "classes": {
         "dtype": {"init": "self.name = str(dtype)"},
+        "errstate": {
+          "init": "*args, **kwargs",
+          "context_manager": "self"
+        },
         "ndarray": {
           "init": "*args, **kwargs",
           "methods": {

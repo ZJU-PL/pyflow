@@ -16,6 +16,17 @@ class dtype:
         self.name = str(dtype)
 
 
+class errstate:
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type=None, exc_val=None, exc_tb=None):
+        return False
+
+
 class ndarray:
     def __init__(self, *args, **kwargs):
         pass
@@ -126,6 +137,7 @@ __all__ = [
     "fft",
     "ma",
     "dtype",
+    "errstate",
     "ndarray",
     "array",
     "asarray",

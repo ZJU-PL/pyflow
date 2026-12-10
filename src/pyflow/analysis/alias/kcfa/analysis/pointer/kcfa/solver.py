@@ -8,7 +8,7 @@ import ast
 import logging
 import random
 from collections import defaultdict, deque
-from fnmatch import fnmatchcase
+from itertools import product
 from pathlib import Path
 from typing import Set, Dict, Any, TYPE_CHECKING, Optional, List, Tuple
 
@@ -76,7 +76,8 @@ from .processor import Processor
 from .events import PointerEvent, PointerEventKind
 from .call_binding import bind_arguments
 from .stable_key import stable_token
-from .type_ref import TypeRefKind
+from fnmatch import fnmatchcase
+from .type_ref import TypeRef, TypeRefKind
 
 __all__ = ["PointerSolver", "SolverQuery"]
 
@@ -332,7 +333,10 @@ class PointerSolver:
         """
         shadowed = self._module_bound_names(scope)
         referenced: Optional[Set[str]] = None
-        if getattr(self.config, "lazy_builtins", True):
+        if (
+            getattr(self.config, "lazy_builtins", True)
+            and getattr(scope.stmt, "get_qualname", lambda: "")() != "builtins"
+        ):
             ast_names = self._module_referenced_names(scope)
             if ast_names is not None and not (ast_names & {"exec", "eval"}):
                 referenced = ast_names | self._IMPLICIT_BUILTINS
@@ -439,7 +443,11 @@ class PointerSolver:
         self._scheduled_optional_calls = set()
         self._dead_guarded_vars = set()
         self._installed_slot_descriptors = set()
+        self._dynamic_type_irs: Dict[Any, IRClass] = {}
+        self._dynamic_type_classes: Dict[Tuple[Any, ...], ClassObject] = {}
         self._expanded_dynamic_code = set()
+        self._compiled_code_sources: Dict[AbstractObject, Ctx[Any]] = {}
+        self._sys_modules_watched: Set[Tuple[Any, ...]] = set()
         self._widened_points_to_nodes = set()
         self._enum_members_installed = set()
         self._enum_bound_classes = set()
@@ -1573,6 +1581,23 @@ class PointerSolver:
                 )
             self.state.obj_scope[obj] = scope
             self._bind_allocated_object(obj, scope, target)
+            if c.alloc_site.kind in {AllocKind.MODULE, AllocKind.NATIVE} and isinstance(
+                c.alloc_site.stmt, IRImport
+            ):
+                stmt = c.alloc_site.stmt
+                sys_mod_name = stmt.module or stmt.name
+                if (
+                    isinstance(stmt.stmt, ast.ImportFrom)
+                    and stmt.module
+                    and stmt.name
+                    and stmt.name != "*"
+                    and c.target.name in {stmt.name, stmt.asname}
+                ):
+                    self._subscribe_sys_modules(
+                        scope, context, target, f"{stmt.module}.{stmt.name}"
+                    )
+                if sys_mod_name:
+                    self._subscribe_sys_modules(scope, context, target, sys_mod_name)
 
     def _bind_allocated_object(
         self,
@@ -1592,6 +1617,53 @@ class PointerSolver:
             self.state.release_class_binding_if_feasible(obj)
         else:
             self.handle_new_points_to(target, scope, pts)
+
+    def _subscribe_sys_modules(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        target: "Ctx[Any]",
+        module_name: str,
+    ) -> None:
+        """Forward dynamic ``sys.modules[module_name]`` overrides into import targets."""
+        if not module_name:
+            return
+        sys_ir = self.state.scope_manager.get_module("sys")
+        if sys_ir is None:
+            return
+        mod_scope = self.state.get_internal_scope(self._module_objects.get(sys_ir))
+        if mod_scope is None:
+            for candidate_obj in self._module_objects.values():
+                if getattr(candidate_obj, "ir", None) == sys_ir:
+                    mod_scope = self.state.get_internal_scope(candidate_obj)
+                    break
+        if mod_scope is None:
+            return
+        modules_var = self.state.get_variable(
+            mod_scope, mod_scope.context, Variable("modules", VariableKind.GLOBAL)
+        )
+        watch_key = (target, module_name)
+        if watch_key in self._sys_modules_watched:
+            return
+        self._sys_modules_watched.add(watch_key)
+        seen_dicts: Set["AbstractObject"] = set()
+
+        def wire_sys_modules() -> None:
+            for dict_obj in self.state.get_points_to(modules_var):
+                if dict_obj in seen_dicts:
+                    continue
+                seen_dicts.add(dict_obj)
+                cell = self.state.get_field(
+                    mod_scope, mod_scope.context, dict_obj, key(module_name)
+                )
+                self.state._add_var_points_flow(cell, target)
+
+        self.state.dependencies.subscribe(
+            ("sys-modules-import", target, module_name),
+            (modules_var,),
+            wire_sys_modules,
+            run_initial=True,
+        )
 
     @staticmethod
     def _native_import_path(stmt) -> str:
@@ -1689,9 +1761,12 @@ class PointerSolver:
         """Resolve ``nonlocal`` to the nearest enclosing function binding."""
         current = scope
         visited = set()
+        first_func: Optional["Scope"] = None
         while current is not None and current not in visited:
             visited.add(current)
             if isinstance(current.stmt, IRFunc):
+                if first_func is None:
+                    first_func = current
                 func_obj = getattr(current, "obj", None)
                 if isinstance(func_obj, FunctionObject):
                     captured = self.state.get_nonlocal_var(func_obj, var_name)
@@ -1718,6 +1793,12 @@ class PointerSolver:
             if parent is current:
                 break
             current = parent
+        if first_func is not None:
+            return self.state.get_variable(
+                first_func,
+                first_func.context,
+                self.variable_factory.make_variable(var_name, VariableKind.LOCAL),
+            )
         return None
 
     def _alloc_method(
@@ -4546,6 +4627,93 @@ class PointerSolver:
         access_path = self._configured_access_path(callee_obj)
         if access_path is None:
             return
+        if access_path in {"copy.copy", "copy.deepcopy"} and call.args:
+            arg_ctx = self.state.get_variable(scope, context, call.args[0])
+            hook_name = "__copy__" if access_path == "copy.copy" else "__deepcopy__"
+            memo_var = None
+            if hook_name == "__deepcopy__":
+                memo_var = self.variable_factory.make_variable(
+                    f"$deepcopy_memo@{call.call_site.short_id()}", VariableKind.TEMPORARY
+                )
+                self.add_constraint(
+                    scope,
+                    context,
+                    AllocConstraint(
+                        target=memo_var,
+                        alloc_site=AllocSite(call.call_site.statement, AllocKind.DICT),
+                    ),
+                )
+
+            def install_copy_hooks() -> None:
+                for obj in self.state.get_points_to(arg_ctx):
+                    if not isinstance(obj, InstanceObject):
+                        continue
+                    self._install_optional_object_method_call(
+                        scope,
+                        context,
+                        owner=obj,
+                        field=attr(hook_name),
+                        key_=("copy-protocol", hook_name, obj, call),
+                        args_factory=(lambda _callee, mv=memo_var: (mv,) if mv is not None else ()),
+                        kwargs=(),
+                        target=call.target,
+                        call_site=call.call_site,
+                    )
+
+            self.state.dependencies.subscribe(
+                ("copy-protocol-arg", scope, context, call, access_path),
+                (arg_ctx,),
+                install_copy_hooks,
+                run_initial=True,
+            )
+
+        if access_path in {"pickle.dumps", "pickle.dump"} and call.args:
+            arg_ctx = self.state.get_variable(scope, context, call.args[0])
+            proto_var = self.variable_factory.make_variable(
+                f"$pickle_proto@{call.call_site.short_id()}", VariableKind.TEMPORARY
+            )
+            proto_ctx = self.state.get_variable(scope, context, proto_var)
+            self.handle_new_points_to(
+                proto_ctx,
+                scope,
+                PointsToSet.singleton(
+                    ConstantObject(
+                        context,
+                        AllocSite(call.call_site.statement, AllocKind.CONSTANT),
+                        4,
+                    ),
+                    arena=self.state.arena,
+                ),
+            )
+
+            def install_pickle_hooks() -> None:
+                for obj in self.state.get_points_to(arg_ctx):
+                    if not isinstance(obj, InstanceObject):
+                        continue
+                    for dunder, args_f in (
+                        ("__getstate__", lambda _c: ()),
+                        ("__reduce__", lambda _c: ()),
+                        ("__reduce_ex__", lambda _c, pv=proto_var: (pv,)),
+                    ):
+                        self._install_optional_object_method_call(
+                            scope,
+                            context,
+                            owner=obj,
+                            field=attr(dunder),
+                            key_=("pickle-protocol", dunder, obj, call),
+                            args_factory=args_f,
+                            kwargs=(),
+                            target=None,
+                            call_site=call.call_site,
+                        )
+
+            self.state.dependencies.subscribe(
+                ("pickle-protocol-arg", scope, context, call, access_path),
+                (arg_ctx,),
+                install_pickle_hooks,
+                run_initial=True,
+            )
+
         matched_effects = self._matching_native_effects(access_path)
         if not matched_effects:
             return
@@ -4555,6 +4723,8 @@ class PointerSolver:
             else None
         )
         for effect in matched_effects:
+            if effect.get("native_only") and not isinstance(callee_obj, NativeObject):
+                continue
             kind = effect.get("kind")
             if kind == "return_argument" and target is not None:
                 for argument in self._native_effect_variables(call, effect):
@@ -4821,6 +4991,8 @@ class PointerSolver:
                     )
 
         for effect in matched_effects:
+            if effect.get("native_only") and not isinstance(callee_obj, NativeObject):
+                continue
             kind = effect.get("kind")
             if kind == "write_argument_field":
                 receivers = self._effect_variables(call, effect.get("arguments", ()))
@@ -6268,8 +6440,10 @@ class PointerSolver:
         builtin_name = getattr(builtin_obj, "function_name", None) or getattr(
             builtin_obj, "builtin_name", None
         )
-        if builtin_name in {"exec", "eval"}:
+        if builtin_name in {"exec", "eval", "compile"}:
             return self._handle_dynamic_code_builtin(scope, context, call, builtin_name)
+        if builtin_name == "type" and len(call.args) >= 3:
+            return self._handle_dynamic_type_call(scope, context, call)
         if builtin_name in {"getattr", "setattr", "delattr", "hasattr"} and len(call.args) >= 2:
             name_ctx = self.state.get_variable(scope, context, call.args[1])
             self.state.dependencies.subscribe(
@@ -6399,6 +6573,216 @@ class PointerSolver:
         )
         return True
 
+    def _handle_dynamic_type_call(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+    ) -> bool:
+        """Model 3-argument ``type(name, bases, namespace)`` dynamic classes."""
+        if call.target is None:
+            return True
+        name_ctx = self.state.get_variable(scope, context, call.args[0])
+        dyn_name = "<dynamic_type>"
+        for name_obj in self.state.get_points_to(name_ctx):
+            if isinstance(name_obj, ConstantObject) and isinstance(name_obj.value, str):
+                dyn_name = name_obj.value
+                break
+
+        ir_cls = self._dynamic_type_irs.get(call.call_site)
+        if ir_cls is None:
+            class_ast = ast.ClassDef(
+                name=dyn_name,
+                bases=[],
+                keywords=[],
+                body=[ast.Pass()],
+                decorator_list=[],
+            )
+            src_stmt = call.call_site.statement
+            if hasattr(src_stmt, "lineno"):
+                ast.copy_location(class_ast, src_stmt)
+            scope_label = getattr(scope.stmt, "get_qualname", lambda: str(scope.stmt))()
+            qualname = f"{scope_label}.{dyn_name}"
+            ir_cls = IRClass(qualname, class_ast)
+            self._dynamic_type_irs[call.call_site] = ir_cls
+
+        cls_key = (scope, context, call.call_site)
+        dyn_cls = self._dynamic_type_classes.get(cls_key)
+        if dyn_cls is None:
+            dyn_bases_var = self.variable_factory.make_variable(
+                f"$dynamic_bases@{call.call_site.short_id()}"
+            )
+            alloc_site = AllocSite(stmt=ir_cls, kind=AllocKind.CLASS)
+            alloc_ctx = self.context_selector.select_alloc_context(context, alloc_site)
+            dyn_cls = ClassObject(
+                context=alloc_ctx,
+                alloc_site=alloc_site,
+                container_scope=scope,
+                ir=ir_cls,
+                base_variables=(dyn_bases_var,),
+            )
+            self._dynamic_type_classes[cls_key] = dyn_cls
+            if self.class_hierarchy is not None:
+                self.class_hierarchy.add_class(dyn_cls)
+            cls_scope = Scope.new(dyn_cls, scope.module, alloc_ctx, ir_cls, scope)
+            self.state.set_internal_scope(dyn_cls, cls_scope)
+
+        target = self.state.get_variable(scope, context, call.target)
+        self.handle_new_points_to(
+            target, scope, PointsToSet.singleton(dyn_cls, arena=self.state.arena)
+        )
+
+        bases_ctx = self.state.get_variable(scope, context, call.args[1])
+
+        def _base_ref(obj: AbstractObject) -> Optional[TypeRef]:
+            if isinstance(obj, ClassObject):
+                return TypeRef.user(obj)
+            if isinstance(obj, BuiltinClassObject):
+                return self.state.types.ref(obj)
+            if isinstance(obj, BuiltinFunctionObject) and self.state.types.is_subclassable(
+                self.state.types.ref(obj)
+            ):
+                return self.state.types.ref(obj)
+            return None
+
+        def sync_bases() -> None:
+            bases_pts = self.state.get_points_to(bases_ctx)
+            if bases_pts.is_empty():
+                return
+            for bases_obj in bases_pts:
+                if isinstance(bases_obj, TupleObject):
+                    stmt = getattr(bases_obj.alloc_site, "stmt", None)
+                    rval = stmt.get_rval() if isinstance(stmt, IRAssign) else None
+                    if isinstance(rval, ast.Tuple):
+                        length = len(rval.elts)
+                        if length == 0:
+                            self.state.record_effective_base_sequence(dyn_cls, 0, ())
+                            continue
+                        elem_ctxs = tuple(
+                            self.state.raw_field(
+                                scope,
+                                context,
+                                bases_obj,
+                                key(idx) if self.config.index_sensitive else elem(),
+                            )
+                            for idx in range(length)
+                        )
+
+                        def sync_tuple_elems(ctxs=elem_ctxs) -> None:
+                            pos_options = []
+                            for e_ctx in ctxs:
+                                opts = tuple(
+                                    ref
+                                    for ref in (
+                                        _base_ref(o) for o in self.state.get_points_to(e_ctx)
+                                    )
+                                    if ref is not None
+                                )
+                                if not opts:
+                                    return
+                                pos_options.append(opts)
+                            combo = 1
+                            for opts in pos_options:
+                                combo *= len(opts)
+                            if combo > self.state.MAX_BASE_COMBINATIONS:
+                                for opts in pos_options:
+                                    for ref in opts:
+                                        self.state.record_effective_base_sequence(
+                                            dyn_cls, 0, (ref,)
+                                        )
+                                return
+                            for seq in product(*pos_options):
+                                self.state.record_effective_base_sequence(dyn_cls, 0, tuple(seq))
+
+                        self.state.dependencies.subscribe(
+                            ("dyn-type-tuple-bases", dyn_cls, bases_obj),
+                            elem_ctxs,
+                            sync_tuple_elems,
+                            run_initial=True,
+                        )
+                        continue
+                elem_ctx = self.state.raw_field(scope, context, bases_obj, elem())
+
+                def sync_seq_elems(e_ctx=elem_ctx) -> None:
+                    refs = [
+                        ref
+                        for ref in (_base_ref(o) for o in self.state.get_points_to(e_ctx))
+                        if ref is not None
+                    ]
+                    if not refs:
+                        self.state.record_effective_base_sequence(dyn_cls, 0, ())
+                    else:
+                        for ref in refs:
+                            self.state.record_effective_base_sequence(dyn_cls, 0, (ref,))
+
+                self.state.dependencies.subscribe(
+                    ("dyn-type-seq-bases", dyn_cls, bases_obj),
+                    (elem_ctx,),
+                    sync_seq_elems,
+                    run_initial=True,
+                )
+
+        self.state.dependencies.subscribe(
+            ("dyn-type-bases", dyn_cls, bases_ctx),
+            (bases_ctx,),
+            sync_bases,
+            run_initial=True,
+        )
+
+        ns_ctx = self.state.get_variable(scope, context, call.args[2])
+
+        def sync_namespace() -> None:
+            for ns_obj in self.state.get_points_to(ns_ctx):
+                dict_keys_ctx = self.state.raw_field(scope, context, ns_obj, dict_keys())
+
+                def sync_keys(n_obj=ns_obj, dk_ctx=dict_keys_ctx) -> None:
+                    for k_obj in self.state.get_points_to(dk_ctx):
+                        if not isinstance(k_obj, ConstantObject) or not isinstance(
+                            k_obj.value, str
+                        ):
+                            continue
+                        attr_name = k_obj.value
+                        ns_key_field = self.state.raw_field(scope, context, n_obj, key(attr_name))
+                        cls_attr_field = self.state.raw_field(
+                            dyn_cls.container_scope,
+                            dyn_cls.container_scope.context,
+                            dyn_cls,
+                            attr(attr_name),
+                        )
+                        self.state._add_var_points_flow(ns_key_field, cls_attr_field)
+                        self.state.mark_field_presence(dyn_cls, attr(attr_name), must_exist=False)
+
+                self.state.dependencies.subscribe(
+                    ("dyn-type-ns", dyn_cls, ns_obj),
+                    (dict_keys_ctx,),
+                    sync_keys,
+                    run_initial=True,
+                )
+
+        self.state.dependencies.subscribe(
+            ("dyn-type-ns-ctx", dyn_cls, ns_ctx),
+            (ns_ctx,),
+            sync_namespace,
+            run_initial=True,
+        )
+        return True
+
+    def _extract_dynamic_code_strings(self, obj: AbstractObject) -> Tuple[Tuple[str, ...], bool]:
+        """Return ``(source_strings, has_non_constant)`` for ``obj``."""
+        if isinstance(obj, ConstantObject) and isinstance(obj.value, str):
+            return (obj.value,), False
+        compiled_ctx = self._compiled_code_sources.get(obj)
+        if compiled_ctx is not None:
+            strings: List[str] = []
+            non_const = False
+            for src_obj in self.state.get_points_to(compiled_ctx):
+                if isinstance(src_obj, ConstantObject) and isinstance(src_obj.value, str):
+                    strings.append(src_obj.value)
+                else:
+                    non_const = True
+            return tuple(strings), non_const or not strings
+        return (), True
+
     def _handle_dynamic_code_builtin(
         self,
         scope: "Scope",
@@ -6406,9 +6790,59 @@ class PointerSolver:
         call: "CallConstraint",
         builtin_name: str,
     ) -> bool:
-        """Parse and lower constant-string ``exec``/``eval`` in place."""
+        """Parse and lower constant-string ``exec``/``eval``/``compile`` in place."""
         if not call.args:
             return False
+        source_ctx = self.state.get_variable(scope, context, call.args[0])
+        if builtin_name == "compile":
+            code_obj = BuiltinInstanceObject(
+                context=context,
+                alloc_site=AllocSite(stmt=call.call_site.statement, kind=AllocKind.OBJECT),
+                builtin_type="code",
+            )
+            self._compiled_code_sources[code_obj] = source_ctx
+            target_ctx = (
+                self.state.get_variable(scope, context, call.target)
+                if call.target is not None
+                else None
+            )
+            if target_ctx is not None:
+                self.handle_new_points_to(
+                    target_ctx,
+                    scope,
+                    PointsToSet.singleton(code_obj, arena=self.state.arena),
+                )
+
+            def check_compile_sources() -> None:
+                for src_obj in self.state.get_points_to(source_ctx):
+                    if not (isinstance(src_obj, ConstantObject) and isinstance(src_obj.value, str)):
+                        self.mark_semantic_incomplete(
+                            variables=(target_ctx,) if target_ctx is not None else (),
+                            scopes=(scope,),
+                            kind=UnknownKind.UNKNOWN_BUILTIN.value,
+                            message="non-constant compile source cannot be statically lowered",
+                        )
+                        if call.target is not None:
+                            self.add_constraint(
+                                scope,
+                                context,
+                                AllocConstraint(
+                                    target=call.target,
+                                    alloc_site=AllocSite(
+                                        call.call_site.statement, AllocKind.UNKNOWN
+                                    ),
+                                ),
+                            )
+                        break
+
+            self.state.dependencies.subscribe(
+                ("compile-source", scope, context, call),
+                (source_ctx,),
+                check_compile_sources,
+                run_initial=True,
+            )
+            return True
+
         if len(call.args) > 1:
             # ``exec(code, ns)`` / ``eval(expr, ns)`` write or read through an
             # explicit namespace.  Mark the semantic gap and also conservatively
@@ -6426,13 +6860,18 @@ class PointerSolver:
             )
             ns_var = call.args[-1] if len(call.args) >= 3 else call.args[1]
             globals_ns_var = call.args[1]
-            source_ctx = self.state.get_variable(scope, context, call.args[0])
 
             def propagate_ns_code() -> None:
                 for code_obj in self.state.get_points_to(source_ctx):
-                    if not (
-                        isinstance(code_obj, ConstantObject) and isinstance(code_obj.value, str)
-                    ):
+                    compiled_ctx = self._compiled_code_sources.get(code_obj)
+                    if compiled_ctx is not None:
+                        self.state.dependencies.subscribe(
+                            ("dynamic-code-compiled", scope, context, call, code_obj),
+                            (compiled_ctx,),
+                            propagate_ns_code,
+                        )
+                    code_strings, has_non_const = self._extract_dynamic_code_strings(code_obj)
+                    if has_non_const or not code_strings:
                         if builtin_name == "eval" and call.target is not None:
                             self.add_constraint(
                                 scope,
@@ -6444,48 +6883,19 @@ class PointerSolver:
                                     ),
                                 ),
                             )
-                        continue
-                    try:
-                        if builtin_name == "eval" and call.target is not None:
-                            expr = ast.parse(code_obj.value, mode="eval").body
-                            for node in ast.walk(expr):
-                                if isinstance(node, ast.Name):
-                                    self.add_constraint(
-                                        scope,
-                                        context,
-                                        LoadConstraint(
-                                            base=ns_var,
-                                            field=key(node.id),
-                                            target=call.target,
-                                        ),
-                                    )
-                                    if globals_ns_var is not ns_var:
-                                        self.add_constraint(
-                                            scope,
-                                            context,
-                                            LoadConstraint(
-                                                base=globals_ns_var,
-                                                field=key(node.id),
-                                                target=call.target,
-                                            ),
-                                        )
-                        elif builtin_name == "exec":
-                            parsed = ast.parse(code_obj.value, mode="exec").body
-                            for st in parsed:
-                                if isinstance(st, ast.Assign) and len(st.targets) == 1:
-                                    tgt = st.targets[0]
-                                    if isinstance(tgt, ast.Name) and isinstance(st.value, ast.Name):
-                                        tmp_v = self.variable_factory.make_variable(
-                                            f"$exec_ns_{tgt.id}@{call.call_site.short_id()}",
-                                            VariableKind.TEMPORARY,
-                                        )
+                    for source_text in code_strings:
+                        try:
+                            if builtin_name == "eval" and call.target is not None:
+                                expr = ast.parse(source_text, mode="eval").body
+                                for node in ast.walk(expr):
+                                    if isinstance(node, ast.Name):
                                         self.add_constraint(
                                             scope,
                                             context,
                                             LoadConstraint(
                                                 base=ns_var,
-                                                field=key(st.value.id),
-                                                target=tmp_v,
+                                                field=key(node.id),
+                                                target=call.target,
                                             ),
                                         )
                                         if globals_ns_var is not ns_var:
@@ -6494,26 +6904,57 @@ class PointerSolver:
                                                 context,
                                                 LoadConstraint(
                                                     base=globals_ns_var,
+                                                    field=key(node.id),
+                                                    target=call.target,
+                                                ),
+                                            )
+                            elif builtin_name == "exec":
+                                parsed = ast.parse(source_text, mode="exec").body
+                                for st in parsed:
+                                    if isinstance(st, ast.Assign) and len(st.targets) == 1:
+                                        tgt = st.targets[0]
+                                        if isinstance(tgt, ast.Name) and isinstance(
+                                            st.value, ast.Name
+                                        ):
+                                            tmp_v = self.variable_factory.make_variable(
+                                                f"$exec_ns_{tgt.id}@{call.call_site.short_id()}",
+                                                VariableKind.TEMPORARY,
+                                            )
+                                            self.add_constraint(
+                                                scope,
+                                                context,
+                                                LoadConstraint(
+                                                    base=ns_var,
                                                     field=key(st.value.id),
                                                     target=tmp_v,
                                                 ),
                                             )
-                                        self.add_constraint(
-                                            scope,
-                                            context,
-                                            StoreConstraint(
-                                                base=ns_var, field=key(tgt.id), source=tmp_v
-                                            ),
-                                        )
-                                        self.add_constraint(
-                                            scope,
-                                            context,
-                                            StoreConstraint(
-                                                base=ns_var, field=elem(), source=tmp_v
-                                            ),
-                                        )
-                    except (SyntaxError, ValueError, TypeError):
-                        pass
+                                            if globals_ns_var is not ns_var:
+                                                self.add_constraint(
+                                                    scope,
+                                                    context,
+                                                    LoadConstraint(
+                                                        base=globals_ns_var,
+                                                        field=key(st.value.id),
+                                                        target=tmp_v,
+                                                    ),
+                                                )
+                                            self.add_constraint(
+                                                scope,
+                                                context,
+                                                StoreConstraint(
+                                                    base=ns_var, field=key(tgt.id), source=tmp_v
+                                                ),
+                                            )
+                                            self.add_constraint(
+                                                scope,
+                                                context,
+                                                StoreConstraint(
+                                                    base=ns_var, field=elem(), source=tmp_v
+                                                ),
+                                            )
+                        except (SyntaxError, ValueError, TypeError):
+                            pass
 
             self.state.dependencies.subscribe(
                 ("dynamic-code-ns", scope, context, call, builtin_name),
@@ -6522,12 +6963,19 @@ class PointerSolver:
             )
             propagate_ns_code()
             return True
-        source_ctx = self.state.get_variable(scope, context, call.args[0])
 
         def expand() -> None:
             points = self.state.get_points_to(source_ctx)
             for code_obj in points:
-                if not (isinstance(code_obj, ConstantObject) and isinstance(code_obj.value, str)):
+                compiled_ctx = self._compiled_code_sources.get(code_obj)
+                if compiled_ctx is not None:
+                    self.state.dependencies.subscribe(
+                        ("dynamic-code-compiled-inline", scope, context, call, code_obj),
+                        (compiled_ctx,),
+                        expand,
+                    )
+                code_strings, has_non_const = self._extract_dynamic_code_strings(code_obj)
+                if has_non_const or not code_strings:
                     self.mark_semantic_incomplete(
                         variables=(
                             (self.state.get_variable(scope, context, call.target),)
@@ -6550,63 +6998,63 @@ class PointerSolver:
                                 alloc_site=AllocSite(call.call_site.statement, AllocKind.UNKNOWN),
                             ),
                         )
-                    continue
-                fact = (scope, context, call, code_obj.value)
-                if fact in self._expanded_dynamic_code:
-                    continue
-                self._expanded_dynamic_code.add(fact)
-                try:
-                    if builtin_name == "eval":
-                        expression = ast.parse(code_obj.value, mode="eval").body
-                        if call.target is None:
-                            continue
-                        parsed_statements = [
-                            ast.Assign(
-                                targets=[ast.Name(id=call.target.name, ctx=ast.Store())],
-                                value=expression,
-                            )
-                        ]
-                    else:
-                        parsed_statements = ast.parse(code_obj.value, mode="exec").body
-
-                    from pyflow.analysis.alias.kcfa.analysis.transform.three_address import (
-                        ThreeAddressTransformer,
-                    )
-                    from pyflow.analysis.alias.kcfa.analysis.transform.ir import (
-                        IRTransformer,
-                    )
-
-                    token = stable_token((call.call_site, code_obj.value))
-                    three_address = ThreeAddressTransformer()
-                    three_address.reset(
-                        v_tmpl=f"$dynamic_tmp_{token}_%d",
-                        fn_tmpl=f"$dynamic_func_{token}_%d",
-                        c_tmpl=f"$dynamic_const_{token}_%d",
-                    )
-                    lowered = three_address.visit_stmt_list(parsed_statements)
-                    constant_statements = [
-                        ast.Assign(
-                            targets=[ast.Name(id=name, ctx=ast.Store())],
-                            value=ast.Constant(value=value_),
-                        )
-                        for name, value_ in three_address.const_colle.dump()
-                    ]
-                    ir_transformer = IRTransformer(scope.stmt)
-                    ir_transformer.process_stmts([*constant_statements, *lowered])
-                    old_scope = self.ir_translator._current_scope
-                    self.ir_translator._current_scope = scope.stmt
+                for source_text in code_strings:
+                    fact = (scope, context, call, source_text)
+                    if fact in self._expanded_dynamic_code:
+                        continue
+                    self._expanded_dynamic_code.add(fact)
                     try:
-                        for statement in ir_transformer.get_stmts():
-                            for constraint in self.ir_translator._process_stmt(statement):
-                                self.add_constraint(scope, context, constraint)
-                    finally:
-                        self.ir_translator._current_scope = old_scope
-                except (SyntaxError, ValueError, TypeError) as error:
-                    self.mark_semantic_incomplete(
-                        scopes=(scope,),
-                        kind=UnknownKind.TRANSLATION_ERROR.value,
-                        message=(f"cannot lower constant {builtin_name} source: " f"{error}"),
-                    )
+                        if builtin_name == "eval":
+                            expression = ast.parse(source_text, mode="eval").body
+                            if call.target is None:
+                                continue
+                            parsed_statements = [
+                                ast.Assign(
+                                    targets=[ast.Name(id=call.target.name, ctx=ast.Store())],
+                                    value=expression,
+                                )
+                            ]
+                        else:
+                            parsed_statements = ast.parse(source_text, mode="exec").body
+
+                        from pyflow.analysis.alias.kcfa.analysis.transform.three_address import (
+                            ThreeAddressTransformer,
+                        )
+                        from pyflow.analysis.alias.kcfa.analysis.transform.ir import (
+                            IRTransformer,
+                        )
+
+                        token = stable_token((call.call_site, source_text))
+                        three_address = ThreeAddressTransformer()
+                        three_address.reset(
+                            v_tmpl=f"$dynamic_tmp_{token}_%d",
+                            fn_tmpl=f"$dynamic_func_{token}_%d",
+                            c_tmpl=f"$dynamic_const_{token}_%d",
+                        )
+                        lowered = three_address.visit_stmt_list(parsed_statements)
+                        constant_statements = [
+                            ast.Assign(
+                                targets=[ast.Name(id=name, ctx=ast.Store())],
+                                value=ast.Constant(value=value_),
+                            )
+                            for name, value_ in three_address.const_colle.dump()
+                        ]
+                        ir_transformer = IRTransformer(scope.stmt)
+                        ir_transformer.process_stmts([*constant_statements, *lowered])
+                        old_scope = self.ir_translator._current_scope
+                        self.ir_translator._current_scope = scope.stmt
+                        try:
+                            for statement in ir_transformer.get_stmts():
+                                for constraint in self.ir_translator._process_stmt(statement):
+                                    self.add_constraint(scope, context, constraint)
+                        finally:
+                            self.ir_translator._current_scope = old_scope
+                    except (SyntaxError, ValueError, TypeError) as error:
+                        self.mark_semantic_incomplete(
+                            scopes=(scope,),
+                            kind=UnknownKind.TRANSLATION_ERROR.value,
+                            message=(f"cannot lower constant {builtin_name} source: " f"{error}"),
+                        )
 
         self.state.dependencies.subscribe(
             ("dynamic-code", scope, context, call, builtin_name),

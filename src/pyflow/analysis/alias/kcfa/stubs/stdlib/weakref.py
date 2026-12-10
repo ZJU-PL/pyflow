@@ -2,6 +2,8 @@ class ref:
     def __init__(self, ob, callback=None):
         self._referent = ob
         self._callback = callback
+        if callback is not None:
+            callback(self)
 
     def __call__(self):
         return self._referent
@@ -211,8 +213,8 @@ class WeakMethod(ref):
             obj = meth.__self__
         except AttributeError:
             raise TypeError("argument should be a bound method")
-        ref.__init__(self, obj, callback)
         self._func = func
+        ref.__init__(self, obj, callback)
 
     def __call__(self):
         obj = ref.__call__(self)

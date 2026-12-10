@@ -16,7 +16,7 @@ class Retrying:
     def __enter__(self):
         return self
 
-    def __exit__(self, exc_type, exc_val, exc_tb):
+    def __exit__(self, exc_type=None, exc_val=None, exc_tb=None):
         return False
 
     def call(self, fn, *args, **kwargs):
@@ -33,7 +33,7 @@ class AsyncRetrying:
     async def __aenter__(self):
         return self
 
-    async def __aexit__(self, exc_type, exc_val, exc_tb):
+    async def __aexit__(self, exc_type=None, exc_val=None, exc_tb=None):
         return False
 
     async def call(self, fn, *args, **kwargs):

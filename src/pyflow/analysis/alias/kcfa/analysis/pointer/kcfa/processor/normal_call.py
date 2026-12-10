@@ -164,7 +164,7 @@ class PythonCallService(Processor):
         else:
             precise = False
 
-        if builtin_name in {"exec", "eval"}:
+        if builtin_name in {"exec", "eval", "compile"}:
             precise = True
         elif (
             isinstance(builtin_obj, BuiltinMethodObject)
@@ -808,6 +808,7 @@ class PythonCallService(Processor):
                     qualified = self._qualify_dynamic_import(req_name, pkg, scope)
                     if qualified is None:
                         continue
+                    solver._subscribe_sys_modules(scope, context, target_var, qualified)
                     key_entry = (qualified,)
                     if key_entry in resolved_names:
                         req_resolved = True
@@ -946,6 +947,7 @@ class PythonCallService(Processor):
                     saw_unresolved = True
                     continue
                 target_name = qualified if has_fromlist else qualified.split(".", 1)[0]
+                solver._subscribe_sys_modules(scope, context, target_var, target_name)
                 leaf_ir = solver.resolve_module_by_name(qualified)
                 if leaf_ir is None and target_name == qualified:
                     saw_unresolved = True
@@ -1674,7 +1676,20 @@ class PythonCallService(Processor):
             holder_obj = method_obj.instance_obj
             if holder_obj is None:
                 if call.callee.name.startswith(
-                    ("$optional_callee@fstr_", "$optional_callee@protocol_")
+                    (
+                        "$optional_callee@fstr_",
+                        "$optional_callee@protocol_",
+                        "$optional_callee@binop:",
+                        "$optional_callee@rbinop:",
+                        "$optional_callee@unaryop:",
+                        "$optional_callee@getitem:",
+                        "$optional_callee@setitem:",
+                        "$optional_callee@delitem:",
+                        "$optional_callee@iter:",
+                        "$optional_callee@next:",
+                        "$optional_callee@enter:",
+                        "$optional_callee@exit:",
+                    )
                 ):
                     return True
                 return self._handle_function_call(solver, scope, context, call, method_obj)

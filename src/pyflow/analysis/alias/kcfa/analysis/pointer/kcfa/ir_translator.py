@@ -128,6 +128,13 @@ class IRTranslator:
         self._current_scope = func
         locals_set = self._local_vars.setdefault(func, set())
         locals_set.update(func.get_arg_names())
+        outer_nonlocals = set(func.get_nonlocal_vars())
+        outer_globals = set(func.get_global_vars())
+        for child in self.scope_manager.get_subscopes(func):
+            if isinstance(child, IRFunc):
+                for nl_name in child.get_nonlocal_vars():
+                    if nl_name not in outer_nonlocals and nl_name not in outer_globals:
+                        locals_set.add(nl_name)
         stmts = self.scope_manager.get_ir(func, "ir")
         if stmts is not None:
             locals_set.update(self._collect_scope_binders(stmts, func))
@@ -693,23 +700,24 @@ class IRTranslator:
         target_var = self._make_variable(lval, for_store=True)
         source_var = self._make_variable("$caught_exception" if rval == "@caught_except" else rval)
         constraints.append(CopyConstraint(source=source_var, target=target_var))
-        if (
-            rval == "__class__"
-            and isinstance(self._current_scope, IRFunc)
-            and self._current_scope.args.args
-        ):
-            self_var = self._make_variable(self._current_scope.args.args[0].arg)
-            constraints.append(
-                AttrReadConstraint(
-                    base=self_var,
-                    attr="__class__",
-                    target=target_var,
-                    call_site=CallSite(
-                        statement=stmt,
-                        scope_name=self._get_current_scope_label(),
-                    ),
+        if rval == "__class__" and isinstance(self._current_scope, IRFunc):
+            first_params = [
+                *(getattr(self._current_scope.args, "posonlyargs", ()) or ()),
+                *self._current_scope.args.args,
+            ]
+            if first_params:
+                self_var = self._make_variable(first_params[0].arg)
+                constraints.append(
+                    AttrReadConstraint(
+                        base=self_var,
+                        attr="__class__",
+                        target=target_var,
+                        call_site=CallSite(
+                            statement=stmt,
+                            scope_name=self._get_current_scope_label(),
+                        ),
+                    )
                 )
-            )
 
         # for fields of class, we need to store the value to the class
         if (

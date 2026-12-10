@@ -11,6 +11,9 @@ class classmethod:
         self.__func__ = func
 
     def __get__(self, instance, owner=None):
+        if owner is None and instance is not None:
+            owner = type(instance)
+
         def bound(*args, **kwargs):
             return self.__func__(owner, *args, **kwargs)
 
@@ -27,13 +30,17 @@ class property:
     def __get__(self, instance, owner=None):
         if instance is None:
             return self
-        return self.fget(instance)
+        if self.fget is not None:
+            return self.fget(instance)
+        return None
 
     def __set__(self, instance, value):
-        self.fset(instance, value)
+        if self.fset is not None:
+            self.fset(instance, value)
 
     def __delete__(self, instance):
-        self.fdel(instance)
+        if self.fdel is not None:
+            self.fdel(instance)
 
     def getter(self, fget):
         return property(fget, self.fset, self.fdel, self.__doc__)

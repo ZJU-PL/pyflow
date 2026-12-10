@@ -15,11 +15,11 @@ class _StatResult:
         self.st_ctime = 0.0
 
 
-def stat(path):
+def stat(path, *, dir_fd=None, follow_symlinks=True):
     return _StatResult()
 
 
-def lstat(path):
+def lstat(path, *, dir_fd=None):
     return _StatResult()
 
 
@@ -132,7 +132,7 @@ class DirEntry:
     def is_symlink(self):
         return False
 
-    def stat(self):
+    def stat(self, *, follow_symlinks=True):
         return _StatResult()
 
 

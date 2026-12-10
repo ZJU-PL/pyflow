@@ -181,17 +181,22 @@ class SuperResolveProcessor(Processor):
                 Variable(name="__class__", kind=VariableKind.CELL),
             )
         ]
-        if isinstance(scope.stmt, IRFunc) and scope.stmt.args.args:
-            cells.append(
-                state.get_variable(
-                    scope,
-                    context,
-                    Variable(
-                        name=scope.stmt.args.args[0].arg,
-                        kind=VariableKind.LOCAL,
-                    ),
+        if isinstance(scope.stmt, IRFunc):
+            first_params = [
+                *(getattr(scope.stmt.args, "posonlyargs", ()) or ()),
+                *scope.stmt.args.args,
+            ]
+            if first_params:
+                cells.append(
+                    state.get_variable(
+                        scope,
+                        context,
+                        Variable(
+                            name=first_params[0].arg,
+                            kind=VariableKind.LOCAL,
+                        ),
+                    )
                 )
-            )
         return cells
 
     def _implicit_candidates(

@@ -53,6 +53,10 @@ class OrderedDict(dict):
     def move_to_end(self, key, last=True):
         pass
 
+    def popitem(self, last=True):
+        for k, v in self.items():
+            return (k, v)
+
 
 class deque:
     def __init__(self, iterable=None, maxlen=None):

@@ -135,6 +135,8 @@ def _dedupe_effects(effects: Iterable[Dict[str, Any]]) -> Tuple[Dict[str, Any], 
             entry["field"] = effect["field"]
         if "alloc_kind" in effect:
             entry["alloc_kind"] = effect["alloc_kind"]
+        if effect.get("native_only"):
+            entry["native_only"] = True
         if exhaustive:
             entry["exhaustive"] = True
         ordered.append(entry)
@@ -161,6 +163,7 @@ def _effects_from_taint_pack(pack: Dict[str, Any]) -> List[Dict[str, Any]]:
                             "access_path": target,
                             "kind": "return_receiver",
                             "exhaustive": False,
+                            "native_only": True,
                         }
                     )
             elif source_port == "all":
@@ -171,6 +174,7 @@ def _effects_from_taint_pack(pack: Dict[str, Any]) -> List[Dict[str, Any]]:
                             "kind": "return_argument",
                             "arguments": ["*"],
                             "exhaustive": False,
+                            "native_only": True,
                         }
                     )
             elif isinstance(source_port, dict) and "parameter" in source_port:
@@ -182,6 +186,7 @@ def _effects_from_taint_pack(pack: Dict[str, Any]) -> List[Dict[str, Any]]:
                             "kind": "return_argument",
                             "arguments": [idx],
                             "exhaustive": False,
+                            "native_only": True,
                         }
                     )
     return derived
@@ -1147,7 +1152,7 @@ def _render_class_lines(cls_name: str, cls_spec: Dict[str, Any]) -> List[str]:
             [
                 "    def __enter__(self):",
                 "        return self",
-                "    def __exit__(self, exc_type, exc_val, exc_tb):",
+                "    def __exit__(self, exc_type=None, exc_val=None, exc_tb=None):",
                 "        return False",
             ]
         )
@@ -1157,7 +1162,7 @@ def _render_class_lines(cls_name: str, cls_spec: Dict[str, Any]) -> List[str]:
             [
                 "    async def __aenter__(self):",
                 "        return self",
-                "    async def __aexit__(self, exc_type, exc_val, exc_tb):",
+                "    async def __aexit__(self, exc_type=None, exc_val=None, exc_tb=None):",
                 "        return False",
             ]
         )

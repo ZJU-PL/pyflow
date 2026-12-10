@@ -123,7 +123,7 @@ class Path(PurePath):
             return Path(self._path[len(other_str) :].lstrip("/"))
         raise ValueError(f"{self._path} is not relative to {other_str}")
 
-    def exists(self):
+    def exists(self, *, follow_symlinks=True):
         return True
 
     def is_dir(self):
@@ -138,7 +138,7 @@ class Path(PurePath):
     def is_absolute(self):
         return self._path.startswith("/")
 
-    def stat(self):
+    def stat(self, *, follow_symlinks=True):
         class StatResult:
             def __init__(self):
                 self.st_size = 0
@@ -147,10 +147,10 @@ class Path(PurePath):
 
         return StatResult()
 
-    def glob(self, pattern):
+    def glob(self, pattern, *, case_sensitive=None):
         return [self]
 
-    def rglob(self, pattern):
+    def rglob(self, pattern, *, case_sensitive=None):
         return [self]
 
     def iterdir(self):
@@ -158,25 +158,51 @@ class Path(PurePath):
 
     def open(self, mode="r", buffering=-1, encoding=None, errors=None, newline=None):
         class File:
-            def __init__(self, path):
+            def __init__(self, path, file_mode="r"):
                 self.path = path
+                self.mode = file_mode
 
-            def read(self):
-                return ""
+            def read(self, size=-1):
+                return b"" if "b" in self.mode else ""
+
+            def readline(self, size=-1):
+                return b"" if "b" in self.mode else ""
+
+            def readlines(self, hint=-1):
+                return [self.readline()]
 
             def write(self, s):
                 return len(s)
 
+            def writelines(self, lines):
+                for line in lines:
+                    self.write(line)
+
+            def seek(self, offset, whence=0):
+                return 0
+
+            def tell(self):
+                return 0
+
+            def flush(self):
+                pass
+
             def close(self):
                 pass
+
+            def __iter__(self):
+                return iter([self.readline()])
+
+            def __next__(self):
+                return self.readline()
 
             def __enter__(self):
                 return self
 
-            def __exit__(self, exc_type, exc, tb):
+            def __exit__(self, exc_type=None, exc=None, tb=None):
                 return False
 
-        return File(self)
+        return File(self, mode)
 
     def symlink_to(self, target, target_is_directory=False):
         pass
@@ -196,13 +222,13 @@ class Path(PurePath):
     def readlink(self):
         return Path(str(self))
 
-    def read_text(self, encoding=None, errors=None):
+    def read_text(self, encoding=None, errors=None, newline=None):
         return ""
 
     def read_bytes(self):
         return b""
 
-    def write_text(self, data, encoding=None, errors=None):
+    def write_text(self, data, encoding=None, errors=None, newline=None):
         return len(data)
 
     def write_bytes(self, data):
@@ -212,6 +238,9 @@ class Path(PurePath):
         pass
 
     def touch(self, mode=0o666, exist_ok=True):
+        pass
+
+    def chmod(self, mode, *, follow_symlinks=True):
         pass
 
     def unlink(self, missing_ok=False):
