@@ -2376,3 +2376,71 @@ except StopIteration as exc:
 
     assert any("Tag1()" in obj for obj in _points(res, "a"))
     assert any("Tag2()" in obj for obj in _points(res, "b"))
+
+
+def test_re_sub_path_rtruediv_metaclass_ns_slice_obj_match_args_and_abs_round():
+    res = PointerAnalysis("""
+import re
+from pathlib import Path
+
+class Tag1: pass
+class Tag2: pass
+class Tag3: pass
+
+r_re_str = re.sub("a", "b", "abc")
+def repl(m):
+    return Tag1()
+r_re_fn = re.sub("a", repl, "abc")
+
+p = "prefix" / Path("suffix")
+r_path_name = p.name
+
+class Meta(type):
+    def __new__(mcs, name, bases, ns):
+        ns["injected"] = Tag2()
+        return super().__new__(mcs, name, bases, ns)
+
+class Host(metaclass=Meta):
+    pass
+
+r_meta = Host.injected
+
+xs = [Tag1(), Tag2()]
+sl = slice(0, 1)
+r_slice_load = xs[sl][0]
+xs[sl] = [Tag3()]
+r_slice_store = xs[0]
+
+class MatchBase:
+    __match_args__ = ("x",)
+    def __init__(self, x):
+        self.x = x
+
+class MatchSub(MatchBase):
+    pass
+
+match MatchSub(Tag1()):
+    case MatchSub(val):
+        r_match = val
+
+class NumBox:
+    def __abs__(self):
+        return Tag1()
+    def __round__(self, n=None):
+        return Tag2()
+
+nb = NumBox()
+r_abs = abs(nb)
+r_round = round(nb)
+""").run()
+
+    assert res.complete is True
+    assert any("AllocKind.CONSTANT" in obj for obj in _points(res, "r_re_str"))
+    assert any("Tag1()" in obj for obj in _points(res, "r_re_fn"))
+    assert any("AllocKind.STRING" in obj for obj in _points(res, "r_path_name"))
+    assert any("Tag2()" in obj for obj in _points(res, "r_meta"))
+    assert any("Tag1()" in obj for obj in _points(res, "r_slice_load"))
+    assert any("Tag3()" in obj for obj in _points(res, "r_slice_store"))
+    assert any("Tag1()" in obj for obj in _points(res, "r_match"))
+    assert any("Tag1()" in obj for obj in _points(res, "r_abs"))
+    assert any("Tag2()" in obj for obj in _points(res, "r_round"))

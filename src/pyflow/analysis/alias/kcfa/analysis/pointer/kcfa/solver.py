@@ -2448,6 +2448,30 @@ class PointerSolver:
                     key(inner_var.name),
                 )
                 self.state._add_var_points_flow(inner_ctx, field_ctx)
+            dict_keys_ctx = self.state.raw_field(scope, context, namespace_obj, dict_keys())
+
+            def sync_namespace_keys(ns_obj=namespace_obj, keys_ctx=dict_keys_ctx) -> None:
+                for key_obj in self.state.get_points_to(keys_ctx):
+                    if not isinstance(key_obj, ConstantObject) or not isinstance(
+                        key_obj.value, str
+                    ):
+                        continue
+                    attr_name = key_obj.value
+                    ns_key_field = self.state.raw_field(scope, context, ns_obj, key(attr_name))
+                    cls_attr_field = self.state.raw_field(
+                        class_obj.container_scope,
+                        class_obj.container_scope.context,
+                        class_obj,
+                        attr(attr_name),
+                    )
+                    self.state._add_var_points_flow(ns_key_field, cls_attr_field)
+
+            self.state.dependencies.subscribe(
+                ("class-namespace-sync", class_obj, namespace_obj),
+                (dict_keys_ctx,),
+                sync_namespace_keys,
+            )
+            sync_namespace_keys()
 
     def _dispatch_class_factory(
         self,

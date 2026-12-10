@@ -63,6 +63,9 @@ class PurePath:
     def __truediv__(self, other):
         return PurePath(self._path, str(other))
 
+    def __rtruediv__(self, other):
+        return PurePath(str(other), self._path)
+
     def joinpath(self, *other):
         return PurePath(self._path, *other)
 
@@ -97,6 +100,9 @@ class Path(PurePath):
     # and every capability behind it.
     def __truediv__(self, other):
         return Path(self._path, str(other))
+
+    def __rtruediv__(self, other):
+        return Path(str(other), self._path)
 
     def joinpath(self, *other):
         return Path(self._path, *other)

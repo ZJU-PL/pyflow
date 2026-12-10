@@ -249,6 +249,7 @@ class BuiltinAPIHandler:
         receiver: "Variable",
         method_name: str,
         call_args: Tuple["Variable", ...] = (),
+        forward_result: bool = False,
     ) -> None:
         """Model user special-method side effects behind scalar builtins."""
         solver = self._solver
@@ -279,7 +280,7 @@ class BuiltinAPIHandler:
                     callee=method_var,
                     args=call_args,
                     kwargs=(),
-                    target=None,
+                    target=call.target if forward_result else None,
                     call_site=call.call_site,
                 ),
             )
@@ -646,7 +647,7 @@ class BuiltinAPIHandler:
             "reversed": self._handle_reversed,
             "sorted": self._handle_sorted,
             "range": self._handle_range,
-            "slice": self._handle_generic_precise,
+            "slice": self._handle_slice,
             # Type/scalar functions
             "len": self._handle_len,
             "isinstance": self._handle_isinstance,
@@ -666,7 +667,7 @@ class BuiltinAPIHandler:
             "min": self._handle_min_max,
             "max": self._handle_min_max,
             "bytes": self._handle_bytes,
-            "round": self._handle_generic_precise,
+            "round": self._handle_round,
             "abs": self._handle_abs,
             "repr": self._handle_repr,
             "hash": self._handle_hash,
@@ -3559,12 +3560,56 @@ class BuiltinAPIHandler:
             self._install_user_special_method_call(scope, context, call, call.args[0], "__hash__")
         return self._handle_generic_precise(scope, context, call)
 
+    def _handle_slice(
+        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
+    ) -> List["Constraint"]:
+        """Allocate a ``slice`` object recognized by container subscripting."""
+        if not call.target:
+            return []
+        target_var = self.state.get_variable(scope, context, call.target)
+        slice_obj = BuiltinInstanceObject(
+            context=context,
+            alloc_site=AllocSite(stmt=call.stmt, kind=AllocKind.OBJECT),
+            builtin_type="slice",
+        )
+        self.state._worklist.add(
+            (
+                scope,
+                NormalNode(target_var),
+                PointsToSet.singleton(slice_obj, arena=self.state.arena),
+            )
+        )
+        return []
+
+    def _handle_round(
+        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
+    ) -> List["Constraint"]:
+        """Handle round(obj[, ndigits])."""
+        if call.args:
+            self._install_user_special_method_call(
+                scope,
+                context,
+                call,
+                call.args[0],
+                "__round__",
+                call_args=call.args[1:],
+                forward_result=True,
+            )
+        return self._handle_generic_precise(scope, context, call)
+
     def _handle_abs(
         self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
     ) -> List["Constraint"]:
         """Handle abs(obj)."""
         if call.args:
-            self._install_user_special_method_call(scope, context, call, call.args[0], "__abs__")
+            self._install_user_special_method_call(
+                scope,
+                context,
+                call,
+                call.args[0],
+                "__abs__",
+                forward_result=True,
+            )
         return self._handle_generic_precise(scope, context, call)
 
     def _handle_bytes(

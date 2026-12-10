@@ -1,3 +1,7 @@
+def _str_repl(match):
+    return match.string
+
+
 class Match:
     def __init__(self, pattern, string, pos=0, endpos=None):
         self.re = pattern
@@ -59,8 +63,11 @@ class Pattern:
         return [string]
 
     def sub(self, repl, string, count=0):
+        cb = repl
+        if not callable(repl):
+            cb = _str_repl
         if callable(repl):
-            return repl(Match(self, string))
+            return cb(Match(self, string))
         return repl
 
     def subn(self, repl, string, count=0):

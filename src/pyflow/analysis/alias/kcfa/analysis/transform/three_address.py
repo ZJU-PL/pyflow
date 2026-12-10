@@ -1631,8 +1631,8 @@ class ThreeAddressTransformer(NodeTransformer):
             blk.extend(acc)
         return blk
 
-    def _resolve_match_args(self, class_expr):
-        """Resolve explicit literal __match_args__ for a local class pattern."""
+    def _resolve_match_args(self, class_expr, seen=None):
+        """Resolve explicit literal __match_args__ for a local class pattern (including bases)."""
         if isinstance(class_expr, ast.Name) and class_expr.id in {
             "bool",
             "bytearray",
@@ -1650,6 +1650,11 @@ class ThreeAddressTransformer(NodeTransformer):
             return (None,)
         if not isinstance(class_expr, ast.Name):
             return None
+        if seen is None:
+            seen = set()
+        if class_expr.id in seen:
+            return None
+        seen = seen | {class_expr.id}
         for statement in getattr(self, "orig_stmts", ()):
             for candidate in ast.walk(statement):
                 if not isinstance(candidate, ast.ClassDef) or candidate.name != class_expr.id:
@@ -1735,7 +1740,14 @@ class ThreeAddressTransformer(NodeTransformer):
                         if keyword_only:
                             continue
                         fields.append(class_stmt.target.id)
-                    return tuple(fields)
+                    if fields:
+                        return tuple(fields)
+                for base in candidate.bases:
+                    inherited = self._resolve_match_args(base, seen)
+                    if inherited is not None:
+                        return inherited
+                if dataclass_decorator or namedtuple_base:
+                    return ()
         return None
 
     @staticmethod

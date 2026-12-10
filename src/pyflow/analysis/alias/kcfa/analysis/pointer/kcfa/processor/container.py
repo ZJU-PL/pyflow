@@ -4,15 +4,28 @@ import ast
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Any, Optional
 from .processor import Processor
-from ..object import ListObject, TupleObject, DictObject, SetObject, ConstantObject, AllocKind
+from ..object import (
+    AllocKind,
+    AllocSite,
+    BuiltinInstanceObject,
+    ConstantObject,
+    DictObject,
+    ListObject,
+    SetObject,
+    TupleObject,
+)
 from ..heap_model import dict_keys, elem, elem_only, key
 from ..points_to_set import PointsToSet
 from ..constraints import (
+    AllocConstraint,
+    CopyConstraint,
     LoadSubscrConstraint,
     StoreSubscrConstraint,
     LoadConstraint,
     StoreConstraint,
 )
+from ..variable import Variable, VariableKind
+from pyflow.analysis.alias.kcfa.ir.ir_statements import IRAssign
 
 if TYPE_CHECKING:
     from pyflow.analysis.alias.kcfa.ir.ir_statements import IRStatement
@@ -32,6 +45,8 @@ class ContainerProcessor(Processor):
     def __init__(self, index_sensitive: bool = True):
         """Initialize the processor and optionally retain constant indices."""
         self.index_sensitive = index_sensitive
+        self._slice_alloc_sites: dict[tuple, IRAssign] = {}
+        self._installed_slice_ops: set[tuple] = set()
 
     def handle_allocation(
         self,
@@ -208,9 +223,64 @@ class ContainerProcessor(Processor):
             solver.add_constraint(scope, scope.context, LoadConstraint(c.base, field, c.target))
             self._add_negative_index_loads(solver, scope, c, index_obj.value, base_objects)
 
+        has_slice_index = any(
+            isinstance(obj, BuiltinInstanceObject) and obj.builtin_type == "slice" for obj in pts
+        )
+        if has_slice_index:
+            for kind, cls_type in (
+                (AllocKind.LIST, ListObject),
+                (AllocKind.TUPLE, TupleObject),
+            ):
+                if not any(isinstance(obj, cls_type) for obj in base_objects):
+                    continue
+                slice_key = ("load-slice", scope, scope.context, c, kind)
+                if slice_key in self._installed_slice_ops:
+                    continue
+                self._installed_slice_ops.add(slice_key)
+                site_stmt = self._slice_alloc_sites.get(slice_key)
+                if site_stmt is None:
+                    site_stmt = IRAssign(
+                        ast.Assign(
+                            targets=[ast.Name(id=f"$slice_res_{kind.value}", ctx=ast.Store())],
+                            value=(
+                                ast.List(elts=[], ctx=ast.Load())
+                                if kind is AllocKind.LIST
+                                else ast.Tuple(elts=[], ctx=ast.Load())
+                            ),
+                        )
+                    )
+                    self._slice_alloc_sites[slice_key] = site_stmt
+                slice_var = Variable(
+                    name=f"$slice_result@{id(c)}@{kind.value}", kind=VariableKind.TEMPORARY
+                )
+                slice_elem = Variable(
+                    name=f"$slice_elem@{id(c)}@{kind.value}", kind=VariableKind.TEMPORARY
+                )
+                solver.add_constraint(
+                    scope,
+                    scope.context,
+                    AllocConstraint(target=slice_var, alloc_site=AllocSite(site_stmt, kind)),
+                )
+                solver.add_constraint(
+                    scope, scope.context, LoadConstraint(c.base, elem(), slice_elem)
+                )
+                solver.add_constraint(
+                    scope, scope.context, StoreConstraint(slice_var, elem(), slice_elem)
+                )
+                solver.add_constraint(
+                    scope, scope.context, StoreConstraint(slice_var, elem_only(), slice_elem)
+                )
+                solver.add_constraint(scope, scope.context, CopyConstraint(slice_var, c.target))
+
+        non_slice_non_const = any(
+            not isinstance(obj, ConstantObject)
+            and not (isinstance(obj, BuiltinInstanceObject) and obj.builtin_type == "slice")
+            for obj in pts
+        )
         precise = (
             bool(pts)
-            and len(constant_indices) == len(pts)
+            and not has_slice_index
+            and not non_slice_non_const
             and all(obj in state._precise_container_objects for obj in base_objects)
         )
         if precise:
@@ -221,7 +291,7 @@ class ContainerProcessor(Processor):
                 scope.context,
                 LoadConstraint(c.base, elem_only(), c.target),
             )
-        else:
+        elif non_slice_non_const or not has_slice_index:
             # Always include elem() for containers whose key cells may not be
             # complete (append/update/starred unpacking, custom containers) and
             # for any index that is not a known constant.
@@ -248,6 +318,7 @@ class ContainerProcessor(Processor):
         unknown_index = len(pts) == 0
         negative_int_index = False
         stored_elem = False
+        has_slice_index = False
         for index_obj in pts:
             if isinstance(index_obj, ConstantObject):
                 field = key(index_obj.value)
@@ -261,8 +332,17 @@ class ContainerProcessor(Processor):
                     and index_obj.value < 0
                 ):
                     negative_int_index = True
+            elif isinstance(index_obj, BuiltinInstanceObject) and index_obj.builtin_type == "slice":
+                has_slice_index = True
             else:
                 unknown_index = True
+        if has_slice_index:
+            slice_src = Variable(name=f"$slice_store_elem@{id(c)}", kind=VariableKind.TEMPORARY)
+            solver.add_constraint(scope, scope.context, LoadConstraint(c.source, elem(), slice_src))
+            solver.add_constraint(scope, scope.context, StoreConstraint(c.base, elem(), slice_src))
+            solver.add_constraint(
+                scope, scope.context, StoreConstraint(c.base, elem_only(), slice_src)
+            )
         if unknown_index or stored_elem:
             solver.add_constraint(scope, scope.context, StoreConstraint(c.base, elem(), c.source))
         if unknown_index or negative_int_index:
