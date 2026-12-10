@@ -600,6 +600,7 @@ class BuiltinAPIHandler:
             "rjust": self._handle_string_result,
             "expandtabs": self._handle_string_result,
             "encode": self._handle_string_result,
+            "hex": self._handle_string_result,
             "decode": self._handle_string_result,
             "__str__": self._handle_string_result,
             "__repr__": self._handle_string_result,
@@ -1677,6 +1678,28 @@ class BuiltinAPIHandler:
                         )
                     return constraints
                 if call.target:
+                    recv_is_bytes = (
+                        isinstance(method_obj.receiver, ConstantObject)
+                        and isinstance(method_obj.receiver.value, bytes)
+                    ) or (
+                        isinstance(method_obj.receiver, BuiltinInstanceObject)
+                        and method_obj.receiver.builtin_type == "bytes"
+                    )
+                    if recv_is_bytes:
+                        target_var = self.state.get_variable(scope, context, call.target)
+                        bytes_obj = BuiltinInstanceObject(
+                            context=context,
+                            alloc_site=AllocSite(stmt=call.stmt, kind=AllocKind.OBJECT),
+                            builtin_type="bytes",
+                        )
+                        self.state._worklist.add(
+                            (
+                                scope,
+                                NormalNode(target_var),
+                                PointsToSet.singleton(bytes_obj, arena=self.state.arena),
+                            )
+                        )
+                        return []
                     return [
                         AllocConstraint(
                             target=call.target,
@@ -4445,6 +4468,16 @@ class BuiltinAPIHandler:
                     target=call.target,
                     class_var=class_var,
                     instance_var=instance_var,
+                    implicit=False,
+                )
+            )
+        elif len(call.args) == 1:
+            # super(Class) - unbound descriptor form
+            constraints.append(
+                SuperResolveConstraint(
+                    target=call.target,
+                    class_var=call.args[0],
+                    instance_var=None,
                     implicit=False,
                 )
             )

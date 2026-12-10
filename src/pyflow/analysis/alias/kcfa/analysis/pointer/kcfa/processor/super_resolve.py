@@ -107,20 +107,34 @@ class SuperResolveProcessor(Processor):
 
         if constraint.implicit:
             start_objects, receivers = self._implicit_candidates(solver, scope)
+            unbound = False
+        elif constraint.instance_var is None:
+            class_ctx = state.get_variable(scope, context, constraint.class_var)
+            start_objects = tuple(state.get_points_to(class_ctx))
+            receivers = ()
+            unbound = True
         else:
             class_ctx = state.get_variable(scope, context, constraint.class_var)
             receiver_ctx = state.get_variable(scope, context, constraint.instance_var)
             start_objects = tuple(state.get_points_to(class_ctx))
             receivers = tuple(state.get_points_to(receiver_ctx))
-        if not start_objects or not receivers:
+            unbound = False
+        if not start_objects or (not unbound and not receivers):
             return
 
-        alternatives = [
-            (state.types.ref(start), receiver)
-            for start in start_objects
-            for receiver in receivers
-            if state.types.is_subclassable(state.types.ref(start)) is True
-        ]
+        if unbound:
+            alternatives = [
+                (state.types.ref(start), None)
+                for start in start_objects
+                if state.types.is_subclassable(state.types.ref(start)) is True
+            ]
+        else:
+            alternatives = [
+                (state.types.ref(start), receiver)
+                for start in start_objects
+                for receiver in receivers
+                if state.types.is_subclassable(state.types.ref(start)) is True
+            ]
         if not alternatives:
             solver.mark_semantic_incomplete(
                 variables=(target,),
@@ -142,7 +156,9 @@ class SuperResolveProcessor(Processor):
                         alloc_site=allocation.alloc_site,
                         start_type=start_type,
                         receiver=receiver,
-                        receiver_type=state.types.instance_type(receiver),
+                        receiver_type=(
+                            None if receiver is None else state.types.instance_type(receiver)
+                        ),
                     )
                 )
         solver.handle_new_points_to(

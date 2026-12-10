@@ -18,31 +18,31 @@ class _Hash:
         return _Hash(self.name, self._data)
 
 
-def new(name, data=b""):
+def new(name, data=b"", *, usedforsecurity=True):
     return _Hash(name, data)
 
 
-def md5(data=b""):
+def md5(data=b"", *, usedforsecurity=True):
     return _Hash("md5", data)
 
 
-def sha1(data=b""):
+def sha1(data=b"", *, usedforsecurity=True):
     return _Hash("sha1", data)
 
 
-def sha224(data=b""):
+def sha224(data=b"", *, usedforsecurity=True):
     return _Hash("sha224", data)
 
 
-def sha256(data=b""):
+def sha256(data=b"", *, usedforsecurity=True):
     return _Hash("sha256", data)
 
 
-def sha384(data=b""):
+def sha384(data=b"", *, usedforsecurity=True):
     return _Hash("sha384", data)
 
 
-def sha512(data=b""):
+def sha512(data=b"", *, usedforsecurity=True):
     return _Hash("sha512", data)
 
 
@@ -59,6 +59,8 @@ def blake2b(
     node_depth=0,
     inner_size=0,
     last_node=False,
+    *,
+    usedforsecurity=True,
 ):
     return _Hash("blake2b", data)
 
@@ -76,15 +78,17 @@ def blake2s(
     node_depth=0,
     inner_size=0,
     last_node=False,
+    *,
+    usedforsecurity=True,
 ):
     return _Hash("blake2s", data)
 
 
-def shake_128(data=b""):
+def shake_128(data=b"", *, usedforsecurity=True):
     return _Hash("shake_128", data)
 
 
-def shake_256(data=b""):
+def shake_256(data=b"", *, usedforsecurity=True):
     return _Hash("shake_256", data)
 
 

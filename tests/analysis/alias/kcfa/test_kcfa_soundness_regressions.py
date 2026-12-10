@@ -2444,3 +2444,97 @@ r_round = round(nb)
     assert any("Tag1()" in obj for obj in _points(res, "r_match"))
     assert any("Tag1()" in obj for obj in _points(res, "r_abs"))
     assert any("Tag2()" in obj for obj in _points(res, "r_round"))
+
+
+def test_nested_def_scoping_no_cross_function_collision():
+    res = PointerAnalysis(
+        """
+from functools import lru_cache
+
+class Tag1: pass
+class Tag2: pass
+
+def f1():
+    @lru_cache(maxsize=None)
+    def _matches(a, b):
+        if a == 0:
+            return Tag1()
+        return _matches(a + 1, b + 1)
+    return _matches(0, 0)
+
+def f2():
+    def _eval():
+        def _matches(rel, p, path_relative=False):
+            return Tag2(), f1()
+        return _matches("a", "b", path_relative=True)
+    return _eval()
+
+r_pair = f2()
+r_tag2 = r_pair[0]
+r_tag1 = r_pair[1]
+""",
+        analyze_all_scopes=True,
+    ).run()
+
+    assert res.complete is True
+    assert not [u for u in res.unknown_details() if u.get("kind") == "invalid_call"]
+    assert any("Tag1()" in obj for obj in _points(res, "r_tag1"))
+    assert any("Tag2()" in obj for obj in _points(res, "r_tag2"))
+
+
+def test_hashlib_usedforsecurity_bytes_mul_inspect_and_unbound_super():
+    res = PointerAnalysis("""
+import hashlib
+import inspect
+
+class Tag1: pass
+
+r_hex = hashlib.md5(b"abc", usedforsecurity=False).hexdigest()
+r_dig = hashlib.sha256(b"abc", usedforsecurity=False).digest()
+r_dec = (b"\\x00" * 16).decode()
+r_bhex = (b"\\x00" * 16).hex()
+
+class Box:
+    x = Tag1()
+
+def fn():
+    return Tag1()
+
+pairs = inspect.getmembers(Box)
+r_unwrap = inspect.unwrap(fn)()
+
+class Base:
+    @classmethod
+    def mk(cls):
+        return Tag1()
+
+class Sub(Base):
+    pass
+
+sup = super(Sub)
+r_super = sup.__get__(Sub(), Sub).mk()
+""").run()
+
+    assert res.complete is True
+    assert any("AllocKind.STRING" in obj for obj in _points(res, "r_hex"))
+    assert any("builtin_instance of 'bytes'" in obj for obj in _points(res, "r_dig"))
+    assert any("AllocKind.STRING" in obj for obj in _points(res, "r_dec"))
+    assert any("AllocKind.STRING" in obj for obj in _points(res, "r_bhex"))
+    assert any("Tag1()" in obj for obj in _points(res, "r_unwrap"))
+    assert any("Tag1()" in obj for obj in _points(res, "r_super"))
+
+
+def test_native_factory_return_class_base_does_not_fail_mro_entries():
+    res = PointerAnalysis("""
+from nonexistent_orm import declarative_base
+
+Base = declarative_base()
+
+class Model(Base):
+    value = 1
+
+m = Model()
+""").run()
+
+    assert any("Model()@AllocKind.INSTANCE" in obj for obj in _points(res, "m"))
+    assert not [u for u in res.unknown_details() if u.get("kind") == "base_resolution"]

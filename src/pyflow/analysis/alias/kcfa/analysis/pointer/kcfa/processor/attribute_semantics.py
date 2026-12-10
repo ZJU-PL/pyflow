@@ -229,6 +229,27 @@ class AttributeResolver(Processor):
                     )
             return True
         if isinstance(base_obj, SuperObject):
+            if (
+                field.kind is FieldKind.ATTRIBUTE
+                and field.name == "__get__"
+                and base_obj.receiver is None
+            ):
+                solver.handle_new_points_to(
+                    target_ctx,
+                    scope,
+                    PointsToSet.singleton(
+                        BuiltinMethodObject(
+                            context=base_obj.context,
+                            alloc_site=AllocSite(
+                                stmt="<builtin_method:__get__>", kind=AllocKind.BUILTIN
+                            ),
+                            method_name="__get__",
+                            receiver=base_obj,
+                        ),
+                        arena=solver.state.arena,
+                    ),
+                )
+                return True
             self._install_super_lookup(solver, scope, base_obj, field, target_ctx)
             return True
         if isinstance(base_obj, FunctionObject):
@@ -869,6 +890,8 @@ class AttributeResolver(Processor):
         )
         self._refresh_super_lookup(solver, super_obj, field, selector, scope)
         receiver_type = super_obj.receiver_type
+        if receiver_type is None:
+            return
         if receiver_type.kind is TypeRefKind.USER and isinstance(receiver_type.target, ClassObject):
             receiver_class = receiver_type.target
             sources = [("class-variants", receiver_class)]

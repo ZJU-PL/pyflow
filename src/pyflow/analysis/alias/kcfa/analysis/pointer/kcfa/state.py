@@ -26,7 +26,13 @@ from queue import Queue
 import random
 
 from pyflow.analysis.alias.kcfa.utils.common import Box
-from pyflow.analysis.alias.kcfa.ir.ir_statements import IRModule, IRStatement
+from pyflow.analysis.alias.kcfa.ir.ir_statements import (
+    IRClass,
+    IRFunc,
+    IRImport,
+    IRModule,
+    IRStatement,
+)
 from pyflow.analysis.alias.kcfa.graph.call_graph import AbstractCallGraph, CallEdge
 from .object import *
 from .variable import VariableFactory, VariableKind, FieldAccess, Variable
@@ -333,6 +339,7 @@ _BUILTIN_METHODS_BY_TYPE: Dict[str, FrozenSet[str]] = {
         }
     ),
 }
+_BUILTIN_METHODS_BY_TYPE["bytes"] = _BUILTIN_METHODS_BY_TYPE["str"] | frozenset({"hex", "fromhex"})
 
 
 @dataclass(frozen=True)
@@ -1371,6 +1378,16 @@ class PointerAnalysisState:
                     found = self._get_variable_direct(cur, cur.context, var.name, candidate_kind)
                     if found is not None:
                         return found
+                cur_stmt = getattr(cur, "stmt", None)
+                if isinstance(cur_stmt, IRFunc):
+                    if var.name in cur_stmt.get_global_vars():
+                        break
+                    if self._ir_func_binds_name(cur_stmt, var.name):
+                        return self.get_variable(
+                            cur,
+                            cur.context,
+                            self._variable_factory.make_variable(var.name, VariableKind.LOCAL),
+                        )
                 cur = getattr(cur, "parent", None)
             if scope.module is not None:
                 module_global = self._get_variable_direct(
@@ -1421,6 +1438,27 @@ class PointerAnalysisState:
             cvar = Ctx(owner_context, owner_scope, resolved_var)
             self.set_variable(owner_scope, owner_context, resolved_var, cvar)
         return cvar
+
+    def _ir_func_binds_name(self, func_ir: IRFunc, name: str) -> bool:
+        """Return whether ``name`` is bound as a local/parameter in ``func_ir``."""
+        if name in func_ir.get_global_vars() or name in func_ir.get_nonlocal_vars():
+            return False
+        if name in func_ir.get_arg_names():
+            return True
+        scope_mgr = getattr(self, "scope_manager", None)
+        stmts = scope_mgr.get_ir(func_ir, "ir") if scope_mgr is not None else None
+        if not stmts:
+            return False
+        for stmt in stmts:
+            if isinstance(stmt, (IRFunc, IRClass)) and stmt.name == name:
+                return True
+            if isinstance(stmt, IRImport):
+                bound = stmt.asname if stmt.asname is not None else stmt.name.split(".", 1)[0]
+                if bound == name:
+                    return True
+            elif name in (stmt.get_stores() or ()):
+                return True
+        return False
 
     def set_variable(
         self, scope: "Scope", context: "AbstractContext", var: "Variable", ctx_var: "Ctx[Variable]"

@@ -41,11 +41,22 @@ def signature(obj, follow_wrapped=True):
     return Signature()
 
 
+def _default_true(_value):
+    return True
+
+
+def _default_false(_value):
+    return False
+
+
 def getmembers(obj, predicate=None):
     result = []
+    pred = predicate
+    if predicate is None:
+        pred = _default_true
     for name in dir(obj):
         value = getattr(obj, name)
-        if predicate is None or predicate(value):
+        if predicate is None or pred(value):
             result.append((name, value))
     return result
 
@@ -237,8 +248,11 @@ class _Code:
 
 
 def unwrap(func, stop=None):
+    stopper = stop
+    if stop is None:
+        stopper = _default_false
     while hasattr(func, "__wrapped__"):
-        if stop is not None and stop(func):
+        if stop is not None and stopper(func):
             break
         func = func.__wrapped__
     return func

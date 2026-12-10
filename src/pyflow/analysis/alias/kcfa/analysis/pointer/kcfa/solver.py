@@ -16,6 +16,7 @@ from pyflow.analysis.alias.kcfa.ir.ir_statements import (
     IRFunc,
     IRModule,
     IRClass,
+    IRImport,
     IRAssign,
     IRCopy,
     IRCall,
@@ -1357,7 +1358,14 @@ class PointerSolver:
         binders = set(ir_func.get_arg_names())
         ir = self.state.scope_manager.get_ir(ir_func, "ir") or ()
         for stmt in ir:
-            binders.update(stmt.get_stores())
+            if isinstance(stmt, (IRFunc, IRClass)):
+                binders.add(stmt.name)
+            elif isinstance(stmt, IRImport):
+                bound = stmt.asname if stmt.asname is not None else stmt.name.split(".", 1)[0]
+                if bound and bound != "*":
+                    binders.add(bound)
+            else:
+                binders.update(stmt.get_stores())
         binders.difference_update(ir_func.get_global_vars())
         binders.difference_update(ir_func.get_nonlocal_vars())
         return {name for name in binders if name and name.isidentifier()}
@@ -1371,10 +1379,11 @@ class PointerSolver:
                 return VariableKind.GLOBAL
             if var_name in stmt.get_nonlocal_vars():
                 return VariableKind.NONLOCAL
+            if var_name in self._function_binders(stmt):
+                return VariableKind.LOCAL
             if var_name in stmt.get_cell_vars():
                 return VariableKind.CELL
-            if var_name in stmt.arg_names:
-                return VariableKind.LOCAL
+            return VariableKind.GLOBAL
         return VariableKind.LOCAL
 
     def _resolve_nonlocal_binding(
@@ -3884,11 +3893,17 @@ class PointerSolver:
                         builtin_type = "int"
                     else:
                         builtin_type = "float"
-                elif isinstance(base_obj, ConstantObject) and isinstance(base_obj.value, str):
-                    # String literals and ``str(...)`` results must expose the
-                    # string method table; otherwise ``s.split(",")`` was an
-                    # unresolved call and lost every downstream value.
-                    builtin_type = "str"
+                elif isinstance(base_obj, ConstantObject) and isinstance(
+                    base_obj.value, (str, bytes)
+                ):
+                    # String/bytes literals must expose their method tables;
+                    # otherwise ``s.split(",")`` or ``b"\x00" * 32`` was unresolved.
+                    builtin_type = "bytes" if isinstance(base_obj.value, bytes) else "str"
+                elif (
+                    isinstance(base_obj, BuiltinInstanceObject)
+                    and base_obj.builtin_type in self.state._BUILTIN_METHODS_BY_TYPE
+                ):
+                    builtin_type = base_obj.builtin_type
                 elif (
                     isinstance(base_obj, AbstractObject)
                     and base_obj.alloc_site.kind is AllocKind.STRING
@@ -5639,6 +5654,61 @@ class PointerSolver:
         if not handler:
             logger.debug("Builtin handler not initialized")
             return False
+
+        if (
+            isinstance(builtin_obj, BuiltinMethodObject)
+            and builtin_obj.method_name == "__get__"
+            and isinstance(getattr(builtin_obj, "receiver", None), SuperObject)
+        ):
+            super_recv = builtin_obj.receiver
+            if call.target is None:
+                return True
+            target = self.state.get_variable(scope, context, call.target)
+            inst_ctx = (
+                self.state.get_variable(scope, context, call.args[0])
+                if len(call.args) >= 1
+                else None
+            )
+            owner_ctx = (
+                self.state.get_variable(scope, context, call.args[1])
+                if len(call.args) >= 2
+                else None
+            )
+
+            def bind_super() -> None:
+                cand_objs = []
+                if inst_ctx is not None:
+                    cand_objs.extend(
+                        o
+                        for o in self.state.get_points_to(inst_ctx)
+                        if not (isinstance(o, ConstantObject) and o.value is None)
+                    )
+                if not cand_objs and owner_ctx is not None:
+                    cand_objs.extend(self.state.get_points_to(owner_ctx))
+                bound_super_objects = [
+                    SuperObject(
+                        context=super_recv.context,
+                        alloc_site=AllocSite(call.call_site.statement, AllocKind.OBJECT),
+                        start_type=super_recv.start_type,
+                        receiver=recv_obj,
+                        receiver_type=self.state.types.instance_type(recv_obj),
+                    )
+                    for recv_obj in cand_objs
+                ]
+                if bound_super_objects:
+                    self.handle_new_points_to(
+                        target,
+                        scope,
+                        PointsToSet.from_objects(bound_super_objects, self.state.arena),
+                    )
+
+            deps = tuple(d for d in (inst_ctx, owner_ctx) if d is not None)
+            if deps:
+                self.state.dependencies.subscribe(
+                    ("super-get", scope, context, call, super_recv), deps, bind_super
+                )
+            bind_super()
+            return True
 
         if (
             isinstance(builtin_obj, BuiltinMethodObject)

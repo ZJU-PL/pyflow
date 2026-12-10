@@ -26,7 +26,9 @@ class LivenessAnalysis(DataflowAnalysis[Set[str]]):
     def transfer_node(self, node: BaseBlock, fact: Set[str]) -> Set[str]:
         fact_out = fact.copy()
         for stmt in reversed(node.stmts):
-            stores = stmt.get_stores()
+            stores = set(stmt.get_stores() or ())
+            if getattr(stmt, "_is_ir_scope", False) and getattr(stmt, "name", None):
+                stores.add(stmt.name)
             if stores:
                 fact_out.difference_update(stores)
             nostores = stmt.get_nostores()

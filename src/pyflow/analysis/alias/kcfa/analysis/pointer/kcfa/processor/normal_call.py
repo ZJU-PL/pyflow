@@ -27,6 +27,7 @@ from ..object import (
     BuiltinFunctionObject,
     BuiltinMethodObject,
     BuiltinClassObject,
+    SuperObject,
     BuiltinInstanceObject,
     AllocSite,
     ConstantObject,
@@ -161,6 +162,12 @@ class PythonCallService(Processor):
             precise = False
 
         if builtin_name in {"exec", "eval"}:
+            precise = True
+        elif (
+            isinstance(builtin_obj, BuiltinMethodObject)
+            and builtin_name == "__get__"
+            and isinstance(getattr(builtin_obj, "receiver", None), SuperObject)
+        ):
             precise = True
         elif (
             isinstance(builtin_obj, BuiltinMethodObject)

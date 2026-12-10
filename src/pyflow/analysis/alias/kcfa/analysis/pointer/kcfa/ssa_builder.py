@@ -241,7 +241,7 @@ def _statement_stores(stmt: IRStatement, scope: IRScope, scope_manager) -> Set[s
         if stmt.asname is not None:
             return {stmt.asname}
         if stmt.name:
-            return {stmt.name}
+            return {stmt.name.split(".", 1)[0]}
         return set()
     if isinstance(stmt, IRFunc):
         return {stmt.name}

@@ -139,12 +139,11 @@ class BaseResolutionProcessor(Processor):
                 )
                 continue
 
-            if isinstance(base_obj, NativeObject) and ".<return>" not in base_obj.access_path:
-                # A member of an unmodelled native module (``pydantic.BaseModel``,
-                # ``collections.abc.Mapping``, ...) is a real class at runtime;
-                # probing ``__mro_entries__`` on it only produced one noisy
-                # "did not return a tuple" diagnostic per subclass.  Keep the
-                # subclass and treat the unknown base as opaque.
+            if isinstance(base_obj, NativeObject):
+                # Any unmodelled native base or factory return (``pydantic.BaseModel``,
+                # ``sqlalchemy.orm.declarative_base()``, ...) is opaque here; keep the
+                # subclass and treat the unknown base as empty rather than triggering a
+                # futile ``__mro_entries__`` probe.
                 solver.state.record_effective_base_sequence(owner, constraint.position, ())
                 continue
 

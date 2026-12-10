@@ -130,12 +130,7 @@ class IRTranslator:
         locals_set.update(func.get_arg_names())
         stmts = self.scope_manager.get_ir(func, "ir")
         if stmts is not None:
-            binders = set()
-            for stmt in stmts:
-                binders.update(stmt.get_stores())
-            binders.difference_update(func.get_global_vars())
-            binders.difference_update(func.get_nonlocal_vars())
-            locals_set.update(name for name in binders if name and name.isidentifier())
+            locals_set.update(self._collect_scope_binders(stmts, func))
             self._translate_scope_with_ssa(func, list(stmts), constraints)
 
         self._scope_constraints[func] = constraints
@@ -300,6 +295,9 @@ class IRTranslator:
         if irs is not None:
             old_scope = self._current_scope
             self._current_scope = cls_stmt
+            self._local_vars.setdefault(cls_stmt, set()).update(
+                self._collect_scope_binders(irs, cls_stmt)
+            )
             is_enum = self._class_has_enum_base(cls_stmt)
             class_statements = []
             for stmt in irs:
@@ -408,6 +406,25 @@ class IRTranslator:
         if not for_store and name in self._active_ssa_reads:
             return self._active_ssa_reads[name]
         return self._var_factory.make_variable(name=name, kind=self._resolve_variable_kind(name))
+
+    @staticmethod
+    def _collect_scope_binders(stmts, scope: IRScope) -> Set[str]:
+        """Collect variable names locally bound by statements in ``scope``."""
+        binders: Set[str] = set()
+        for stmt in stmts:
+            if isinstance(stmt, (IRFunc, IRClass)):
+                binders.add(stmt.name)
+            elif isinstance(stmt, IRImport):
+                if stmt.asname is not None:
+                    binders.add(stmt.asname)
+                elif stmt.name and stmt.name != "*":
+                    binders.add(stmt.name.split(".", 1)[0])
+            else:
+                binders.update(stmt.get_stores())
+        if isinstance(scope, IRFunc):
+            binders.difference_update(scope.get_global_vars())
+            binders.difference_update(scope.get_nonlocal_vars())
+        return {name for name in binders if name and name.isidentifier()}
 
     def _register_local_var(self, name_or_var: Optional[Union[str, "Variable"]]) -> None:
         if not name_or_var:
@@ -1692,6 +1709,11 @@ class IRTranslator:
         self._local_vars.setdefault(stmt, set()).update(stmt.get_arg_names())
         if isinstance(self._current_scope, IRClass):
             self._local_vars.setdefault(self._current_scope, set()).add(stmt.name)
+        elif isinstance(self._current_scope, IRFunc) and (
+            stmt.name not in self._current_scope.get_global_vars()
+            and stmt.name not in self._current_scope.get_nonlocal_vars()
+        ):
+            self._register_local_var(stmt.name)
 
         if isinstance(self._current_scope, IRClass) and (not stmt.is_static_method):
             func_alloc = AllocSite.from_ir_node(stmt, AllocKind.METHOD)
