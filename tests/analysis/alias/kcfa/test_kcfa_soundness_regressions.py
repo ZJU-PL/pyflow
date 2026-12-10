@@ -2185,3 +2185,47 @@ except* MyE as eg:
 """).run()
 
     assert any("Tag1()" in obj for obj in _points(res, "r_eg"))
+
+
+def test_aiter_anext_dict_keys_set_ops_and_instance_fromkeys():
+    res = PointerAnalysis("""
+import asyncio
+
+class Tag1: pass
+class Tag2: pass
+class Tag3: pass
+
+async def ag():
+    yield Tag1()
+
+class AIter:
+    def __aiter__(self):
+        return self
+    async def __anext__(self):
+        return Tag2()
+
+async def main():
+    it1 = aiter(ag())
+    v1 = await anext(it1)
+    it2 = aiter(AIter())
+    v2 = await anext(it2)
+    return (v1, v2)
+
+out = asyncio.run(main())
+r1 = out[0]
+r2 = out[1]
+
+d1 = {"a": Tag1()}
+d2 = {"b": Tag2()}
+kv = list(d1.keys() | d2.keys())[0]
+
+dfk = {}.fromkeys(["x"], Tag3())
+r_fk = dfk["x"]
+""").run()
+
+    assert res.complete is True
+    assert any("Tag1()" in obj for obj in _points(res, "r1"))
+    assert any("Tag2()" in obj for obj in _points(res, "r2"))
+    assert any("'a'" in obj for obj in _points(res, "kv"))
+    assert any("'b'" in obj for obj in _points(res, "kv"))
+    assert any("Tag3()" in obj for obj in _points(res, "r_fk"))

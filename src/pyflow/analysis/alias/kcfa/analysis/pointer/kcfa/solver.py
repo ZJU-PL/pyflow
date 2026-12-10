@@ -178,6 +178,8 @@ class PointerSolver:
     BUILTIN_FUNCTIONS = [
         "iter",
         "next",
+        "aiter",
+        "anext",
         "len",
         "enumerate",
         "zip",

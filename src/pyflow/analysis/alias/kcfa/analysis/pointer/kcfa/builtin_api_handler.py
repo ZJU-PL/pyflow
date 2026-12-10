@@ -435,6 +435,8 @@ class BuiltinAPIHandler:
     def _infer_container_type(self, receiver: "AbstractObject") -> Optional[str]:
         """Infer builtin container type name from receiver object."""
         if isinstance(receiver, BuiltinInstanceObject):
+            if receiver.builtin_type in {"dict_keys", "dict_items"}:
+                return "set"
             return receiver.builtin_type
         if isinstance(receiver, InstanceObject) and self.state is not None:
             return self.state.builtin_base_name(receiver.class_obj)
@@ -634,6 +636,8 @@ class BuiltinAPIHandler:
             # Iterator functions
             "iter": self._handle_iter,
             "next": self._handle_next,
+            "aiter": self._handle_aiter,
+            "anext": self._handle_anext,
             "enumerate": self._handle_enumerate,
             "zip": self._handle_zip,
             "map": self._handle_map,
@@ -1903,9 +1907,20 @@ class BuiltinAPIHandler:
         constraints = []
 
         if call.target and method_obj.receiver_var:
-            # Create dict_keys object
-            alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.OBJECT)
-            constraints.append(AllocConstraint(target=call.target, alloc_site=alloc_site))
+            # Create dict_keys view object (supports iteration and set operations)
+            if self._solver is not None:
+                view_obj = BuiltinInstanceObject(
+                    context,
+                    AllocSite(stmt=call.stmt, kind=AllocKind.OBJECT),
+                    "dict_keys",
+                )
+                target_ctx = self.state.get_variable(scope, context, call.target)
+                self._solver.handle_new_points_to(
+                    target_ctx, scope, PointsToSet.singleton(view_obj, arena=self.state.arena)
+                )
+            else:
+                alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.OBJECT)
+                constraints.append(AllocConstraint(target=call.target, alloc_site=alloc_site))
             key_var = self._make_temp_var("dict_keys_elem", call)
             constraints.append(
                 LoadConstraint(
@@ -1967,9 +1982,20 @@ class BuiltinAPIHandler:
         constraints = []
 
         if call.target and method_obj.receiver_var:
-            # Create dict_items object
-            alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.OBJECT)
-            constraints.append(AllocConstraint(target=call.target, alloc_site=alloc_site))
+            # Create dict_items view object (supports iteration and set operations)
+            if self._solver is not None:
+                view_obj = BuiltinInstanceObject(
+                    context,
+                    AllocSite(stmt=call.stmt, kind=AllocKind.OBJECT),
+                    "dict_keys",
+                )
+                target_ctx = self.state.get_variable(scope, context, call.target)
+                self._solver.handle_new_points_to(
+                    target_ctx, scope, PointsToSet.singleton(view_obj, arena=self.state.arena)
+                )
+            else:
+                alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.OBJECT)
+                constraints.append(AllocConstraint(target=call.target, alloc_site=alloc_site))
             tuple_var = self._make_temp_var("dict_items_tuple", call)
             constraints.append(
                 AllocConstraint(
@@ -2269,6 +2295,126 @@ class BuiltinAPIHandler:
                     emit_user_next,
                 )
 
+        return constraints
+
+    def _handle_aiter(
+        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
+    ) -> List["Constraint"]:
+        """Handle ``aiter(async_iterable)``."""
+        if not call.target or not call.args:
+            return []
+        iterable_var = call.args[0]
+        constraints: List["Constraint"] = [CopyConstraint(source=iterable_var, target=call.target)]
+        solver = self._solver
+        if solver is not None:
+            installed = False
+
+            def emit_user_aiter() -> None:
+                nonlocal installed
+                if installed:
+                    return
+                src_ctx = self.state.get_variable(scope, context, iterable_var)
+                if not any(
+                    isinstance(obj, InstanceObject) for obj in self.state.get_points_to(src_ctx)
+                ):
+                    return
+                installed = True
+                method_var = self._make_temp_var("aiter_dunder", call)
+                solver.add_constraint(
+                    scope,
+                    context,
+                    AttrReadConstraint(
+                        base=iterable_var,
+                        attr="__aiter__",
+                        target=method_var,
+                        call_site=call.call_site,
+                    ),
+                )
+                solver.add_constraint(
+                    scope,
+                    context,
+                    CallConstraint(
+                        callee=method_var,
+                        args=(),
+                        kwargs=(),
+                        target=call.target,
+                        call_site=call.call_site,
+                    ),
+                )
+
+            self._defer_on_source(
+                ("aiter-source", scope, context, call),
+                scope,
+                context,
+                iterable_var,
+                emit_user_aiter,
+            )
+        return constraints
+
+    def _handle_anext(
+        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
+    ) -> List["Constraint"]:
+        """Handle ``anext(async_iterator[, default])``."""
+        if not call.target or not call.args:
+            return []
+        iterator_var = call.args[0]
+        yielded_var = self._make_temp_var("anext_elem", call)
+        constraints: List["Constraint"] = [
+            AllocConstraint(
+                target=call.target,
+                alloc_site=AllocSite(stmt=call.stmt, kind=AllocKind.COROUTINE),
+            ),
+            LoadConstraint(base=iterator_var, field=elem(), target=yielded_var),
+            StoreConstraint(base=call.target, field=attr("$await_result"), source=yielded_var),
+        ]
+        if len(call.args) > 1:
+            constraints.append(
+                StoreConstraint(base=call.target, field=attr("$await_result"), source=call.args[1])
+            )
+        solver = self._solver
+        if solver is not None:
+            installed = False
+
+            def emit_user_anext() -> None:
+                nonlocal installed
+                if installed:
+                    return
+                src_ctx = self.state.get_variable(scope, context, iterator_var)
+                if not any(
+                    isinstance(obj, InstanceObject) for obj in self.state.get_points_to(src_ctx)
+                ):
+                    return
+                installed = True
+                method_var = self._make_temp_var("anext_dunder", call)
+                solver.add_constraint(
+                    scope,
+                    context,
+                    AttrReadConstraint(
+                        base=iterator_var,
+                        attr="__anext__",
+                        target=method_var,
+                        call_site=call.call_site,
+                    ),
+                )
+                solver.add_constraint(
+                    scope,
+                    context,
+                    CallConstraint(
+                        callee=method_var,
+                        args=(),
+                        kwargs=(),
+                        target=call.target,
+                        call_site=call.call_site,
+                    ),
+                )
+
+            self._defer_on_source(
+                ("anext-source", scope, context, call),
+                scope,
+                context,
+                iterator_var,
+                emit_user_anext,
+            )
         return constraints
 
     def _is_for_loop_next_probe(self, scope, call: "CallConstraint") -> bool:
@@ -2873,8 +3019,10 @@ class BuiltinAPIHandler:
         """Handle ``dict.fromkeys(iterable, value=None)``."""
         recv = method_obj.receiver
         is_dict_ctor = (
-            isinstance(recv, BuiltinFunctionObject) and recv.function_name == "dict"
-        ) or (isinstance(recv, BuiltinClassObject) and recv.builtin_name == "dict")
+            (isinstance(recv, BuiltinFunctionObject) and recv.function_name == "dict")
+            or (isinstance(recv, BuiltinClassObject) and recv.builtin_name == "dict")
+            or self._infer_container_type(recv) == "dict"
+        )
         if not is_dict_ctor:
             return self._handle_generic_method(scope, context, call, method_obj)
         constraints: List["Constraint"] = []

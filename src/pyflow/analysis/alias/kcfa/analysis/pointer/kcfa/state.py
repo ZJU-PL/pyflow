@@ -104,6 +104,7 @@ _BUILTIN_METHODS_BY_TYPE: Dict[str, FrozenSet[str]] = {
             "clear",
             "update",
             "setdefault",
+            "fromkeys",
             "keys",
             "values",
             "items",
@@ -318,6 +319,17 @@ _BUILTIN_METHODS_BY_TYPE: Dict[str, FrozenSet[str]] = {
             "__mod__",
             "__str__",
             "__repr__",
+        }
+    ),
+    "dict_keys": frozenset(
+        {
+            "__iter__",
+            "__len__",
+            "__contains__",
+            "__and__",
+            "__sub__",
+            "__xor__",
+            "__or__",
         }
     ),
 }
