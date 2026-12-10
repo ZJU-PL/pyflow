@@ -3,7 +3,7 @@
 This module translates IR events to pointer constraints for analysis.
 """
 
-from typing import List, TYPE_CHECKING, Optional, Tuple, Dict, Set, Union
+from typing import List, TYPE_CHECKING, Optional, Tuple, Dict, Set, Union, Sequence
 import logging, ast
 import copy
 from collections import defaultdict
@@ -247,7 +247,11 @@ class IRTranslator:
             for stmt in body:
                 if isinstance(stmt, IRRaise) or may_raise_implicitly(stmt):
                     constraints.append(CopyConstraint(source=raised, target=caught))
-            implicit_operations = [stmt for stmt in body if may_raise_implicitly(stmt)]
+            implicit_operations = (
+                []
+                if getattr(handler.exception_ast, "_pyflow_with_cleanup", False)
+                else [stmt for stmt in body if may_raise_implicitly(stmt)]
+            )
             if implicit_operations:
                 constraints.append(
                     AllocConstraint(
@@ -257,6 +261,22 @@ class IRTranslator:
                         ),
                     )
                 )
+                inferred_types = self._infer_implicit_exception_names(
+                    implicit_operations, handler.exception
+                )
+                for exc_name in inferred_types:
+                    constraints.append(
+                        CallConstraint(
+                            callee=Variable(exc_name, VariableKind.GLOBAL),
+                            args=(),
+                            kwargs=(),
+                            target=caught,
+                            call_site=CallSite(
+                                statement=implicit_operations[0],
+                                scope_name=self._get_current_scope_label(),
+                            ),
+                        )
+                    )
                 constraints.append(
                     SemanticGapConstraint(
                         target=caught,
@@ -264,6 +284,48 @@ class IRTranslator:
                         message="implicit exception values are not modeled for this handler",
                     )
                 )
+
+    @staticmethod
+    def _infer_implicit_exception_names(
+        implicit_operations: Sequence[IRStatement],
+        caught_types: Optional[Sequence[str]],
+    ) -> Tuple[str, ...]:
+        """Infer plausible built-in exception classes for implicit-raising statements."""
+        candidates: List[str] = []
+        for stmt in implicit_operations:
+            if isinstance(stmt, IRLoadAttr):
+                candidates.append("AttributeError")
+            elif isinstance(stmt, IRLoadSubscr):
+                candidates.extend(("KeyError", "IndexError", "TypeError"))
+            elif isinstance(stmt, IRClass):
+                candidates.append("TypeError")
+            else:
+                candidates.extend(
+                    (
+                        "ValueError",
+                        "TypeError",
+                        "RuntimeError",
+                        "OSError",
+                        "ZeroDivisionError",
+                        "StopIteration",
+                    )
+                )
+        deduped = [name for name in dict.fromkeys(candidates) if name in BUILTIN_EXCEPTION_NAMES]
+        if caught_types:
+            explicit = [
+                name
+                for name in caught_types
+                if isinstance(name, str) and name in BUILTIN_EXCEPTION_NAMES
+            ]
+            narrowed = [name for name in deduped if name in explicit]
+            if narrowed:
+                return tuple(narrowed)
+            if explicit and not any(
+                name in {"Exception", "BaseException", "LookupError", "ArithmeticError"}
+                for name in explicit
+            ):
+                return tuple(explicit)
+        return tuple(deduped[:4])
 
     _ENUM_BASE_NAMES = {"Enum", "IntEnum", "StrEnum", "Flag", "IntFlag"}
 
@@ -629,7 +691,7 @@ class IRTranslator:
         rval = stmt.get_rval().id
         self._register_local_var(lval)
         target_var = self._make_variable(lval, for_store=True)
-        source_var = self._make_variable(rval)
+        source_var = self._make_variable("$caught_exception" if rval == "@caught_except" else rval)
         constraints.append(CopyConstraint(source=source_var, target=target_var))
         if (
             rval == "__class__"

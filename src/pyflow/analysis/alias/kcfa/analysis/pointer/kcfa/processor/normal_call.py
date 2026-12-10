@@ -10,8 +10,9 @@ from typing import TYPE_CHECKING, Any, Optional, Dict, Tuple
 from .processor import Processor
 from ..points_to_set import PointsToSet
 from ..constraints import (
-    CallConstraint,
     AllocConstraint,
+    AwaitConstraint,
+    CallConstraint,
     LoadConstraint,
     StoreConstraint,
     argument_source_signature,
@@ -1277,6 +1278,48 @@ class PythonCallService(Processor):
             )
         return True
 
+    _ASYNCIO_RUN_QUALNAMES = frozenset(
+        {
+            "asyncio.run",
+            "asyncio.Runner.run",
+            "asyncio.events.AbstractEventLoop.run_until_complete",
+            "asyncio.events.BaseEventLoop.run_until_complete",
+        }
+    )
+
+    def _handle_asyncio_run_call(
+        self,
+        solver: "PointerSolver",
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        func_obj: "AbstractObject",
+    ) -> bool:
+        """Await coroutine arguments passed to bundled ``asyncio.run`` / loop runners."""
+        func_ir = getattr(func_obj.alloc_site, "stmt", None)
+        if not isinstance(func_ir, IRFunc):
+            return False
+        if func_ir.get_qualname() not in self._ASYNCIO_RUN_QUALNAMES:
+            return False
+        coro_var = call.args[0] if call.args else None
+        if coro_var is None:
+            for kw_name, kw_var in call.kwargs:
+                if kw_name in {"main", "coro", "future"}:
+                    coro_var = kw_var
+                    break
+        if coro_var is None:
+            return False
+        solver.add_constraint(
+            scope,
+            context,
+            AwaitConstraint(
+                awaitable=coro_var,
+                target=call.target,
+                site=call.call_site.statement,
+            ),
+        )
+        return True
+
     def _handle_pkgutil_iter_modules(
         self,
         solver: "PointerSolver",
@@ -1661,6 +1704,9 @@ class PythonCallService(Processor):
         ):
             return True
 
+        if self._handle_asyncio_run_call(solver, scope, context, call, method_obj):
+            return True
+
         self_var = solver.state.get_variable(
             scope,
             context,
@@ -1811,6 +1857,9 @@ class PythonCallService(Processor):
             return True
 
         if self._handle_fastapi_depends_call(solver, scope, context, call, func_obj):
+            return True
+
+        if self._handle_asyncio_run_call(solver, scope, context, call, func_obj):
             return True
 
         if self._defer_unpack_dependent_call(

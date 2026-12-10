@@ -632,6 +632,12 @@ class BuiltinAPIHandler:
             "index": self._handle_len_method,
             "rindex": self._handle_len_method,
             "count": self._handle_len_method,
+            # Memoryview buffer methods
+            "tolist": self._handle_memoryview_tolist,
+            "tobytes": self._handle_generic_method,
+            "toreadonly": self._handle_memoryview_view,
+            "cast": self._handle_memoryview_view,
+            "release": self._handle_no_effect_method,
         }
 
     def _init_function_handlers(self) -> Dict[str, callable]:
@@ -689,12 +695,12 @@ class BuiltinAPIHandler:
             "oct": self._handle_generic_precise,
             "bin": self._handle_generic_precise,
             "format": self._handle_format,
-            "divmod": self._handle_generic_precise,
-            "pow": self._handle_generic_precise,
+            "divmod": self._handle_divmod,
+            "pow": self._handle_pow,
             "ascii": self._handle_repr,
-            "complex": self._handle_generic_precise,
-            "bytearray": self._handle_generic_precise,
-            "memoryview": self._handle_generic_precise,
+            "complex": self._handle_complex,
+            "bytearray": self._handle_bytearray,
+            "memoryview": self._handle_memoryview,
             "all": self._handle_all_any,
             "any": self._handle_all_any,
             # Introspection/dynamic attribute functions
@@ -706,6 +712,7 @@ class BuiltinAPIHandler:
             "dir": self._handle_dir,
             "_namedtuple_init": self._handle_namedtuple_init,
             "_namedtuple_fields": self._handle_namedtuple_fields,
+            "_match_class_attr": self._handle_match_class_attr,
             "globals": self._handle_globals,
             "locals": self._handle_locals,
             # Object-oriented functions
@@ -3798,6 +3805,179 @@ class BuiltinAPIHandler:
             self._install_user_special_method_call(scope, context, call, call.args[0], "__bytes__")
         return self._handle_generic_precise(scope, context, call)
 
+    def _handle_bytearray(
+        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
+    ) -> List["Constraint"]:
+        """Handle mutable bytearray(...) buffers as mutable containers."""
+        if call.args:
+            self._install_user_special_method_call(scope, context, call, call.args[0], "__bytes__")
+            self._install_user_special_method_call(scope, context, call, call.args[0], "__index__")
+        return self._handle_list_constructor(scope, context, call)
+
+    def _handle_memoryview(
+        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
+    ) -> List["Constraint"]:
+        """Handle ``memoryview(obj)`` with bidirectional element aliasing to ``obj``."""
+        if not call.target:
+            return []
+        solver = self._solver
+        if solver is None:
+            return []
+        mv_obj = BuiltinInstanceObject(
+            context=context,
+            alloc_site=AllocSite(stmt=call.stmt, kind=AllocKind.OBJECT),
+            builtin_type="memoryview",
+        )
+        target_ctx = self.state.get_variable(scope, context, call.target)
+        solver.handle_new_points_to(
+            target_ctx, scope, PointsToSet.singleton(mv_obj, arena=self.state.arena)
+        )
+        if call.args:
+            buf_var = call.args[0]
+            mv_elem = self.state.get_field(scope, context, mv_obj, elem())
+            wired_buffers: Set["AbstractObject"] = set()
+
+            def link_buffer() -> None:
+                buf_ctx = self.state.get_variable(scope, context, buf_var)
+                for buf_obj in self.state.get_points_to(buf_ctx):
+                    if buf_obj in wired_buffers:
+                        continue
+                    wired_buffers.add(buf_obj)
+                    buf_elem = self.state.get_field(scope, context, buf_obj, elem())
+                    self.state._add_var_points_flow(buf_elem, mv_elem)
+                    self.state._add_var_points_flow(mv_elem, buf_elem)
+                    if isinstance(buf_obj, ListObject):
+                        buf_only = self.state.get_field(scope, context, buf_obj, elem_only())
+                        self.state._add_var_points_flow(mv_elem, buf_only)
+
+            self._defer_on_source(
+                ("memoryview-buffer", scope, context, call),
+                scope,
+                context,
+                buf_var,
+                link_buffer,
+            )
+        return []
+
+    def _handle_memoryview_tolist(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        method_obj: "BuiltinMethodObject",
+    ) -> List["Constraint"]:
+        """Return a list containing elements from ``memoryview.tolist()``."""
+        if not call.target:
+            return []
+        constraints: List["Constraint"] = [
+            AllocConstraint(
+                target=call.target, alloc_site=AllocSite(stmt=call.stmt, kind=AllocKind.LIST)
+            )
+        ]
+        if method_obj.receiver_var is not None:
+            elem_var = self._make_temp_var("mv_tolist_elem", call)
+            constraints.extend(
+                [
+                    LoadConstraint(base=method_obj.receiver_var, field=elem(), target=elem_var),
+                    StoreConstraint(base=call.target, field=elem(), source=elem_var),
+                ]
+            )
+        return constraints
+
+    def _handle_memoryview_view(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        method_obj: "BuiltinMethodObject",
+    ) -> List["Constraint"]:
+        """Forward ``memoryview.toreadonly()`` / ``memoryview.cast(...)`` to alias receiver."""
+        if call.target and method_obj.receiver_var is not None:
+            return [CopyConstraint(source=method_obj.receiver_var, target=call.target)]
+        return []
+
+    def _handle_pow(
+        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
+    ) -> List["Constraint"]:
+        """Handle ``pow(base, exp[, mod])`` with user ``__pow__``/``__rpow__`` dispatch."""
+        if call.args:
+            self._install_user_special_method_call(
+                scope,
+                context,
+                call,
+                call.args[0],
+                "__pow__",
+                call_args=call.args[1:],
+                forward_result=True,
+            )
+        if len(call.args) >= 2:
+            self._install_user_special_method_call(
+                scope,
+                context,
+                call,
+                call.args[1],
+                "__rpow__",
+                call_args=(call.args[0],),
+                forward_result=True,
+            )
+        return self._handle_generic_precise(scope, context, call)
+
+    def _handle_divmod(
+        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
+    ) -> List["Constraint"]:
+        """Handle ``divmod(a, b)`` with tuple return and user ``__divmod__``/``__rdivmod__``."""
+        if len(call.args) >= 2:
+            self._install_user_special_method_call(
+                scope,
+                context,
+                call,
+                call.args[0],
+                "__divmod__",
+                call_args=(call.args[1],),
+                forward_result=True,
+            )
+            self._install_user_special_method_call(
+                scope,
+                context,
+                call,
+                call.args[1],
+                "__rdivmod__",
+                call_args=(call.args[0],),
+                forward_result=True,
+            )
+        if not call.target:
+            return []
+        scalar_var = self._make_temp_var("divmod_scalar", call)
+        return [
+            AllocConstraint(
+                target=call.target, alloc_site=AllocSite(stmt=call.stmt, kind=AllocKind.TUPLE)
+            ),
+            AllocConstraint(
+                target=scalar_var,
+                alloc_site=AllocSite(stmt=call.stmt, kind=AllocKind.INTEGER),
+            ),
+            StoreConstraint(base=call.target, field=key(0), source=scalar_var),
+            StoreConstraint(base=call.target, field=key(1), source=scalar_var),
+            StoreConstraint(base=call.target, field=elem(), source=scalar_var),
+        ]
+
+    def _handle_complex(
+        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
+    ) -> List["Constraint"]:
+        """Handle ``complex(...)`` with user ``__complex__``/``__float__``/``__index__``."""
+        if call.args:
+            self._install_user_special_method_call(
+                scope,
+                context,
+                call,
+                call.args[0],
+                "__complex__",
+                forward_result=True,
+            )
+            self._install_user_special_method_call(scope, context, call, call.args[0], "__float__")
+            self._install_user_special_method_call(scope, context, call, call.args[0], "__index__")
+        return self._handle_generic_precise(scope, context, call)
+
     def _handle_all_any(
         self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
     ) -> List["Constraint"]:
@@ -4016,6 +4196,200 @@ class BuiltinAPIHandler:
             idx_var = self.state.get_field(scope, context, tuple_obj, key(index))
             solver.handle_new_points_to(idx_var, scope, pts)
             solver.handle_new_points_to(elem_var, scope, pts)
+        return []
+
+    _SELF_MATCHING_BUILTINS = frozenset(
+        {
+            "bool",
+            "bytearray",
+            "bytes",
+            "dict",
+            "float",
+            "frozenset",
+            "int",
+            "list",
+            "set",
+            "str",
+            "tuple",
+        }
+    )
+
+    def _handle_match_class_attr(
+        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
+    ) -> List["Constraint"]:
+        """Resolve positional ``MatchClass`` captures from ``__match_args__`` at solve time."""
+        if not call.target or len(call.args) < 3:
+            return []
+        subject_var, cls_var, idx_var = call.args[0], call.args[1], call.args[2]
+        solver = self._solver
+        if solver is None:
+            return []
+
+        emitted: Set[Tuple[Any, ...]] = set()
+        target_ctx = self.state.get_variable(scope, context, call.target)
+
+        def emit_copy() -> None:
+            marker = ("copy",)
+            if marker in emitted:
+                return
+            emitted.add(marker)
+            solver.add_constraint(
+                scope,
+                context,
+                CopyConstraint(source=subject_var, target=call.target),
+            )
+
+        def emit_attr_read(attr_name: str) -> None:
+            marker = ("attr", attr_name)
+            if marker in emitted:
+                return
+            emitted.add(marker)
+            solver.add_constraint(
+                scope,
+                context,
+                AttrReadConstraint(
+                    base=subject_var,
+                    attr=attr_name,
+                    target=call.target,
+                    call_site=call.call_site,
+                ),
+            )
+
+        def emit_unknown(message: str) -> None:
+            marker = ("unknown", message)
+            if marker in emitted:
+                return
+            emitted.add(marker)
+            solver.mark_semantic_incomplete(
+                variables=(target_ctx,),
+                scopes=(scope,),
+                kind="match_class_unmodeled",
+                message=message,
+            )
+            solver.add_constraint(
+                scope,
+                context,
+                AllocConstraint(
+                    target=call.target,
+                    alloc_site=AllocSite(call.call_site.statement, AllocKind.UNKNOWN),
+                ),
+            )
+
+        def resolve_tuple_attr(tuple_obj: "AbstractObject", index: int) -> bool:
+            if not isinstance(tuple_obj, (TupleObject, ListObject)):
+                return False
+            idx_field = self.state.get_field(scope, context, tuple_obj, key(index))
+            self.state.dependencies.subscribe(
+                ("match-args-idx", scope, context, call, tuple_obj, index),
+                (idx_field,),
+                resolve,
+            )
+            found = False
+            for item in self.state.get_points_to(idx_field):
+                if isinstance(item, ConstantObject):
+                    if item.value is None:
+                        emit_copy()
+                        found = True
+                    elif isinstance(item.value, str):
+                        emit_attr_read(item.value)
+                        found = True
+            return found
+
+        def resolve() -> None:
+            idx_ctx = self.state.get_variable(scope, context, idx_var)
+            indices = {
+                obj.value
+                for obj in self.state.get_points_to(idx_ctx)
+                if isinstance(obj, ConstantObject) and isinstance(obj.value, int)
+            }
+            if not indices:
+                return
+            cls_ctx = self.state.get_variable(scope, context, cls_var)
+            cls_objs = self.state.get_points_to(cls_ctx)
+            if not cls_objs:
+                return
+            for cls_obj in cls_objs:
+                if isinstance(cls_obj, BuiltinClassObject):
+                    if cls_obj.builtin_name in self._SELF_MATCHING_BUILTINS and 0 in indices:
+                        emit_copy()
+                    else:
+                        emit_unknown(
+                            f"builtin class {cls_obj.builtin_name} has no modeled __match_args__"
+                        )
+                    continue
+                if isinstance(cls_obj, BuiltinFunctionObject):
+                    if cls_obj.function_name in self._SELF_MATCHING_BUILTINS and 0 in indices:
+                        emit_copy()
+                    else:
+                        emit_unknown(
+                            f"builtin {cls_obj.function_name} has no modeled __match_args__"
+                        )
+                    continue
+                if not isinstance(cls_obj, ClassObject):
+                    emit_unknown("match class pattern target has unmodeled __match_args__")
+                    continue
+
+                resolved_for_cls = False
+                for type_ref in self.state.types.mro(self.state.types.ref(cls_obj)):
+                    if type_ref.kind is TypeRefKind.USER and isinstance(
+                        type_ref.target, ClassObject
+                    ):
+                        mro_cls = type_ref.target
+                        match_args_field = self.state.raw_field(
+                            mro_cls.container_scope,
+                            mro_cls.container_scope.context,
+                            mro_cls,
+                            attr("__match_args__"),
+                        )
+                        self.state.dependencies.subscribe(
+                            ("match-args-cls", scope, context, call, mro_cls),
+                            (match_args_field,),
+                            resolve,
+                        )
+                        for tuple_obj in self.state.get_points_to(match_args_field):
+                            for index in indices:
+                                if resolve_tuple_attr(tuple_obj, index):
+                                    resolved_for_cls = True
+                        if resolved_for_cls:
+                            break
+                if resolved_for_cls:
+                    continue
+
+                declares_match_args = any(
+                    type_ref.kind is TypeRefKind.USER
+                    and isinstance(type_ref.target, ClassObject)
+                    and "__match_args__" in type_ref.target.ir.get_definitely_declared_names()
+                    for type_ref in self.state.types.mro(self.state.types.ref(cls_obj))
+                )
+                if declares_match_args:
+                    continue
+
+                if solver._is_dataclass_class(cls_obj) or solver._is_namedtuple_class(cls_obj):
+                    specs = solver._dataclass_field_specs(cls_obj)
+                    positional = [
+                        spec["name"]
+                        for spec in specs
+                        if spec.get("init") and not spec.get("kw_only")
+                    ]
+                    matched_dc = False
+                    for index in indices:
+                        if 0 <= index < len(positional):
+                            emit_attr_read(positional[index])
+                            matched_dc = True
+                    if matched_dc or any(index < len(positional) for index in indices):
+                        continue
+
+                emit_unknown(f"class {cls_obj.ir.name} __match_args__ is not statically modeled")
+
+        self.state.dependencies.subscribe(
+            ("match-class-attr", scope, context, call),
+            (
+                self.state.get_variable(scope, context, cls_var),
+                self.state.get_variable(scope, context, idx_var),
+            ),
+            resolve,
+        )
+        resolve()
         return []
 
     def _handle_generic_precise(

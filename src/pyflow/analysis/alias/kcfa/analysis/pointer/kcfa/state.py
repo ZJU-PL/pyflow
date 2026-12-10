@@ -340,6 +340,25 @@ _BUILTIN_METHODS_BY_TYPE: Dict[str, FrozenSet[str]] = {
     ),
 }
 _BUILTIN_METHODS_BY_TYPE["bytes"] = _BUILTIN_METHODS_BY_TYPE["str"] | frozenset({"hex", "fromhex"})
+_BUILTIN_METHODS_BY_TYPE["bytearray"] = (
+    _BUILTIN_METHODS_BY_TYPE["list"] | _BUILTIN_METHODS_BY_TYPE["bytes"]
+)
+_BUILTIN_METHODS_BY_TYPE["memoryview"] = frozenset(
+    {
+        "tolist",
+        "tobytes",
+        "toreadonly",
+        "cast",
+        "hex",
+        "release",
+        "__getitem__",
+        "__setitem__",
+        "__iter__",
+        "__len__",
+        "__enter__",
+        "__exit__",
+    }
+)
 _BUILTIN_METHODS_BY_TYPE["frozenset"] = _BUILTIN_METHODS_BY_TYPE["set"] - frozenset(
     {
         "add",
@@ -497,6 +516,11 @@ class PointerAnalysisState:
         self._pending_dynamic_attr_readers: Dict[
             "AbstractObject", List[Tuple["Scope", "AbstractContext", Ctx[Any]]]
         ] = defaultdict(list)
+        self._dynamic_attr_wildcard_readers: Dict["AbstractObject", List[Ctx[Any]]] = defaultdict(
+            list
+        )
+        self._named_attr_writers: Dict["AbstractObject", List[Ctx[FieldAccess]]] = defaultdict(list)
+        self._named_attr_writer_seen: Set[Tuple["AbstractObject", Ctx[FieldAccess]]] = set()
         self._populated_protocol_fields: Set[Tuple["AbstractObject", "Field"]] = set()
         self._protocol_field_listeners: Dict[Tuple["AbstractObject", "Field"], List[Any]] = (
             defaultdict(list)
@@ -697,6 +721,31 @@ class PointerAnalysisState:
         dynamic_field = self.raw_field(scope, context, base_obj, _DYNAMIC_ATTR_FIELD)
         self._activate_dynamic_attr_obj(base_obj, dynamic_field)
         return dynamic_field
+
+    def register_dynamic_attr_wildcard_reader(
+        self,
+        base_obj: "AbstractObject",
+        target_ctx: Ctx[Any],
+    ) -> None:
+        """Forward all existing and future non-dunder writes on ``base_obj`` to ``getattr(obj, dyn)``."""
+        readers = self._dynamic_attr_wildcard_readers[base_obj]
+        if target_ctx not in readers:
+            readers.append(target_ctx)
+        for field_ctx in self._named_attr_writers.get(base_obj, ()):
+            self._add_var_points_flow(field_ctx, target_ctx)
+
+    def register_named_attr_writer(
+        self,
+        base_obj: "AbstractObject",
+        field_ctx: Ctx[FieldAccess],
+    ) -> None:
+        """Record a non-dunder named write on ``base_obj`` and notify any wildcard ``getattr`` readers."""
+        key_pair = (base_obj, field_ctx)
+        if key_pair not in self._named_attr_writer_seen:
+            self._named_attr_writer_seen.add(key_pair)
+            self._named_attr_writers[base_obj].append(field_ctx)
+        for target_ctx in self._dynamic_attr_wildcard_readers.get(base_obj, ()):
+            self._add_var_points_flow(field_ctx, target_ctx)
 
     def is_protocol_field_populated(self, obj: "AbstractObject", field: "Field") -> bool:
         return (obj, field) in self._populated_protocol_fields

@@ -227,6 +227,9 @@ class PointerSolver:
         "_namedtuple_init",
         "_namedtuple_fields",
         "callable",
+        "_namedtuple_init",
+        "_namedtuple_fields",
+        "_match_class_attr",
         "super",
         "print",
         "input",
@@ -279,6 +282,16 @@ class PointerSolver:
     _IMPLICIT_BUILTINS = frozenset(
         {
             "AssertionError",
+            "AttributeError",
+            "IndexError",
+            "KeyError",
+            "OSError",
+            "RuntimeError",
+            "StopIteration",
+            "TypeError",
+            "ValueError",
+            "ZeroDivisionError",
+            "_match_class_attr",
             "bool",
             "dict",
             "iter",
@@ -286,6 +299,9 @@ class PointerSolver:
             "next",
             "object",
             "set",
+            "_namedtuple_init",
+            "_namedtuple_fields",
+            "_match_class_attr",
             "super",
             "tuple",
             "type",
@@ -4762,7 +4778,7 @@ class PointerSolver:
                     )
                 )
             elif kind == "return_native" and call.target is not None:
-                result_path = canonicalize_native_access_path(f"{callee_obj.access_path}.<return>")
+                result_path = canonicalize_native_access_path(f"{access_path}.<return>")
                 result = NativeObject(
                     context=context,
                     alloc_site=AllocSite(stmt=f"<native:{result_path}>", kind=AllocKind.NATIVE),
@@ -6395,9 +6411,8 @@ class PointerSolver:
             return False
         if len(call.args) > 1:
             # ``exec(code, ns)`` / ``eval(expr, ns)`` write or read through an
-            # explicit namespace.  Lowering into the current scope would be
-            # wrong, so report the gap instead of silently binding names in
-            # the wrong scope.
+            # explicit namespace.  Mark the semantic gap and also conservatively
+            # model constant-source namespace reads/writes against ``ns``.
             target = (
                 self.state.get_variable(scope, context, call.target)
                 if call.target is not None
@@ -6409,8 +6424,104 @@ class PointerSolver:
                 kind="dynamic_code_namespace",
                 message=f"{builtin_name} namespace argument is not modeled",
             )
-            if builtin_name == "exec":
-                return True
+            ns_var = call.args[-1] if len(call.args) >= 3 else call.args[1]
+            globals_ns_var = call.args[1]
+            source_ctx = self.state.get_variable(scope, context, call.args[0])
+
+            def propagate_ns_code() -> None:
+                for code_obj in self.state.get_points_to(source_ctx):
+                    if not (
+                        isinstance(code_obj, ConstantObject) and isinstance(code_obj.value, str)
+                    ):
+                        if builtin_name == "eval" and call.target is not None:
+                            self.add_constraint(
+                                scope,
+                                context,
+                                AllocConstraint(
+                                    target=call.target,
+                                    alloc_site=AllocSite(
+                                        call.call_site.statement, AllocKind.UNKNOWN
+                                    ),
+                                ),
+                            )
+                        continue
+                    try:
+                        if builtin_name == "eval" and call.target is not None:
+                            expr = ast.parse(code_obj.value, mode="eval").body
+                            for node in ast.walk(expr):
+                                if isinstance(node, ast.Name):
+                                    self.add_constraint(
+                                        scope,
+                                        context,
+                                        LoadConstraint(
+                                            base=ns_var,
+                                            field=key(node.id),
+                                            target=call.target,
+                                        ),
+                                    )
+                                    if globals_ns_var is not ns_var:
+                                        self.add_constraint(
+                                            scope,
+                                            context,
+                                            LoadConstraint(
+                                                base=globals_ns_var,
+                                                field=key(node.id),
+                                                target=call.target,
+                                            ),
+                                        )
+                        elif builtin_name == "exec":
+                            parsed = ast.parse(code_obj.value, mode="exec").body
+                            for st in parsed:
+                                if isinstance(st, ast.Assign) and len(st.targets) == 1:
+                                    tgt = st.targets[0]
+                                    if isinstance(tgt, ast.Name) and isinstance(st.value, ast.Name):
+                                        tmp_v = self.variable_factory.make_variable(
+                                            f"$exec_ns_{tgt.id}@{call.call_site.short_id()}",
+                                            VariableKind.TEMPORARY,
+                                        )
+                                        self.add_constraint(
+                                            scope,
+                                            context,
+                                            LoadConstraint(
+                                                base=ns_var,
+                                                field=key(st.value.id),
+                                                target=tmp_v,
+                                            ),
+                                        )
+                                        if globals_ns_var is not ns_var:
+                                            self.add_constraint(
+                                                scope,
+                                                context,
+                                                LoadConstraint(
+                                                    base=globals_ns_var,
+                                                    field=key(st.value.id),
+                                                    target=tmp_v,
+                                                ),
+                                            )
+                                        self.add_constraint(
+                                            scope,
+                                            context,
+                                            StoreConstraint(
+                                                base=ns_var, field=key(tgt.id), source=tmp_v
+                                            ),
+                                        )
+                                        self.add_constraint(
+                                            scope,
+                                            context,
+                                            StoreConstraint(
+                                                base=ns_var, field=elem(), source=tmp_v
+                                            ),
+                                        )
+                    except (SyntaxError, ValueError, TypeError):
+                        pass
+
+            self.state.dependencies.subscribe(
+                ("dynamic-code-ns", scope, context, call, builtin_name),
+                (source_ctx,),
+                propagate_ns_code,
+            )
+            propagate_ns_code()
+            return True
         source_ctx = self.state.get_variable(scope, context, call.args[0])
 
         def expand() -> None:
@@ -6430,6 +6541,15 @@ class PointerSolver:
                             "the current namespace"
                         ),
                     )
+                    if builtin_name == "eval" and call.target is not None:
+                        self.add_constraint(
+                            scope,
+                            context,
+                            AllocConstraint(
+                                target=call.target,
+                                alloc_site=AllocSite(call.call_site.statement, AllocKind.UNKNOWN),
+                            ),
+                        )
                     continue
                 fact = (scope, context, call, code_obj.value)
                 if fact in self._expanded_dynamic_code:

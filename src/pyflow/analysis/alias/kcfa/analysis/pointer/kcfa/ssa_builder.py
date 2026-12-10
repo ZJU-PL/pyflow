@@ -107,7 +107,8 @@ def _statement_loads(stmt: IRStatement, scope: IRScope, *, include_exprs: bool =
     """Return all identifier names read by ``stmt`` during pointer translation."""
     loads: Set[str] = set()
     if isinstance(stmt, IRCopy):
-        loads.add(stmt.get_rval().id)
+        if stmt.get_rval().id != "@caught_except":
+            loads.add(stmt.get_rval().id)
         if stmt.get_rval().id == "__class__" and isinstance(scope, IRFunc) and scope.args.args:
             loads.add(scope.args.args[0].arg)
     elif isinstance(stmt, IRAssign):
@@ -292,6 +293,9 @@ def _collect_func_descendant_captures(root_func: IRFunc, scope_manager) -> Set[s
     return captured
 
 
+_DYNAMIC_NAMESPACE_BUILTINS = frozenset({"exec", "eval", "locals", "globals", "vars"})
+
+
 def _collect_module_subscope_globals(
     module: IRModule, scope_manager
 ) -> Tuple[Set[str], Set[str], bool]:
@@ -324,15 +328,14 @@ def _collect_module_subscope_globals(
             local_binders.update(sub.get_arg_names())
         loads: Set[str] = set()
         for s in stmts:
-            if isinstance(s, IRCall) and s.func_name in {
-                "exec",
-                "eval",
-                "locals",
-                "globals",
-                "vars",
-            }:
+            s_loads = _statement_loads(s, sub)
+            if (
+                (isinstance(s, IRCall) and s.func_name in _DYNAMIC_NAMESPACE_BUILTINS)
+                or (s_loads & _DYNAMIC_NAMESPACE_BUILTINS)
+                or (isinstance(s, IRLoadAttr) and s.get_attr() in _DYNAMIC_NAMESPACE_BUILTINS)
+            ):
                 has_dynamic_exec = True
-            loads.update(_statement_loads(s, sub))
+            loads.update(s_loads)
             local_binders.update(_statement_stores(s, sub, scope_manager))
         local_binders.difference_update(sub_globals)
         free = loads - local_binders - sub.get_nonlocal_vars()
@@ -634,13 +637,11 @@ def build_ssa_scope_plan(
         return None
 
     for stmt in statements:
-        if isinstance(stmt, IRCall) and stmt.func_name in {
-            "exec",
-            "eval",
-            "locals",
-            "globals",
-            "vars",
-        }:
+        if (
+            (isinstance(stmt, IRCall) and stmt.func_name in _DYNAMIC_NAMESPACE_BUILTINS)
+            or (_statement_loads(stmt, scope) & _DYNAMIC_NAMESPACE_BUILTINS)
+            or (isinstance(stmt, IRLoadAttr) and stmt.get_attr() in _DYNAMIC_NAMESPACE_BUILTINS)
+        ):
             return None
 
     is_module = isinstance(scope, IRModule)

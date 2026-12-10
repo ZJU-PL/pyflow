@@ -1585,7 +1585,9 @@ class AttributeResolver(Processor):
             )
             state._add_points_flow_edge(instance_edge)
 
-        if attr_field != self._DYNAMIC_ATTR_FIELD and not is_dunder_name(attr_field.name):
+        if attr_field == self._DYNAMIC_ATTR_FIELD:
+            state.register_dynamic_attr_wildcard_reader(base_obj, target_ctx)
+        elif not is_dunder_name(attr_field.name):
             # ``setattr(obj, <non-constant name>, value)`` writes the dynamic
             # cell; any named read may observe it.
             state.register_dynamic_attr_reader(scope, context, base_obj, target_ctx)
@@ -1745,6 +1747,8 @@ class AttributeResolver(Processor):
                 instance_field = state.activate_dynamic_attr_writer(scope, context, base_obj)
             else:
                 instance_field = state.raw_field(scope, context, base_obj, attr_field)
+                if not is_dunder_name(attr_field.name):
+                    state.register_named_attr_writer(base_obj, instance_field)
             state._add_var_points_flow(source_ctx, instance_field)
 
         # Route every current and future descriptor candidate through __set__

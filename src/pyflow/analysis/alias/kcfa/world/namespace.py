@@ -315,9 +315,10 @@ class NamespaceManager:
                 result = self.find_ns_in_path(self.paths, ns)
         else:
             result = self.find_ns_in_path(self.paths, ns)
-            if result is None:
+            if result is None or (isinstance(result, str) and result.startswith("__builtin__.")):
                 mock_path = self._find_mock_path(ns)
-                result = self._cache_ns_path(ns, mock_path) if mock_path is not None else None
+                if mock_path is not None:
+                    result = self._cache_ns_path(ns, mock_path)
 
         # Third-party framework stubs only act as fallbacks when neither the
         # analyzed project/library paths nor stdlib stubs provide the module.

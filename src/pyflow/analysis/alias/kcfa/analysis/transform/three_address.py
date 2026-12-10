@@ -1562,17 +1562,21 @@ class ThreeAddressTransformer(NodeTransformer):
                     )
                     stmts.extend(self._lower_match_pattern_stmts(child, item, location))
                     continue
-                for name in ThreeAddressTransformer._pattern_capture_names(child):
-                    bind = ast.Assign(
-                        targets=[ast.Name(id=name, ctx=Store())],
-                        value=ast.Call(
-                            func=ast.Name(id="$unmodeled_match_attribute", ctx=Load()),
-                            args=[],
-                            keywords=[],
-                        ),
-                    )
-                    ast.copy_location(bind, location)
-                    stmts.extend(self.visit(bind))
+                raw_item = ast.Call(
+                    func=ast.Name(id="_match_class_attr", ctx=Load()),
+                    args=[
+                        copy.deepcopy(subject),
+                        copy.deepcopy(pattern.cls),
+                        ast.Constant(value=index),
+                    ],
+                    keywords=[],
+                )
+                ast.copy_location(raw_item, location)
+                tmp_l, tmp_s = self.tmp_gen()
+                bind_item = ast.Assign(targets=[tmp_s], value=raw_item)
+                ast.copy_location(bind_item, location)
+                stmts.extend(self.visit(bind_item))
+                stmts.extend(self._lower_match_pattern_stmts(child, tmp_l, location))
             return stmts
         if isinstance(pattern, ast.MatchOr):
             alt_branches = [
@@ -1742,8 +1746,18 @@ class ThreeAddressTransformer(NodeTransformer):
                         if keyword_only:
                             continue
                         fields.append(class_stmt.target.id)
-                    if fields:
-                        return tuple(fields)
+                    inherited_fields = []
+                    for base in candidate.bases:
+                        inherited = self._resolve_match_args(base, seen)
+                        if inherited:
+                            for attr_name in inherited:
+                                if attr_name is not None and attr_name not in inherited_fields:
+                                    inherited_fields.append(attr_name)
+                    for field_name in fields:
+                        if field_name not in inherited_fields:
+                            inherited_fields.append(field_name)
+                    if inherited_fields:
+                        return tuple(inherited_fields)
                 for base in candidate.bases:
                     inherited = self._resolve_match_args(base, seen)
                     if inherited is not None:

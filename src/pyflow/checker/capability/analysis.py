@@ -40,7 +40,9 @@ from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.object import (
     FunctionObject,
     GeneratorObject,
     InstanceObject,
+    ListObject,
     MethodObject,
+    ModuleObject,
     NativeModuleObject,
     NativeObject,
     SuperObject,
@@ -527,6 +529,12 @@ class DefensiveCapabilityAnalysis:
             return None
         if isinstance(obj, DictObject):
             return "os.environ" if self._is_environ_dict(obj) else None
+        if isinstance(obj, ListObject):
+            if self._is_argv_list(obj):
+                return "sys.argv"
+            if self._is_sys_path_list(obj):
+                return "sys.path"
+            return None
         if isinstance(obj, MethodObject):
             receiver_path = (
                 self._object_path(obj.instance_obj) if obj.instance_obj is not None else None
@@ -729,6 +737,30 @@ class DefensiveCapabilityAnalysis:
             and isinstance(value, ast.Dict)
         )
 
+    @staticmethod
+    def _is_argv_list(obj) -> bool:
+        """Recognise the private argv list binding used by the bundled sys stub."""
+        stmt = getattr(getattr(obj, "alloc_site", None), "stmt", None)
+        target = getattr(stmt, "lval", None)
+        value = getattr(stmt, "rval", None)
+        return (
+            isinstance(target, ast.Name)
+            and target.id == "_pyflow_sys_argv"
+            and isinstance(value, ast.List)
+        )
+
+    @staticmethod
+    def _is_sys_path_list(obj) -> bool:
+        """Recognise the private path list binding used by the bundled sys stub."""
+        stmt = getattr(getattr(obj, "alloc_site", None), "stmt", None)
+        target = getattr(stmt, "lval", None)
+        value = getattr(stmt, "rval", None)
+        return (
+            isinstance(target, ast.Name)
+            and target.id == "_pyflow_sys_path"
+            and isinstance(value, ast.List)
+        )
+
     def _event_operation_path(
         self,
         event: PointerEvent,
@@ -738,6 +770,10 @@ class DefensiveCapabilityAnalysis:
             base_path = self._callable_class_path(event.abstract_object)
         if base_path is None and isinstance(event.abstract_object, NativeModuleObject):
             base_path = event.abstract_object.access_path
+        if base_path is None and isinstance(event.abstract_object, ModuleObject):
+            filename = str(getattr(getattr(event.abstract_object, "ir", None), "filename", ""))
+            if _is_bundled_stub(filename):
+                base_path = event.abstract_object.ir.get_qualname()
         if base_path is None:
             return None, None
         if event.kind is PointerEventKind.CALL:

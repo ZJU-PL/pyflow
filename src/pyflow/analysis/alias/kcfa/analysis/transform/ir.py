@@ -448,6 +448,12 @@ label_fin:
                 node,
             )
 
+        with_exc_var = self._new_temporary("with_exc")
+        self._emit_assign(
+            ast.Name(id=with_exc_var, ctx=ast.Store()),
+            ast.Constant(None),
+            node,
+        )
         label_try = self.label_gen.gen()
         self.stmts.append(label_try)
         self.stmts.append(IRPass())
@@ -455,11 +461,18 @@ label_fin:
         try_goto = Goto()
         self.stmts.append(try_goto)
         label_catch = self.label_gen.gen()
+        cleanup_marker = ast.Pass()
+        cleanup_marker._pyflow_with_cleanup = True
+        catch_fin = IRCatchException(None, label_try, label_catch, label_catch, cleanup_marker)
+        self.stmts.append(catch_fin)
         self.stmts.append(label_catch)
         self.stmts.append(IRPass())
+        self._emit_assign(
+            ast.Name(id=with_exc_var, ctx=ast.Store()),
+            ast.Name(id="@caught_except", ctx=Load()),
+            node,
+        )
         label_fin = self.label_gen.gen()
-        catch_fin = IRCatchException(None, label_try, label_catch, label_fin)
-        self.stmts.append(catch_fin)
         self.stmts.append(label_fin)
         self.stmts.append(IRPass())
         try_goto.set_label(label_fin)
@@ -479,7 +492,11 @@ label_fin:
             ast.Name(id=exit_call_var, ctx=ast.Store()),
             ast.Call(
                 func=ast.Name(id=exit_method_var, ctx=ast.Load()),
-                args=[ast.Constant(None), ast.Constant(None), ast.Constant(None)],
+                args=[
+                    ast.Constant(None),
+                    ast.Name(id=with_exc_var, ctx=ast.Load()),
+                    ast.Constant(None),
+                ],
                 keywords=[],
             ),
             node,
