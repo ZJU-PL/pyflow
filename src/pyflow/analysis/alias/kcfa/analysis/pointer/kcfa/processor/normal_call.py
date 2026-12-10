@@ -1257,6 +1257,10 @@ class PythonCallService(Processor):
         else:
             holder_obj = method_obj.instance_obj
             if holder_obj is None:
+                if call.callee.name.startswith(
+                    ("$optional_callee@fstr_", "$optional_callee@protocol_")
+                ):
+                    return True
                 return self._handle_function_call(solver, scope, context, call, method_obj)
 
         if not holder_obj:

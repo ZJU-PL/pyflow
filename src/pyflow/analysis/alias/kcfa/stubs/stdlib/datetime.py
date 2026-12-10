@@ -58,20 +58,24 @@ class date:
 
 
 class time:
-    def __init__(self, hour=0, minute=0, second=0, microsecond=0, tzinfo=None):
+    def __init__(self, hour=0, minute=0, second=0, microsecond=0, tzinfo=None, *, fold=0):
         self.hour = hour
         self.minute = minute
         self.second = second
         self.microsecond = microsecond
         self.tzinfo = tzinfo
+        self.fold = fold
 
-    def replace(self, hour=None, minute=None, second=None, microsecond=None, tzinfo=None):
+    def replace(
+        self, hour=None, minute=None, second=None, microsecond=None, tzinfo=None, *, fold=None
+    ):
         return time(
             hour if hour is not None else self.hour,
             minute if minute is not None else self.minute,
             second if second is not None else self.second,
             microsecond if microsecond is not None else self.microsecond,
             tzinfo if tzinfo is not None else self.tzinfo,
+            fold=fold if fold is not None else self.fold,
         )
 
     def strftime(self, fmt):
@@ -82,13 +86,16 @@ class time:
 
 
 class datetime(date):
-    def __init__(self, year, month, day, hour=0, minute=0, second=0, microsecond=0, tzinfo=None):
+    def __init__(
+        self, year, month, day, hour=0, minute=0, second=0, microsecond=0, tzinfo=None, *, fold=0
+    ):
         date.__init__(self, year, month, day)
         self.hour = hour
         self.minute = minute
         self.second = second
         self.microsecond = microsecond
         self.tzinfo = tzinfo
+        self.fold = fold
 
     @classmethod
     def now(cls, tz=None):
@@ -143,6 +150,8 @@ class datetime(date):
         second=None,
         microsecond=None,
         tzinfo=None,
+        *,
+        fold=None,
     ):
         return datetime(
             year if year is not None else self.year,
@@ -153,6 +162,7 @@ class datetime(date):
             second if second is not None else self.second,
             microsecond if microsecond is not None else self.microsecond,
             tzinfo if tzinfo is not None else self.tzinfo,
+            fold=fold if fold is not None else self.fold,
         )
 
     def timestamp(self):

@@ -569,6 +569,7 @@ class BuiltinAPIHandler:
             "__anext__": self._handle_async_generator_next,
             "__new__": self._handle_generic_method,
             "__init__": self._handle_generic_method,
+            "__init_subclass__": self._handle_generic_method,
             "__getattribute__": self._handle_object_getattribute,
             "__setattr__": self._handle_object_setattr,
             "__delattr__": self._handle_object_delattr,

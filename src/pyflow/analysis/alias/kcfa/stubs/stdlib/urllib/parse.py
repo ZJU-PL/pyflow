@@ -153,11 +153,7 @@ def unquote_to_bytes(string):
 
 
 def urlencode(query, doseq=False, safe="", encoding=None, errors=None, quote_via=quote_plus):
-    if isinstance(query, dict):
-        items = query.items()
-    else:
-        items = query
-    return "&".join(f"{k}={v}" for k, v in items)
+    return "&".join(f"{k}={v}" for k, v in dict(query).items())
 
 
 def parse_qs(

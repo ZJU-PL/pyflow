@@ -2538,3 +2538,49 @@ m = Model()
 
     assert any("Model()@AllocKind.INSTANCE" in obj for obj in _points(res, "m"))
     assert not [u for u in res.unknown_details() if u.get("kind") == "base_resolution"]
+
+
+def test_cooperative_init_subclass_fstr_class_frozenset_datetime_fold_and_urlencode():
+    res = PointerAnalysis("""
+import datetime
+import urllib.parse
+
+class Tag1: pass
+
+class Base:
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        label = f"cls={cls}"
+        cls.added = Tag1()
+
+    def __str__(self):
+        return "base"
+
+class Child(Base):
+    pass
+
+r_sub = Child.added
+
+class MyFrozen(frozenset):
+    def __new__(cls, items):
+        return super().__new__(cls, items)
+
+fs = MyFrozen([Tag1()])
+r_fs = list(fs)[0]
+
+dt = datetime.datetime(2025, 1, 1, fold=1)
+tm = datetime.time(12, 0, fold=1)
+r_dt_fold = dt.fold
+r_tm_fold = tm.fold
+r_q1 = urllib.parse.urlencode({"k": "v"})
+r_q2 = urllib.parse.urlencode([("k", "v")])
+""").run()
+
+    assert res.complete is True
+    assert not [u for u in res.unknown_details() if u.get("kind") == "invalid_call"]
+    assert any("Tag1()" in obj for obj in _points(res, "r_sub"))
+    assert any("Tag1()" in obj for obj in _points(res, "r_fs"))
+    assert any("AllocKind.CONSTANT" in obj for obj in _points(res, "r_dt_fold"))
+    assert any("AllocKind.CONSTANT" in obj for obj in _points(res, "r_tm_fold"))
+    assert any("AllocKind.STRING" in obj for obj in _points(res, "r_q1"))
+    assert any("AllocKind.STRING" in obj for obj in _points(res, "r_q2"))

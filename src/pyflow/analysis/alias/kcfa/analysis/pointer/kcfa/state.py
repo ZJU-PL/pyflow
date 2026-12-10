@@ -340,6 +340,23 @@ _BUILTIN_METHODS_BY_TYPE: Dict[str, FrozenSet[str]] = {
     ),
 }
 _BUILTIN_METHODS_BY_TYPE["bytes"] = _BUILTIN_METHODS_BY_TYPE["str"] | frozenset({"hex", "fromhex"})
+_BUILTIN_METHODS_BY_TYPE["frozenset"] = _BUILTIN_METHODS_BY_TYPE["set"] - frozenset(
+    {
+        "add",
+        "remove",
+        "discard",
+        "pop",
+        "clear",
+        "update",
+        "intersection_update",
+        "difference_update",
+        "symmetric_difference_update",
+        "__ior__",
+        "__iand__",
+        "__isub__",
+        "__ixor__",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -1097,7 +1114,7 @@ class PointerAnalysisState:
             pending.extend(self.class_hierarchy.get_subclasses(cls_obj))
 
     #: Builtin bases whose method tables the solver models.
-    BUILTIN_METHOD_BASES = frozenset({"list", "dict", "set", "tuple", "str"})
+    BUILTIN_METHOD_BASES = frozenset({"list", "dict", "set", "frozenset", "tuple", "str"})
 
     def builtin_base_name(self, class_obj) -> Optional[str]:
         """Return the modelled builtin base of a user class, if any.

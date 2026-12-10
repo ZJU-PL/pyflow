@@ -3833,7 +3833,13 @@ class PointerSolver:
                         )
                         or (
                             base_obj.function_name == "object"
-                            and c.field.name in {"__getattribute__", "__setattr__", "__delattr__"}
+                            and c.field.name
+                            in {
+                                "__getattribute__",
+                                "__setattr__",
+                                "__delattr__",
+                                "__init_subclass__",
+                            }
                         )
                         or (
                             base_obj.function_name == "dict"
@@ -3844,7 +3850,14 @@ class PointerSolver:
                     isinstance(base_obj, BuiltinClassObject)
                     and base_obj.builtin_name == "object"
                     and c.field.name
-                    in {"__new__", "__init__", "__getattribute__", "__setattr__", "__delattr__"}
+                    in {
+                        "__new__",
+                        "__init__",
+                        "__getattribute__",
+                        "__setattr__",
+                        "__delattr__",
+                        "__init_subclass__",
+                    }
                 ):
                     # ``object.__new__(cls)`` / ``type.__new__(...)`` / PEP 585
                     # generic aliases are the hooks custom classes call.
@@ -5728,6 +5741,7 @@ class PointerSolver:
         if isinstance(builtin_obj, BuiltinMethodObject) and builtin_obj.method_name in {
             "__new__",
             "__init__",
+            "__init_subclass__",
         }:
             receiver = getattr(builtin_obj, "receiver", None)
             if isinstance(receiver, BuiltinFunctionObject):
@@ -5747,7 +5761,7 @@ class PointerSolver:
                                 scope, context, call, call.target, call.args[1:]
                             )
                         if (
-                            receiver.function_name in {"list", "dict", "set", "tuple"}
+                            receiver.function_name in {"list", "dict", "set", "frozenset", "tuple"}
                             and len(call.args) >= 2
                             and call.target is not None
                         ):

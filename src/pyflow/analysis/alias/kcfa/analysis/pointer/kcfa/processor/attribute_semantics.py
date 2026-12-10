@@ -90,7 +90,7 @@ class AttributeResolver(Processor):
 
     #: Builtin metamethods that ``super()`` may reach through ``type`` or
     #: the implicit ``object`` base.
-    _BUILTIN_METAMETHODS = {"__call__", "__new__", "__init__"}
+    _BUILTIN_METAMETHODS = {"__call__", "__new__", "__init__", "__init_subclass__"}
 
     def __init__(self) -> None:
         self._const_alloc_sites: Dict[str, AllocSite] = {}
@@ -1028,7 +1028,10 @@ class AttributeResolver(Processor):
                 | {"int", "float", "bool"}
                 | BUILTIN_EXCEPTION_NAMES
             ):
-                if field.name not in {"__new__", "__init__"}:
+                allowed = {"__new__", "__init__"}
+                if type_ref.name == "object":
+                    allowed.add("__init_subclass__")
+                if field.name not in allowed:
                     return False
                 method_receiver = ObjectFactory.create_builtin_function(
                     type_ref.name, super_obj.context
