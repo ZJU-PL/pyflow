@@ -65,7 +65,7 @@ class ClassSemantics:
         for position in range(len(class_obj.base_variables)):
             for sequence in state._effective_base_sequences.get((class_obj, position), ()):
                 for base_ref in sequence:
-                    refs.extend(state.types.metaclass(base_ref))
+                    refs.extend(state.types.metaclass(base_ref, seen))
         return tuple(dict.fromkeys(refs))
 
     def select_metaclass(

@@ -1,6 +1,49 @@
 """Bundled stub for ``unittest``."""
 
 from unittest import mock as mock
+from unittest import runner as runner
+from unittest.runner import TestResult, TextTestResult, TextTestRunner
+
+
+class TestSuite:
+    def __init__(self, tests=()):
+        self._tests = list(tests)
+
+    def addTest(self, test):
+        self._tests.append(test)
+
+    def addTests(self, tests):
+        for test in tests:
+            self._tests.append(test)
+
+    def run(self, result=None):
+        res = result if result is not None else TestResult()
+        for test in self._tests:
+            if callable(test):
+                test(res)
+            elif hasattr(test, "run"):
+                test.run(res)
+        return res
+
+    def __iter__(self):
+        return iter(self._tests)
+
+
+class TestLoader:
+    def loadTestsFromTestCase(self, testCaseClass):
+        return TestSuite([testCaseClass()])
+
+    def loadTestsFromModule(self, module, *, pattern=None):
+        return TestSuite()
+
+    def loadTestsFromName(self, name, module=None):
+        return TestSuite()
+
+    def discover(self, start_dir, pattern="test*.py", top_level_dir=None):
+        return TestSuite()
+
+
+defaultTestLoader = TestLoader()
 
 
 def skip(reason):

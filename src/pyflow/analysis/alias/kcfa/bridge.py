@@ -754,7 +754,7 @@ class PointerAnalysis:
         packages matches how the module would be imported by Python.
         """
         root = entry.parent
-        while (root / "__init__.py").is_file() and root.parent != root:
+        while root.name.isidentifier() and (root / "__init__.py").is_file() and root.parent != root:
             root = root.parent
         return root
 
@@ -808,7 +808,7 @@ class PointerAnalysis:
                         has_py_child = True
                     continue
                 child = Path(item.path)
-                if (child / "__init__.py").is_file():
+                if child.name.isidentifier() and (child / "__init__.py").is_file():
                     has_pkg_child = True
                     continue
                 if depth < max_depth:

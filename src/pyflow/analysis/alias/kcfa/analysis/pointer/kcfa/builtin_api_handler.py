@@ -55,10 +55,12 @@ from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.object import (
     ClassObject,
     ConstantObject,
     DictViewObject,
+    FunctionObject,
     GeneratorObject,
     InstanceObject,
     ListObject,
     DictObject,
+    MethodObject,
     SetObject,
     TupleObject,
     ModuleObject,
@@ -3616,49 +3618,51 @@ class BuiltinAPIHandler:
             arg_var = call.args[0]
             arg_ctx = self.state.get_variable(scope, context, arg_var)
             target_ctx = self.state.get_variable(scope, context, call.target)
-            arg_pts = self.state.get_points_to(arg_ctx)
-            added = False
-            for obj in arg_pts:
-                if isinstance(obj, InstanceObject):
-                    self.state._worklist.add(
-                        (
-                            scope,
-                            self.state.normal_node(target_ctx),
-                            PointsToSet.singleton(obj.class_obj, arena=self.state.arena),
+
+            def sync_type() -> None:
+                for obj in self.state.get_points_to(arg_ctx):
+                    resolved_type = None
+                    if isinstance(obj, InstanceObject):
+                        resolved_type = obj.class_obj
+                    elif isinstance(obj, (ClassObject, BuiltinClassObject)):
+                        resolved_type = obj
+                    elif isinstance(obj, BuiltinInstanceObject):
+                        resolved_type = ObjectFactory.create_builtin_class(
+                            obj.builtin_type, context
                         )
-                    )
-                    added = True
-                elif isinstance(obj, ClassObject):
-                    self.state._worklist.add(
-                        (
-                            scope,
-                            self.state.normal_node(target_ctx),
-                            PointsToSet.singleton(obj, arena=self.state.arena),
+                    elif isinstance(obj, ListObject):
+                        resolved_type = ObjectFactory.create_builtin_class("list", context)
+                    elif isinstance(obj, DictObject):
+                        resolved_type = ObjectFactory.create_builtin_class("dict", context)
+                    elif isinstance(obj, TupleObject):
+                        resolved_type = ObjectFactory.create_builtin_class("tuple", context)
+                    elif isinstance(obj, SetObject):
+                        resolved_type = ObjectFactory.create_builtin_class("set", context)
+                    elif isinstance(obj, ConstantObject):
+                        resolved_type = ObjectFactory.create_builtin_class(
+                            type(obj.value).__name__, context
                         )
-                    )
-                    added = True
-                elif isinstance(obj, BuiltinInstanceObject):
-                    builtin_cls = ObjectFactory.create_builtin_class(obj.builtin_type, context)
-                    self.state._worklist.add(
-                        (
-                            scope,
-                            self.state.normal_node(target_ctx),
-                            PointsToSet.singleton(builtin_cls, arena=self.state.arena),
+                    elif isinstance(obj, MethodObject):
+                        resolved_type = ObjectFactory.create_builtin_class("method", context)
+                    elif isinstance(obj, FunctionObject):
+                        resolved_type = ObjectFactory.create_builtin_class("function", context)
+                    if resolved_type is not None:
+                        self.state._worklist.add(
+                            (
+                                scope,
+                                self.state.normal_node(target_ctx),
+                                PointsToSet.singleton(resolved_type, arena=self.state.arena),
+                            )
                         )
-                    )
-                    added = True
-                elif isinstance(obj, BuiltinClassObject):
-                    self.state._worklist.add(
-                        (
-                            scope,
-                            self.state.normal_node(target_ctx),
-                            PointsToSet.singleton(obj, arena=self.state.arena),
-                        )
-                    )
-                    added = True
-            # ``arg`` may not have received its points-to set yet when this
-            # handler runs.  The attribute constraint is also lazy and will
-            # resolve ``__class__`` once the argument grows.
+
+            self.state.dependencies.subscribe(
+                ("builtin-type-arg", scope, context, call, arg_ctx),
+                (arg_ctx,),
+                sync_type,
+                run_initial=True,
+            )
+            # Keep lazy ``__class__`` read so custom metaclasses / overridden
+            # ``__class__`` descriptors also contribute.
             constraints.append(
                 AttrReadConstraint(
                     base=arg_var,

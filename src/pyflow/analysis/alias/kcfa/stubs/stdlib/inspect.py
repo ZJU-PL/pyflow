@@ -37,7 +37,15 @@ class BoundArguments:
         self.kwargs = kwargs
 
 
-def signature(obj, follow_wrapped=True):
+def signature(
+    obj,
+    *,
+    follow_wrapped=True,
+    globals=None,
+    locals=None,
+    eval_str=False,
+    annotation_format=None,
+):
     return Signature()
 
 

@@ -2,7 +2,7 @@
 
 
 class Lock:
-    def __init__(self):
+    def __init__(self, *args, **kwargs):
         self._locked = False
 
     def locked(self):
@@ -25,7 +25,7 @@ class Lock:
 
 
 class Event:
-    def __init__(self):
+    def __init__(self, *args, **kwargs):
         self._value = False
 
     def is_set(self):
@@ -42,7 +42,7 @@ class Event:
 
 
 class Condition:
-    def __init__(self, lock=None):
+    def __init__(self, lock=None, *args, **kwargs):
         self._lock = lock or Lock()
 
     async def acquire(self):
@@ -76,7 +76,7 @@ class Condition:
 
 
 class Semaphore:
-    def __init__(self, value=1):
+    def __init__(self, value=1, *args, **kwargs):
         self._value = value
 
     def locked(self):
@@ -100,8 +100,10 @@ class BoundedSemaphore(Semaphore):
 
 
 class Barrier:
-    def __init__(self, parties):
+    def __init__(self, parties, action=None, timeout=None):
         self.parties = parties
+        self.action = action
+        self.timeout = timeout
 
     async def wait(self):
         return 0

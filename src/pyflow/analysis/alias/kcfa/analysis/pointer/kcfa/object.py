@@ -730,7 +730,7 @@ class ObjectFactory:
         Returns:
             BuiltinClassObject for the specified builtin
         """
-        alloc_site = AllocSite(stmt=f"<builtin_class:{builtin_name}>", kind=AllocKind.CLASS)
+        alloc_site = AllocSite(stmt=f"<builtin_class:{builtin_name}>", kind=AllocKind.BUILTIN)
         return BuiltinClassObject(context=context, alloc_site=alloc_site, builtin_name=builtin_name)
 
     @staticmethod

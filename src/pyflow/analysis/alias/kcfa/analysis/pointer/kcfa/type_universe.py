@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional, Tuple
+from typing import TYPE_CHECKING, Optional, Set, Tuple
 
 from .object import (
     AbstractObject,
@@ -131,12 +131,14 @@ class TypeUniverse:
                 if sequence and sequence[0] == candidate:
                     sequence.pop(0)
 
-    def metaclass(self, type_ref: TypeRef) -> Tuple[TypeRef, ...]:
+    def metaclass(
+        self, type_ref: TypeRef, seen: Optional[Set[ClassObject]] = None
+    ) -> Tuple[TypeRef, ...]:
         if type_ref.kind is TypeRefKind.USER and isinstance(type_ref.target, ClassObject):
             variants = self._state.classes.variants(type_ref.target)
             if variants:
                 return tuple(dict.fromkeys(v.metaclass for v in variants))
-            return self._state.classes.metaclass_refs_for_class(type_ref.target)
+            return self._state.classes.metaclass_refs_for_class(type_ref.target, seen)
         if type_ref.kind is TypeRefKind.BUILTIN:
             return (TypeRef.builtin("type"),)
         return (TypeRef.opaque("unknown-metaclass"),)

@@ -742,3 +742,82 @@ def test_dynamic_type_new_class_weakref_finalize_copy_replace_and_http_email_pac
     assert result.points_to("formatted_addr")
     assert not result.unknown_details()
     assert not [r for r in result.incomplete_reasons() if r.get("kind") == "native_effect"]
+
+
+def test_project_builtin_type_nonidentifier_root_eval_syntax_and_runner_stubs(
+    tmp_path: Path,
+) -> None:
+    subproj = tmp_path / "apps" / "my-app"
+    api_pkg = subproj / "api"
+    api_pkg.mkdir(parents=True)
+    (subproj / "__init__.py").write_text("", encoding="utf-8")
+    (api_pkg / "__init__.py").write_text("", encoding="utf-8")
+    (api_pkg / "routes.py").write_text(
+        "class EndpointTag:\n    pass\nTAG = EndpointTag()\n",
+        encoding="utf-8",
+    )
+    entry = subproj / "main.py"
+    entry.write_text(
+        textwrap.dedent("""
+            import asyncio
+            import inspect
+            import unittest
+            from api.routes import TAG
+
+            t_str = type("abc")
+            t_int = type(1)
+            t_list = type([])
+            t_dict = type({})
+            t_none = type(None)
+
+            def target_fn(x: int) -> int:
+                return x
+
+            sig = inspect.signature(target_fn, eval_str=True, annotation_format=None)
+            lock = asyncio.Lock(loop=None)
+            suite = unittest.TestSuite()
+            suite.addTest(lambda _r: None)
+            runner_res = unittest.TextTestRunner().run(suite)
+
+            mod_tag = TAG
+        """),
+        encoding="utf-8",
+    )
+
+    result = PointerAnalysis.from_project(
+        entry,
+        project_path=tmp_path,
+        max_import_depth=-1,
+    ).run()
+
+    assert result.points_to("t_str")
+    assert result.points_to("t_int")
+    assert result.points_to("t_list")
+    assert result.points_to("t_dict")
+    assert any("EndpointTag()" in obj for obj in _points(result, "mod_tag"))
+    assert result.points_to("sig")
+    assert result.points_to("runner_res")
+    assert not [d for d in result.unknown_details() if d.get("kind") == "import_not_found"]
+    assert not [d for d in result.unknown_details() if d.get("kind") == "invalid_call"]
+
+    eval_result = PointerAnalysis(textwrap.dedent("""
+            src = "01"
+            val = eval(src)
+        """)).run()
+    reasons = eval_result.incomplete_reasons()
+    assert not any(r.get("kind") == "translation_error" for r in reasons)
+    assert any(r.get("kind") == "unknown_builtin" for r in reasons)
+
+    cyclic_result = PointerAnalysis(textwrap.dedent("""
+            class Cycle:
+                pass
+
+            Orig = Cycle
+
+            class Sub(Cycle):
+                pass
+
+            Cycle = Sub
+            inst = Orig()
+        """)).run()
+    assert cyclic_result.points_to("inst")

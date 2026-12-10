@@ -7052,7 +7052,7 @@ class PointerSolver:
                     except (SyntaxError, ValueError, TypeError) as error:
                         self.mark_semantic_incomplete(
                             scopes=(scope,),
-                            kind=UnknownKind.TRANSLATION_ERROR.value,
+                            kind=UnknownKind.UNKNOWN_BUILTIN.value,
                             message=(f"cannot lower constant {builtin_name} source: " f"{error}"),
                         )
 
