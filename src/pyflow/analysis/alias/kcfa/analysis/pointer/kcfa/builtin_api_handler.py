@@ -764,15 +764,32 @@ class BuiltinAPIHandler:
         if not name:
             return False
         ast_scope = scope.stmt.get_ast()
+        found_literal = False
         for node in ast.walk(ast_scope):
-            if (
-                isinstance(node, ast.Assign)
-                and len(node.targets) == 1
-                and isinstance(node.targets[0], ast.Name)
-                and node.targets[0].id == name
-            ):
-                return isinstance(node.value, (ast.Tuple, ast.List))
-        return False
+            if isinstance(node, ast.Assign):
+                if len(node.targets) != 1 or not isinstance(node.targets[0], ast.Name):
+                    for tgt in node.targets:
+                        for sub in ast.walk(tgt):
+                            if isinstance(sub, ast.Name) and sub.id == name:
+                                return False
+                    continue
+                if node.targets[0].id == name:
+                    if not isinstance(node.value, (ast.Tuple, ast.List)):
+                        return False
+                    found_literal = True
+            elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                if isinstance(node.target, ast.Name) and node.target.id == name:
+                    if not isinstance(node.value, (ast.Tuple, ast.List)):
+                        return False
+                    found_literal = True
+            elif isinstance(node, ast.AugAssign):
+                if isinstance(node.target, ast.Name) and node.target.id == name:
+                    return False
+            elif isinstance(node, ast.NamedExpr) and node.target.id == name:
+                if not isinstance(node.value, (ast.Tuple, ast.List)):
+                    return False
+                found_literal = True
+        return found_literal
 
     def _source_is_positional(
         self, scope: "Scope", context: "AbstractContext", var: "Variable"
@@ -897,6 +914,28 @@ class BuiltinAPIHandler:
                             call_site=call.call_site,
                         ),
                     )
+
+                def emit_iter_result() -> None:
+                    iter_ctx = self.state.get_variable(scope, context, iter_obj)
+                    iter_points = self.state.get_points_to(iter_ctx)
+                    if not iter_points:
+                        return
+                    for field in (elem(), dict_keys()):
+                        if field not in self._iteration_fields(iter_points):
+                            continue
+                        solver.add_constraint(
+                            scope,
+                            context,
+                            LoadConstraint(base=iter_obj, field=field, target=elem_var),
+                        )
+
+                self._defer_on_source(
+                    (f"{prefix}-iter-result", scope, context, call, iter_obj, elem_var),
+                    scope,
+                    context,
+                    iter_obj,
+                    emit_iter_result,
+                )
 
         self._defer_on_source(
             (f"{prefix}-iter-elem", scope, context, call, source_var, elem_var),
@@ -4052,15 +4091,130 @@ class BuiltinAPIHandler:
                 alloc_site=AllocSite(stmt=call.stmt, kind=AllocKind.LIST),
             )
         )
-        element_var = self._make_temp_var("str_split_elem", call)
-        constraints.append(
-            AllocConstraint(
-                target=element_var,
-                alloc_site=AllocSite(stmt=call.stmt, kind=AllocKind.STRING),
+        solver = self._solver
+        if solver is None or method_obj.method_name != "split" or len(call.args) > 1 or call.kwargs:
+            element_var = self._make_temp_var("str_split_elem", call)
+            constraints.append(
+                AllocConstraint(
+                    target=element_var,
+                    alloc_site=AllocSite(stmt=call.stmt, kind=AllocKind.STRING),
+                )
             )
+            constraints.append(StoreConstraint(base=call.target, field=key(0), source=element_var))
+            constraints.append(StoreConstraint(base=call.target, field=elem(), source=element_var))
+            return constraints
+
+        state = self.state
+        receiver_ctx = (
+            state.get_variable(scope, context, method_obj.receiver_var)
+            if getattr(method_obj, "receiver_var", None) is not None
+            else None
         )
-        constraints.append(StoreConstraint(base=call.target, field=key(0), source=element_var))
-        constraints.append(StoreConstraint(base=call.target, field=elem(), source=element_var))
+        sep_ctx = state.get_variable(scope, context, call.args[0]) if call.args else None
+        watched = [ctx for ctx in (receiver_ctx, sep_ctx) if ctx is not None]
+        emitted_parts: Set[Tuple[int, str]] = set()
+        emitted_fallback = False
+
+        def emit_fallback() -> None:
+            nonlocal emitted_fallback
+            if emitted_fallback:
+                return
+            emitted_fallback = True
+            element_var = self._make_temp_var("str_split_elem", call)
+            solver.add_constraint(
+                scope,
+                context,
+                AllocConstraint(
+                    target=element_var,
+                    alloc_site=AllocSite(stmt=call.stmt, kind=AllocKind.STRING),
+                ),
+            )
+            solver.add_constraint(
+                scope, context, StoreConstraint(base=call.target, field=key(0), source=element_var)
+            )
+            solver.add_constraint(
+                scope, context, StoreConstraint(base=call.target, field=elem(), source=element_var)
+            )
+
+        def emit_split() -> None:
+            recv_objs = []
+            recv = getattr(method_obj, "receiver", None)
+            if isinstance(recv, ConstantObject) and isinstance(recv.value, str):
+                recv_objs.append(recv)
+            if receiver_ctx is not None:
+                recv_objs.extend(state.get_points_to(receiver_ctx))
+            if not recv_objs:
+                return
+
+            if sep_ctx is not None:
+                sep_objs = list(state.get_points_to(sep_ctx))
+                if not sep_objs:
+                    return
+            else:
+                sep_objs = [None]
+
+            const_strings = []
+            for obj in recv_objs:
+                if isinstance(obj, ConstantObject) and isinstance(obj.value, str):
+                    const_strings.append(obj.value)
+                else:
+                    emit_fallback()
+                    return
+
+            const_seps: List[Optional[str]] = []
+            for sep_obj in sep_objs:
+                if sep_obj is None:
+                    const_seps.append(None)
+                elif isinstance(sep_obj, ConstantObject) and (
+                    isinstance(sep_obj.value, str) or sep_obj.value is None
+                ):
+                    const_seps.append(sep_obj.value)
+                else:
+                    emit_fallback()
+                    return
+
+            for text in dict.fromkeys(const_strings):
+                for sep in dict.fromkeys(const_seps):
+                    if sep == "":
+                        continue
+                    parts = text.split(sep)
+                    if len(parts) > 32:
+                        emit_fallback()
+                        return
+                    for idx, part in enumerate(parts):
+                        if (idx, part) in emitted_parts:
+                            continue
+                        emitted_parts.add((idx, part))
+                        part_var = self._make_temp_var(f"str_split_part_{idx}", call)
+                        part_ctx = state.get_variable(scope, context, part_var)
+                        part_obj = ConstantObject(
+                            context,
+                            AllocSite(stmt=call.stmt, kind=AllocKind.CONSTANT),
+                            part,
+                        )
+                        solver.handle_new_points_to(
+                            part_ctx, scope, PointsToSet.singleton(part_obj, arena=state.arena)
+                        )
+                        solver.add_constraint(
+                            scope,
+                            context,
+                            StoreConstraint(base=call.target, field=key(idx), source=part_var),
+                        )
+                        solver.add_constraint(
+                            scope,
+                            context,
+                            StoreConstraint(base=call.target, field=elem(), source=part_var),
+                        )
+
+        if watched:
+            state.dependencies.subscribe(
+                ("str-split", scope, context, call, method_obj),
+                tuple(watched),
+                emit_split,
+                run_initial=True,
+            )
+        else:
+            emit_split()
         return constraints
 
     def _handle_type_call(

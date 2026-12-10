@@ -3767,7 +3767,10 @@ class PointerSolver:
                             base_obj.function_name == "object"
                             and c.field.name in {"__getattribute__", "__setattr__", "__delattr__"}
                         )
-                        or (base_obj.function_name == "dict" and c.field.name == "fromkeys")
+                        or (
+                            base_obj.function_name == "dict"
+                            and c.field.name in {"fromkeys", "__init__"}
+                        )
                     )
                 ) or (
                     isinstance(base_obj, BuiltinClassObject)
@@ -4941,6 +4944,8 @@ class PointerSolver:
             if name is not None
         }
         arg_index = 0
+        tuple_index = 0
+        is_namedtuple = self._is_namedtuple_class(class_obj)
         initvar_vars = []
         for spec in specs:
             name = spec["name"]
@@ -5024,6 +5029,16 @@ class PointerSolver:
                         )
                 continue
             field_ctx = self.state.get_field(instance_scope, instance_ctx, instance_obj, attr(name))
+            if is_namedtuple:
+                # Mirror positional NamedTuple fields into tuple indexing and
+                # iteration cells so ``p[i]``, ``for x in p``, and unpacking work.
+                key_ctx = self.state.get_field(
+                    instance_scope, instance_ctx, instance_obj, key(tuple_index)
+                )
+                elem_ctx = self.state.get_field(instance_scope, instance_ctx, instance_obj, elem())
+                self.state._add_var_points_flow(field_ctx, key_ctx)
+                self.state._add_var_points_flow(field_ctx, elem_ctx)
+                tuple_index += 1
             if source is not None:
                 self.state._add_var_points_flow(source, field_ctx)
                 continue

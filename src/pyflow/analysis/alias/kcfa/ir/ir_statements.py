@@ -1598,6 +1598,8 @@ class IRFunc(IRScope, IRStatement):
     #: Indicates ``@property``.
     is_setter: bool
     #: Indicates ``@x.setter``.
+    is_deleter: bool
+    #: Indicates ``@x.deleter``.
     is_static_method: bool
     #: Indicates ``@staticmethod``.
     is_class_method: bool
@@ -1638,7 +1640,11 @@ class IRFunc(IRScope, IRStatement):
             self.arg_names.add(fn.args.kwarg.arg)
 
         self.decorator_list = fn.decorator_list
-        self.is_static_method = self.is_class_method = self.is_setter = self.is_getter = False
+        self.is_static_method = False
+        self.is_class_method = False
+        self.is_setter = False
+        self.is_deleter = False
+        self.is_getter = False
         for decr in fn.decorator_list:
             if isinstance(decr, ast.Name):
                 if decr.id == "staticmethod":
@@ -1648,8 +1654,12 @@ class IRFunc(IRScope, IRStatement):
                 elif decr.id == "property":
                     self.is_getter = True
             elif isinstance(decr, ast.Attribute):
-                if decr.attr == "setter":
+                if decr.attr == "getter":
+                    self.is_getter = True
+                elif decr.attr == "setter":
                     self.is_setter = True
+                elif decr.attr == "deleter":
+                    self.is_deleter = True
         if fn.name in {"__class_getitem__", "__init_subclass__"}:
             # CPython treats these as implicit classmethods even without the
             # decorator.  Otherwise ``Box[int]`` and subclass registration

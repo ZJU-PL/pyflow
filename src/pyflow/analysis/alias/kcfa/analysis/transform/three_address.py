@@ -96,6 +96,7 @@ class ThreeAddressTransformer(NodeTransformer):
         #: Local aliases of ``typing`` bases that only contribute
         #: ``__mro_entries__`` (``from typing import Generic as G``).
         self.typing_base_names = set()
+        self.typing_namedtuple_names = set()
 
     def resolve_single_Assign(self, tgt, value, stmt):
         """
@@ -1745,6 +1746,11 @@ class ThreeAddressTransformer(NodeTransformer):
         while isinstance(root, ast.Attribute):
             root = root.value
         root_name = getattr(root, "id", None)
+        is_namedtuple_typing = (
+            isinstance(base, ast.Name) and base.id in self.typing_namedtuple_names
+        ) or (final == "NamedTuple" and root_name in self.typing_module_names)
+        if is_namedtuple_typing:
+            return ast.copy_location(ast.Name(id="tuple", ctx=Load()), base)
         if isinstance(base, ast.Name) and base.id in self.typing_base_names:
             return None
         if final in self._TYPING_ONLY_BASES and root_name in self.typing_module_names:
@@ -1753,16 +1759,13 @@ class ThreeAddressTransformer(NodeTransformer):
             return None
         return base
 
-    @staticmethod
-    def _is_namedtuple_base(base) -> bool:
+    def _is_namedtuple_base(self, base) -> bool:
         if isinstance(base, ast.Subscript):
             base = base.value
         return (
             isinstance(base, ast.Name)
-            and base.id == "NamedTuple"
-            or isinstance(base, ast.Attribute)
-            and base.attr == "NamedTuple"
-        )
+            and (base.id == "NamedTuple" or base.id in self.typing_namedtuple_names)
+        ) or (isinstance(base, ast.Attribute) and base.attr == "NamedTuple")
 
     def visit_ClassDef(self, node):
         blk, bases, keywords = [], [], []
@@ -2065,6 +2068,8 @@ class ThreeAddressTransformer(NodeTransformer):
                         self.type_checking_names.add(alias.asname or alias.name)
                     if alias.name in self._TYPING_ONLY_BASES:
                         self.typing_base_names.add(alias.asname or alias.name)
+                    if alias.name == "NamedTuple":
+                        self.typing_namedtuple_names.add(alias.asname or alias.name)
             elif isinstance(statement, ast.Import):
                 for alias in statement.names:
                     if alias.name in {"typing", "typing_extensions"}:

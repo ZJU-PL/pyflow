@@ -124,6 +124,49 @@ class ChainMap(dict):
         dict.__init__(self)
         self.maps = list(maps) if maps else [{}]
 
+    def __getitem__(self, key):
+        for mapping in self.maps:
+            if key in mapping:
+                return mapping[key]
+        raise KeyError(key)
+
+    def get(self, key, default=None):
+        for mapping in self.maps:
+            if key in mapping:
+                return mapping[key]
+        return default
+
+    def __setitem__(self, key, value):
+        self.maps[0][key] = value
+
+    def __delitem__(self, key):
+        del self.maps[0][key]
+
+    def __iter__(self):
+        seen = []
+        for mapping in self.maps:
+            for key in mapping:
+                seen.append(key)
+        return iter(seen)
+
+    def keys(self):
+        return list(self)
+
+    def values(self):
+        return [self[key] for key in self]
+
+    def items(self):
+        return [(key, self[key]) for key in self]
+
+    def __contains__(self, key):
+        for mapping in self.maps:
+            if key in mapping:
+                return True
+        return False
+
+    def __len__(self):
+        return len(self.keys())
+
     def new_child(self, m=None):
         if m is None:
             m = {}

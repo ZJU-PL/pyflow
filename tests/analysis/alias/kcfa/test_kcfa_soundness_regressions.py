@@ -1730,3 +1730,144 @@ def test_translation_boundaries_do_not_swallow_timeout_error(monkeypatch):
     monkeypatch.setattr(IRTranslator, "translate_function", boom)
     with pytest.raises(TimeoutError, match="alarm fired"):
         pa.run()
+
+
+def test_namedtuple_and_typing_namedtuple_support_indexing_iteration_and_unpacking():
+    res = PointerAnalysis("""
+from collections import namedtuple
+from typing import NamedTuple
+
+class Tag1: pass
+class Tag2: pass
+
+P1 = namedtuple("P1", ["a", "b"])
+p1 = P1(Tag1(), Tag2())
+u1, u2 = p1
+f1 = [x for x in p1][0]
+
+class P2(NamedTuple):
+    x: object
+    y: object
+
+p2 = P2(Tag1(), Tag2())
+o_attr = p2.x
+o_idx = p2[1]
+v1, v2 = p2
+f2 = [x for x in p2][0]
+is_t = isinstance(p2, tuple)
+""").run()
+
+    assert res.complete is True
+    for name in ("u1", "u2", "f1", "o_idx", "v1", "v2", "f2"):
+        pts = _points(res, name)
+        assert any("Tag1()" in obj for obj in pts), name
+        assert any("Tag2()" in obj for obj in pts), name
+    assert any("Tag1()" in obj for obj in _points(res, "o_attr"))
+
+
+def test_custom_iter_returning_container_iter_and_reassigned_list_unpacking():
+    res = PointerAnalysis("""
+class Tag1: pass
+class Tag2: pass
+class Tag3: pass
+
+class CustomIterList:
+    def __iter__(self):
+        return iter([Tag1()])
+
+cil = list(CustomIterList())[0]
+
+def reassigned_list(other):
+    xs = [Tag2()]
+    xs = other
+    a, b = xs
+    return a
+
+rl_out = reassigned_list([Tag3()])
+""").run()
+
+    assert res.complete is True
+    assert any("Tag1()" in obj for obj in _points(res, "cil"))
+    assert any("Tag3()" in obj for obj in _points(res, "rl_out"))
+
+
+def test_operator_attrgetter_and_constant_str_split_preserve_attributes():
+    res = PointerAnalysis("""
+import operator
+
+class Tag1: pass
+
+class Inner:
+    def __init__(self, z):
+        self.z = z
+
+class Outer:
+    def __init__(self, inner):
+        self.inner = inner
+
+o = Outer(Inner(Tag1()))
+ag_single = operator.attrgetter("inner")(o)
+ag_dotted = operator.attrgetter("inner.z")(o)
+""").run()
+
+    assert res.complete is True
+    assert any("Inner(" in obj for obj in _points(res, "ag_single"))
+    assert any("Tag1()" in obj for obj in _points(res, "ag_dotted"))
+
+
+def test_property_setter_and_deleter_hooks_run_without_leaking_methods():
+    res = PointerAnalysis("""
+class Tag1: pass
+class Tag2: pass
+
+class PropBox:
+    @property
+    def val(self):
+        return self._real
+
+    @val.setter
+    def val(self, value):
+        self._real = value
+
+    @val.deleter
+    def val(self):
+        self._deleted = Tag2()
+
+pb = PropBox()
+pb.val = Tag1()
+real_v = pb._real
+pv = pb.val
+del pb.val
+pd = pb._deleted
+""").run()
+
+    assert res.complete is True
+    assert any("Tag1()" in obj for obj in _points(res, "real_v"))
+    pv = _points(res, "pv")
+    assert any("Tag1()" in obj for obj in pv)
+    assert not any("val.setter" in obj or "val.deleter" in obj for obj in pv)
+    assert any("Tag2()" in obj for obj in _points(res, "pd"))
+
+
+def test_collections_chainmap_and_counter_resolve_values_cleanly():
+    res = PointerAnalysis("""
+import collections
+
+class Tag1: pass
+class Tag2: pass
+class Tag3: pass
+
+cm = collections.ChainMap({"a": Tag1()}, {"b": Tag2()})
+cm_a = cm["a"]
+cm_b = cm["b"]
+cm["c"] = Tag3()
+cm_vals = list(cm.values())[0]
+cnt = collections.Counter(["x"])
+""").run()
+
+    assert res.complete is True
+    for name in ("cm_a", "cm_b", "cm_vals"):
+        pts = _points(res, name)
+        assert any("Tag1()" in obj for obj in pts), name
+        assert any("Tag2()" in obj for obj in pts), name
+        assert any("Tag3()" in obj for obj in pts), name

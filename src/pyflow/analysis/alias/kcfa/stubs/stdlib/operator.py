@@ -168,9 +168,12 @@ class attrgetter:
 
 
 def _get_nested_attr(obj, attr):
+    nested = getattr(obj, attr)
+    cur = obj
     for name in attr.split("."):
-        obj = getattr(obj, name)
-    return obj
+        cur = getattr(cur, name)
+        nested = cur
+    return nested
 
 
 class itemgetter:
