@@ -156,6 +156,7 @@ class BuiltinAPIHandler:
         self._solver: Optional["PointerSolver"] = None
         self._installed_iteration_helpers: Set = set()
         self._exception_group_alloc_sites: Dict[int, IRCall] = {}
+        self._synthetic_alloc_sites: Dict[tuple, IRStatement] = {}
         self._method_handlers: Dict[str, callable] = self._init_method_handlers()
         self._function_handlers: Dict[str, callable] = self._init_function_handlers()
 
@@ -1111,7 +1112,13 @@ class BuiltinAPIHandler:
                         StoreConstraint(base=call.target, field=field, source=tmp_var),
                     )
             if any(not isinstance(obj, DictObject) for obj in points):
-                self._install_pair_unpacking(scope, context, call, source_var)
+                self._install_pair_unpacking(
+                    scope,
+                    context,
+                    call,
+                    source_var,
+                    target_var=call.target,
+                )
 
         self._defer_on_source(
             ("dict-ctor-source", scope, context, call), scope, context, source_var, emit
@@ -1124,20 +1131,24 @@ class BuiltinAPIHandler:
         context: "AbstractContext",
         call: "CallConstraint",
         source_var: "Variable",
+        *,
+        target_var: "Variable",
+        tag: str = "dict-pair-unpack",
     ) -> None:
-        """Unpack ``(key, value)`` pairs flowing from ``source_var``."""
+        """Unpack ``(key, value)`` pairs flowing from ``source_var`` into ``target_var``."""
         solver = self._solver
         assert solver is not None
-        install_key = ("dict-pair-unpack", scope, context, call)
+        install_key = (tag, scope, context, call, target_var, source_var)
         if install_key in self._installed_iteration_helpers:
             return
         self._installed_iteration_helpers.add(install_key)
 
-        # ``dict(xs)`` iterates ``xs`` and unpacks each element, so unwrap one
-        # level (the pair objects) before reading positions 0 and 1.
-        pair_var = self._make_temp_var("dict_pair", call)
-        key_var = self._make_temp_var("dict_pair_key", call)
-        val_var = self._make_temp_var("dict_pair_value", call)
+        # ``dict(xs)`` / ``d.update(xs)`` iterates ``xs`` and unpacks each
+        # element, so unwrap one level before reading positions 0 and 1.
+        suffix = stable_token(install_key)
+        pair_var = self._make_temp_var(f"dict_pair_{suffix}", call)
+        key_var = self._make_temp_var(f"dict_pair_key_{suffix}", call)
+        val_var = self._make_temp_var(f"dict_pair_value_{suffix}", call)
         solver.add_constraint(
             scope, context, LoadConstraint(base=source_var, field=elem(), target=pair_var)
         )
@@ -1148,10 +1159,16 @@ class BuiltinAPIHandler:
             scope, context, LoadConstraint(base=pair_var, field=key(1), target=val_var)
         )
         solver.add_constraint(
-            scope, context, StoreConstraint(base=call.target, field=elem(), source=val_var)
+            scope, context, LoadConstraint(base=pair_var, field=elem_only(), target=val_var)
         )
         solver.add_constraint(
-            scope, context, StoreConstraint(base=call.target, field=dict_keys(), source=key_var)
+            scope, context, StoreConstraint(base=target_var, field=elem(), source=val_var)
+        )
+        solver.add_constraint(
+            scope, context, StoreConstraint(base=target_var, field=elem_only(), source=val_var)
+        )
+        solver.add_constraint(
+            scope, context, StoreConstraint(base=target_var, field=dict_keys(), source=key_var)
         )
 
         key_ctx = self.state.get_variable(scope, context, key_var)
@@ -1166,12 +1183,10 @@ class BuiltinAPIHandler:
                 solver.add_constraint(
                     scope,
                     context,
-                    StoreConstraint(base=call.target, field=key(value), source=val_var),
+                    StoreConstraint(base=target_var, field=key(value), source=val_var),
                 )
 
-        self.state.dependencies.subscribe(
-            ("dict-pair-key", scope, context, call), (key_ctx,), emit_keyed
-        )
+        self.state.dependencies.subscribe(("dict-pair-key", install_key), (key_ctx,), emit_keyed)
         emit_keyed()
 
     def _handle_tuple_constructor(
@@ -1803,8 +1818,9 @@ class BuiltinAPIHandler:
         method_obj: "BuiltinMethodObject",
     ) -> List["Constraint"]:
         """Handle mapping, pair-iterable, starred, and keyword dict updates."""
-        constraints = []
-        if not method_obj.receiver_var:
+        constraints: List["Constraint"] = []
+        recv_var = method_obj.receiver_var
+        if not recv_var:
             return constraints
 
         sources = []
@@ -1813,46 +1829,77 @@ class BuiltinAPIHandler:
             if starred:
                 source = self._make_temp_var(f"dict_update_star_{index}", call)
                 constraints.append(LoadConstraint(base=argument, field=elem(), target=source))
-            sources.append((source, True))
+            sources.append(source)
         for index, (name, argument) in enumerate(call.kwargs):
             if name is None:
                 source = self._make_temp_var(f"dict_update_dstar_{index}", call)
                 constraints.append(LoadConstraint(base=argument, field=elem(), target=source))
-                sources.append((source, True))
-            else:
-                sources.append((argument, False))
-
-        for index, (source, mapping) in enumerate(sources):
-            if mapping:
-                value_var = self._make_temp_var(f"dict_update_mapping_value_{index}", call)
-                constraints.append(LoadConstraint(base=source, field=elem(), target=value_var))
-                # Iterable-of-pairs inputs contribute their second component.
-                pair_var = self._make_temp_var(f"dict_update_pair_{index}", call)
-                pair_value = self._make_temp_var(f"dict_update_pair_value_{index}", call)
-                constraints.append(LoadConstraint(base=source, field=elem(), target=pair_var))
-                constraints.append(LoadConstraint(base=pair_var, field=elem(), target=pair_value))
-                constraints.append(
-                    StoreConstraint(
-                        base=method_obj.receiver_var,
-                        field=elem(),
-                        source=pair_value,
-                    )
-                )
-            else:
-                value_var = source
-            constraints.append(
-                StoreConstraint(
-                    base=method_obj.receiver_var,
-                    field=elem(),
-                    source=value_var,
-                )
+                sources.append(source)
+                continue
+            constraints.extend(
+                [
+                    StoreConstraint(base=recv_var, field=key(name), source=argument),
+                    StoreConstraint(base=recv_var, field=elem(), source=argument),
+                    StoreConstraint(base=recv_var, field=elem_only(), source=argument),
+                ]
             )
-            constraints.append(
-                StoreConstraint(
-                    base=method_obj.receiver_var,
-                    field=elem_only(),
-                    source=value_var,
+
+        solver = self._solver
+        for index, source in enumerate(sources):
+            if solver is None:
+                value_var = self._make_temp_var(f"dict_update_value_{index}", call)
+                constraints.append(LoadConstraint(base=source, field=elem(), target=value_var))
+                constraints.append(StoreConstraint(base=recv_var, field=elem(), source=value_var))
+                constraints.append(
+                    StoreConstraint(base=recv_var, field=elem_only(), source=value_var)
                 )
+                continue
+
+            def emit(src_var: "Variable" = source, src_idx: int = index) -> None:
+                src_ctx = self.state.get_variable(scope, context, src_var)
+                points = self.state.get_points_to(src_ctx)
+                if not points:
+                    return
+                if any(isinstance(obj, DictObject) for obj in points):
+                    key_tmp = self._make_temp_var(f"dict_update_key_{src_idx}", call)
+                    val_tmp = self._make_temp_var(f"dict_update_val_{src_idx}", call)
+                    solver.add_constraint(
+                        scope,
+                        context,
+                        LoadConstraint(base=src_var, field=dict_keys(), target=key_tmp),
+                    )
+                    solver.add_constraint(
+                        scope,
+                        context,
+                        StoreConstraint(base=recv_var, field=dict_keys(), source=key_tmp),
+                    )
+                    solver.add_constraint(
+                        scope,
+                        context,
+                        LoadConstraint(base=src_var, field=elem(), target=val_tmp),
+                    )
+                    solver.add_constraint(
+                        scope,
+                        context,
+                        StoreConstraint(base=recv_var, field=elem(), source=val_tmp),
+                    )
+                    solver.add_constraint(
+                        scope,
+                        context,
+                        StoreConstraint(base=recv_var, field=elem_only(), source=val_tmp),
+                    )
+                if any(not isinstance(obj, DictObject) for obj in points):
+                    self._install_pair_unpacking(
+                        scope,
+                        context,
+                        call,
+                        src_var,
+                        target_var=recv_var,
+                        tag=f"dict-update-pair-{src_idx}",
+                    )
+
+            self._defer_on_source(
+                ("dict-update-source", scope, context, call, index), scope, context, source, emit
             )
 
         return constraints
@@ -2192,13 +2239,111 @@ class BuiltinAPIHandler:
                     context,
                     StoreConstraint(base=call.target, field=elem(), source=tmp_var),
                 )
-            if any(isinstance(obj, InstanceObject) for obj in points):
+            needs_dunder_iter = False
+            needs_getitem_iter = False
+            for obj in points:
+                if not isinstance(obj, InstanceObject):
+                    continue
+                has_iter, has_getitem, is_container = self._instance_iter_capabilities(obj)
+                if has_iter or (not has_getitem and not is_container):
+                    needs_dunder_iter = True
+                elif has_getitem and not is_container:
+                    needs_getitem_iter = True
+            if needs_dunder_iter:
                 self._install_dunder_iter_call(scope, context, call, iterable_var)
+            if needs_getitem_iter:
+                self._install_getitem_iter_call(scope, context, call, iterable_var, context)
 
         self._defer_on_source(
             ("iter-source", scope, context, call), scope, context, iterable_var, emit
         )
         return constraints
+
+    def _instance_iter_capabilities(self, obj: "InstanceObject") -> Tuple[bool, bool, bool]:
+        """Return ``(has_iter, has_getitem, is_container_subclass)`` for ``obj``."""
+        if self._infer_container_type(obj) is not None:
+            return False, False, True
+        cls = getattr(obj, "class_obj", None)
+        if not isinstance(cls, ClassObject):
+            return False, False, False
+        has_iter = False
+        has_getitem = False
+        for type_ref in self.state.types.mro(self.state.types.ref(cls)):
+            target = getattr(type_ref, "target", None)
+            if isinstance(target, ClassObject):
+                try:
+                    declared = target.ir.get_definitely_declared_names()
+                except Exception:
+                    declared = ()
+                if "__iter__" in declared:
+                    has_iter = True
+                if "__getitem__" in declared:
+                    has_getitem = True
+        return has_iter, has_getitem, False
+
+    def _install_getitem_iter_call(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        source_var: "Variable",
+        alloc_ctx: "AbstractContext",
+    ) -> None:
+        """Model sequence fallback ``iter(x)`` via ``x.__getitem__(0)``."""
+        solver = self._solver
+        assert solver is not None
+        install_key = ("iter-getitem", scope, context, call)
+        if install_key in self._installed_iteration_helpers:
+            return
+        self._installed_iteration_helpers.add(install_key)
+
+        idx_site_stmt = self._synthetic_alloc_sites.get(("iter_getitem_idx", id(call)))
+        if idx_site_stmt is None:
+            idx_site_stmt = IRAssign(
+                ast.Assign(
+                    targets=[ast.Name(id="$iter_idx", ctx=ast.Store())],
+                    value=ast.Constant(value=0),
+                )
+            )
+            self._synthetic_alloc_sites[("iter_getitem_idx", id(call))] = idx_site_stmt
+
+        idx_var = self._make_temp_var("iter_getitem_idx", call)
+        idx_ctx = self.state.get_variable(scope, context, idx_var)
+        idx_const = ConstantObject(
+            alloc_ctx, AllocSite(stmt=idx_site_stmt, kind=AllocKind.CONSTANT), 0
+        )
+        solver.handle_new_points_to(
+            idx_ctx, scope, PointsToSet.singleton(idx_const, arena=self.state.arena)
+        )
+
+        getitem_var = self._make_temp_var("iter_getitem_dunder", call)
+        elem_out = self._make_temp_var("iter_getitem_elem", call)
+        solver.add_constraint(
+            scope,
+            context,
+            AttrReadConstraint(
+                base=source_var,
+                attr="__getitem__",
+                target=getitem_var,
+                call_site=call.call_site,
+            ),
+        )
+        solver.add_constraint(
+            scope,
+            context,
+            CallConstraint(
+                callee=getitem_var,
+                args=(idx_var,),
+                kwargs=(),
+                target=elem_out,
+                call_site=call.call_site,
+            ),
+        )
+        solver.add_constraint(
+            scope,
+            context,
+            StoreConstraint(base=call.target, field=elem(), source=elem_out),
+        )
 
     def _install_dunder_iter_call(
         self,
@@ -2259,10 +2404,11 @@ class BuiltinAPIHandler:
 
                 def emit_user_next() -> None:
                     source_ctx = self.state.get_variable(scope, context, iterator_var)
-                    if not any(
-                        isinstance(obj, InstanceObject)
-                        for obj in self.state.get_points_to(source_ctx)
-                    ):
+                    pts = self.state.get_points_to(source_ctx)
+                    if any(isinstance(obj, GeneratorObject) for obj in pts):
+                        for gen_c in self._emit_generator_stop_iteration(call, iterator_var):
+                            solver.add_constraint(scope, context, gen_c)
+                    if not any(isinstance(obj, InstanceObject) for obj in pts):
                         return
                     method_var = self._make_temp_var("next_dunder", call)
                     solver.add_constraint(
@@ -4705,6 +4851,43 @@ class BuiltinAPIHandler:
 
         return constraints
 
+    def _emit_generator_stop_iteration(
+        self, call: "CallConstraint", gen_var: "Variable"
+    ) -> List["Constraint"]:
+        """Synthesize ``StopIteration(value=gen.$yield_from_return)`` for exception handlers."""
+        stop_site = self._synthetic_alloc_sites.get(("stop_iter", id(call)))
+        if stop_site is None:
+            stop_site = IRCall(
+                ast.Call(func=ast.Name(id="StopIteration", ctx=ast.Load()), args=[], keywords=[])
+            )
+            self._synthetic_alloc_sites[("stop_iter", id(call))] = stop_site
+        stop_var = self._make_temp_var("gen_stop_iteration", call)
+        ret_var = self._make_temp_var("gen_stop_value", call)
+        return [
+            AllocConstraint(
+                target=stop_var,
+                alloc_site=AllocSite(stmt=stop_site, kind=AllocKind.OBJECT),
+            ),
+            LoadConstraint(
+                base=gen_var,
+                field=attr("$yield_from_return"),
+                target=ret_var,
+            ),
+            StoreConstraint(
+                base=stop_var,
+                field=attr("value"),
+                source=ret_var,
+            ),
+            CopyConstraint(
+                source=stop_var,
+                target=Variable(name="$raised_exception", kind=VariableKind.TEMPORARY),
+            ),
+            CopyConstraint(
+                source=stop_var,
+                target=Variable(name="$caught_exception", kind=VariableKind.TEMPORARY),
+            ),
+        ]
+
     def _handle_generator_next(
         self,
         scope: "Scope",
@@ -4715,15 +4898,20 @@ class BuiltinAPIHandler:
         """Model ``generator.__next__()`` yielding from ``elem()``."""
         if not isinstance(method_obj.receiver, GeneratorObject):
             return self._handle_generic_method(scope, context, call, method_obj)
-        if call.target is None or method_obj.receiver_var is None:
+        if method_obj.receiver_var is None:
             return []
-        return [
-            LoadConstraint(
-                base=method_obj.receiver_var,
-                field=elem(),
-                target=call.target,
+        constraints: List["Constraint"] = self._emit_generator_stop_iteration(
+            call, method_obj.receiver_var
+        )
+        if call.target is not None:
+            constraints.append(
+                LoadConstraint(
+                    base=method_obj.receiver_var,
+                    field=elem(),
+                    target=call.target,
+                )
             )
-        ]
+        return constraints
 
     def _handle_generator_send(
         self,
@@ -4737,7 +4925,9 @@ class BuiltinAPIHandler:
             return self._handle_generic_method(scope, context, call, method_obj)
         if method_obj.receiver_var is None:
             return []
-        constraints: List["Constraint"] = []
+        constraints: List["Constraint"] = self._emit_generator_stop_iteration(
+            call, method_obj.receiver_var
+        )
         if len(call.args) > 0:
             constraints.append(
                 StoreConstraint(

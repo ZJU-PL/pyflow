@@ -162,6 +162,15 @@ class PythonCallService(Processor):
 
         if builtin_name in {"exec", "eval"}:
             precise = True
+        elif (
+            isinstance(builtin_obj, BuiltinMethodObject)
+            and builtin_name == "__class_getitem__"
+            and isinstance(
+                getattr(builtin_obj, "receiver", None),
+                (BuiltinClassObject, BuiltinFunctionObject),
+            )
+        ):
+            precise = True
 
         handled = solver._handle_builtin_call(scope, context, call, builtin_obj)
         if precise and handled:

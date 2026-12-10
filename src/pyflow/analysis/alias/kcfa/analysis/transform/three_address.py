@@ -541,9 +541,23 @@ class ThreeAddressTransformer(NodeTransformer):
         # ``yield from iterable`` forwards every item yielded by the
         # iterable.  The old lowering emitted a plain ``yield iterable``, so
         # the outer generator yielded the inner generator object instead of
-        # its elements.  Desugar to a loop; the StopIteration return value is
-        # conservatively represented by a fresh ``object()``.
+        # its elements.  Desugar to a loop; also forward ``$sent`` into the
+        # delegated sub-generator so ``.send(...)`` flows through.
         blk, elt = self.split_expr(node.value)
+        sent_l, sent_s = self.tmp_gen()
+        read_sent = ast.Assign(
+            targets=[sent_s],
+            value=ast.Attribute(
+                value=ast.Name(id="$generator", ctx=Load()), attr="$sent", ctx=Load()
+            ),
+        )
+        write_sent = ast.Assign(
+            targets=[ast.Attribute(value=copy.deepcopy(elt), attr="$sent", ctx=Store())],
+            value=sent_l,
+        )
+        for sent_stmt in (read_sent, write_sent):
+            ast.copy_location(sent_stmt, node)
+        blk.extend([read_sent, write_sent])
         item_l, item_s = self.tmp_gen()
         for_stmt = ast.For(
             target=item_s,

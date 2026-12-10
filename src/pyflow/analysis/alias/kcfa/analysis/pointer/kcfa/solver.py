@@ -702,6 +702,17 @@ class PointerSolver:
                             call_site=call_site,
                         ),
                     )
+                    if target is not None:
+                        for await_field in (attr("$yield_from_return"), attr("$await_result")):
+                            self.add_constraint(
+                                scope,
+                                context,
+                                LoadConstraint(
+                                    base=iterator,
+                                    field=await_field,
+                                    target=target,
+                                ),
+                            )
 
             self.state.dependencies.subscribe(
                 ("await-protocol", scope, context, constraint),
@@ -3778,8 +3789,14 @@ class PointerSolver:
                                 {"object", "type"}
                                 | self.state.BUILTIN_METHOD_BASES
                                 | {"int", "float", "bool"}
+                                | BUILTIN_EXCEPTION_NAMES
                             )
-                            and c.field.name in {"__new__", "__init__"}
+                            and c.field.name in {"__new__", "__init__", "__class_getitem__"}
+                        )
+                        or (
+                            base_obj.function_name
+                            in {"list", "dict", "tuple", "set", "frozenset", "type"}
+                            and c.field.name == "__getitem__"
                         )
                         or (
                             base_obj.function_name == "object"
@@ -3796,14 +3813,21 @@ class PointerSolver:
                     and c.field.name
                     in {"__new__", "__init__", "__getattribute__", "__setattr__", "__delattr__"}
                 ):
-                    # ``object.__new__(cls)`` / ``type.__new__(...)`` are the
-                    # hooks custom ``__new__`` implementations call.
+                    # ``object.__new__(cls)`` / ``type.__new__(...)`` / PEP 585
+                    # generic aliases are the hooks custom classes call.
+                    resolved_method_name = (
+                        "__class_getitem__"
+                        if isinstance(base_obj, BuiltinFunctionObject)
+                        and c.field.name == "__getitem__"
+                        else c.field.name
+                    )
                     method_obj = BuiltinMethodObject(
                         context=context,
                         alloc_site=AllocSite(
-                            stmt=f"<builtin_method:{c.field.name}>", kind=AllocKind.BUILTIN
+                            stmt=f"<builtin_method:{resolved_method_name}>",
+                            kind=AllocKind.BUILTIN,
                         ),
-                        method_name=c.field.name,
+                        method_name=resolved_method_name,
                         receiver=base_obj,
                         receiver_var=c.base,
                     )
@@ -5597,7 +5621,10 @@ class PointerSolver:
             and builtin_obj.method_name == "__class_getitem__"
         ):
             receiver = getattr(builtin_obj, "receiver", None)
-            if isinstance(receiver, ClassObject) and call.target is not None:
+            if (
+                isinstance(receiver, (ClassObject, BuiltinClassObject, BuiltinFunctionObject))
+                and call.target is not None
+            ):
                 target = self.state.get_variable(scope, context, call.target)
                 self.handle_new_points_to(
                     target, scope, PointsToSet.singleton(receiver, arena=self.state.arena)
@@ -5611,10 +5638,20 @@ class PointerSolver:
             receiver = getattr(builtin_obj, "receiver", None)
             if isinstance(receiver, BuiltinFunctionObject):
                 if receiver.function_name in (
-                    {"object"} | self.state.BUILTIN_METHOD_BASES | {"int", "float", "bool"}
+                    {"object"}
+                    | self.state.BUILTIN_METHOD_BASES
+                    | {"int", "float", "bool"}
+                    | BUILTIN_EXCEPTION_NAMES
                 ):
                     if builtin_obj.method_name == "__new__":
                         handled = self._handle_object_new_call(scope, context, call)
+                        if (
+                            receiver.function_name in BUILTIN_EXCEPTION_NAMES
+                            and call.target is not None
+                        ):
+                            self._populate_exception_args(
+                                scope, context, call, call.target, call.args[1:]
+                            )
                         if (
                             receiver.function_name in {"list", "dict", "set", "tuple"}
                             and len(call.args) >= 2
@@ -5652,6 +5689,20 @@ class PointerSolver:
                                     ),
                                 )
                         return handled
+                    if receiver.function_name in BUILTIN_EXCEPTION_NAMES:
+                        recv_var = getattr(builtin_obj, "receiver_var", None)
+                        is_bound_self = recv_var is not None and any(
+                            isinstance(obj, InstanceObject)
+                            for obj in self.state.get_points_to(
+                                self.state.get_variable(scope, context, recv_var)
+                            )
+                        )
+                        if is_bound_self:
+                            self._populate_exception_args(scope, context, call, recv_var, call.args)
+                        elif call.args:
+                            self._populate_exception_args(
+                                scope, context, call, call.args[0], call.args[1:]
+                            )
                     return True
                 if receiver.function_name == "type" and builtin_obj.method_name == "__new__":
                     return self._handle_type_new_call(scope, context, call)
@@ -5686,6 +5737,47 @@ class PointerSolver:
         # except Exception as e:
         #     logger.warning(f"Error handling builtin call: {e}")
         #     return False
+
+    def _populate_exception_args(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        exc_var: "Variable",
+        pos_args: Tuple["Variable", ...],
+    ) -> None:
+        """Populate ``exc.args`` tuple when calling ``Exception.__new__``/``__init__``."""
+        all_args = tuple(pos_args) + tuple(arg for _, arg in call.kwargs)
+        args_var = self.variable_factory.make_variable(
+            f"$exc_super_args@{call.call_site.short_id()}"
+        )
+        tuple_site_stmt = IRCall(
+            ast.Call(func=ast.Name(id="tuple", ctx=ast.Load()), args=[], keywords=[])
+        )
+        self.add_constraint(
+            scope,
+            context,
+            AllocConstraint(
+                target=args_var,
+                alloc_site=AllocSite(stmt=tuple_site_stmt, kind=AllocKind.TUPLE),
+            ),
+        )
+        self.add_constraint(
+            scope,
+            context,
+            StoreConstraint(base=exc_var, field=attr("args"), source=args_var),
+        )
+        for index, argument in enumerate(all_args):
+            self.add_constraint(
+                scope,
+                context,
+                StoreConstraint(base=args_var, field=key(index), source=argument),
+            )
+            self.add_constraint(
+                scope,
+                context,
+                StoreConstraint(base=args_var, field=elem(), source=argument),
+            )
 
     def _handle_object_new_call(
         self,

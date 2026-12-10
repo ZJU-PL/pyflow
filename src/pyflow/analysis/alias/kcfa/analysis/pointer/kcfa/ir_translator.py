@@ -103,6 +103,7 @@ class IRTranslator:
         self._active_ssa_writes: Dict[str, Variable] = {}
         self._active_ssa_eligible: Set[str] = set()
         self._ssa_live_variables: Dict[IRScope, Dict[str, Tuple[Variable, ...]]] = {}
+        self._func_binders_cache: Dict[IRFunc, Set[str]] = {}
 
         from pyflow.analysis.alias.kcfa.world import World
 
@@ -1200,6 +1201,30 @@ class IRTranslator:
 
         return str(self._current_scope)
 
+    def _enclosing_func_binders(self, func_ir: IRFunc) -> Set[str]:
+        """Collect variable names locally bound in ``func_ir``."""
+        cached = self._func_binders_cache.get(func_ir)
+        if cached is not None:
+            return cached
+        binders: Set[str] = set(getattr(func_ir, "arg_names", ()))
+        for stmt in self.scope_manager.get_ir(func_ir, "ir") or ():
+            if isinstance(stmt, IRImport):
+                if stmt.asname is not None:
+                    binders.add(stmt.asname)
+                elif stmt.name and stmt.name != "*":
+                    binders.add(stmt.name)
+            elif isinstance(stmt, (IRFunc, IRClass)):
+                binders.add(stmt.name)
+            else:
+                get_stores = getattr(stmt, "get_stores", None)
+                if callable(get_stores):
+                    binders.update(get_stores())
+        binders.difference_update(func_ir.get_global_vars())
+        binders.difference_update(func_ir.get_nonlocal_vars())
+        result = {name for name in binders if name and name.isidentifier()}
+        self._func_binders_cache[func_ir] = result
+        return result
+
     def _resolve_enclosing_variable_kind(self, name: str) -> Optional[VariableKind]:
         """Infer variable kind from enclosing scopes when closure metadata is missing."""
         if self._current_scope is None:
@@ -1215,8 +1240,12 @@ class IRTranslator:
                 if name in parent.get_global_vars():
                     return VariableKind.GLOBAL
                 if name in parent.get_nonlocal_vars():
-                    return VariableKind.NONLOCAL
-                if name in parent.get_cell_vars() or name in locals_in_parent or name in arg_names:
+                    return VariableKind.CELL
+                if (
+                    name in locals_in_parent
+                    or name in arg_names
+                    or name in self._enclosing_func_binders(parent)
+                ):
                     return VariableKind.CELL
             elif isinstance(parent, IRClass):
                 if not isinstance(self._current_scope, IRFunc) and name in locals_in_parent:

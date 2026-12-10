@@ -2229,3 +2229,150 @@ r_fk = dfk["x"]
     assert any("'a'" in obj for obj in _points(res, "kv"))
     assert any("'b'" in obj for obj in _points(res, "kv"))
     assert any("Tag3()" in obj for obj in _points(res, "r_fk"))
+
+
+def test_uncalled_nested_scope_resolves_builtins_and_module_globals():
+    res = PointerAnalysis(
+        """
+class Tag: pass
+
+def mod_fn():
+    return Tag()
+
+class Box:
+    def method(self):
+        n = len([1])
+        def inner():
+            a = mod_fn()
+            b = len([2])
+            return a, b
+        return inner
+""",
+        analyze_all_scopes=True,
+    ).run()
+
+    assert res.complete is True
+    assert any("Tag()" in obj for obj in _points(res, "a"))
+    assert any("AllocKind.INTEGER" in obj for obj in _points(res, "b"))
+
+
+def test_iter_getitem_fallback_dict_update_pairs_and_pep585_class_getitem():
+    res = PointerAnalysis("""
+class Tag1: pass
+class Tag2: pass
+
+class Seq:
+    def __init__(self, v):
+        self.v = v
+    def __getitem__(self, i):
+        if i == 0:
+            return self.v
+        raise IndexError
+
+for item in Seq(Tag1()):
+    r_seq = item
+
+d = {}
+d.update(a=Tag1())
+d.update([("b", Tag2())])
+r_da = d["a"]
+r_db = d["b"]
+
+class Base:
+    @classmethod
+    def __class_getitem__(cls, item):
+        return cls
+
+class Sub(Base):
+    pass
+
+r_sub = Sub[int]()
+r_list = list[int]()
+r_dict = dict[str, int]()
+""").run()
+
+    assert res.complete is True
+    assert any("Tag1()" in obj for obj in _points(res, "r_seq"))
+    assert any("Tag1()" in obj for obj in _points(res, "r_da"))
+    assert any("Tag2()" in obj for obj in _points(res, "r_db"))
+    assert any("AllocKind.INSTANCE" in obj for obj in _points(res, "r_sub"))
+    assert any("AllocKind.LIST" in obj for obj in _points(res, "r_list"))
+    assert any("AllocKind.DICT" in obj for obj in _points(res, "r_dict"))
+
+
+def test_custom_awaitable_return_yield_from_send_and_exception_super_init():
+    res = PointerAnalysis("""
+import asyncio
+import json
+
+class Tag1: pass
+class Tag2: pass
+
+class MyAwaitable:
+    def __await__(self):
+        yield
+        return Tag1()
+
+async def main():
+    return await MyAwaitable()
+
+r_await = asyncio.run(main())
+
+class MyErr(Exception):
+    def __init__(self, msg, extra, *, req=None):
+        self.req = req
+        super().__init__(msg, extra)
+
+err = MyErr(Tag1(), Tag2(), req=Tag1())
+r_req = err.req
+r_arg0 = err.args[0]
+r_arg1 = err.args[1]
+
+seen = []
+def hook(d):
+    return Tag1()
+def dfn(o):
+    seen.append(o)
+    return o
+
+r_json_loads = json.loads("{}", object_hook=hook)
+r_json_dumps = json.dumps(Tag2(), default=dfn)
+r_json_seen = seen[0]
+""").run()
+
+    assert any("Tag1()" in obj for obj in _points(res, "r_await"))
+    assert any("Tag1()" in obj for obj in _points(res, "r_req"))
+    assert any("Tag1()" in obj for obj in _points(res, "r_arg0"))
+    assert any("Tag2()" in obj for obj in _points(res, "r_arg1"))
+    assert any("Tag1()" in obj for obj in _points(res, "r_json_loads"))
+    assert any("AllocKind.STRING" in obj for obj in _points(res, "r_json_dumps"))
+    assert any("Tag2()" in obj for obj in _points(res, "r_json_seen"))
+    assert res.points_to_query("r_req").complete is True
+    assert res.points_to_query("r_arg0").complete is True
+    assert res.points_to_query("r_json_loads").complete is True
+    assert res.points_to_query("r_json_dumps").complete is True
+
+
+def test_yield_from_send_forwards_to_subgenerator_and_stop_iteration_value():
+    res = PointerAnalysis("""
+class Tag1: pass
+class Tag2: pass
+
+def sub():
+    v = yield Tag1()
+    return v
+
+def outer():
+    res = yield from sub()
+    return res
+
+g = outer()
+a = next(g)
+try:
+    g.send(Tag2())
+except StopIteration as exc:
+    b = exc.value
+""").run()
+
+    assert any("Tag1()" in obj for obj in _points(res, "a"))
+    assert any("Tag2()" in obj for obj in _points(res, "b"))

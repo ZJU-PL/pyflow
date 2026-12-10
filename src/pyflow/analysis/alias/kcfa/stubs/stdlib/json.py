@@ -1,3 +1,11 @@
+def _default_identity(value):
+    return value
+
+
+def _default_object_pairs_hook(pairs):
+    return dict(pairs)
+
+
 class JSONDecodeError(ValueError):
     def __init__(self, msg, doc, pos):
         self.msg = msg
@@ -15,7 +23,7 @@ class JSONEncoder:
         sort_keys=False,
         indent=None,
         separators=None,
-        default=None,
+        default=_default_identity,
     ):
         self.skipkeys = skipkeys
         self.ensure_ascii = ensure_ascii
@@ -27,6 +35,9 @@ class JSONEncoder:
         self.default = default
 
     def encode(self, o):
+        if self.default is not None:
+            fallback = self.default(o)
+            return str(fallback)
         return str(o)
 
     def iterencode(self, o):
@@ -36,12 +47,12 @@ class JSONEncoder:
 class JSONDecoder:
     def __init__(
         self,
-        object_hook=None,
-        parse_float=None,
-        parse_int=None,
-        parse_constant=None,
+        object_hook=_default_identity,
+        parse_float=_default_identity,
+        parse_int=_default_identity,
+        parse_constant=_default_identity,
         strict=True,
-        object_pairs_hook=None,
+        object_pairs_hook=_default_object_pairs_hook,
     ):
         self.object_hook = object_hook
         self.parse_float = parse_float
@@ -51,28 +62,37 @@ class JSONDecoder:
         self.object_pairs_hook = object_pairs_hook
 
     def decode(self, s):
-        return {"_json_str": s}
+        data = {"_json_str": s}
+        if self.parse_float is not None:
+            data["_float"] = self.parse_float(s)
+        if self.parse_int is not None:
+            data["_int"] = self.parse_int(s)
+        if self.parse_constant is not None:
+            data["_const"] = self.parse_constant(s)
+        if self.object_pairs_hook is not None:
+            return self.object_pairs_hook([("_json_str", s)])
+        if self.object_hook is not None:
+            return self.object_hook(data)
+        return data
 
 
 def loads(
     s,
-    cls=None,
-    object_hook=None,
-    parse_float=None,
-    parse_int=None,
-    parse_constant=None,
-    object_pairs_hook=None,
+    cls=JSONDecoder,
+    object_hook=_default_identity,
+    parse_float=_default_identity,
+    parse_int=_default_identity,
+    parse_constant=_default_identity,
+    object_pairs_hook=_default_object_pairs_hook,
 ):
-    if cls:
-        decoder = cls(
-            object_hook=object_hook,
-            parse_float=parse_float,
-            parse_int=parse_int,
-            parse_constant=parse_constant,
-            object_pairs_hook=object_pairs_hook,
-        )
-        return decoder.decode(s)
-    return {"_json_str": s}
+    decoder = cls(
+        object_hook=object_hook,
+        parse_float=parse_float,
+        parse_int=parse_int,
+        parse_constant=parse_constant,
+        object_pairs_hook=object_pairs_hook,
+    )
+    return decoder.decode(s)
 
 
 def dumps(
@@ -81,35 +101,33 @@ def dumps(
     ensure_ascii=True,
     check_circular=True,
     allow_nan=True,
-    cls=None,
+    cls=JSONEncoder,
     indent=None,
     separators=None,
-    default=None,
+    default=_default_identity,
     sort_keys=False,
 ):
-    if cls:
-        encoder = cls(
-            skipkeys=skipkeys,
-            ensure_ascii=ensure_ascii,
-            check_circular=check_circular,
-            allow_nan=allow_nan,
-            sort_keys=sort_keys,
-            indent=indent,
-            separators=separators,
-            default=default,
-        )
-        return encoder.encode(obj)
-    return str(obj)
+    encoder = cls(
+        skipkeys=skipkeys,
+        ensure_ascii=ensure_ascii,
+        check_circular=check_circular,
+        allow_nan=allow_nan,
+        sort_keys=sort_keys,
+        indent=indent,
+        separators=separators,
+        default=default,
+    )
+    return encoder.encode(obj)
 
 
 def load(
     fp,
-    cls=None,
-    object_hook=None,
-    parse_float=None,
-    parse_int=None,
-    parse_constant=None,
-    object_pairs_hook=None,
+    cls=JSONDecoder,
+    object_hook=_default_identity,
+    parse_float=_default_identity,
+    parse_int=_default_identity,
+    parse_constant=_default_identity,
+    object_pairs_hook=_default_object_pairs_hook,
 ):
     s = fp.read()
     return loads(
@@ -130,10 +148,10 @@ def dump(
     ensure_ascii=True,
     check_circular=True,
     allow_nan=True,
-    cls=None,
+    cls=JSONEncoder,
     indent=None,
     separators=None,
-    default=None,
+    default=_default_identity,
     sort_keys=False,
 ):
     s = dumps(

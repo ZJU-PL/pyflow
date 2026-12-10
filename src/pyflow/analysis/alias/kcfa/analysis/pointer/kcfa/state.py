@@ -1357,6 +1357,30 @@ class PointerAnalysisState:
                         return module_global
             owner_scope = scope.parent or scope
             owner_context = owner_scope.context if owner_scope else context
+            cur = owner_scope
+            seen_scopes = set()
+            while cur is not None and cur not in seen_scopes:
+                seen_scopes.add(cur)
+                if cur is scope.module or isinstance(getattr(cur, "stmt", None), IRModule):
+                    break
+                for candidate_kind in (
+                    VariableKind.CELL,
+                    VariableKind.LOCAL,
+                    VariableKind.PARAMETER,
+                ):
+                    found = self._get_variable_direct(cur, cur.context, var.name, candidate_kind)
+                    if found is not None:
+                        return found
+                cur = getattr(cur, "parent", None)
+            if scope.module is not None:
+                module_global = self._get_variable_direct(
+                    scope.module,
+                    scope.module.context,
+                    var.name,
+                    VariableKind.GLOBAL,
+                )
+                if module_global is not None:
+                    return module_global
         else:
             owner_scope = scope
             owner_context = context

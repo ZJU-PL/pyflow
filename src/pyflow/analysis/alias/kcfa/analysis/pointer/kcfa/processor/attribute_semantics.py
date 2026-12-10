@@ -45,6 +45,7 @@ from ..object import (
     SuperObject,
 )
 from ..points_to_set import PointsToSet
+from ..builtin_types import BUILTIN_EXCEPTION_NAMES
 from ..type_ref import TypeRefKind
 from ..stable_key import stable_token
 from ..pointer_flow_graph import (
@@ -194,9 +195,11 @@ class AttributeResolver(Processor):
                 self._install_class_lookup(
                     solver, scope, base_obj, attr("__class_getitem__"), target_ctx
                 )
-                if not self._class_declares(
-                    base_obj, "__class_getitem__"
-                ) and not solver._is_enum_class(base_obj):
+                if (
+                    not self._class_mro_declares(solver, base_obj, "__class_getitem__")
+                    and not self._metaclass_declares(solver, base_obj, "__getitem__")
+                    and not solver._is_enum_class(base_obj)
+                ):
                     # ``typing.Generic`` / PEP 585 aliases are native.  A
                     # sound over-approximation of ``Box[int]`` is ``Box``;
                     # otherwise generic-alias construction produced nothing.
@@ -959,6 +962,7 @@ class AttributeResolver(Processor):
             return False
         state = solver.state
         receiver = super_obj.receiver
+        self_var = None
         if (
             type_ref.name in state.BUILTIN_METHOD_BASES
             and field.name in state._get_builtin_methods_for_type(type_ref.name)
@@ -971,6 +975,20 @@ class AttributeResolver(Processor):
             and isinstance(receiver, InstanceObject)
         ):
             method_receiver = receiver
+        elif (
+            type_ref.name in BUILTIN_EXCEPTION_NAMES
+            and field.name in {"__init__", "__new__"}
+            and isinstance(receiver, InstanceObject)
+        ):
+            method_receiver = ObjectFactory.create_builtin_function(
+                type_ref.name, super_obj.context
+            )
+            key = (super_obj, field, type_ref)
+            self_var = Variable(f"$super_exc_self@{stable_token(key)}", VariableKind.TEMPORARY)
+            self_ctx = state.get_variable(scope, scope.context, self_var)
+            solver.handle_new_points_to(
+                self_ctx, scope, PointsToSet.singleton(receiver, arena=state.arena)
+            )
         elif field.name in self._BUILTIN_METAMETHODS and isinstance(receiver, ClassObject):
             if type_ref.name == "type":
                 if field.name == "__call__":
@@ -982,7 +1000,10 @@ class AttributeResolver(Processor):
                 else:
                     return False
             elif type_ref.name in (
-                {"object"} | state.BUILTIN_METHOD_BASES | {"int", "float", "bool"}
+                {"object"}
+                | state.BUILTIN_METHOD_BASES
+                | {"int", "float", "bool"}
+                | BUILTIN_EXCEPTION_NAMES
             ):
                 if field.name not in {"__new__", "__init__"}:
                     return False
@@ -1003,6 +1024,7 @@ class AttributeResolver(Processor):
             alloc_site=AllocSite(stmt=f"<builtin_method:{field.name}>", kind=AllocKind.BUILTIN),
             method_name=field.name,
             receiver=method_receiver,
+            receiver_var=self_var,
         )
         method_var = Variable(f"$super_builtin@{stable_token(key)}", VariableKind.TEMPORARY)
         method_ctx = state.get_variable(scope, scope.context, method_var)
