@@ -999,6 +999,85 @@ class PythonCallService(Processor):
         resolve_builtin_import()
         return True
 
+    def _handle_lru_cache_call(
+        self,
+        solver: "PointerSolver",
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        func_obj: FunctionObject,
+    ) -> bool:
+        """Handle bare ``@functools.lru_cache`` calls passing the decorated callable."""
+        func_ir = func_obj.alloc_site.stmt
+        if func_ir.get_qualname() != "functools.lru_cache":
+            return False
+        if len(call.args) != 1 or call.kwargs or (call.starred and call.starred[0]):
+            return False
+        mod_scope = getattr(func_obj.container_scope, "module", None)
+        if mod_scope is None:
+            return False
+
+        state = solver.state
+        arg0_ctx = state.get_variable(scope, context, call.args[0])
+        pts = state.get_points_to(arg0_ctx)
+        if pts.is_empty():
+            state.dependencies.subscribe(
+                ("lru-cache-arg0", scope, context, call, func_obj),
+                (arg0_ctx,),
+                lambda: self._handle_function_call(solver, scope, context, call, func_obj),
+            )
+            return True
+
+        callable_types = (
+            FunctionObject,
+            MethodObject,
+            ClassObject,
+            BuiltinFunctionObject,
+            BuiltinClassObject,
+        )
+        callables = [obj for obj in pts if isinstance(obj, callable_types)]
+        if not callables:
+            return False
+
+        wrap_global = state.get_variable(
+            mod_scope, mod_scope.context, Variable("_wrap_lru_cache", VariableKind.GLOBAL)
+        )
+        wrap_local = solver.variable_factory.make_variable(
+            f"$lru_wrap_callee@{call.call_site.short_id()}"
+        )
+        wrap_local_ctx = state.get_variable(scope, context, wrap_local)
+        state._add_var_points_flow(wrap_global, wrap_local_ctx)
+
+        callable_arg = solver.variable_factory.make_variable(
+            f"$lru_wrap_func@{call.call_site.short_id()}"
+        )
+        callable_arg_ctx = state.get_variable(scope, context, callable_arg)
+        solver.handle_new_points_to(
+            callable_arg_ctx,
+            scope,
+            PointsToSet.from_objects(callables, arena=state.arena),
+        )
+        if (
+            "lru-cache-wrap",
+            scope,
+            context,
+            call,
+            func_obj,
+        ) not in solver._scheduled_optional_calls:
+            solver._scheduled_optional_calls.add(("lru-cache-wrap", scope, context, call, func_obj))
+            solver.add_constraint(
+                scope,
+                context,
+                CallConstraint(
+                    callee=wrap_local,
+                    args=(callable_arg,),
+                    kwargs=(),
+                    target=call.target,
+                    call_site=call.call_site,
+                ),
+            )
+        return len(callables) == len(pts)
+
     def _handle_pkgutil_iter_modules(
         self,
         solver: "PointerSolver",
@@ -1422,6 +1501,9 @@ class PythonCallService(Processor):
             return True
 
         if self._handle_pkgutil_iter_modules(solver, scope, context, call, func_obj):
+            return True
+
+        if self._handle_lru_cache_call(solver, scope, context, call, func_obj):
             return True
 
         if self._defer_unpack_dependent_call(

@@ -84,12 +84,14 @@ def loads(
     parse_int=_default_identity,
     parse_constant=_default_identity,
     object_pairs_hook=_default_object_pairs_hook,
+    strict=True,
 ):
     decoder = cls(
         object_hook=object_hook,
         parse_float=parse_float,
         parse_int=parse_int,
         parse_constant=parse_constant,
+        strict=strict,
         object_pairs_hook=object_pairs_hook,
     )
     return decoder.decode(s)
@@ -128,6 +130,7 @@ def load(
     parse_int=_default_identity,
     parse_constant=_default_identity,
     object_pairs_hook=_default_object_pairs_hook,
+    strict=True,
 ):
     s = fp.read()
     return loads(
@@ -138,6 +141,7 @@ def load(
         parse_int=parse_int,
         parse_constant=parse_constant,
         object_pairs_hook=object_pairs_hook,
+        strict=strict,
     )
 
 

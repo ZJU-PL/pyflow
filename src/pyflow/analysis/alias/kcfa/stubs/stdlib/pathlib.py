@@ -72,7 +72,7 @@ class PurePath:
     def match(self, pattern):
         return pattern in self._path
 
-    def relative_to(self, other):
+    def relative_to(self, other, *extra, walk_up=False):
         other_str = str(other)
         if self._path.startswith(other_str):
             return PurePath(self._path[len(other_str) :].lstrip("/"))
@@ -117,7 +117,7 @@ class Path(PurePath):
     def with_suffix(self, suffix):
         return Path("/".join(self._parts[:-1] + [self.stem + suffix]))
 
-    def relative_to(self, other):
+    def relative_to(self, other, *extra, walk_up=False):
         other_str = str(other)
         if self._path.startswith(other_str):
             return Path(self._path[len(other_str) :].lstrip("/"))

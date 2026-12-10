@@ -1535,12 +1535,7 @@ class IRTranslator:
 
         constraints = []
 
-        if isinstance(subslice, ast.Slice):
-            # A slice is a new sequence, not an element of the source.  Give
-            # the target a container and copy the source's generic element
-            # flow into it.  Previously the synthetic index variable stayed
-            # empty, so ``x = xs[1:]`` produced an empty (but "complete")
-            # points-to set.
+        if isinstance(subslice, ast.Slice) and not self.config.index_sensitive:
             constraints.append(
                 AllocConstraint(
                     target=target_var,
@@ -1553,7 +1548,22 @@ class IRTranslator:
             return constraints
 
         # Extract index variable for dynamic field resolution
-        if hasattr(subslice, "id"):
+        if isinstance(subslice, ast.Slice):
+            index_name = f"$index_{stable_token(stmt)}"
+            index_var = self._make_variable(index_name)
+            slice_assign = IRAssign(
+                ast.Assign(
+                    targets=[ast.Name(id=index_name, ctx=ast.Store())],
+                    value=ast.Constant(value=None),
+                )
+            )
+            constraints.append(
+                AllocConstraint(
+                    target=index_var,
+                    alloc_site=AllocSite.from_ir_node(slice_assign, AllocKind.SLICE),
+                )
+            )
+        elif hasattr(subslice, "id"):
             index_var = self._make_variable(subslice.id)
         else:
             # For non-name indexes (constants, etc.), create a temporary

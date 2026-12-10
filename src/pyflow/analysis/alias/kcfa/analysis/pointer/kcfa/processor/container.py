@@ -5,6 +5,7 @@ from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Any, Optional
 from .processor import Processor
 from ..object import (
+    AbstractObject,
     AllocKind,
     AllocSite,
     BuiltinInstanceObject,
@@ -277,6 +278,83 @@ class ContainerProcessor(Processor):
             and not (isinstance(obj, BuiltinInstanceObject) and obj.builtin_type == "slice")
             for obj in pts
         )
+        if pts:
+            has_str_base = any(
+                (isinstance(obj, BuiltinInstanceObject) and obj.builtin_type == "str")
+                or (isinstance(obj, ConstantObject) and isinstance(obj.value, str))
+                or getattr(getattr(obj, "alloc_site", None), "kind", None) is AllocKind.STRING
+                for obj in base_objects
+            )
+            if (
+                has_str_base
+                and ("load-subscr-str", scope, scope.context, c) not in self._installed_slice_ops
+            ):
+                self._installed_slice_ops.add(("load-subscr-str", scope, scope.context, c))
+                target_ctx = state.get_variable(scope, scope.context, c.target)
+                str_obj = AbstractObject(
+                    context=scope.context,
+                    alloc_site=AllocSite(
+                        stmt=c.site if c.site is not None else f"<str-subscr:{id(c)}>",
+                        kind=AllocKind.STRING,
+                    ),
+                )
+                solver.handle_new_points_to(
+                    target_ctx,
+                    scope,
+                    PointsToSet.singleton(str_obj, arena=state.arena),
+                )
+            has_bytes_base = any(
+                (isinstance(obj, BuiltinInstanceObject) and obj.builtin_type == "bytes")
+                or (isinstance(obj, ConstantObject) and isinstance(obj.value, bytes))
+                for obj in base_objects
+            )
+            if has_bytes_base:
+                target_ctx = state.get_variable(scope, scope.context, c.target)
+                if (has_slice_index or non_slice_non_const) and (
+                    "load-subscr-bytes-slice",
+                    scope,
+                    scope.context,
+                    c,
+                ) not in self._installed_slice_ops:
+                    self._installed_slice_ops.add(
+                        ("load-subscr-bytes-slice", scope, scope.context, c)
+                    )
+                    bytes_obj = BuiltinInstanceObject(
+                        context=scope.context,
+                        alloc_site=AllocSite(
+                            stmt=c.site if c.site is not None else f"<bytes-subscr:{id(c)}>",
+                            kind=AllocKind.OBJECT,
+                        ),
+                        builtin_type="bytes",
+                    )
+                    solver.handle_new_points_to(
+                        target_ctx,
+                        scope,
+                        PointsToSet.singleton(bytes_obj, arena=state.arena),
+                    )
+                if (
+                    any(
+                        isinstance(idx.value, int) and not isinstance(idx.value, bool)
+                        for idx in constant_indices
+                    )
+                    and ("load-subscr-bytes-int", scope, scope.context, c)
+                    not in self._installed_slice_ops
+                ):
+                    self._installed_slice_ops.add(
+                        ("load-subscr-bytes-int", scope, scope.context, c)
+                    )
+                    int_obj = AbstractObject(
+                        context=scope.context,
+                        alloc_site=AllocSite(
+                            stmt=c.site if c.site is not None else f"<bytes-idx:{id(c)}>",
+                            kind=AllocKind.INTEGER,
+                        ),
+                    )
+                    solver.handle_new_points_to(
+                        target_ctx,
+                        scope,
+                        PointsToSet.singleton(int_obj, arena=state.arena),
+                    )
         precise = (
             bool(pts)
             and not has_slice_index

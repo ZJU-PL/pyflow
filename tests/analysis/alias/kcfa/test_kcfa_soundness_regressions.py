@@ -2906,3 +2906,122 @@ seen_b = b.seen_b
     assert not any("TagB()" in obj for obj in _points(res, "seen_a"))
     assert any("TagB()" in obj for obj in _points(res, "seen_b"))
     assert not any("TagA()" in obj for obj in _points(res, "seen_b"))
+
+
+def test_namedtuple_string_specs_inherited_dataclass_factory_and_dict_subclasses():
+    res = PointerAnalysis("""
+from collections import namedtuple
+import dataclasses
+import typing
+from typing import TypedDict as TDType
+
+class Tag1: pass
+class Tag2: pass
+class Tag3: pass
+
+PtSpace = namedtuple("PtSpace", "x y")
+pt1 = PtSpace(Tag1(), Tag2())
+pt1_x, pt1_y = pt1
+
+PtComma = namedtuple("PtComma", "a, b")
+pt2 = PtComma(Tag1(), Tag2())
+pt2_a, pt2_b = pt2
+
+class MyDict(dict):
+    pass
+
+md1 = MyDict({"k": Tag1()})["k"]
+md2 = MyDict(k=Tag2())["k"]
+
+class MyTD(TDType, total=False):
+    val: object
+
+td_v = MyTD(val=Tag3())["val"]
+
+def make_tag():
+    return Tag1()
+
+@dataclasses.dataclass
+class BaseDC:
+    a: object = dataclasses.field(default_factory=make_tag)
+
+@dataclasses.dataclass(kw_only=True)
+class ChildDC(BaseDC):
+    b: object
+
+cdc = ChildDC(b=Tag2())
+cdc_a = cdc.a
+cdc_b = cdc.b
+""").run()
+
+    assert res.complete is True
+    assert not res.unknown_details()
+    assert any("Tag1()" in obj for obj in _points(res, "pt1_x"))
+    assert any("Tag2()" in obj for obj in _points(res, "pt1_y"))
+    assert any("Tag1()" in obj for obj in _points(res, "pt2_a"))
+    assert any("Tag2()" in obj for obj in _points(res, "pt2_b"))
+    assert any("Tag1()" in obj for obj in _points(res, "md1"))
+    assert any("Tag2()" in obj for obj in _points(res, "md2"))
+    assert any("Tag3()" in obj for obj in _points(res, "td_v"))
+    assert any("Tag1()" in obj for obj in _points(res, "cdc_a"))
+    assert any("Tag2()" in obj for obj in _points(res, "cdc_b"))
+
+
+def test_bare_lru_cache_and_stdlib_keyword_signatures():
+    res = PointerAnalysis("""
+import functools
+import glob
+import io
+import json
+import pathlib
+import tempfile
+
+class Tag1: pass
+class Tag2: pass
+
+@functools.lru_cache
+def bare_cached(v):
+    return v
+
+@functools.lru_cache(maxsize=4)
+def paren_cached(v):
+    return v
+
+class Box:
+    @classmethod
+    @functools.lru_cache
+    def cls_cached(cls, v):
+        return (cls, v)
+
+r_bare = bare_cached(Tag1())
+r_paren = paren_cached(Tag2())
+r_cls = Box.cls_cached(Tag1())
+
+loaded = json.load(io.StringIO("{}"), strict=False)
+matches = glob.glob("*.py", root_dir=".", recursive=True, include_hidden=True)
+with tempfile.TemporaryDirectory(prefix="p_", ignore_cleanup_errors=True, delete=False) as td:
+    rel = pathlib.Path(td).relative_to("/", walk_up=True)
+
+s_slice = "hello"[1:].upper()
+b_slice = b"hello"[1:].hex()
+t_slice_0 = (Tag1(), Tag2())[1:][0]
+f_val = float(1)
+
+class CustomSlicer:
+    def __getitem__(self, item):
+        return Tag1()
+
+c_slice = CustomSlicer()[1:2]
+""").run()
+
+    assert res.complete is True
+    assert not [u for u in res.unknown_details() if u.get("kind") == "invalid_call"]
+    assert any("Tag1()" in obj for obj in _points(res, "r_bare"))
+    assert any("Tag2()" in obj for obj in _points(res, "r_paren"))
+    assert any("AllocKind.TUPLE" in obj for obj in _points(res, "r_cls"))
+    assert any("AllocKind.STRING" in obj for obj in _points(res, "s_slice"))
+    assert any("AllocKind.STRING" in obj for obj in _points(res, "b_slice"))
+    assert any("Tag1()" in obj for obj in _points(res, "t_slice_0"))
+    assert any("Tag2()" in obj for obj in _points(res, "t_slice_0"))
+    assert any("Tag1()" in obj for obj in _points(res, "c_slice"))
+    assert any("AllocKind.FLOAT" in obj for obj in _points(res, "f_val"))

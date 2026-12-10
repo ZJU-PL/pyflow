@@ -68,7 +68,15 @@ class SpooledTemporaryFile(_TemporaryFileWrapper):
 
 
 class TemporaryDirectory:
-    def __init__(self, suffix=None, prefix=None, dir=None):
+    def __init__(
+        self,
+        suffix=None,
+        prefix=None,
+        dir=None,
+        ignore_cleanup_errors=False,
+        *,
+        delete=True,
+    ):
         self.name = "/tmp/tmpdir"
 
     def cleanup(self):

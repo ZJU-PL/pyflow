@@ -16,21 +16,22 @@ class _CacheInfo:
         self.currsize = 0
 
 
+def _wrap_lru_cache(func):
+    def wrapper(*args, **kwargs):
+        return func(*args, **kwargs)
+
+    wrapper.__wrapped__ = func
+    wrapper.cache_info = lambda: _CacheInfo()
+    wrapper.cache_clear = lambda: None
+    return wrapper
+
+
 def lru_cache(maxsize=128, typed=False):
-    def decorator(func):
-        def wrapper(*args, **kwargs):
-            return func(*args, **kwargs)
-
-        wrapper.__wrapped__ = func
-        wrapper.cache_info = lambda: _CacheInfo()
-        wrapper.cache_clear = lambda: None
-        return wrapper
-
-    return decorator
+    return _wrap_lru_cache
 
 
 def cache(user_function):
-    return lru_cache(maxsize=None)(user_function)
+    return _wrap_lru_cache(user_function)
 
 
 def wraps(wrapped, assigned=None, updated=None):

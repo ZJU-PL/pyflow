@@ -582,6 +582,8 @@ class BuiltinAPIHandler:
             "__contains__": self._handle_bool_method,
             "__index__": self._handle_len_method,
             "__hash__": self._handle_len_method,
+            "__int__": self._handle_len_method,
+            "__float__": self._handle_float_method,
             # String methods
             "upper": self._handle_string_result,
             "lower": self._handle_string_result,
@@ -702,6 +704,7 @@ class BuiltinAPIHandler:
             "vars": self._handle_vars,
             "dir": self._handle_dir,
             "_namedtuple_init": self._handle_namedtuple_init,
+            "_namedtuple_fields": self._handle_namedtuple_fields,
             "globals": self._handle_globals,
             "locals": self._handle_locals,
             # Object-oriented functions
@@ -1092,10 +1095,23 @@ class BuiltinAPIHandler:
 
         alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.DICT)
         constraints.append(AllocConstraint(target=call.target, alloc_site=alloc_site))
+        constraints.extend(self.populate_dict_from_call_args(scope, context, call, call.target))
+        return constraints
 
+    def populate_dict_from_call_args(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        target_var: "Variable",
+    ) -> List["Constraint"]:
+        """Populate ``target_var`` using ``dict(*args, **kwargs)`` initialization semantics."""
+        constraints: List["Constraint"] = []
         if len(call.args) > 0:
             constraints.extend(
-                self._populate_dict_from_iterable(scope, context, call, call.args[0])
+                self._populate_dict_from_iterable(
+                    scope, context, call, call.args[0], target_var=target_var
+                )
             )
 
         for kw_name, kw_var in call.kwargs:
@@ -1110,8 +1126,15 @@ class BuiltinAPIHandler:
                 )
                 constraints.append(
                     StoreConstraint(
-                        base=call.target,
+                        base=target_var,
                         field=elem(),
+                        source=expanded_elem_var,
+                    )
+                )
+                constraints.append(
+                    StoreConstraint(
+                        base=target_var,
+                        field=elem_only(),
                         source=expanded_elem_var,
                     )
                 )
@@ -1119,14 +1142,14 @@ class BuiltinAPIHandler:
 
             constraints.append(
                 StoreConstraint(
-                    base=call.target,
+                    base=target_var,
                     field=key(kw_name),
                     source=kw_var,
                 )
             )
             constraints.append(
                 StoreConstraint(
-                    base=call.target,
+                    base=target_var,
                     field=elem(),
                     source=kw_var,
                 )
@@ -1140,6 +1163,8 @@ class BuiltinAPIHandler:
         context: "AbstractContext",
         call: "CallConstraint",
         source_var: "Variable",
+        *,
+        target_var: Optional["Variable"] = None,
     ) -> List["Constraint"]:
         """Populate ``dict(target)`` from a mapping or an iterable of pairs.
 
@@ -1148,20 +1173,30 @@ class BuiltinAPIHandler:
         modelled as "the iterable's elements are the values", which silently
         returned the pair tuple for ``d[key]``.
         """
+        dst_var = target_var if target_var is not None else call.target
+        if dst_var is None:
+            return []
         solver = self._solver
         if solver is None:
             elem_var = self._make_temp_var("dict_ctor_elem", call)
             return [
                 LoadConstraint(base=source_var, field=elem(), target=elem_var),
-                StoreConstraint(base=call.target, field=elem(), source=elem_var),
+                StoreConstraint(base=dst_var, field=elem(), source=elem_var),
+                StoreConstraint(base=dst_var, field=elem_only(), source=elem_var),
             ]
+
+        def is_dict_like(obj) -> bool:
+            return isinstance(obj, DictObject) or (
+                isinstance(obj, InstanceObject)
+                and self.state.builtin_base_name(obj.class_obj) == "dict"
+            )
 
         def emit() -> None:
             source_ctx = self.state.get_variable(scope, context, source_var)
             points = self.state.get_points_to(source_ctx)
             if not points:
                 return
-            if any(isinstance(obj, DictObject) for obj in points):
+            if any(is_dict_like(obj) for obj in points):
                 for field, suffix in ((dict_keys(), "key"), (elem(), "value")):
                     tmp_var = self._make_temp_var(f"dict_ctor_{suffix}", call)
                     solver.add_constraint(
@@ -1172,19 +1207,25 @@ class BuiltinAPIHandler:
                     solver.add_constraint(
                         scope,
                         context,
-                        StoreConstraint(base=call.target, field=field, source=tmp_var),
+                        StoreConstraint(base=dst_var, field=field, source=tmp_var),
                     )
-            if any(not isinstance(obj, DictObject) for obj in points):
+                    if suffix == "value":
+                        solver.add_constraint(
+                            scope,
+                            context,
+                            StoreConstraint(base=dst_var, field=elem_only(), source=tmp_var),
+                        )
+            if any(not is_dict_like(obj) for obj in points):
                 self._install_pair_unpacking(
                     scope,
                     context,
                     call,
                     source_var,
-                    target_var=call.target,
+                    target_var=dst_var,
                 )
 
         self._defer_on_source(
-            ("dict-ctor-source", scope, context, call), scope, context, source_var, emit
+            ("dict-ctor-source", scope, context, call, dst_var), scope, context, source_var, emit
         )
         return []
 
@@ -3920,6 +3961,41 @@ class BuiltinAPIHandler:
                 constraints.append(StoreConstraint(base=obj_var, field=attr(name), source=kw_var))
         return constraints
 
+    def _handle_namedtuple_fields(
+        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
+    ) -> List["Constraint"]:
+        """Normalize ``collections.namedtuple`` field specifications into a tuple."""
+        if not call.target:
+            return []
+        if not call.args:
+            return [
+                AllocConstraint(
+                    target=call.target, alloc_site=AllocSite(stmt=call.stmt, kind=AllocKind.TUPLE)
+                )
+            ]
+        names = self._namedtuple_field_names(scope, context, call.args[0])
+        solver = self._solver
+        if not names or solver is None:
+            return self._handle_tuple_constructor(scope, context, call)
+        tuple_obj = TupleObject(context, AllocSite(stmt=call.stmt, kind=AllocKind.TUPLE))
+        target_ctx = self.state.get_variable(scope, context, call.target)
+        solver.handle_new_points_to(
+            target_ctx, scope, PointsToSet.singleton(tuple_obj, arena=self.state.arena)
+        )
+        self.state._precise_container_objects.add(tuple_obj)
+        elem_var = self.state.get_field(scope, context, tuple_obj, elem())
+        for index, name in enumerate(names):
+            const_obj = ConstantObject(
+                context,
+                AllocSite(f"<namedtuple-field:{index}:{name}>", AllocKind.CONSTANT),
+                name,
+            )
+            pts = PointsToSet.singleton(const_obj, arena=self.state.arena)
+            idx_var = self.state.get_field(scope, context, tuple_obj, key(index))
+            solver.handle_new_points_to(idx_var, scope, pts)
+            solver.handle_new_points_to(elem_var, scope, pts)
+        return []
+
     def _handle_generic_precise(
         self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
     ) -> List["Constraint"]:
@@ -3951,6 +4027,16 @@ class BuiltinAPIHandler:
     ) -> List["Constraint"]:
         """Model dunder methods returning a boolean (``__bool__``, ...)."""
         return self._handle_bool(scope, context, call)
+
+    def _handle_float_method(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        method_obj: "BuiltinMethodObject",
+    ) -> List["Constraint"]:
+        """Model dunder methods returning a float (``__float__``)."""
+        return self._handle_float(scope, context, call)
 
     def _emit_dynamic_attr_constraints(
         self,

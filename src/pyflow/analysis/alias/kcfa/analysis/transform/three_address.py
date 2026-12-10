@@ -97,6 +97,7 @@ class ThreeAddressTransformer(NodeTransformer):
         #: ``__mro_entries__`` (``from typing import Generic as G``).
         self.typing_base_names = set()
         self.typing_namedtuple_names = set()
+        self.typing_typeddict_names = set()
 
     def resolve_single_Assign(self, tgt, value, stmt):
         """
@@ -1785,6 +1786,11 @@ class ThreeAddressTransformer(NodeTransformer):
         ) or (final == "NamedTuple" and root_name in self.typing_module_names)
         if is_namedtuple_typing:
             return ast.copy_location(ast.Name(id="tuple", ctx=Load()), base)
+        is_typeddict_typing = (
+            isinstance(base, ast.Name) and base.id in self.typing_typeddict_names
+        ) or (final == "TypedDict" and root_name in self.typing_module_names)
+        if is_typeddict_typing:
+            return ast.copy_location(ast.Name(id="dict", ctx=Load()), base)
         if isinstance(base, ast.Name) and base.id in self.typing_base_names:
             return None
         if final in self._TYPING_ONLY_BASES and root_name in self.typing_module_names:
@@ -1801,9 +1807,18 @@ class ThreeAddressTransformer(NodeTransformer):
             and (base.id == "NamedTuple" or base.id in self.typing_namedtuple_names)
         ) or (isinstance(base, ast.Attribute) and base.attr == "NamedTuple")
 
+    def _is_typeddict_base(self, base) -> bool:
+        if isinstance(base, ast.Subscript):
+            base = base.value
+        return (
+            isinstance(base, ast.Name)
+            and (base.id == "TypedDict" or base.id in self.typing_typeddict_names)
+        ) or (isinstance(base, ast.Attribute) and base.attr == "TypedDict")
+
     def visit_ClassDef(self, node):
         blk, bases, keywords = [], [], []
         is_namedtuple = any(self._is_namedtuple_base(base) for base in node.bases)
+        is_typeddict = any(self._is_typeddict_base(base) for base in node.bases)
         for base in node.bases:
             base = self._normalize_class_base(base)
             if base is None:
@@ -1815,6 +1830,8 @@ class ThreeAddressTransformer(NodeTransformer):
                 blk.extend(base_blk)
                 bases.append(base_elt)
         for keyword in node.keywords:
+            if is_typeddict and keyword.arg == "total":
+                continue
             keyword_blk, keyword_value = self.split_expr(keyword.value)
             blk.extend(keyword_blk)
             keywords.append(ast.keyword(arg=keyword.arg, value=keyword_value))
@@ -2104,6 +2121,8 @@ class ThreeAddressTransformer(NodeTransformer):
                         self.typing_base_names.add(alias.asname or alias.name)
                     if alias.name == "NamedTuple":
                         self.typing_namedtuple_names.add(alias.asname or alias.name)
+                    if alias.name == "TypedDict":
+                        self.typing_typeddict_names.add(alias.asname or alias.name)
             elif isinstance(statement, ast.Import):
                 for alias in statement.names:
                     if alias.name in {"typing", "typing_extensions"}:

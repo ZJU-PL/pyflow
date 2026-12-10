@@ -63,6 +63,7 @@ class AllocKind(Enum):
     INTEGER = "int"
     FLOAT = "float"
     STRING = "str"
+    SLICE = "slice"
     FUNCTION = "func"
     METHOD = "method"
     CLASS = "class"

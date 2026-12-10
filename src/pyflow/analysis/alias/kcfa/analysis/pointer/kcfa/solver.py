@@ -52,7 +52,14 @@ from .builtin_api_handler import BuiltinSummaryManager
 from .builtin_types import BUILTIN_EXCEPTION_NAMES
 from .unknown_tracker import UnknownTracker, UnknownKind
 from .object import *
-from .object import AbstractObject, AllocKind, AllocSite, ConstantObject, ModuleObject
+from .object import (
+    AbstractObject,
+    AllocKind,
+    AllocSite,
+    BuiltinInstanceObject,
+    ConstantObject,
+    ModuleObject,
+)
 from .solver_interface import ISolverQuery
 from .pointer_flow_graph import (
     PointerFlowGraph,
@@ -218,6 +225,7 @@ class PointerSolver:
         "globals",
         "locals",
         "_namedtuple_init",
+        "_namedtuple_fields",
         "callable",
         "super",
         "print",
@@ -1270,6 +1278,13 @@ class PointerSolver:
 
         elif c.alloc_site.kind == AllocKind.CONSTANT and self.config.index_sensitive:
             obj = self._alloc_constant(scope, context, c)
+
+        elif c.alloc_site.kind == AllocKind.SLICE:
+            obj = BuiltinInstanceObject(
+                context=context,
+                alloc_site=c.alloc_site,
+                builtin_type="slice",
+            )
 
         elif c.alloc_site.kind == AllocKind.OBJECT and False:
             # logic for instance allocation is located in _apply_call
@@ -4747,9 +4762,9 @@ class PointerSolver:
                 for statement in class_ir
                 if isinstance(statement, IRCopy)
             }
-            class_scope_for_consts = self.state.get_internal_scope(class_obj)
+            class_scope_for_consts = self.state.get_internal_scope(owner)
             if class_scope_for_consts is None:
-                class_scope_for_consts = class_obj.container_scope
+                class_scope_for_consts = owner.container_scope
 
             def const_value(name):
                 ctx = self.state.get_variable(
@@ -4812,6 +4827,7 @@ class PointerSolver:
                         "kw_only": ir_spec.get("kw_only", kw_only),
                         "default_name": ir_spec.get("default_name"),
                         "initvar": is_initvar,
+                        "owner": owner,
                         "node": node,
                     }
                 )
@@ -4911,21 +4927,22 @@ class PointerSolver:
                 ),
                 state.arena,
             )
+        default_owner = spec.get("owner", class_obj)
         default_name = spec.get("default_name")
         if default_name:
-            class_scope = state.get_internal_scope(class_obj) or class_obj.container_scope
+            owner_scope = state.get_internal_scope(default_owner) or default_owner.container_scope
             default_var = Variable(
                 default_name,
                 VariableKind.TEMPORARY if default_name.startswith("$") else VariableKind.GLOBAL,
             )
-            default_ctx = state.get_variable(class_scope, class_scope.context, default_var)
+            default_ctx = state.get_variable(owner_scope, owner_scope.context, default_var)
             default_values = state.get_points_to(default_ctx)
             if not default_values.is_empty():
                 return default_values
-        class_scope = state.get_internal_scope(class_obj)
+        class_scope = state.get_internal_scope(default_owner)
         if class_scope is None:
             return None
-        class_field = state.raw_field(class_scope, class_obj.context, class_obj, attr(name))
+        class_field = state.raw_field(class_scope, default_owner.context, default_owner, attr(name))
         class_values = state.get_points_to(class_field)
         if class_values.is_empty():
             return None
@@ -5220,10 +5237,11 @@ class PointerSolver:
                     if defaults is not None:
                         self.handle_new_points_to(temp_ctx, instance_scope, defaults)
                     else:
-                        class_scope = self.state.get_internal_scope(class_obj)
+                        default_owner = spec.get("owner", class_obj)
+                        class_scope = self.state.get_internal_scope(default_owner)
                         source_cells = []
                         if spec.get("default_name"):
-                            source_scope = class_scope or class_obj.container_scope
+                            source_scope = class_scope or default_owner.container_scope
                             source_cells.append(
                                 self.state.get_variable(
                                     source_scope,
@@ -5241,7 +5259,7 @@ class PointerSolver:
                         if class_scope is not None:
                             source_cells.append(
                                 self.state.raw_field(
-                                    class_scope, class_obj.context, class_obj, attr(name)
+                                    class_scope, default_owner.context, default_owner, attr(name)
                                 )
                             )
 
@@ -5284,11 +5302,12 @@ class PointerSolver:
             if source is not None:
                 self.state._add_var_points_flow(source, field_ctx)
                 continue
-            class_scope = self.state.get_internal_scope(class_obj)
+            default_owner = spec.get("owner", class_obj)
+            class_scope = self.state.get_internal_scope(default_owner)
             source_cells = []
             if spec.get("default_name"):
                 default_name = spec["default_name"]
-                source_scope = class_scope or class_obj.container_scope
+                source_scope = class_scope or default_owner.container_scope
                 source_cells.append(
                     self.state.get_variable(
                         source_scope,
@@ -5305,7 +5324,9 @@ class PointerSolver:
                 )
             if class_scope is not None:
                 source_cells.append(
-                    self.state.raw_field(class_scope, class_obj.context, class_obj, attr(name))
+                    self.state.raw_field(
+                        class_scope, default_owner.context, default_owner, attr(name)
+                    )
                 )
 
             def fill_default(
@@ -5554,7 +5575,11 @@ class PointerSolver:
         # instance returned nothing even though the base builtin would have
         # been populated by its own constructor.
         builtin_base = self.state.builtin_base_name(class_obj)
-        if builtin_base in {"tuple", "list", "set"} and call.args and call.target is not None:
+        if (
+            builtin_base in {"tuple", "list", "set", "frozenset"}
+            and call.args
+            and call.target is not None
+        ):
             source_var = call.args[0]
             base_elem_var = self.variable_factory.make_variable(
                 f"$builtin_base_elem@{call.call_site.short_id()}",
@@ -5575,6 +5600,32 @@ class PointerSolver:
                 context,
                 StoreConstraint(base=call.target, field=elem_only(), source=base_elem_var),
             )
+        elif (
+            builtin_base == "dict"
+            and not has_custom_new
+            and not self._class_defines_init(class_obj)
+            and self.builtin_manager is not None
+            and (call.args or call.kwargs)
+        ):
+            dict_recv_var = (
+                call.target
+                if call.target is not None
+                else self.variable_factory.make_variable(
+                    f"$dict_sub_inst@{call.call_site.short_id()}",
+                    VariableKind.TEMPORARY,
+                )
+            )
+            dict_recv_ctx = self.state.get_variable(scope, context, dict_recv_var)
+            self.handle_new_points_to(
+                dict_recv_ctx,
+                scope,
+                PointsToSet.singleton(instance_obj, arena=self.state.arena),
+            )
+            handler = self.builtin_manager.get_handler()
+            for constraint in handler.populate_dict_from_call_args(
+                scope, context, call, dict_recv_var
+            ):
+                self.add_constraint(scope, context, constraint)
 
         if (
             not has_custom_new
