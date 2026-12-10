@@ -2787,3 +2787,122 @@ for sub_cls in all_subs:
         pts = _points(res, var_name)
         assert any("Tag1()" in obj for obj in pts), var_name
         assert any("Tag2()" in obj for obj in pts), var_name
+
+
+def test_class_attribute_descriptors_and_explicit_descriptor_builtins():
+    res = PointerAnalysis("""
+class Tag1: pass
+class Tag2: pass
+class Tag3: pass
+
+class CustomClassMethod:
+    def __init__(self, fn):
+        self.__func__ = fn
+
+    def __get__(self, inst, owner=None):
+        def bound(*args, **kwargs):
+            return self.__func__(owner, *args, **kwargs)
+
+        return bound
+
+def raw_custom(cls, v):
+    return cls.marker
+
+def raw_classmethod(cls, v):
+    return cls.marker
+
+def raw_staticmethod(v):
+    return v
+
+def raw_get(self):
+    return self._stored
+
+def raw_set(self, v):
+    self._stored = v
+
+def raw_del(self):
+    self._deleted = Tag3()
+
+class Base:
+    marker = Tag1()
+    custom_cm = CustomClassMethod(raw_custom)
+    cm = classmethod(raw_classmethod)
+    st = staticmethod(raw_staticmethod)
+    prop = property(raw_get, raw_set, raw_del)
+
+class Sub(Base):
+    marker = Tag2()
+
+fn_custom = Sub.custom_cm
+fn_cm = Sub.cm
+fn_st = Sub.st
+res_custom = Sub.custom_cm(Tag1())
+res_cm = Sub.cm(Tag1())
+res_inst_cm = Sub().cm(Tag1())
+res_st = Sub.st(Tag3())
+res_inst_st = Sub().st(Tag2())
+
+sub_inst = Sub()
+sub_inst.prop = Tag1()
+res_prop_get = sub_inst.prop
+del sub_inst.prop
+res_prop_del = sub_inst._deleted
+cls_prop = Sub.prop
+""").run()
+
+    assert res.complete is True
+    assert not res.unknown_details()
+    assert any("static_helper" in obj or "raw_staticmethod" in obj for obj in _points(res, "fn_st"))
+    assert not any("raw_custom" in obj or "raw_classmethod" in obj for obj in _points(res, "fn_st"))
+    assert any("Tag2()" in obj for obj in _points(res, "res_custom"))
+    assert any("Tag2()" in obj for obj in _points(res, "res_cm"))
+    assert any("Tag2()" in obj for obj in _points(res, "res_inst_cm"))
+    assert any("Tag3()" in obj for obj in _points(res, "res_st"))
+    assert any("Tag2()" in obj for obj in _points(res, "res_inst_st"))
+    assert any("Tag1()" in obj for obj in _points(res, "res_prop_get"))
+    assert any("Tag3()" in obj for obj in _points(res, "res_prop_del"))
+    assert any("property(" in obj for obj in _points(res, "cls_prop"))
+
+
+def test_polymorphic_callsite_isolates_self_per_receiver_method():
+    res = PointerAnalysis("""
+class TagA: pass
+class TagB: pass
+
+class BoxA:
+    def __init__(self, v):
+        self.v = v
+
+    def get(self):
+        self.seen_a = self.v
+        return self.v
+
+    def gen(self):
+        yield self.v
+
+class BoxB:
+    def __init__(self, v):
+        self.v = v
+
+    def get(self):
+        self.seen_b = self.v
+        return self.v
+
+    def gen(self):
+        yield self.v
+
+a = BoxA(TagA())
+b = BoxB(TagB())
+for obj in (a, b):
+    got = obj.get()
+    gen_item = next(obj.gen())
+
+seen_a = a.seen_a
+seen_b = b.seen_b
+""").run()
+
+    assert res.complete is True
+    assert any("TagA()" in obj for obj in _points(res, "seen_a"))
+    assert not any("TagB()" in obj for obj in _points(res, "seen_a"))
+    assert any("TagB()" in obj for obj in _points(res, "seen_b"))
+    assert not any("TagA()" in obj for obj in _points(res, "seen_b"))

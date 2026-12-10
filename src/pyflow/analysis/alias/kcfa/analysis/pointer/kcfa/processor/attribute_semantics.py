@@ -6,6 +6,7 @@ the interception hooks used by ``__getattribute__``, ``__getattr__``, and
 """
 
 import ast
+import zlib
 from typing import TYPE_CHECKING, Any, Dict, Optional, Set, Tuple
 
 from .processor import Processor
@@ -638,6 +639,29 @@ class AttributeResolver(Processor):
             )
         pending.append((lookup_key, apply_getters))
 
+    @staticmethod
+    def _is_builtin_property_descriptor(obj: "AbstractObject") -> bool:
+        if not isinstance(obj, InstanceObject):
+            return False
+        qualname = getattr(getattr(obj.class_obj, "ir", None), "get_qualname", lambda: "")()
+        return qualname == "_kcfa_descriptors.property"
+
+    def _is_class_descriptor_candidate(
+        self, solver: "PointerSolver", obj: "AbstractObject"
+    ) -> bool:
+        if self._is_builtin_property_descriptor(obj):
+            return False
+        if isinstance(obj, SuperObject):
+            return True
+        if isinstance(obj, InstanceObject):
+            if solver.state.is_protocol_field_populated(obj, self._DUNDER_GET):
+                return True
+            if self._class_mro_declares(solver, obj.class_obj, "__get__"):
+                return True
+            provider = self._class_lookup_source(solver, obj.class_obj, self._DUNDER_GET)
+            return not solver.state.get_points_to(provider).is_empty()
+        return False
+
     def _watch_class_descriptor_magic(
         self,
         solver: "PointerSolver",
@@ -645,11 +669,13 @@ class AttributeResolver(Processor):
         attr_field: Field,
         magic_field: Field,
         callback,
+        *,
+        instances_only: bool = False,
     ) -> None:
         """Invoke ``callback()`` only if a class-binding object may expose ``magic_field``."""
         state = solver.state
         class_binding = self._class_lookup_source(solver, class_obj, attr_field)
-        watch_key = (class_binding, magic_field)
+        watch_key = (class_binding, magic_field, instances_only)
         entry = self._descriptor_magic_watchers.get(watch_key)
         if entry is None:
             entry = {
@@ -676,9 +702,20 @@ class AttributeResolver(Processor):
                     if obj in entry["observed"]:
                         continue
                     entry["observed"].add(obj)
-                    if isinstance(obj, (NativeObject, SuperObject, DictViewObject, ModuleObject)):
-                        activate()
-                        return
+                    if instances_only:
+                        if self._is_builtin_property_descriptor(obj):
+                            continue
+                        if isinstance(obj, SuperObject):
+                            activate()
+                            return
+                        if not isinstance(obj, InstanceObject):
+                            continue
+                    else:
+                        if isinstance(
+                            obj, (NativeObject, SuperObject, DictViewObject, ModuleObject)
+                        ):
+                            activate()
+                            return
                     if state.is_protocol_field_populated(obj, magic_field):
                         activate()
                         return
@@ -697,7 +734,13 @@ class AttributeResolver(Processor):
                             activate()
                             return
                         state.dependencies.subscribe(
-                            ("desc-magic-provider", class_binding, magic_field, target_cls),
+                            (
+                                "desc-magic-provider",
+                                class_binding,
+                                magic_field,
+                                instances_only,
+                                target_cls,
+                            ),
                             (provider_binding,),
                             lambda pb=provider_binding: (
                                 activate() if not state.get_points_to(pb).is_empty() else None
@@ -707,7 +750,7 @@ class AttributeResolver(Processor):
             inspect_binding()
             if not entry["active"]:
                 state.dependencies.subscribe(
-                    ("desc-magic-binding", class_binding, magic_field),
+                    ("desc-magic-binding", class_binding, magic_field, instances_only),
                     (class_binding,),
                     inspect_binding,
                 )
@@ -904,12 +947,101 @@ class AttributeResolver(Processor):
 
         if instance_obj is None:
             class_binding = self._class_lookup_source(solver, class_obj, field)
+            plain_class_edge = GuardNode(
+                lambda _edge, pts: PointsToSet.from_objects(
+                    (obj for obj in pts if not self._is_class_descriptor_candidate(solver, obj)),
+                    arena=state.arena,
+                )
+            )
+            state._add_points_flow_edge(
+                PointerFlowEdge(class_binding, plain_class_edge, PointerFlowKind.NORMAL)
+            )
             state._add_points_flow_edge(
                 PointerFlowEdge(
-                    class_binding,
+                    plain_class_edge,
                     state.normal_node(target_ctx),
                     PointerFlowKind.NORMAL,
                 )
+            )
+
+            def install_class_descriptor_get() -> None:
+                attr_tok = self._attr_token(field.name if field.name is not None else "<dynamic>")
+                field_index = zlib.crc32(repr(field).encode("utf-8"))
+                call_site = CallSite(
+                    class_obj.ir,
+                    scope_name=scope.stmt.get_qualname(),
+                    index=field_index,
+                )
+                tok = f"{attr_tok}@{stable_token(class_obj, target_ctx)}"
+                descriptor_var = self._make_temp_var("cls_descriptor", call_site, tok)
+                descriptor_ctx = state.get_variable(scope, target_ctx.context, descriptor_var)
+                desc_guard = GuardNode(
+                    lambda _edge, pts: PointsToSet.from_objects(
+                        (obj for obj in pts if self._is_class_descriptor_candidate(solver, obj)),
+                        arena=state.arena,
+                    )
+                )
+                state._add_points_flow_edge(
+                    PointerFlowEdge(class_binding, desc_guard, PointerFlowKind.NORMAL)
+                )
+                state._add_points_flow_edge(
+                    PointerFlowEdge(
+                        desc_guard,
+                        state.normal_node(descriptor_ctx),
+                        PointerFlowKind.NORMAL,
+                    )
+                )
+                descriptor_get_var = self._make_temp_var("cls_descriptor_get", call_site, tok)
+                solver.add_constraint(
+                    scope,
+                    target_ctx.context,
+                    LoadConstraint(
+                        base=descriptor_var,
+                        field=self._DUNDER_GET,
+                        target=descriptor_get_var,
+                    ),
+                )
+                none_var = self._make_temp_var("cls_desc_none", call_site, tok)
+                none_ctx = state.get_variable(scope, target_ctx.context, none_var)
+                none_obj = ConstantObject(
+                    class_obj.context,
+                    AllocSite(
+                        f"<class-descriptor-none:{stable_token(class_obj, field)}>",
+                        AllocKind.CONSTANT,
+                    ),
+                    None,
+                )
+                solver.handle_new_points_to(
+                    none_ctx,
+                    scope,
+                    PointsToSet.singleton(none_obj, arena=state.arena),
+                )
+                cls_var = self._make_object_var(
+                    solver,
+                    scope,
+                    class_obj,
+                    "cls_desc_owner",
+                    call_site,
+                    tok,
+                )
+                solver._schedule_optional_call(
+                    scope,
+                    target_ctx.context,
+                    state.get_variable(scope, target_ctx.context, descriptor_get_var),
+                    ("class-descriptor-read", lookup_key),
+                    lambda _callee: (none_var, cls_var),
+                    (),
+                    target_ctx.content,
+                    call_site,
+                )
+
+            self._watch_class_descriptor_magic(
+                solver,
+                class_obj,
+                field,
+                self._DUNDER_GET,
+                install_class_descriptor_get,
+                instances_only=True,
             )
             return
 

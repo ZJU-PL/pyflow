@@ -1280,7 +1280,9 @@ class PythonCallService(Processor):
         self_var = solver.state.get_variable(
             scope,
             context,
-            solver.variable_factory.make_variable(f"$self@{call.call_site.short_id()}"),
+            solver.variable_factory.make_variable(
+                f"$self@{call.call_site.short_id()}@{stable_token(holder_obj)}"
+            ),
         )
         solver.handle_new_points_to(
             self_var, scope, PointsToSet.singleton(holder_obj, arena=solver.state.arena)

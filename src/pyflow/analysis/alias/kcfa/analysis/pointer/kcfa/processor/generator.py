@@ -27,6 +27,7 @@ from ..context import Ctx, Scope
 from ..variable import VariableKind
 from ..heap_model import elem, attr
 from ..unknown_tracker import UnknownKind
+from ..stable_key import stable_token
 from pyflow.analysis.alias.kcfa.graph.call_graph import CallEdge, CallKind
 from pyflow.analysis.alias.kcfa.ir.ir_statements import IRFunc, IRYield
 
@@ -151,7 +152,9 @@ class GeneratorProcessor(Processor):
             self_var = solver.state.get_variable(
                 scope,
                 context,
-                solver.variable_factory.make_variable(f"$self@{call.call_site.short_id()}"),
+                solver.variable_factory.make_variable(
+                    f"$self@{call.call_site.short_id()}@{stable_token(receiver)}"
+                ),
             )
             solver.handle_new_points_to(
                 self_var,
@@ -268,7 +271,9 @@ class GeneratorProcessor(Processor):
             self_var = solver.state.get_variable(
                 scope,
                 context,
-                solver.variable_factory.make_variable(f"$self@{call.call_site.short_id()}"),
+                solver.variable_factory.make_variable(
+                    f"$self@{call.call_site.short_id()}@{stable_token(receiver)}"
+                ),
             )
             solver.handle_new_points_to(
                 self_var,

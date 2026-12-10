@@ -327,6 +327,33 @@ class PointerSolver:
                     PointsToSet.singleton(builtin_obj, arena=self.state.arena),
                 )
             )
+        if getattr(scope.stmt, "get_qualname", lambda: "")() != "_kcfa_descriptors":
+            descriptor_builtins = ("classmethod", "staticmethod", "property")
+            needed = [
+                name
+                for name in descriptor_builtins
+                if name not in shadowed and (referenced is None or name in referenced)
+            ]
+            if needed:
+                desc_mod = self.resolve_module_by_name("_kcfa_descriptors")
+                if desc_mod is not None:
+                    mod_obj = self.materialize_module(
+                        scope, context, desc_mod, AllocSite(desc_mod, AllocKind.MODULE)
+                    )
+                    mod_scope = self.state.get_internal_scope(mod_obj)
+                    if mod_scope is not None:
+                        for name in needed:
+                            src_var = self.state.get_variable(
+                                mod_scope,
+                                mod_scope.context,
+                                Variable(name=name, kind=VariableKind.GLOBAL),
+                            )
+                            dst_var = self.state.get_variable(
+                                scope,
+                                context,
+                                Variable(name=name, kind=VariableKind.GLOBAL),
+                            )
+                            self.state._add_var_points_flow(src_var, dst_var)
 
     @staticmethod
     def _module_bound_names(scope: "Scope") -> Set[str]:
