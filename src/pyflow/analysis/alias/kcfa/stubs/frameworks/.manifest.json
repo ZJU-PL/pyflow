@@ -1,6 +1,6 @@
 {
-  "config_digest": "97a4c025e6fa21da285ca971a2de261a44a4e901f465542de7979b86870bbafb",
-  "module_count": 399,
+  "config_digest": "0ee6ae7a44f8bbc17168073cc053344f8bb80d7305c8eaabbbdd8999ae26d63b",
+  "module_count": 401,
   "modules": {
     "IPython": "IPython/__init__.py",
     "IPython.display": "IPython/display.py",
@@ -377,6 +377,8 @@
     "torch.nn": "torch/nn/__init__.py",
     "torch.nn.functional": "torch/nn/functional.py",
     "torch.nn.init": "torch/nn/init.py",
+    "torch.nn.utils": "torch/nn/utils/__init__.py",
+    "torch.nn.utils.rnn": "torch/nn/utils/rnn.py",
     "torch.onnx": "torch/onnx.py",
     "torch.optim": "torch/optim.py",
     "torch.utils": "torch/utils/__init__.py",

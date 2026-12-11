@@ -134,12 +134,12 @@ class EmailStr(str):
     pass
 
 
-def Field(default=_MISSING, *, default_factory=_MISSING, alias=None, **extra):
-    return FieldInfo(default=default, default_factory=default_factory, alias=alias)
+class Field(FieldInfo):
+    pass
 
 
-def PrivateAttr(default=_MISSING, *, default_factory=_MISSING, **extra):
-    return FieldInfo(default=default, default_factory=default_factory)
+class PrivateAttr(FieldInfo):
+    pass
 
 
 def ConfigDict(**kwargs):

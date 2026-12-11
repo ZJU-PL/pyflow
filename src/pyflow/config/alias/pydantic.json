@@ -139,23 +139,11 @@
         },
         "AnyUrl": {"bases": ["str"]},
         "HttpUrl": {"bases": ["AnyUrl"]},
-        "EmailStr": {"bases": ["str"]}
+        "EmailStr": {"bases": ["str"]},
+        "Field": {"bases": ["FieldInfo"]},
+        "PrivateAttr": {"bases": ["FieldInfo"]}
       },
       "functions": {
-        "Field": {
-          "params": "default=_MISSING, *, default_factory=_MISSING, alias=None, **extra",
-          "behavior": "custom",
-          "body": [
-            "return FieldInfo(default=default, default_factory=default_factory, alias=alias)"
-          ]
-        },
-        "PrivateAttr": {
-          "params": "default=_MISSING, *, default_factory=_MISSING, **extra",
-          "behavior": "custom",
-          "body": [
-            "return FieldInfo(default=default, default_factory=default_factory)"
-          ]
-        },
         "ConfigDict": {
           "params": "**kwargs",
           "behavior": "return_arg",

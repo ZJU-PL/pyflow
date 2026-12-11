@@ -14,8 +14,9 @@ class ModuleSpec:
 
 
 class _Module:
-    def __init__(self, name):
+    def __init__(self, name, doc=None):
         self.__name__ = name
+        self.__doc__ = doc
         self.__spec__ = None
         self.__loader__ = None
         self.__package__ = name.rpartition(".")[0] if "." in name else ""
@@ -27,8 +28,8 @@ class _Loader:
     def __init__(self, name):
         self.name = name
 
-    def load_module(self, fullname):
-        return _Module(fullname)
+    def load_module(self, fullname=None):
+        return _Module(self.name if fullname is None else fullname)
 
     def exec_module(self, module):
         pass

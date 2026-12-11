@@ -13,7 +13,7 @@ from .scope_manager import ModuleGraph
 from .analysis_manager import AnalysisManager
 
 from pathlib import Path
-from typing import Generator
+from typing import Generator, Sequence
 from collections import deque
 from queue import Queue
 import logging
@@ -128,22 +128,102 @@ class Pipeline:
                             scheduled_modules.add(new_name)
                             q.append((mod_ns, new_mod, level + 1))
                         World().import_manager.set_import(mod, stmt, new_mod)
-                    elif self._is_project_internal_import(stmt):
+                    elif self._is_project_internal_import(stmt, mod):
                         # A relative or project-local import that does not
                         # resolve is a real gap, not an external dependency.
                         World().unresolved_imports.append((mod, stmt))
         World().scope_manager.set_module_graph(g)
 
-    def _is_project_internal_import(self, stmt) -> bool:
-        """Return True when ``stmt`` should resolve inside the project tree."""
-        if getattr(stmt, "level", 0) > 0:
-            return True
-        target = (stmt.module or stmt.name or "").split(".")[0]
-        if not target:
+    _NATIVE_MODULE_SUFFIXES = (
+        ".so",
+        ".pyd",
+        ".pyx",
+        ".pyx.tp",
+        ".pxd",
+        ".pxd.tp",
+        ".pxi",
+        ".c",
+        ".cpp",
+        ".cc",
+        ".cxx",
+    )
+
+    @classmethod
+    def _has_native_module_source(cls, base_dir: Path, parts: Sequence[str]) -> bool:
+        if not parts:
             return False
+        parent = base_dir.joinpath(*parts[:-1])
+        stem = parts[-1]
+        for suffix in cls._NATIVE_MODULE_SUFFIXES:
+            if (parent / f"{stem}{suffix}").is_file():
+                return True
+        if stem == "__init__":
+            return False
+        pkg_dir = base_dir.joinpath(*parts)
+        if pkg_dir.is_dir():
+            for suffix in cls._NATIVE_MODULE_SUFFIXES:
+                if (pkg_dir / f"__init__{suffix}").is_file():
+                    return True
+        return False
+
+    @staticmethod
+    def _is_namespace_extended_package(search_root: Path, parts: Sequence[str]) -> bool:
+        cur = search_root
+        for part in parts[:-1]:
+            cur = cur / part
+            init_file = cur / "__init__.py"
+            if not init_file.is_file():
+                continue
+            try:
+                text = init_file.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            if "pkgutil" in text and "extend_path" in text:
+                return True
+            if "declare_namespace" in text:
+                return True
+        return False
+
+    def _is_project_internal_import(self, stmt, cur_mod=None) -> bool:
+        """Return True when ``stmt`` should resolve inside the project tree."""
+        level = getattr(stmt, "level", 0)
+        if level > 0:
+            if cur_mod is not None:
+                mod_file = getattr(
+                    cur_mod, "filename", None
+                ) or World().namespace_manager.ns2path.get(cur_mod.namespace)
+                if mod_file:
+                    mod_path = Path(mod_file)
+                    base_dir = mod_path.parent
+                    for _ in range(level - 1):
+                        base_dir = base_dir.parent
+                    rel_parts = [p for p in (stmt.module or "").split(".") if p]
+                    if stmt.name and stmt.name != "*":
+                        candidate = [*rel_parts, stmt.name]
+                        if self._has_native_module_source(base_dir, candidate):
+                            return False
+                    if rel_parts and self._has_native_module_source(base_dir, rel_parts):
+                        return False
+            return True
+        full_name = stmt.module or stmt.name or ""
+        parts = [p for p in full_name.split(".") if p]
+        if not parts:
+            return False
+        target = parts[0]
         for search_root in World().namespace_manager.paths:
             root_path = Path(search_root)
             if (root_path / target).is_dir() or (root_path / f"{target}.py").is_file():
+                if self._has_native_module_source(root_path, parts):
+                    return False
+                if (
+                    stmt.module
+                    and stmt.name
+                    and stmt.name != "*"
+                    and self._has_native_module_source(root_path, [*parts, stmt.name])
+                ):
+                    return False
+                if self._is_namespace_extended_package(root_path, parts):
+                    return False
                 return True
         return False
 

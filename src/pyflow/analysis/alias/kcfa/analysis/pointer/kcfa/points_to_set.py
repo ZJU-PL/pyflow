@@ -12,7 +12,7 @@ right-hand operand into the left-hand arena.
 """
 
 from dataclasses import dataclass
-from typing import Dict, FrozenSet, Iterable, Iterator, List, Optional, TYPE_CHECKING
+from typing import Any, Dict, FrozenSet, Iterable, Iterator, List, Optional, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .object import AbstractObject, ClassObject, InstanceObject, MethodObject
@@ -109,6 +109,8 @@ class AnalysisArena:
         if isinstance(obj, func_t):
             self.callable_mask |= bit
         if isinstance(obj, method_t):
+            if obj.instance_obj is None:
+                self.callable_mask |= bit
             if obj.alloc_site.stmt.is_class_method:
                 self._classmethod_mask |= bit
             else:
@@ -387,18 +389,7 @@ class PointsToSet:
             self.arena,
         )
 
-    def deliver_into(self, new_inst: "InstanceObject") -> "PointsToSet":
-        from .object import InstanceObject
-
-        if isinstance(new_inst, InstanceObject):
-            bind_class = new_inst.class_obj
-            holder = new_inst
-        else:
-            # Some callers pass a class object where an instance is expected
-            # (for example a pending ``super()`` variant).  Binding to the
-            # class that owns the attribute is the sound approximation.
-            bind_class = new_inst
-            holder = None
+    def bind_to_holder(self, bind_class: Any, holder: Any) -> "PointsToSet":
         new_objs = self._bind_plain_functions(bind_class, holder)
         if self.instancemethods_mask == 0 and new_objs == self.objs_mask:
             return self
@@ -417,6 +408,20 @@ class PointsToSet:
             new_instancemethods,
             self.arena,
         )
+
+    def deliver_into(self, new_inst: "InstanceObject") -> "PointsToSet":
+        from .object import InstanceObject
+
+        if isinstance(new_inst, InstanceObject):
+            bind_class = new_inst.class_obj
+            holder = new_inst
+        else:
+            # Some callers pass a class object where an instance is expected
+            # (for example a pending ``super()`` variant).  Binding to the
+            # class that owns the attribute is the sound approximation.
+            bind_class = new_inst
+            holder = None
+        return self.bind_to_holder(bind_class, holder)
 
     def union(self, other: "PointsToSet") -> "PointsToSet":
         arena = self.arena

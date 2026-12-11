@@ -298,7 +298,40 @@
       },
       "reexports": {
         "functional": "torch.nn.functional",
-        "init": "torch.nn.init"
+        "init": "torch.nn.init",
+        "utils": "torch.nn.utils"
+      }
+    },
+    "torch.nn.utils": {
+      "imports": ["from torch import Tensor"],
+      "functions": {
+        "weight_norm": {"params": "module, name='weight', dim=0", "behavior": "return_arg", "arg_index": 0},
+        "remove_weight_norm": {"params": "module, name='weight'", "behavior": "return_arg", "arg_index": 0},
+        "spectral_norm": {"params": "module, name='weight', n_power_iterations=1, eps=1e-12, dim=None", "behavior": "return_arg", "arg_index": 0},
+        "remove_spectral_norm": {"params": "module, name='weight'", "behavior": "return_arg", "arg_index": 0},
+        "clip_grad_norm_": {"params": "parameters, max_norm, norm_type=2.0, error_if_nonfinite=False, foreach=None", "behavior": "return_fresh", "target_class": "Tensor"},
+        "clip_grad_value_": {"params": "parameters, clip_value, foreach=None", "behavior": "return_none"},
+        "parameters_to_vector": {"params": "parameters", "behavior": "return_fresh", "target_class": "Tensor"},
+        "vector_to_parameters": {"params": "vec, parameters", "behavior": "return_none"}
+      },
+      "reexports": {
+        "rnn": "torch.nn.utils.rnn"
+      }
+    },
+    "torch.nn.utils.rnn": {
+      "imports": ["from torch import Tensor"],
+      "classes": {
+        "PackedSequence": {
+          "init": "self.data = data\nself.batch_sizes = batch_sizes\nself.sorted_indices = sorted_indices\nself.unsorted_indices = unsorted_indices"
+        }
+      },
+      "functions": {
+        "pack_padded_sequence": {"params": "input, lengths, batch_first=False, enforce_sorted=True", "behavior": "return_fresh", "target_class": "PackedSequence"},
+        "pad_packed_sequence": {"params": "sequence, batch_first=False, padding_value=0.0, total_length=None", "behavior": "return_tuple"},
+        "pad_sequence": {"params": "sequences, batch_first=False, padding_value=0.0, padding_side='right'", "behavior": "return_fresh", "target_class": "Tensor"},
+        "pack_sequence": {"params": "sequences, enforce_sorted=True", "behavior": "return_fresh", "target_class": "PackedSequence"},
+        "unpad_sequence": {"params": "padded_sequences, lengths, batch_first=False", "behavior": "return_list"},
+        "unpack_sequence": {"params": "packed_sequences", "behavior": "return_list"}
       }
     },
     "torch.nn.functional": {

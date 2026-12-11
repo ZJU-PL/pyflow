@@ -35,6 +35,7 @@ from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.heap_model import (
     dict_keys,
     elem,
     elem_only,
+    is_dunder_name,
     key,
     unknown,
 )
@@ -315,34 +316,36 @@ class BuiltinAPIHandler:
         if solver is None:
             return
 
+        method_var = self._make_temp_var(f"optional_callee@protocol_{method_name}", call)
+        seen_instances: Set[InstanceObject] = set()
+        installed_call = False
+
         def emit() -> None:
+            nonlocal installed_call
             receiver_ctx = self.state.get_variable(scope, context, receiver)
-            if not any(
-                isinstance(obj, InstanceObject) for obj in self.state.get_points_to(receiver_ctx)
-            ):
-                return
-            method_var = self._make_temp_var(f"optional_callee@protocol_{method_name}", call)
-            solver.add_constraint(
-                scope,
-                context,
-                AttrReadConstraint(
-                    base=receiver,
-                    attr=method_name,
-                    target=method_var,
-                    call_site=call.call_site,
-                ),
-            )
-            solver.add_constraint(
-                scope,
-                context,
-                CallConstraint(
-                    callee=method_var,
-                    args=call_args,
-                    kwargs=(),
-                    target=call.target if forward_result else None,
-                    call_site=call.call_site,
-                ),
-            )
+            for obj in self.state.get_points_to(receiver_ctx):
+                if not isinstance(obj, InstanceObject) or obj in seen_instances:
+                    continue
+                seen_instances.add(obj)
+                if not solver.processor.handle_dunder_read(
+                    solver, scope, context, obj, attr(method_name), method_var
+                ):
+                    raw_field = self.state.raw_field(scope, context, obj, attr(method_name))
+                    method_ctx = self.state.get_variable(scope, context, method_var)
+                    self.state._add_var_points_flow(raw_field, method_ctx)
+            if seen_instances and not installed_call:
+                installed_call = True
+                solver.add_constraint(
+                    scope,
+                    context,
+                    CallConstraint(
+                        callee=method_var,
+                        args=call_args,
+                        kwargs=(),
+                        target=call.target if forward_result else None,
+                        call_site=call.call_site,
+                    ),
+                )
 
         self._defer_on_source(
             ("builtin-user-protocol", scope, context, call, receiver, method_name),
@@ -420,37 +423,42 @@ class BuiltinAPIHandler:
         if solver is None:
             return
 
+        method_vars: Dict[str, Variable] = {}
+        seen_pairs: Set[Tuple[InstanceObject, str]] = set()
+
         def emit() -> None:
             receiver_ctx = self.state.get_variable(scope, context, receiver)
-            methods = {
-                method
-                for obj in self.state.get_points_to(receiver_ctx)
-                if isinstance(obj, InstanceObject)
-                if (method := self._user_truth_method(obj)) is not None
-            }
-            for method_name in methods:
-                method_var = self._make_temp_var(f"truth_{method_name}", call)
-                solver.add_constraint(
-                    scope,
-                    context,
-                    AttrReadConstraint(
-                        base=receiver,
-                        attr=method_name,
-                        target=method_var,
-                        call_site=call.call_site,
-                    ),
-                )
-                solver.add_constraint(
-                    scope,
-                    context,
-                    CallConstraint(
-                        callee=method_var,
-                        args=(),
-                        kwargs=(),
-                        target=None,
-                        call_site=call.call_site,
-                    ),
-                )
+            for obj in self.state.get_points_to(receiver_ctx):
+                if not isinstance(obj, InstanceObject):
+                    continue
+                method_name = self._user_truth_method(obj)
+                if method_name is None:
+                    continue
+                pair = (obj, method_name)
+                if pair in seen_pairs:
+                    continue
+                seen_pairs.add(pair)
+                method_var = method_vars.get(method_name)
+                if method_var is None:
+                    method_var = self._make_temp_var(f"optional_callee@truth_{method_name}", call)
+                    method_vars[method_name] = method_var
+                    solver.add_constraint(
+                        scope,
+                        context,
+                        CallConstraint(
+                            callee=method_var,
+                            args=(),
+                            kwargs=(),
+                            target=None,
+                            call_site=call.call_site,
+                        ),
+                    )
+                if not solver.processor.handle_dunder_read(
+                    solver, scope, context, obj, attr(method_name), method_var
+                ):
+                    raw_field = self.state.raw_field(scope, context, obj, attr(method_name))
+                    method_ctx = self.state.get_variable(scope, context, method_var)
+                    self.state._add_var_points_flow(raw_field, method_ctx)
 
         self._defer_on_source(
             ("builtin-truth-protocol", scope, context, call),
@@ -594,6 +602,8 @@ class BuiltinAPIHandler:
             "clear": self._handle_no_effect_method,
             "fromkeys": self._handle_dict_fromkeys,
             "asend": self._handle_async_generator_send,
+            "aclose": self._handle_async_generator_close,
+            "athrow": self._handle_async_generator_next,
             "__subclasses__": self._handle_class_subclasses,
             "__class_getitem__": self._handle_class_getitem,
             # Dict methods
@@ -623,6 +633,13 @@ class BuiltinAPIHandler:
             "seek": self._handle_generic_method,
             "tell": self._handle_generic_method,
             "truncate": self._handle_generic_method,
+            "isatty": self._handle_generic_method,
+            "fileno": self._handle_generic_method,
+            "readable": self._handle_generic_method,
+            "writable": self._handle_generic_method,
+            "seekable": self._handle_generic_method,
+            "reconfigure": self._handle_no_effect_method,
+            "detach": self._handle_generic_method,
             "__enter__": self._handle_enter_method,
             "__exit__": self._handle_generic_method,
             "__next__": self._handle_generator_next,
@@ -925,6 +942,40 @@ class BuiltinAPIHandler:
 
     # ===== Container Constructors =====
 
+    def _populate_sequence_from_iterable(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        seq_obj: "AbstractObject",
+        prefix: str,
+    ) -> List["Constraint"]:
+        """Populate a synchronous ``list(src)``/``tuple(src)`` while preserving positional keys."""
+        target_ctx = self.state.get_variable(scope, context, call.target)
+        self._solver.handle_new_points_to(
+            target_ctx, scope, PointsToSet.singleton(seq_obj, arena=self.state.arena)
+        )
+        self.state._precise_container_objects.add(seq_obj)
+        if not call.args:
+            return []
+
+        source_var = call.args[0]
+        elem_var = self._make_temp_var(f"{prefix}_elem", call)
+        constraints = self._emit_iterable_elem_reads(
+            scope, context, call, source_var, elem_var, prefix, note_target=call.target
+        )
+        constraints.append(StoreConstraint(base=call.target, field=elem(), source=elem_var))
+        self.state._sequence_copy_sources[seq_obj] = (scope, context, source_var, elem_var)
+
+        self._defer_on_source(
+            (f"{prefix}-positional-copy", scope, context, call, seq_obj),
+            scope,
+            context,
+            source_var,
+            lambda: self.state.sync_sequence_copy_sources(seq_obj),
+        )
+        return constraints
+
     def _handle_list_constructor(
         self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
     ) -> List["Constraint"]:
@@ -948,114 +999,8 @@ class BuiltinAPIHandler:
                 )
             return constraints
 
-        # Allocate synchronously so an ordered, literal source can be marked
-        # precise before the following unpacking subscripts are applied.
-        target_ctx = self.state.get_variable(scope, context, call.target)
         list_obj = ListObject(context, AllocSite(stmt=call.stmt, kind=AllocKind.LIST))
-        solver.handle_new_points_to(
-            target_ctx, scope, PointsToSet.singleton(list_obj, arena=self.state.arena)
-        )
-
-        if len(call.args) > 0:
-            constraints.extend(
-                self._copy_iteration_values(scope, context, call, call.args[0], "list_ctor")
-            )
-            if self._source_is_positional(scope, context, call.args[0]):
-                self.state._precise_container_objects.add(list_obj)
-                constraints.extend(self._copy_positional_keys(scope, context, call, call.args[0]))
-
-        return constraints
-
-    @staticmethod
-    def _literal_sequence_source(scope: "Scope", var: "Variable") -> bool:
-        name = getattr(var, "name", None)
-        if not name:
-            return False
-        ast_scope = scope.stmt.get_ast()
-        found_literal = False
-        for node in ast.walk(ast_scope):
-            if isinstance(node, ast.Assign):
-                if len(node.targets) != 1 or not isinstance(node.targets[0], ast.Name):
-                    for tgt in node.targets:
-                        for sub in ast.walk(tgt):
-                            if isinstance(sub, ast.Name) and sub.id == name:
-                                return False
-                    continue
-                if node.targets[0].id == name:
-                    if not isinstance(node.value, (ast.Tuple, ast.List)):
-                        return False
-                    found_literal = True
-            elif isinstance(node, ast.AnnAssign) and node.value is not None:
-                if isinstance(node.target, ast.Name) and node.target.id == name:
-                    if not isinstance(node.value, (ast.Tuple, ast.List)):
-                        return False
-                    found_literal = True
-            elif isinstance(node, ast.AugAssign):
-                if isinstance(node.target, ast.Name) and node.target.id == name:
-                    return False
-            elif isinstance(node, ast.NamedExpr) and node.target.id == name:
-                if not isinstance(node.value, (ast.Tuple, ast.List)):
-                    return False
-                found_literal = True
-        return found_literal
-
-    def _source_is_positional(
-        self, scope: "Scope", context: "AbstractContext", var: "Variable"
-    ) -> bool:
-        # Only literal sources are marked precise.  Deciding from the current
-        # points-to set raced with the unpacking load and made results
-        # order-dependent, so non-literal tuples stay conservatively joined.
-        return self._literal_sequence_source(scope, var)
-
-    def _copy_positional_keys(
-        self,
-        scope: "Scope",
-        context: "AbstractContext",
-        call: "CallConstraint",
-        source_var: "Variable",
-    ) -> List["Constraint"]:
-        """Copy positional ``key(i)`` cells from a literal sequence source."""
-        solver = self._solver
-        if solver is None:
-            return []
-        done: set = set()
-
-        def emit() -> None:
-            source_ctx = self.state.get_variable(scope, context, source_var)
-            points = self.state.get_points_to(source_ctx)
-            signature = frozenset(points)
-            if signature in done:
-                return
-            done.add(signature)
-            for obj in points:
-                stmt = getattr(getattr(obj, "alloc_site", None), "stmt", None)
-                rval = stmt.get_rval() if hasattr(stmt, "get_rval") else None
-                if not isinstance(rval, (ast.Tuple, ast.List)):
-                    continue
-                if any(isinstance(element, ast.Starred) for element in rval.elts):
-                    continue
-                length = len(rval.elts)
-                for index in range(length):
-                    tmp_var = self._make_temp_var(f"list_ctor_key_{index}", call)
-                    solver.add_constraint(
-                        scope,
-                        context,
-                        LoadConstraint(base=source_var, field=key(index), target=tmp_var),
-                    )
-                    solver.add_constraint(
-                        scope,
-                        context,
-                        StoreConstraint(base=call.target, field=key(index), source=tmp_var),
-                    )
-
-        self._defer_on_source(
-            ("list-ctor-positional", scope, context, call),
-            scope,
-            context,
-            source_var,
-            emit,
-        )
-        return []
+        return self._populate_sequence_from_iterable(scope, context, call, list_obj, "list_ctor")
 
     def _emit_iterable_elem_reads(
         self,
@@ -1388,15 +1333,19 @@ class BuiltinAPIHandler:
         if not call.target:
             return constraints
 
-        alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.TUPLE)
-        constraints.append(AllocConstraint(target=call.target, alloc_site=alloc_site))
+        if self._solver is None:
+            alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.TUPLE)
+            constraints.append(AllocConstraint(target=call.target, alloc_site=alloc_site))
 
-        if len(call.args) > 0:
-            constraints.extend(
-                self._copy_iteration_values(scope, context, call, call.args[0], "tuple_ctor")
-            )
+            if len(call.args) > 0:
+                constraints.extend(
+                    self._copy_iteration_values(scope, context, call, call.args[0], "tuple_ctor")
+                )
 
-        return constraints
+            return constraints
+
+        tuple_obj = TupleObject(context, AllocSite(stmt=call.stmt, kind=AllocKind.TUPLE))
+        return self._populate_sequence_from_iterable(scope, context, call, tuple_obj, "tuple_ctor")
 
     def _handle_set_constructor(
         self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
@@ -2042,21 +1991,74 @@ class BuiltinAPIHandler:
                 source = self._make_temp_var(f"dict_update_star_{index}", call)
                 constraints.append(LoadConstraint(base=argument, field=elem(), target=source))
             sources.append(source)
-        for index, (name, argument) in enumerate(call.kwargs):
+
+        named_kwargs: List[Tuple[str, "Variable"]] = []
+        for name, argument in call.kwargs:
             if name is None:
-                source = self._make_temp_var(f"dict_update_dstar_{index}", call)
-                constraints.append(LoadConstraint(base=argument, field=elem(), target=source))
-                sources.append(source)
-                continue
-            constraints.extend(
-                [
-                    StoreConstraint(base=recv_var, field=key(name), source=argument),
-                    StoreConstraint(base=recv_var, field=elem(), source=argument),
-                    StoreConstraint(base=recv_var, field=elem_only(), source=argument),
-                ]
-            )
+                sources.append(argument)
+            else:
+                named_kwargs.append((name, argument))
 
         solver = self._solver
+        if named_kwargs:
+            if solver is None:
+                for name, argument in named_kwargs:
+                    constraints.extend(
+                        [
+                            StoreConstraint(base=recv_var, field=key(name), source=argument),
+                            StoreConstraint(base=recv_var, field=elem(), source=argument),
+                            StoreConstraint(base=recv_var, field=elem_only(), source=argument),
+                        ]
+                    )
+            else:
+                recv_ctx = self.state.get_variable(scope, context, recv_var)
+                wired_kwargs: Set[Tuple[object, str]] = set()
+
+                def sync_named_kwargs() -> None:
+                    for dst_obj in self.state.get_points_to(recv_ctx):
+                        for kw_name, kw_arg in named_kwargs:
+                            kw_edge = (dst_obj, kw_name)
+                            if kw_edge in wired_kwargs:
+                                continue
+                            arg_ctx = self.state.get_variable(scope, context, kw_arg)
+                            if isinstance(dst_obj, DictViewObject):
+                                wired_kwargs.add(kw_edge)
+                                dst_af = self.state.raw_field(
+                                    scope, context, dst_obj.instance, attr(kw_name)
+                                )
+                                self.state._add_var_points_flow(arg_ctx, dst_af)
+                                if not is_dunder_name(kw_name):
+                                    self.state.register_named_attr_writer(dst_obj.instance, dst_af)
+                            else:
+                                wired_kwargs.add(kw_edge)
+                                self.state._add_var_points_flow(
+                                    arg_ctx,
+                                    self.state.raw_field(scope, context, dst_obj, key(kw_name)),
+                                )
+                                self.state._add_var_points_flow(
+                                    arg_ctx, self.state.raw_field(scope, context, dst_obj, elem())
+                                )
+                                key_obj = ConstantObject(
+                                    context, AllocSite(call.stmt, AllocKind.CONSTANT), kw_name
+                                )
+                                dst_keys = self.state.raw_field(
+                                    scope, context, dst_obj, dict_keys()
+                                )
+                                self.state._worklist.add(
+                                    (
+                                        scope,
+                                        self.state.normal_node(dst_keys),
+                                        PointsToSet.singleton(key_obj, arena=self.state.arena),
+                                    )
+                                )
+
+                self.state.dependencies.subscribe(
+                    ("dict-update-named-kwargs", scope, context, call),
+                    (recv_ctx,),
+                    sync_named_kwargs,
+                    run_initial=True,
+                )
+
         for index, source in enumerate(sources):
             if solver is None:
                 value_var = self._make_temp_var(f"dict_update_value_{index}", call)
@@ -2075,78 +2077,145 @@ class BuiltinAPIHandler:
                 if any(isinstance(obj, DictObject) for obj in points):
                     src_var_ctx = self.state.get_variable(scope, context, src_var)
                     recv_ctx = self.state.get_variable(scope, context, recv_var)
+                    seen_src_objs: Set[DictObject] = set()
+                    wired_keys: Set[Tuple[DictObject, object, object]] = set()
+                    wired_unknown: Set[Tuple[DictObject, object]] = set()
+                    subscribed_view_unknown: Set[Tuple[DictObject, object]] = set()
 
                     def sync_known_keys(
-                        src_ctx: "Ctx[Any]" = src_var_ctx, dst_ctx: "Ctx[Any]" = recv_ctx
+                        src_c: "Ctx[Any]" = src_var_ctx, dst_ctx: "Ctx[Any]" = recv_ctx
                     ) -> None:
-                        for src_obj in self.state.get_points_to(src_ctx):
+                        for src_obj in self.state.get_points_to(src_c):
                             if not isinstance(src_obj, DictObject):
                                 continue
-                            keys_field = self.state.raw_field(scope, context, src_obj, dict_keys())
+                            if src_obj not in seen_src_objs:
+                                seen_src_objs.add(src_obj)
+                                keys_field = self.state.raw_field(
+                                    scope, context, src_obj, dict_keys()
+                                )
 
-                            def copy_keys(
-                                s_obj: DictObject = src_obj, k_ctx: "Ctx[Any]" = keys_field
-                            ) -> None:
-                                dst_objs = [
-                                    d_obj
-                                    for d_obj in self.state.get_points_to(dst_ctx)
-                                    if isinstance(d_obj, DictObject)
-                                ]
-                                if not dst_objs:
-                                    return
-                                for k_obj in self.state.get_points_to(k_ctx):
-                                    if not isinstance(k_obj, ConstantObject) or not isinstance(
-                                        k_obj.value, (str, int, float, bool)
-                                    ):
-                                        continue
-                                    src_kf = self.state.raw_field(
-                                        scope, context, s_obj, key(k_obj.value)
-                                    )
-                                    for dst_obj in dst_objs:
-                                        dst_kf = self.state.raw_field(
-                                            scope, context, dst_obj, key(k_obj.value)
+                                def copy_keys(
+                                    s_obj: DictObject = src_obj,
+                                    k_ctx: "Ctx[Any]" = keys_field,
+                                ) -> None:
+                                    dst_objs = list(self.state.get_points_to(dst_ctx))
+                                    if not dst_objs:
+                                        return
+                                    for k_obj in self.state.get_points_to(k_ctx):
+                                        if not isinstance(k_obj, ConstantObject) or not isinstance(
+                                            k_obj.value, (str, int, float, bool)
+                                        ):
+                                            continue
+                                        src_kf = self.state.raw_field(
+                                            scope, context, s_obj, key(k_obj.value)
                                         )
-                                        self.state._add_var_points_flow(src_kf, dst_kf)
+                                        for dst_obj in dst_objs:
+                                            edge_id = (s_obj, dst_obj, k_obj.value)
+                                            if edge_id in wired_keys:
+                                                continue
+                                            if isinstance(dst_obj, DictViewObject):
+                                                wired_keys.add(edge_id)
+                                                if isinstance(k_obj.value, str):
+                                                    dst_af = self.state.raw_field(
+                                                        scope,
+                                                        context,
+                                                        dst_obj.instance,
+                                                        attr(k_obj.value),
+                                                    )
+                                                    self.state._add_var_points_flow(src_kf, dst_af)
+                                                    if not is_dunder_name(k_obj.value):
+                                                        self.state.register_named_attr_writer(
+                                                            dst_obj.instance, dst_af
+                                                        )
+                                            else:
+                                                wired_keys.add(edge_id)
+                                                dst_kf = self.state.raw_field(
+                                                    scope, context, dst_obj, key(k_obj.value)
+                                                )
+                                                self.state._add_var_points_flow(src_kf, dst_kf)
+                                                self.state._add_var_points_flow(
+                                                    src_kf,
+                                                    self.state.raw_field(
+                                                        scope, context, dst_obj, elem()
+                                                    ),
+                                                )
 
-                            self.state.dependencies.subscribe(
-                                ("dict-update-known-keys", scope, context, call, src_idx, src_obj),
-                                (keys_field, dst_ctx),
-                                copy_keys,
-                                run_initial=True,
+                                self.state.dependencies.subscribe(
+                                    (
+                                        "dict-update-known-keys",
+                                        scope,
+                                        context,
+                                        call,
+                                        src_idx,
+                                        src_obj,
+                                    ),
+                                    (keys_field, dst_ctx),
+                                    copy_keys,
+                                    run_initial=True,
+                                )
+
+                            is_precise_src = src_obj in self.state._precise_container_objects
+                            src_unk_field = elem_only() if is_precise_src else elem()
+                            src_unk_ctx = self.state.raw_field(
+                                scope, context, src_obj, src_unk_field
                             )
+                            src_keys_ctx = self.state.raw_field(
+                                scope, context, src_obj, dict_keys()
+                            )
+                            for dst_obj in self.state.get_points_to(dst_ctx):
+                                pair = (src_obj, dst_obj)
+                                if isinstance(dst_obj, DictViewObject):
+                                    if pair in subscribed_view_unknown:
+                                        continue
+                                    subscribed_view_unknown.add(pair)
+
+                                    def sync_view_dynamic(
+                                        s_unk: "Ctx[Any]" = src_unk_ctx,
+                                        inst: "AbstractObject" = dst_obj.instance,
+                                    ) -> None:
+                                        if not self.state.get_points_to(s_unk):
+                                            return
+                                        dyn_field = self.state.activate_dynamic_attr_writer(
+                                            scope, context, inst
+                                        )
+                                        self.state._add_var_points_flow(s_unk, dyn_field)
+
+                                    self.state.dependencies.subscribe(
+                                        (
+                                            "dict-update-view-dyn",
+                                            scope,
+                                            context,
+                                            call,
+                                            src_idx,
+                                            src_obj,
+                                            dst_obj,
+                                        ),
+                                        (src_unk_ctx,),
+                                        sync_view_dynamic,
+                                        run_initial=True,
+                                    )
+                                else:
+                                    if pair in wired_unknown:
+                                        continue
+                                    wired_unknown.add(pair)
+                                    self.state._add_var_points_flow(
+                                        src_keys_ctx,
+                                        self.state.raw_field(scope, context, dst_obj, dict_keys()),
+                                    )
+                                    self.state._add_var_points_flow(
+                                        src_unk_ctx,
+                                        self.state.raw_field(scope, context, dst_obj, elem()),
+                                    )
+                                    self.state._add_var_points_flow(
+                                        src_unk_ctx,
+                                        self.state.raw_field(scope, context, dst_obj, elem_only()),
+                                    )
 
                     self.state.dependencies.subscribe(
                         ("dict-update-known-key-sources", scope, context, call, src_idx),
                         (src_var_ctx, recv_ctx),
                         sync_known_keys,
                         run_initial=True,
-                    )
-                    key_tmp = self._make_temp_var(f"dict_update_key_{src_idx}", call)
-                    val_tmp = self._make_temp_var(f"dict_update_val_{src_idx}", call)
-                    solver.add_constraint(
-                        scope,
-                        context,
-                        LoadConstraint(base=src_var, field=dict_keys(), target=key_tmp),
-                    )
-                    solver.add_constraint(
-                        scope,
-                        context,
-                        StoreConstraint(base=recv_var, field=dict_keys(), source=key_tmp),
-                    )
-                    solver.add_constraint(
-                        scope,
-                        context,
-                        LoadConstraint(base=src_var, field=elem(), target=val_tmp),
-                    )
-                    solver.add_constraint(
-                        scope,
-                        context,
-                        StoreConstraint(base=recv_var, field=elem(), source=val_tmp),
-                    )
-                    solver.add_constraint(
-                        scope,
-                        context,
-                        StoreConstraint(base=recv_var, field=elem_only(), source=val_tmp),
                     )
                 if any(not isinstance(obj, DictObject) for obj in points):
                     self._install_pair_unpacking(
@@ -2278,6 +2347,25 @@ class BuiltinAPIHandler:
 
         return constraints
 
+    def _alloc_precise_tuple(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        target_var: "Variable",
+        alloc_stmt,
+    ) -> Optional["Constraint"]:
+        """Allocate a tuple with complete positional ``key(i)`` cells."""
+        alloc_site = AllocSite(stmt=alloc_stmt, kind=AllocKind.TUPLE)
+        if self._solver is not None:
+            tuple_obj = TupleObject(context, alloc_site)
+            target_ctx = self.state.get_variable(scope, context, target_var)
+            self._solver.handle_new_points_to(
+                target_ctx, scope, PointsToSet.singleton(tuple_obj, arena=self.state.arena)
+            )
+            self.state._precise_container_objects.add(tuple_obj)
+            return None
+        return AllocConstraint(target=target_var, alloc_site=alloc_site)
+
     def _handle_dict_items(
         self,
         scope: "Scope",
@@ -2304,12 +2392,9 @@ class BuiltinAPIHandler:
                 alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.OBJECT)
                 constraints.append(AllocConstraint(target=call.target, alloc_site=alloc_site))
             tuple_var = self._make_temp_var("dict_items_tuple", call)
-            constraints.append(
-                AllocConstraint(
-                    target=tuple_var,
-                    alloc_site=AllocSite(stmt=call.stmt, kind=AllocKind.TUPLE),
-                )
-            )
+            alloc_constraint = self._alloc_precise_tuple(scope, context, tuple_var, call.stmt)
+            if alloc_constraint is not None:
+                constraints.append(alloc_constraint)
             constraints.append(
                 StoreConstraint(
                     base=call.target,
@@ -2927,17 +3012,14 @@ class BuiltinAPIHandler:
         """
         constraints = []
 
-        if call.target and len(call.args) == 1:
+        if call.target and len(call.args) >= 1:
             # Create enumerate iterator
             alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.OBJECT)
             constraints.append(AllocConstraint(target=call.target, alloc_site=alloc_site))
             tuple_var = self._make_temp_var("enumerate_tuple", call)
-            constraints.append(
-                AllocConstraint(
-                    target=tuple_var,
-                    alloc_site=AllocSite(stmt=call.stmt, kind=AllocKind.TUPLE),
-                )
-            )
+            alloc_constraint = self._alloc_precise_tuple(scope, context, tuple_var, call.stmt)
+            if alloc_constraint is not None:
+                constraints.append(alloc_constraint)
             constraints.append(
                 StoreConstraint(
                     base=call.target,
@@ -3008,12 +3090,18 @@ class BuiltinAPIHandler:
             alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.OBJECT)
             constraints.append(AllocConstraint(target=call.target, alloc_site=alloc_site))
             tuple_var = self._make_temp_var("zip_tuple", call)
-            constraints.append(
-                AllocConstraint(
-                    target=tuple_var,
-                    alloc_site=AllocSite(stmt=call.stmt, kind=AllocKind.TUPLE),
+            has_starred = any(call.starred)
+            if has_starred:
+                constraints.append(
+                    AllocConstraint(
+                        target=tuple_var,
+                        alloc_site=AllocSite(stmt=call.stmt, kind=AllocKind.TUPLE),
+                    )
                 )
-            )
+            else:
+                alloc_constraint = self._alloc_precise_tuple(scope, context, tuple_var, call.stmt)
+                if alloc_constraint is not None:
+                    constraints.append(alloc_constraint)
             constraints.append(
                 StoreConstraint(
                     base=call.target,
@@ -3021,7 +3109,6 @@ class BuiltinAPIHandler:
                     source=tuple_var,
                 )
             )
-            has_starred = any(call.starred)
             for idx, (iterable_var, is_starred) in enumerate(call.iter_args()):
                 if is_starred:
                     outer_var = self._make_temp_var(f"zip_star_outer_{idx}", call)
@@ -3457,18 +3544,21 @@ class BuiltinAPIHandler:
             return []
         key_var = self._make_temp_var("popitem_key", call)
         val_var = self._make_temp_var("popitem_val", call)
-        return [
-            AllocConstraint(
-                target=call.target,
-                alloc_site=AllocSite(stmt=call.stmt, kind=AllocKind.TUPLE),
-            ),
-            LoadConstraint(base=method_obj.receiver_var, field=dict_keys(), target=key_var),
-            LoadConstraint(base=method_obj.receiver_var, field=elem(), target=val_var),
-            StoreConstraint(base=call.target, field=key(0), source=key_var),
-            StoreConstraint(base=call.target, field=key(1), source=val_var),
-            StoreConstraint(base=call.target, field=elem(), source=key_var),
-            StoreConstraint(base=call.target, field=elem(), source=val_var),
-        ]
+        constraints: List["Constraint"] = []
+        alloc_constraint = self._alloc_precise_tuple(scope, context, call.target, call.stmt)
+        if alloc_constraint is not None:
+            constraints.append(alloc_constraint)
+        constraints.extend(
+            [
+                LoadConstraint(base=method_obj.receiver_var, field=dict_keys(), target=key_var),
+                LoadConstraint(base=method_obj.receiver_var, field=elem(), target=val_var),
+                StoreConstraint(base=call.target, field=key(0), source=key_var),
+                StoreConstraint(base=call.target, field=key(1), source=val_var),
+                StoreConstraint(base=call.target, field=elem(), source=key_var),
+                StoreConstraint(base=call.target, field=elem(), source=val_var),
+            ]
+        )
+        return constraints
 
     def _handle_dict_fromkeys(
         self,
@@ -5808,6 +5898,34 @@ class BuiltinAPIHandler:
             )
         constraints.extend(self._handle_async_generator_next(scope, context, call, method_obj))
         return constraints
+
+    def _handle_async_generator_close(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        method_obj: "BuiltinMethodObject",
+    ) -> List["Constraint"]:
+        """Model ``async_generator.aclose()`` returning an awaitable yielding ``None``."""
+        if not call.target:
+            return []
+        none_var = self._make_temp_var("async_generator_close_none", call)
+        none_ctx = self.state.get_variable(scope, context, none_var)
+        none_obj = ConstantObject(context, AllocSite(call.stmt, AllocKind.CONSTANT), None)
+        self.state._worklist.add(
+            (
+                scope,
+                self.state.normal_node(none_ctx),
+                PointsToSet.singleton(none_obj, arena=self.state.arena),
+            )
+        )
+        return [
+            AllocConstraint(
+                target=call.target,
+                alloc_site=AllocSite(stmt=call.stmt, kind=AllocKind.COROUTINE),
+            ),
+            StoreConstraint(base=call.target, field=attr("$await_result"), source=none_var),
+        ]
 
 
 # Maintain backward compatibility with old BuiltinSummaryManager

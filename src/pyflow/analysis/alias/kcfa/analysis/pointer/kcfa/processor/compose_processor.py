@@ -36,6 +36,7 @@ class ComposeProcessor(Processor):
             "handle_pts",
             "handle_new_points_to",
             "handle_field_read",
+            "handle_dunder_read",
         )
         for hook_name in hook_names:
             base_impl = getattr(Processor, hook_name)
@@ -117,6 +118,12 @@ class ComposeProcessor(Processor):
 
     def handle_field_read(self, solver, scope, context, base_obj, field, target) -> bool:
         for method in self._handle_field_read_handlers:
+            if method(solver, scope, context, base_obj, field, target):
+                return True
+        return False
+
+    def handle_dunder_read(self, solver, scope, context, base_obj, field, target) -> bool:
+        for method in self._handle_dunder_read_handlers:
             if method(solver, scope, context, base_obj, field, target):
                 return True
         return False

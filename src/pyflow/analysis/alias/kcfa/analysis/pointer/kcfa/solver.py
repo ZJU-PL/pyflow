@@ -477,6 +477,8 @@ class PointerSolver:
         self._hydrated_dynamic_attr_written: Set[Any] = set()
         self._hydrated_populated_protocol_fields: Set[Any] = set()
         self._hydrated_precise_containers: Set[Any] = set()
+        self._hydrated_sequence_copy_sources: Set[Any] = set()
+        self._hydrated_sequence_copy_indices: Dict[Any, Set[int]] = defaultdict(set)
         self._hydrated_internal_scope_keys: Set[Any] = set()
         self._hydrated_obj_scope_keys: Set[Any] = set()
         self._hydrated_cell_var_keys: Set[Any] = set()
@@ -3497,6 +3499,27 @@ class PointerSolver:
             if track_hydrated:
                 self._hydrated_precise_containers.update(payload.precise_container_objects)
 
+        for seq_obj, src_entry in payload.sequence_copy_sources.items():
+            state._sequence_copy_sources[seq_obj] = src_entry
+            if track_hydrated:
+                self._hydrated_sequence_copy_sources.add(seq_obj)
+            src_scope, src_context, src_var, _elem_var = src_entry
+            src_ctx = state.get_variable(src_scope, src_context, src_var)
+            state.dependencies.subscribe(
+                ("hydrated-seq-copy", seq_obj),
+                (src_ctx,),
+                lambda s=seq_obj: state.sync_sequence_copy_sources(s),
+                run_initial=False,
+            )
+
+        for seq_obj, indices in payload.sequence_copy_indices.items():
+            state._sequence_copy_indices[seq_obj].update(indices)
+            if track_hydrated:
+                self._hydrated_sequence_copy_indices[seq_obj].update(indices)
+
+        for seq_obj in payload.sequence_copy_sources.keys() | payload.sequence_copy_indices.keys():
+            state.sync_sequence_copy_sources(seq_obj)
+
         for obj in payload.dynamic_attr_written:
             state._activate_dynamic_attr_obj(obj)
             if track_hydrated:
@@ -5151,6 +5174,25 @@ class PointerSolver:
                 return default, default_factory, init, kw_only
         return value, None, init, kw_only
 
+    @staticmethod
+    def _dataclass_annotation_terminal(annotation: Optional[ast.expr]) -> str:
+        """Return the outermost terminal name (e.g. ``ClassVar`` or ``InitVar``)."""
+        if annotation is None:
+            return ""
+        expr: ast.expr = annotation
+        if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+            try:
+                expr = ast.parse(expr.value, mode="eval").body
+            except SyntaxError:
+                return ""
+        while isinstance(expr, ast.Subscript):
+            expr = expr.value
+        if isinstance(expr, ast.Name):
+            return expr.id
+        if isinstance(expr, ast.Attribute):
+            return expr.attr
+        return ""
+
     def _dataclass_field_specs(self, class_obj: ClassObject):
         """Collect dataclass fields in MRO order, including inherited fields."""
         owners = [class_obj]
@@ -5230,10 +5272,10 @@ class PointerSolver:
                 name = node.target.id
                 if name in seen:
                     continue
-                annotation = ast.unparse(node.annotation) if node.annotation is not None else ""
-                if annotation.startswith(("ClassVar", "typing.ClassVar")):
+                terminal = self._dataclass_annotation_terminal(node.annotation)
+                if terminal == "ClassVar":
                     continue
-                is_initvar = annotation.startswith("InitVar")
+                is_initvar = terminal == "InitVar"
                 seen.add(name)
                 value = node.value if node.value is not None else assigned_values.get(name)
                 default, factory, init, kw_only = self._dataclass_field_defaults(value)
@@ -5640,15 +5682,15 @@ class PointerSolver:
             if source is None and name in keywords:
                 source = keywords[name]
             if spec.get("initvar"):
+                temp = Variable(
+                    name=f"$dataclass_initvar@{stable_token(class_obj)}:{name}",
+                    kind=VariableKind.TEMPORARY,
+                )
+                temp_ctx = self.state.get_variable(instance_scope, instance_ctx, temp)
+                initvar_vars.append(temp)
                 if source is not None:
-                    initvar_vars.append(source.content)
+                    self.state._add_var_points_flow(source, temp_ctx)
                 else:
-                    temp = Variable(
-                        name=f"$dataclass_initvar@{stable_token(class_obj)}:{name}",
-                        kind=VariableKind.TEMPORARY,
-                    )
-                    temp_ctx = self.state.get_variable(instance_scope, instance_ctx, temp)
-                    initvar_vars.append(temp)
                     defaults = self._dataclass_state_defaults(
                         class_obj,
                         name,
@@ -5900,15 +5942,9 @@ class PointerSolver:
             )
             return True
 
-        if has_custom_new and init_invalid:
-            # A foreign __new__ result remains a successful class-call result,
-            # but C/subclass results must not pass an invalid __init__.
-            self._unknown_tracker.record(
-                UnknownKind.INVALID_CALL,
-                str(call.call_site),
-                "; ".join(init_bindings[0].diagnostics) or "invalid constructor __init__ arguments",
-                context=class_obj.ir.get_qualname(),
-            )
+        # Defer recording invalid __init__ under a custom __new__ until
+        # _guard_constructed_instances observes a constructed instance of
+        # ``class_obj`` (custom __new__ may return a foreign value instead).
 
         def init_may_return_none(func_ir):
             returns = []
@@ -6139,12 +6175,26 @@ class PointerSolver:
             except Exception:
                 return False
 
-        guard = GuardNode(
-            lambda edge, pts: PointsToSet.from_objects(
-                [obj for obj in pts if is_constructed_class_instance(obj)],
+        invalid_init_recorded = False
+
+        def _guard_constructed_instances(edge, pts):
+            nonlocal invalid_init_recorded
+            constructed = [obj for obj in pts if is_constructed_class_instance(obj)]
+            if constructed and has_custom_new and init_invalid and not invalid_init_recorded:
+                invalid_init_recorded = True
+                self._unknown_tracker.record(
+                    UnknownKind.INVALID_CALL,
+                    str(call.call_site),
+                    "; ".join(init_bindings[0].diagnostics)
+                    or "invalid constructor __init__ arguments",
+                    context=class_obj.ir.get_qualname(),
+                )
+            return PointsToSet.from_objects(
+                constructed,
                 arena=self.state.arena,
             )
-        )
+
+        guard = GuardNode(_guard_constructed_instances)
         self.state._add_points_flow_edge(
             PointerFlowEdge(NormalNode(ctx_new_result_var), guard, PointerFlowKind.NORMAL)
         )

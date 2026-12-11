@@ -38,7 +38,7 @@ from .object import *
 from .variable import VariableFactory, VariableKind, FieldAccess, Variable
 from .context import CallSite, Ctx, AbstractContext, Scope
 from .constraints import ConstraintManager, Constraint, InheritanceConstraint, AllocConstraint
-from .heap_model import HeapModel, Field, FieldKind, attr, dynamic_attr
+from .heap_model import HeapModel, Field, FieldKind, attr, dynamic_attr, elem_only, key
 from .pointer_flow_graph import (
     PointerFlowGraph,
     NormalNode,
@@ -177,6 +177,13 @@ _BUILTIN_METHODS_BY_TYPE: Dict[str, FrozenSet[str]] = {
             "seek",
             "tell",
             "truncate",
+            "isatty",
+            "fileno",
+            "readable",
+            "writable",
+            "seekable",
+            "reconfigure",
+            "detach",
             "__enter__",
             "__exit__",
             "__iter__",
@@ -530,6 +537,13 @@ class PointerAnalysisState:
         #: fallback until a mutation introduces an elem-only value.
         self._precise_container_objects: Set["AbstractObject"] = set()
         self._precise_container_targets: Set["Ctx[Variable]"] = set()
+        self._sequence_copy_sources: Dict[
+            "AbstractObject", Tuple["Scope", "AbstractContext", "Variable", "Variable"]
+        ] = {}
+        self._sequence_copy_indices: Dict["AbstractObject", Set[int]] = defaultdict(set)
+        self._sequence_copy_wired: Set[Tuple["AbstractObject", "AbstractObject", int]] = set()
+        self._sequence_copy_precise_wired: Set[Tuple["AbstractObject", "AbstractObject"]] = set()
+        self._sequence_copy_elem_only_wired: Set["AbstractObject"] = set()
         self._module_globals_dicts: Dict["Scope", "AbstractObject"] = {}
         self._effective_base_sequences = defaultdict(set)
         self._class_variants = defaultdict(set)
@@ -910,6 +924,74 @@ class PointerAnalysisState:
         if not points_to.is_empty():
             may_exist = True
         return AttributePresence(may_exist, must_exist, points_to)
+
+    def sync_sequence_copy_sources(self, seq_obj: "AbstractObject") -> None:
+        """Synchronize positional ``key(i)`` and fallback ``elem_only()`` edges for ``seq_obj``."""
+        entry = self._sequence_copy_sources.get(seq_obj)
+        if entry is None:
+            return
+        src_scope, src_context, src_var, elem_var = entry
+        src_ctx = self.get_variable(src_scope, src_context, src_var)
+        elem_ctx = self.get_variable(src_scope, src_context, elem_var)
+        seq_elem_only = self.get_field(src_scope, src_context, seq_obj, elem_only())
+        indices = list(self._sequence_copy_indices.get(seq_obj, ()))
+        for src_obj in self.get_points_to(src_ctx):
+            is_precise_seq = (
+                isinstance(src_obj, (ListObject, TupleObject))
+                and src_obj in self._precise_container_objects
+            )
+            if not is_precise_seq:
+                if seq_obj not in self._sequence_copy_elem_only_wired:
+                    self._sequence_copy_elem_only_wired.add(seq_obj)
+                    self._add_var_points_flow(elem_ctx, seq_elem_only)
+                continue
+            precise_pair = (seq_obj, src_obj)
+            if precise_pair not in self._sequence_copy_precise_wired:
+                self._sequence_copy_precise_wired.add(precise_pair)
+                src_elem_only = self.get_field(src_scope, src_context, src_obj, elem_only())
+                self._add_var_points_flow(src_elem_only, seq_elem_only)
+            for idx in indices:
+                edge_key = (seq_obj, src_obj, idx)
+                if edge_key in self._sequence_copy_wired:
+                    continue
+                self._sequence_copy_wired.add(edge_key)
+                if src_obj in self._sequence_copy_sources:
+                    self.ensure_sequence_copy_index(src_obj, idx)
+                src_key = self.get_field(src_scope, src_context, src_obj, key(idx))
+                dst_key = self.get_field(src_scope, src_context, seq_obj, key(idx))
+                self._add_var_points_flow(src_key, dst_key)
+
+    def ensure_sequence_copy_index(self, seq_obj: "AbstractObject", index: int) -> None:
+        """Demand-propagate positional ``key(index)`` across ``list(src)``/``tuple(src)`` copies."""
+        pending = [seq_obj]
+        seen = set()
+        while pending:
+            cur = pending.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            entry = self._sequence_copy_sources.get(cur)
+            if entry is None:
+                continue
+            self._sequence_copy_indices[cur].add(index)
+            src_scope, src_context, src_var, _elem_var = entry
+            src_ctx = self.get_variable(src_scope, src_context, src_var)
+            dst_key = self.get_field(src_scope, src_context, cur, key(index))
+            for src_obj in self.get_points_to(src_ctx):
+                if (
+                    isinstance(src_obj, (ListObject, TupleObject))
+                    and src_obj in self._precise_container_objects
+                ):
+                    edge_key = (cur, src_obj, index)
+                    if edge_key not in self._sequence_copy_wired:
+                        self._sequence_copy_wired.add(edge_key)
+                        src_key = self.get_field(src_scope, src_context, src_obj, key(index))
+                        self._add_var_points_flow(src_key, dst_key)
+                    if (
+                        src_obj in self._sequence_copy_sources
+                        and index not in self._sequence_copy_indices.get(src_obj, ())
+                    ):
+                        pending.append(src_obj)
 
     def record_class_slots(self, class_obj: "ClassObject", names: Iterable[str]) -> None:
         """Record a resolved fixed slot layout for a class."""

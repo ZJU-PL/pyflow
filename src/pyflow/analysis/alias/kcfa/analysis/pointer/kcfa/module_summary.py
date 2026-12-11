@@ -158,6 +158,8 @@ class SCCSummaryPayload:
     query_var_reg_buckets: Tuple[Tuple[Any, Dict[Any, Any]], ...] = field(default_factory=tuple)
     field_ctx_cache_entries: Dict[Any, Any] = field(default_factory=dict)
     super_vars: FrozenSet[Any] = field(default_factory=frozenset)
+    sequence_copy_sources: Dict[Any, Tuple[Any, Any, Any, Any]] = field(default_factory=dict)
+    sequence_copy_indices: Dict[Any, FrozenSet[int]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

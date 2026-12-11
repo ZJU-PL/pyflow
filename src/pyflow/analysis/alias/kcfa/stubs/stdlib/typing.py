@@ -100,10 +100,12 @@ class TypeVarTuple:
 
 
 class Generic:
-    pass
+    @classmethod
+    def __class_getitem__(cls, params):
+        return cls
 
 
-class Protocol:
+class Protocol(Generic):
     pass
 
 

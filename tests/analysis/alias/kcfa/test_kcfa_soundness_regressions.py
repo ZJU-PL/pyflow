@@ -3025,3 +3025,37 @@ c_slice = CustomSlicer()[1:2]
     assert any("Tag2()" in obj for obj in _points(res, "t_slice_0"))
     assert any("Tag1()" in obj for obj in _points(res, "c_slice"))
     assert any("AllocKind.FLOAT" in obj for obj in _points(res, "f_val"))
+
+
+def test_precise_kwargs_unpacking_and_forwarding_no_smearing() -> None:
+    res = PointerAnalysis("""
+class ConvMarker: pass
+class DynMarker: pass
+class DefaultMarker: pass
+
+def target(name=None, converter=None, default=DefaultMarker()):
+    return converter, default
+
+def middle(*args, **kwargs):
+    return target(*args, **kwargs)
+
+def outer(*args, **kwargs):
+    return middle(*args, **kwargs)
+
+out_conv, out_default = outer("port", converter=ConvMarker())
+
+dyn = {}
+key_name = input()
+dyn[key_name] = DynMarker()
+dyn_conv, dyn_default = target(**dyn)
+""").run()
+
+    assert res.complete is True
+    assert not [u for u in res.unknown_details() if u.get("kind") == "invalid_call"]
+    conv_pts = _points(res, "out_conv")
+    default_pts = _points(res, "out_default")
+    assert any("ConvMarker" in obj for obj in conv_pts)
+    assert not any("ConvMarker" in obj for obj in default_pts)
+    assert any("DefaultMarker" in obj for obj in default_pts)
+    assert any("DynMarker" in obj for obj in _points(res, "dyn_conv"))
+    assert any("DynMarker" in obj for obj in _points(res, "dyn_default"))

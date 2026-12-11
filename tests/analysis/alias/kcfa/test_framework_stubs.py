@@ -936,3 +936,99 @@ def test_extract_alias_spec_from_package(tmp_path: Path) -> None:
     mod = spec["modules"]["samplelib"]
     assert mod["classes"]["Service"]["context_manager"] == "self"
     assert mod["functions"]["connect"]["target_class"] == "Service"
+
+
+def test_pydantic_field_and_private_attr_isolation() -> None:
+    result = PointerAnalysis("""
+from pydantic import BaseModel, Field, PrivateAttr
+
+class ToolBox:
+    def run_tool(self):
+        return "tool"
+
+class ModelClient:
+    def complete(self):
+        return "client"
+
+class PrivState:
+    pass
+
+class Agent(BaseModel):
+    tools: ToolBox = Field(default_factory=ToolBox)
+    client: ModelClient = Field(default_factory=ModelClient)
+    _state: PrivState = PrivateAttr(default_factory=PrivState)
+
+class SubAgent(BaseModel):
+    tools: ToolBox = Field(default_factory=ToolBox)
+
+a = Agent()
+t = a.tools
+c = a.client
+s = a._state
+sub_t = SubAgent().tools
+""").run()
+
+    assert result.complete
+    assert not [u for u in result.unknown_details() if u.get("kind") == "invalid_call"]
+    t_pts = _points(result, "t")
+    c_pts = _points(result, "c")
+    s_pts = _points(result, "s")
+    sub_t_pts = _points(result, "sub_t")
+    assert any("ToolBox" in obj for obj in t_pts)
+    assert not any("ModelClient" in obj or "PrivState" in obj for obj in t_pts)
+    assert any("ModelClient" in obj for obj in c_pts)
+    assert not any("ToolBox" in obj or "PrivState" in obj for obj in c_pts)
+    assert any("PrivState" in obj for obj in s_pts)
+    assert not any("ToolBox" in obj or "ModelClient" in obj for obj in s_pts)
+    assert any("ToolBox" in obj for obj in sub_t_pts)
+    assert not any("ModelClient" in obj for obj in sub_t_pts)
+
+
+def test_fastapi_depends_injected_parameters_and_multi_arity(tmp_path: Path) -> None:
+    result = PointerAnalysis("""
+from typing import Annotated
+from fastapi import Depends, FastAPI, Request
+
+class AuthState:
+    pass
+
+class DBConn:
+    pass
+
+auth_state = AuthState()
+db_conn = DBConn()
+
+def get_db():
+    return db_conn
+
+def get_auth_manager(request: Request):
+    return auth_state
+
+def _simple_auth() -> bool:
+    return True
+
+flag = True
+if flag:
+    def authenticated(
+        _simple_authentication: Annotated[bool, Depends(_simple_auth)],
+    ) -> bool:
+        return _simple_authentication
+else:
+    def authenticated() -> bool:
+        return True
+
+def use_db(db=Depends(get_db)):
+    return db
+
+mgr = Depends(get_auth_manager)
+auth_res = Depends(authenticated)
+db_res = use_db()
+""").run()
+
+    assert result.complete
+    assert not [u for u in result.unknown_details() if u.get("kind") == "invalid_call"]
+    assert any("AuthState" in obj for obj in _points(result, "mgr"))
+    assert result.points_to("auth_res")
+    db_pts = _points(result, "db_res")
+    assert any("DBConn" in obj for obj in db_pts)
+    assert not any("fastapi.Depends." in obj for obj in db_pts)

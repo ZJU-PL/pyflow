@@ -821,3 +821,353 @@ def test_project_builtin_type_nonidentifier_root_eval_syntax_and_runner_stubs(
             inst = Orig()
         """)).run()
     assert cyclic_result.points_to("inst")
+
+
+def test_kwargs_and_sequence_unpacking_preserve_key_precision_and_soundness() -> None:
+    result = PointerAnalysis(textwrap.dedent("""
+            class DefaultTag:
+                pass
+
+            class NoiseTag:
+                pass
+
+            class KeyTag:
+                pass
+
+            class ValTag:
+                pass
+
+            class ExtraTag:
+                pass
+
+            def read_kw(**kwargs):
+                return kwargs.get("default")
+
+            kw_res = read_kw(default=DefaultTag(), other=NoiseTag())
+            extra = {"default": ExtraTag()}
+            kw_dstar_res = read_kw(other=NoiseTag(), **extra)
+
+            mapping = {KeyTag(): ValTag()}
+            for item_k, item_v in mapping.items():
+                pass
+
+            for enum_idx, enum_item in enumerate([ValTag()], 1):
+                pass
+
+            for zip_l, zip_r in zip([KeyTag()], [ValTag()]):
+                pass
+
+            last_via_neg = next(iter(mapping.items()))[-1]
+        """)).run()
+
+    assert result.complete
+    assert any("DefaultTag()" in obj for obj in _points(result, "kw_res"))
+    assert not any("NoiseTag()" in obj for obj in _points(result, "kw_res"))
+    assert any("ExtraTag()" in obj for obj in _points(result, "kw_dstar_res"))
+
+    assert any("KeyTag()" in obj for obj in _points(result, "item_k"))
+    assert not any("ValTag()" in obj for obj in _points(result, "item_k"))
+    assert any("ValTag()" in obj for obj in _points(result, "item_v"))
+    assert not any("KeyTag()" in obj for obj in _points(result, "item_v"))
+
+    assert any("ValTag()" in obj for obj in _points(result, "enum_item"))
+    assert not any("ValTag()" in obj for obj in _points(result, "enum_idx"))
+
+    assert any("KeyTag()" in obj for obj in _points(result, "zip_l"))
+    assert not any("ValTag()" in obj for obj in _points(result, "zip_l"))
+    assert any("ValTag()" in obj for obj in _points(result, "zip_r"))
+    assert not any("KeyTag()" in obj for obj in _points(result, "zip_r"))
+
+    assert any("KeyTag()" in obj for obj in _points(result, "last_via_neg"))
+    assert any("ValTag()" in obj for obj in _points(result, "last_via_neg"))
+
+
+def test_getattr_mro_guard_fstring_dunders_and_custom_new_foreign_return() -> None:
+    result = PointerAnalysis(textwrap.dedent("""
+            import functools
+
+            class MissingAttrTag:
+                pass
+
+            class Target:
+                def __repr__(self):
+                    return "Target"
+
+                def __str__(self):
+                    return "Target"
+
+                def write(self, data):
+                    return data
+
+                def flush(self):
+                    return None
+
+            class Wrapper:
+                def __init__(self, inner):
+                    self._inner = inner
+
+                def flush(self):
+                    return self._inner.flush()
+
+                def __getattr__(self, name):
+                    if name == "dynamic_only":
+                        return MissingAttrTag()
+                    return getattr(self._inner, name)
+
+            w = Wrapper(Target())
+            flushed = w.flush()
+            dyn = w.dynamic_only
+            formatted = f"{w}"
+
+            class DescriptorProxy:
+                def __new__(cls, func):
+                    return functools.partial(func)
+
+                def __init__(self, func, extra_required):
+                    self.func = func
+
+            def sample_fn():
+                return 1
+
+            proxy = DescriptorProxy(sample_fn)
+        """)).run()
+
+    assert result.complete
+    assert not [d for d in result.unknown_details() if d.get("kind") == "invalid_call"]
+    assert any("MissingAttrTag()" in obj for obj in _points(result, "dyn"))
+    assert _points(result, "formatted")
+
+
+def test_stdlib_and_project_root_imports_from_top100_findings(tmp_path: Path) -> None:
+    root_init = tmp_path / "__init__.py"
+    core_dir = tmp_path / "core"
+    core_dir.mkdir()
+    (core_dir / "__init__.py").write_text("", encoding="utf-8")
+    (core_dir / "mod.py").write_text(
+        "class RootImportTag:\n    pass\nTAG = RootImportTag()\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "native_ext.pyx").write_text("def fast(): pass\n", encoding="utf-8")
+    ns_pkg = tmp_path / "nspkg"
+    ns_pkg.mkdir()
+    (ns_pkg / "__init__.py").write_text(
+        "__path__ = __import__('pkgutil').extend_path(__path__, __name__)\n",
+        encoding="utf-8",
+    )
+
+    root_init.write_text(
+        textwrap.dedent("""
+            import argparse
+            import ctypes
+            import importlib.machinery
+            import ssl
+            import sys
+            from pathlib import Path
+            from typing import Generic, TypeVar
+            import torch.nn.utils as nn_utils
+            from torch.nn.utils import weight_norm
+            from torch.nn.utils.rnn import pack_padded_sequence
+
+            from .core.mod import TAG
+            import native_ext
+            from nspkg.remote_sub import RemoteThing
+
+            T = TypeVar("T")
+
+            class Box(Generic[T]):
+                pass
+
+            box_alias = Box[int]
+
+            parser = argparse.ArgumentParser()
+            parser.add_argument("--root", type=Path, required=True)
+            args = parser.parse_args()
+            resolved_root = args.root.resolve()
+            root_exists = args.root.exists()
+
+            ctx = ssl.SSLContext(protocol=ssl.PROTOCOL_TLS_SERVER, verify_mode=ssl.CERT_NONE)
+            loaded = importlib.machinery.SourceFileLoader("demo_mod", "demo.py").load_module()
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+            class Entry(ctypes.Structure):
+                pass
+
+            pair_array = Entry * 2
+            inst = Entry(field=1)
+            ptr_t = ctypes.POINTER(ctypes.c_int)
+
+            class DummyModule:
+                pass
+
+            weighted = weight_norm(DummyModule())
+            packed = pack_padded_sequence([], [])
+            rel_tag = TAG
+        """),
+        encoding="utf-8",
+    )
+
+    result = PointerAnalysis.from_project(
+        root_init,
+        project_path=tmp_path,
+        max_import_depth=-1,
+    ).run()
+
+    assert not [d for d in result.unknown_details() if d.get("kind") == "invalid_call"]
+    assert not [d for d in result.unknown_details() if d.get("kind") == "import_not_found"]
+    assert any("RootImportTag()" in obj for obj in _points(result, "rel_tag"))
+    assert any("DummyModule()" in obj for obj in _points(result, "weighted"))
+    assert result.points_to("resolved_root")
+    assert result.points_to("packed")
+    assert result.points_to("loaded")
+    assert result.points_to("ctx")
+    assert result.points_to("pair_array")
+    assert result.points_to("inst")
+    assert result.points_to("ptr_t")
+    assert result.points_to("box_alias")
+
+
+def test_qualified_dataclass_initvar_and_shadowed_overloads():
+    result = PointerAnalysis(textwrap.dedent("""
+        import dataclasses as dc
+        import typing as t
+
+        class Extra:
+            pass
+
+        class Marker:
+            pass
+
+        @dc.dataclass
+        class Destination:
+            name: str
+            shared: t.ClassVar[int] = 1
+            args: dc.InitVar[tuple[str, ...]] = ()
+
+            def __post_init__(self, args: tuple[str, ...]):
+                self.captured = args
+
+        dest = Destination("out", args=(Extra(),))
+        captured = dest.captured
+
+        @t.overload
+        def format_tag(cls): ...
+
+        @t.overload
+        def format_tag(*, angular=None): ...
+
+        def format_tag(cls=None, *, angular=None):
+            return cls if cls is not None else Marker()
+
+        a = format_tag(Extra)
+        b = format_tag(angular=True)
+    """)).run()
+
+    assert not [d for d in result.unknown_details() if d.get("kind") == "invalid_call"]
+    assert any("Extra" in obj for obj in _points(result, "a"))
+    assert any("Marker" in obj for obj in _points(result, "b"))
+    assert result.points_to("captured")
+
+
+def test_file_methods_async_generator_close_and_dict_view_update():
+    result = PointerAnalysis(textwrap.dedent("""
+        import asyncio
+
+        class Payload:
+            pass
+
+        class Model:
+            def __init__(self, **data):
+                self.__dict__.update(data)
+
+            def model_dump(self):
+                return self.payload
+
+        m = Model(payload=Payload())
+        dumped = m.model_dump()
+        dyn_payload = getattr(m, "non_constant" if True else "payload")
+
+        class Unpacked:
+            def __init__(self, **data):
+                self.__dict__.update(**data)
+
+            def inspect(self):
+                return self.item
+
+        u = Unpacked(item=Payload())
+        unpacked_item = u.inspect()
+
+        fh = open("out.log", "w")
+        tty = fh.isatty()
+        fd = fh.fileno()
+        r_ok = fh.readable()
+        w_ok = fh.writable()
+        s_ok = fh.seekable()
+        fh.reconfigure(encoding="utf-8")
+        raw = fh.detach()
+
+        async def agen():
+            yield Payload()
+
+        async def drive():
+            g = agen()
+            closed = await g.aclose()
+            thrown = await g.athrow(RuntimeError("boom"))
+            return closed, thrown
+
+        loop_res = asyncio.run(drive())
+    """)).run()
+
+    assert not [d for d in result.unknown_details() if d.get("kind") == "unknown_builtin"]
+    assert not [d for d in result.unknown_details() if d.get("kind") == "invalid_call"]
+    assert any("Payload()" in obj for obj in _points(result, "dumped"))
+    assert any("Payload()" in obj for obj in _points(result, "dyn_payload"))
+    assert any("Payload()" in obj for obj in _points(result, "unpacked_item"))
+    assert result.points_to("loop_res")
+
+
+def test_dunder_protocol_avoids_unbound_class_or_dict_calls_and_isolates_threads():
+    result = PointerAnalysis(textwrap.dedent("""
+        import threading
+
+        class Item:
+            pass
+
+        def make_repr(cls):
+            def auto_repr(self):
+                return ""
+
+            cls.__repr__ = auto_repr
+            return cls
+
+        @make_repr
+        class Styled:
+            def __bool__(self):
+                return True
+
+        def inspect(flag):
+            x = Styled if flag else Styled()
+            return str(x), repr(x), f"{x!r}", (not x)
+
+        res_mixed = inspect(True)
+
+        seen_zero = []
+        seen_one = []
+
+        def worker_zero():
+            seen_zero.append(Item())
+
+        def worker_one(arg):
+            seen_one.append(arg)
+
+        t0 = threading.Thread(target=worker_zero, daemon=True)
+        t1 = threading.Thread(target=worker_one, args=(Item(),), daemon=True)
+        t0.start()
+        t1.start()
+        first_zero = seen_zero[0]
+        first_one = seen_one[0]
+    """)).run()
+
+    assert not [d for d in result.unknown_details() if d.get("kind") == "invalid_call"]
+    assert any("Item()" in obj for obj in _points(result, "first_zero"))
+    assert any("Item()" in obj for obj in _points(result, "first_one"))
+    assert result.points_to("res_mixed")

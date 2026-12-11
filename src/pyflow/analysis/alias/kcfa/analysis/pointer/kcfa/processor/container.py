@@ -159,6 +159,13 @@ class ContainerProcessor(Processor):
             return None
         return len(rval.elts)
 
+    @staticmethod
+    def _propagate_sequence_copy_index(state, base_objects: PointsToSet, index: int) -> None:
+        """Demand-propagate positional ``key(index)`` through ``list(src)``/``tuple(src)``."""
+        for obj in base_objects:
+            if obj in state._sequence_copy_sources:
+                state.ensure_sequence_copy_index(obj, index)
+
     def _add_negative_index_loads(
         self,
         solver: "PointerSolver",
@@ -220,6 +227,12 @@ class ContainerProcessor(Processor):
 
         constant_indices = [obj for obj in pts if isinstance(obj, ConstantObject)]
         for index_obj in constant_indices:
+            if (
+                isinstance(index_obj.value, int)
+                and not isinstance(index_obj.value, bool)
+                and index_obj.value >= 0
+            ):
+                self._propagate_sequence_copy_index(state, base_objects, index_obj.value)
             field = key(index_obj.value)
             solver.add_constraint(scope, scope.context, LoadConstraint(c.base, field, c.target))
             self._add_negative_index_loads(solver, scope, c, index_obj.value, base_objects)
@@ -355,10 +368,22 @@ class ContainerProcessor(Processor):
                         scope,
                         PointsToSet.singleton(int_obj, arena=state.arena),
                     )
+        unresolved_negative_index = any(
+            isinstance(idx.value, int)
+            and not isinstance(idx.value, bool)
+            and idx.value < 0
+            and any(
+                isinstance(base_obj, (ListObject, TupleObject))
+                and self._literal_sequence_length(base_obj) is None
+                for base_obj in base_objects
+            )
+            for idx in constant_indices
+        )
         precise = (
             bool(pts)
             and not has_slice_index
             and not non_slice_non_const
+            and not unresolved_negative_index
             and all(obj in state._precise_container_objects for obj in base_objects)
         )
         if precise:

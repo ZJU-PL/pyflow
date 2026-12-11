@@ -8,6 +8,7 @@ from torch import Tensor
 
 from torch.nn import functional as functional
 from torch.nn import init as init
+from torch.nn import utils as utils
 
 
 class Parameter(Tensor):
@@ -192,6 +193,7 @@ class ModuleDict(Module, dict):
 __all__ = [
     "functional",
     "init",
+    "utils",
     "Parameter",
     "Module",
     "Linear",

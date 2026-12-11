@@ -82,6 +82,39 @@ class AttributeResolver(Processor):
     """
 
     _READ_INTERCEPT_SKIP = {"__getattribute__", "__getattr__"}
+    # Attributes defined directly on ``object`` never fall back to instance
+    # ``__getattr__`` unless the class overrides ``__getattribute__``.
+    _OBJECT_OWNED_ATTRS = frozenset(
+        {
+            "__class__",
+            "__delattr__",
+            "__dir__",
+            "__doc__",
+            "__eq__",
+            "__format__",
+            "__ge__",
+            "__getattribute__",
+            "__getstate__",
+            "__gt__",
+            "__hash__",
+            "__init__",
+            "__init_subclass__",
+            "__le__",
+            "__lt__",
+            "__module__",
+            "__ne__",
+            "__new__",
+            "__reduce__",
+            "__reduce_ex__",
+            "__repr__",
+            "__setattr__",
+            "__sizeof__",
+            "__str__",
+            "__subclasshook__",
+            "__dict__",
+            "__weakref__",
+        }
+    )
     _WRITE_INTERCEPT_SKIP = {"__setattr__"}
     _DUNDER_GETATTRIBUTE = attr("__getattribute__")
     _DUNDER_GETATTR = attr("__getattr__")
@@ -113,6 +146,32 @@ class AttributeResolver(Processor):
         self._descriptor_magic_watchers = {}
         self._class_hierarchy_tuples: Dict[Tuple[ClassObject, str], TupleObject] = {}
         self._class_hierarchy_tuple_subscriptions: Set[Tuple[ClassObject, str]] = set()
+
+    def handle_dunder_read(
+        self,
+        solver: "PointerSolver",
+        scope: "Scope",
+        context: "AbstractContext",
+        base_obj: "AbstractObject",
+        field: Field,
+        target,
+    ) -> bool:
+        """Resolve Python special-method reads on ``base_obj.class_obj`` only."""
+        if field.kind is not FieldKind.ATTRIBUTE or not isinstance(base_obj, InstanceObject):
+            return False
+        state = solver.state
+        target_ctx = (
+            target if isinstance(target, Ctx) else state.get_variable(scope, context, target)
+        )
+        self._install_class_lookup(
+            solver,
+            scope,
+            base_obj.class_obj,
+            field,
+            target_ctx,
+            instance_obj=base_obj,
+        )
+        return True
 
     def handle_field_read(
         self,
@@ -204,6 +263,20 @@ class AttributeResolver(Processor):
                         )
                 return True
             self._install_class_lookup(solver, scope, base_obj, field, target_ctx)
+            if (
+                field.kind is FieldKind.ATTRIBUTE
+                and field.name
+                and field.name
+                not in {
+                    "__init__",
+                    "__new__",
+                    "__call__",
+                    "__getattribute__",
+                    "__setattr__",
+                    "__delattr__",
+                }
+            ):
+                self._install_metaclass_lookup(solver, scope, base_obj, field, target_ctx)
             if field.kind is FieldKind.ATTRIBUTE and field.name:
                 # A metaclass may intercept missing (or all) class attributes.
                 # Report the gap rather than returning an empty "complete" set.
@@ -446,6 +519,67 @@ class AttributeResolver(Processor):
                     ):
                         return True
         return False
+
+    def _install_metaclass_lookup(
+        self,
+        solver: "PointerSolver",
+        scope: "Scope",
+        class_obj: ClassObject,
+        field: Field,
+        target_ctx: "Ctx[Any]",
+    ) -> None:
+        """Expose metaclass attributes/operators (for example ``_CDataMeta.__mul__``) on classes."""
+        state = solver.state
+        class_scope = class_obj.container_scope
+        installed_metas: set = set()
+
+        def sync_metaclasses() -> None:
+            if field.name and self._class_mro_declares(solver, class_obj, field.name):
+                return
+            candidates = []
+            for variant in state.class_variants(class_obj):
+                meta_ref = variant.metaclass
+                if meta_ref.kind is TypeRefKind.USER and isinstance(meta_ref.target, ClassObject):
+                    candidates.append(meta_ref.target)
+            for meta_var in class_obj.metaclass_variables:
+                meta_ctx = state.get_variable(class_scope, class_scope.context, meta_var)
+                for meta_obj in state.get_points_to(meta_ctx):
+                    if isinstance(meta_obj, ClassObject):
+                        candidates.append(meta_obj)
+            for meta_obj in candidates:
+                if meta_obj in installed_metas:
+                    continue
+                installed_metas.add(meta_obj)
+                meta_binding = self._class_lookup_source(solver, meta_obj, field)
+                bind_guard = GuardNode(
+                    lambda _edge, pts, m=meta_obj: pts.bind_to_holder(m, class_obj)
+                )
+                state._add_points_flow_edge(
+                    PointerFlowEdge(meta_binding, bind_guard, PointerFlowKind.NORMAL)
+                )
+                state._add_points_flow_edge(
+                    PointerFlowEdge(
+                        bind_guard,
+                        state.normal_node(target_ctx),
+                        PointerFlowKind.NORMAL,
+                    )
+                )
+
+        sync_metaclasses()
+        state.dependencies.subscribe(
+            ("metaclass-attr-lookup-variants", class_obj, field, target_ctx),
+            (("class-variants", class_obj),),
+            sync_metaclasses,
+            run_initial=False,
+        )
+        for meta_var in class_obj.metaclass_variables:
+            meta_ctx = state.get_variable(class_scope, class_scope.context, meta_var)
+            state.dependencies.subscribe(
+                ("metaclass-attr-lookup", class_obj, field, target_ctx, meta_ctx),
+                (meta_ctx,),
+                sync_metaclasses,
+                run_initial=False,
+            )
 
     def _class_lookup_source(self, solver, class_obj, field):
         """Share raw class/MRO flow across read sites and bound receivers."""
@@ -1355,6 +1489,8 @@ class AttributeResolver(Processor):
     ) -> None:
         attr_field, attr_name = self._resolve_attr(constraint.attr)
         non_instances = []
+        target_name = getattr(constraint.target, "name", "")
+        skip_non_instances = target_name.startswith("$optional_callee@fstr_")
         for base_obj in pts:
             if isinstance(base_obj, InstanceObject):
                 self._apply_instance_attr_read(
@@ -1366,7 +1502,7 @@ class AttributeResolver(Processor):
                     target_var=constraint.target,
                     call_site=constraint.call_site,
                 )
-            else:
+            elif not skip_non_instances:
                 non_instances.append(base_obj)
         if non_instances:
             solver._apply_load(
@@ -1684,12 +1820,14 @@ class AttributeResolver(Processor):
             solver, class_obj, attr_field, install_class_and_descriptor_flow
         )
 
-        if attr_name not in self._READ_INTERCEPT_SKIP:
-            self._defer_instance_hook(
-                solver,
-                base_obj,
-                self._DUNDER_GETATTR,
-                lambda: solver._install_optional_object_method_call(
+        if attr_name not in self._READ_INTERCEPT_SKIP and attr_name not in self._OBJECT_OWNED_ATTRS:
+
+            def install_getattr_if_missing() -> None:
+                if attr_field != self._DYNAMIC_ATTR_FIELD and self._class_mro_declares(
+                    solver, class_obj, attr_name
+                ):
+                    return
+                solver._install_optional_object_method_call(
                     scope,
                     context,
                     owner=base_obj,
@@ -1699,7 +1837,13 @@ class AttributeResolver(Processor):
                     kwargs=(),
                     target=target_var,
                     call_site=call_site,
-                ),
+                )
+
+            self._defer_instance_hook(
+                solver,
+                base_obj,
+                self._DUNDER_GETATTR,
+                install_getattr_if_missing,
             )
 
     def _apply_instance_attr_write(

@@ -61,6 +61,16 @@ class _TextStream:
     def isatty(self):
         return False
 
+    def reconfigure(
+        self,
+        encoding=None,
+        errors=None,
+        newline=None,
+        line_buffering=None,
+        write_through=None,
+    ):
+        return None
+
     def close(self):
         return None
 

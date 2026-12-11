@@ -384,10 +384,41 @@ class NamespaceManager:
         Returns:
             Tuple[Namespace, str]: Namespace and path of the imported module
         """
-        if self.ns2path[cur_ns].endswith("__init__.py") or os.path.isdir(self.ns2path[cur_ns]):
-            level -= 1
-        rel_ns = cur_ns.relative_ns(module.split("."), level)
-        root_path = get_root(self.ns2path[cur_ns], cur_ns.names)
+        cur_path = self.ns2path[cur_ns]
+        is_root_init = cur_ns.names == ["__init__"] and (
+            cur_path.endswith("__init__.py") or os.path.isdir(cur_path)
+        )
+        if is_root_init:
+            if level > 1:
+                raise ValueError(
+                    f"relative import level {level} is outside package {cur_ns.to_str()!r}"
+                )
+            mod_parts = [part for part in module.split(".") if part]
+            rel_ns = Namespace.build(mod_parts) if mod_parts else None
+            root_path = os.path.dirname(cur_path) if cur_path.endswith("__init__.py") else cur_path
+            if rel_ns is None:
+                if name:
+                    succ_rel_ns = Namespace.build([name])
+                    succ_file = succ_rel_ns.to_filepath(root_path)
+                    if os.path.isfile(succ_file) and self._has_exact_case_path(
+                        root_path, [f"{name}.py"]
+                    ):
+                        return succ_rel_ns, self._cache_ns_path(succ_rel_ns, succ_file)
+                    succ_init = succ_rel_ns.to_dirpath(root_path)
+                    if os.path.isfile(succ_init) and self._has_exact_case_path(
+                        root_path, [name, "__init__.py"]
+                    ):
+                        return succ_rel_ns, self._cache_ns_path(succ_rel_ns, succ_init)
+                    if self._is_pep420_package_dir(root_path, [name]):
+                        return succ_rel_ns, self._cache_ns_path(
+                            succ_rel_ns, os.path.join(root_path, name)
+                        )
+                return None
+        else:
+            if cur_path.endswith("__init__.py") or os.path.isdir(cur_path):
+                level -= 1
+            rel_ns = cur_ns.relative_ns(module.split("."), level)
+            root_path = get_root(cur_path, cur_ns.names)
         rel_ns_file = rel_ns.to_filepath(root_path)
         if os.path.isfile(rel_ns_file) and self._has_exact_case_path(
             root_path, [*rel_ns.names[:-1], f"{rel_ns.names[-1]}.py"]

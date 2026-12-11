@@ -99,6 +99,7 @@ class ThreeAddressTransformer(NodeTransformer):
         self.typing_namedtuple_names = set()
         self.typing_typeddict_names = set()
         self.typing_protocol_names = set()
+        self.typing_overload_names = set()
         self._func_depth = 0
 
     def resolve_single_Assign(self, tgt, value, stmt):
@@ -1470,11 +1471,59 @@ class ThreeAddressTransformer(NodeTransformer):
         blk.append(ins2)
         return blk
 
+    def _is_overload_decorator(self, dec, mod_names=(), overload_names=()):
+        """Return True if *dec* looks like ``@typing.overload``."""
+        if isinstance(dec, ast.Name):
+            return dec.id == "overload" or dec.id in overload_names
+        if isinstance(dec, ast.Attribute) and dec.attr == "overload":
+            if isinstance(dec.value, ast.Name):
+                return dec.value.id in ("typing", "typing_extensions") or dec.value.id in mod_names
+        return False
+
+    def _shadowed_overload_indices(self, stmts):
+        """Return indices of ``@overload`` defs overridden by a concrete def."""
+        mod_names = set(self.typing_module_names)
+        overload_names = set(self.typing_overload_names)
+        overload_indices = {}
+        last_concrete = {}
+        for idx, stmt in enumerate(stmts):
+            if isinstance(stmt, ast.Import):
+                for alias in stmt.names:
+                    if alias.name in ("typing", "typing_extensions") and "." not in alias.name:
+                        mod_names.add(alias.asname or alias.name)
+            elif isinstance(stmt, ast.ImportFrom):
+                if stmt.level == 0 and stmt.module in ("typing", "typing_extensions"):
+                    for alias in stmt.names:
+                        if alias.name == "overload":
+                            overload_names.add(alias.asname or alias.name)
+                        elif alias.name == "*":
+                            overload_names.add("overload")
+            elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                is_overload = any(
+                    self._is_overload_decorator(dec, mod_names, overload_names)
+                    for dec in stmt.decorator_list
+                )
+                if is_overload:
+                    overload_indices.setdefault(stmt.name, []).append(idx)
+                else:
+                    last_concrete[stmt.name] = idx
+
+        skipped = set()
+        for name, indices in overload_indices.items():
+            concrete_idx = last_concrete.get(name, -1)
+            for idx in indices:
+                if idx < concrete_idx:
+                    skipped.add(idx)
+        return skipped
+
     def visit_stmt_list(self, stmts):
         blk = []
         if stmts is None:
             return blk
-        for stmt in stmts:
+        skipped_overloads = self._shadowed_overload_indices(stmts)
+        for idx, stmt in enumerate(stmts):
+            if idx in skipped_overloads:
+                continue
             if isinstance(stmt, ast.expr):
                 cur_blk, _ = self.split_expr(stmt)
                 blk.extend(cur_blk)
@@ -1546,7 +1595,33 @@ class ThreeAddressTransformer(NodeTransformer):
             )
             for index, child in enumerate(pattern.patterns):
                 if isinstance(child, ast.MatchStar):
-                    stmts.extend(self._lower_match_pattern_stmts(child, subject, location))
+                    if not child.name:
+                        continue
+                    after_count = len(pattern.patterns) - 1 - index
+                    if index == 0 and after_count == 0:
+                        star_src = copy.deepcopy(subject)
+                    else:
+                        lower = self.const_colle.load(index) if index > 0 else None
+                        upper = (
+                            ast.UnaryOp(op=ast.USub(), operand=self.const_colle.load(after_count))
+                            if after_count > 0
+                            else None
+                        )
+                        star_src = ast.Subscript(
+                            value=copy.deepcopy(subject),
+                            slice=ast.Slice(lower=lower, upper=upper),
+                            ctx=Load(),
+                        )
+                    bind = ast.Assign(
+                        targets=[ast.Name(id=child.name, ctx=Store())],
+                        value=ast.Call(
+                            func=ast.Name(id="list", ctx=Load()),
+                            args=[star_src],
+                            keywords=[],
+                        ),
+                    )
+                    ast.copy_location(bind, location)
+                    stmts.extend(self.visit(bind))
                     continue
                 if star_index is not None and index > star_index:
                     subscript = ast.Constant(value=index - len(pattern.patterns))
@@ -2081,6 +2156,8 @@ class ThreeAddressTransformer(NodeTransformer):
                     )
                     parent = loaded
                 continue
+            if alias.name in ("typing", "typing_extensions") and "." not in alias.name:
+                self.typing_module_names.add(alias.asname or alias.name)
             ins = ast.Import(names=[alias])
             ast.copy_location(ins, alias)
             blk.append(ins)
@@ -2090,6 +2167,11 @@ class ThreeAddressTransformer(NodeTransformer):
     def visit_ImportFrom(self, node):
         blk = []
         for alias in node.names:
+            if node.level == 0 and node.module in ("typing", "typing_extensions"):
+                if alias.name == "overload":
+                    self.typing_overload_names.add(alias.asname or alias.name)
+                elif alias.name == "*":
+                    self.typing_overload_names.add("overload")
             ins = ast.ImportFrom(module=node.module, names=[alias], level=node.level)
             ast.copy_location(ins, alias)
             blk.append(ins)

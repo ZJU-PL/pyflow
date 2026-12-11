@@ -48,20 +48,41 @@ class _ArgumentGroup:
         return _ArgumentGroup(self._parser)
 
 
+def _unset_type(_value):
+    return None
+
+
 class ArgumentParser:
     def __init__(self, *args, **kwargs):
         self._defaults = {}
 
-    def add_argument(self, *name_or_flags, **kwargs):
-        default = kwargs.get("default")
-        dest = kwargs.get("dest")
+    def add_argument(
+        self,
+        *name_or_flags,
+        action=None,
+        nargs=None,
+        const=None,
+        default=None,
+        type=_unset_type,
+        choices=None,
+        required=False,
+        help=None,
+        metavar=None,
+        dest=None,
+        version=None,
+        deprecated=False,
+        **kwargs,
+    ):
         if not dest and name_or_flags:
             raw = name_or_flags[-1]
             if isinstance(raw, str):
                 dest = raw.lstrip("-").replace("-", "_")
+        parsed_default = default
+        if parsed_default is None and type is not None and type is not _unset_type:
+            parsed_default = type("0")
         if dest:
-            self._defaults[dest] = default
-        return _Action(option_strings=name_or_flags, dest=dest or "", default=default)
+            self._defaults[dest] = parsed_default
+        return _Action(option_strings=name_or_flags, dest=dest or "", default=parsed_default)
 
     def add_argument_group(self, *args, **kwargs):
         return _ArgumentGroup(self)

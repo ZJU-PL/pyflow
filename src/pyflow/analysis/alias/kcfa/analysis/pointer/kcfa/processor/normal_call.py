@@ -5,9 +5,10 @@ import ast
 import logging
 from itertools import product
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Optional, Dict, Tuple
+from typing import TYPE_CHECKING, Any, Optional, Dict, List, Set, Tuple
 
 from .processor import Processor
+from ..pointer_flow_graph import GuardNode, PointerFlowEdge, PointerFlowKind
 from ..points_to_set import PointsToSet
 from ..constraints import (
     AllocConstraint,
@@ -37,11 +38,13 @@ from ..object import (
     ListObject,
     TupleObject,
     DictObject,
+    DictViewObject,
+    NativeObject,
 )
 from ..context import Ctx, Scope, AbstractContext
 from ..variable import VariableKind, Variable
 from ..unknown_tracker import UnknownKind
-from ..heap_model import key, attr, dict_keys, elem, value
+from ..heap_model import key, attr, dict_keys, elem, elem_only, value
 from ..call_binding import bind_arguments, mapping_key_hints, star_lengths
 from ..stable_key import stable_token
 from ..type_ref import ClassConstructionKind, TypeRefKind
@@ -84,6 +87,7 @@ class PythonCallService(Processor):
         self._default_alloc_sites: Dict[Tuple[IRFunc, str, int, AllocKind], AllocSite] = {}
         self._installed_metaclass_call_edges = set()
         self._applied_default_metaclass_calls = set()
+        self._installed_thread_runs = set()
 
     def handle_new_constraint(
         self,
@@ -634,6 +638,7 @@ class PythonCallService(Processor):
         param_name: str,
         default_index: int,
         default_expr: ast.expr,
+        callee_obj: Optional["AbstractObject"] = None,
     ) -> "Ctx[Variable]":
         default_var_name = self._default_var_name(
             func_ir, param_name, default_index, AllocKind.CONSTANT
@@ -656,31 +661,58 @@ class PythonCallService(Processor):
             )
             return default_ctx_var
 
+        # Non-constant defaults on class methods (such as ``args=()``) are
+        # lowered to temporaries inside the defining class scope rather than
+        # ``def_scope``.
+        owner_class = getattr(callee_obj, "defining_class", None) or getattr(
+            callee_obj, "class_obj", None
+        )
+        class_scope = (
+            solver.state.get_internal_scope(owner_class)
+            if isinstance(owner_class, ClassObject)
+            else None
+        )
+        eval_scope = class_scope if class_scope is not None else def_scope
+        eval_context = eval_scope.context if class_scope is not None else def_context
+
         # A default such as ``def f(x=module_value): ...`` is evaluated in the
         # scope containing the definition.  ``variable_factory.make_variable``
         # defaults to LOCAL, which silently pointed at ``[local]name`` in a
         # module scope while the module binding was ``[global]name``.
         if isinstance(default_expr, ast.Name):
+            target_scope = eval_scope if default_expr.id.startswith("$") else def_scope
+            target_context = eval_context if default_expr.id.startswith("$") else def_context
             source_var = solver.variable_factory.make_variable(
                 default_expr.id,
-                self._default_variable_kind(def_scope, default_expr.id),
+                self._default_variable_kind(target_scope, default_expr.id),
             )
-            source_ctx = solver.state.get_variable(def_scope, def_context, source_var)
+            source_ctx = solver.state.get_variable(target_scope, target_context, source_var)
             solver.state._add_var_points_flow(source_ctx, default_ctx_var)
+            if not default_expr.id.startswith("$") and class_scope is not None:
+                cls_var = solver.variable_factory.make_variable(default_expr.id, VariableKind.LOCAL)
+                cls_ctx = solver.state.get_variable(class_scope, class_scope.context, cls_var)
+                solver.state._add_var_points_flow(cls_ctx, default_ctx_var)
             return default_ctx_var
 
         if isinstance(default_expr, ast.Attribute) and isinstance(default_expr.value, ast.Name):
-            base_kind = self._default_variable_kind(def_scope, default_expr.value.id)
+            target_scope = eval_scope if default_expr.value.id.startswith("$") else def_scope
+            target_context = eval_context if default_expr.value.id.startswith("$") else def_context
+            base_kind = self._default_variable_kind(target_scope, default_expr.value.id)
             base_var = solver.variable_factory.make_variable(default_expr.value.id, base_kind)
             solver.add_constraint(
-                def_scope,
-                def_context,
+                target_scope,
+                target_context,
                 LoadConstraint(
                     base=base_var,
                     field=attr(default_expr.attr),
                     target=default_var,
                 ),
             )
+            if target_scope is not def_scope:
+                solver.state._add_var_points_flow(
+                    solver.state.get_variable(target_scope, target_context, default_var),
+                    default_ctx_var,
+                )
             return default_ctx_var
 
         alloc_site = self._make_default_alloc_site(
@@ -1208,14 +1240,58 @@ class PythonCallService(Processor):
             f"$depends_raw@{call.call_site.short_id()}"
         )
         raw_res_ctx = state.get_variable(scope, context, raw_res_var)
-        dep_callee_var = solver.variable_factory.make_variable(
-            f"$depends_callee@{call.call_site.short_id()}"
-        )
-        dep_callee_ctx = state.get_variable(scope, context, dep_callee_var)
+        sig_callee_vars: Dict[Tuple[Tuple[str, ...], Tuple[str, ...]], "Variable"] = {}
 
         target_ctx = (
             state.get_variable(scope, context, call.target) if call.target is not None else None
         )
+
+        def _required_injected_signature(
+            dep_obj: "AbstractObject",
+        ) -> Tuple[Tuple[str, ...], Tuple[str, ...]]:
+            is_bound_method = isinstance(dep_obj, MethodObject)
+            func_ir = None
+            if isinstance(dep_obj, (FunctionObject, MethodObject)):
+                stmt = getattr(dep_obj.alloc_site, "stmt", None)
+                if isinstance(stmt, IRFunc):
+                    func_ir = stmt
+            if func_ir is None or not hasattr(func_ir, "args"):
+                return (), ()
+            fn_args = func_ir.args
+            positional = list(getattr(fn_args, "posonlyargs", ())) + list(fn_args.args)
+            first_user = 1 if is_bound_method else 0
+            num_defaults = len(getattr(fn_args, "defaults", ()))
+            req_pos_end = max(first_user, len(positional) - num_defaults)
+            req_pos = tuple(p.arg for p in positional[first_user:req_pos_end])
+            kwonly_args = list(getattr(fn_args, "kwonlyargs", ()))
+            kw_defaults = list(getattr(fn_args, "kw_defaults", ()))
+            req_kw = tuple(
+                param.arg
+                for idx, param in enumerate(kwonly_args)
+                if idx >= len(kw_defaults) or kw_defaults[idx] is None
+            )
+            return req_pos, req_kw
+
+        def _injected_param_var(param_name: str, kind_tag: str) -> "Variable":
+            param_var = solver.variable_factory.make_variable(
+                f"$depends_param@{call.call_site.short_id()}@{kind_tag}@{param_name}",
+                VariableKind.TEMPORARY,
+            )
+            param_ctx = state.get_variable(scope, context, param_var)
+            injected_obj = NativeObject(
+                context=context,
+                alloc_site=AllocSite(
+                    f"<native:fastapi.Depends.{param_name}>",
+                    AllocKind.NATIVE,
+                ),
+                access_path=f"fastapi.Depends.{param_name}",
+            )
+            solver.handle_new_points_to(
+                param_ctx,
+                scope,
+                PointsToSet.singleton(injected_obj, arena=state.arena),
+            )
+            return param_var
 
         def forward_non_none_deps() -> None:
             deps = [
@@ -1225,23 +1301,46 @@ class PythonCallService(Processor):
             ]
             if not deps:
                 return
-            solver.handle_new_points_to(
-                dep_callee_ctx, scope, PointsToSet.from_objects(deps, arena=state.arena)
-            )
-            key_token = ("fastapi-depends-call", scope, context, call)
-            if key_token not in solver._scheduled_optional_calls:
-                solver._scheduled_optional_calls.add(key_token)
-                solver.add_constraint(
+            by_sig: Dict[Tuple[Tuple[str, ...], Tuple[str, ...]], List["AbstractObject"]] = {}
+            for dep_obj in deps:
+                by_sig.setdefault(_required_injected_signature(dep_obj), []).append(dep_obj)
+
+            for sig_key, sig_deps in by_sig.items():
+                dep_callee_var = sig_callee_vars.get(sig_key)
+                if dep_callee_var is None:
+                    sig_tag = f"sig{len(sig_callee_vars)}"
+                    dep_callee_var = solver.variable_factory.make_variable(
+                        f"$depends_callee@{call.call_site.short_id()}@{sig_tag}"
+                    )
+                    sig_callee_vars[sig_key] = dep_callee_var
+                dep_callee_ctx = state.get_variable(scope, context, dep_callee_var)
+                solver.handle_new_points_to(
+                    dep_callee_ctx,
                     scope,
-                    context,
-                    CallConstraint(
-                        callee=dep_callee_var,
-                        args=(),
-                        kwargs=(),
-                        target=raw_res_var,
-                        call_site=call.call_site,
-                    ),
+                    PointsToSet.from_objects(sig_deps, arena=state.arena),
                 )
+                key_token = ("fastapi-depends-call", scope, context, call, sig_key)
+                if key_token not in solver._scheduled_optional_calls:
+                    solver._scheduled_optional_calls.add(key_token)
+                    req_pos, req_kw = sig_key
+                    injected_pos = tuple(
+                        _injected_param_var(name, f"pos{idx}") for idx, name in enumerate(req_pos)
+                    )
+                    injected_kw = tuple(
+                        (name, _injected_param_var(name, f"kw{idx}"))
+                        for idx, name in enumerate(req_kw)
+                    )
+                    solver.add_constraint(
+                        scope,
+                        context,
+                        CallConstraint(
+                            callee=dep_callee_var,
+                            args=injected_pos,
+                            kwargs=injected_kw,
+                            target=raw_res_var,
+                            call_site=call.call_site,
+                        ),
+                    )
 
         seen_raw: set = set()
 
@@ -1318,6 +1417,87 @@ class PythonCallService(Processor):
                 awaitable=coro_var,
                 target=call.target,
                 site=call.call_site.statement,
+            ),
+        )
+        return True
+
+    def _handle_threading_run_call(
+        self,
+        solver: "PointerSolver",
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        method_obj: MethodObject,
+        holder_obj: "AbstractObject",
+    ) -> bool:
+        """Dispatch ``threading.Thread.run`` per concrete Thread instance.
+
+        Without receiver-isolated dispatch, ``Thread.start() -> self.run()``
+        merges every ``Thread`` allocation into one 1-CFA call site and smears
+        one thread's ``args``/``kwargs`` onto every other thread's ``target``.
+        """
+        func_ir = getattr(method_obj.alloc_site, "stmt", None)
+        if not isinstance(func_ir, IRFunc):
+            return False
+        if func_ir.get_qualname() != "threading.Thread.run":
+            return False
+        if not isinstance(holder_obj, InstanceObject):
+            return False
+        if call.args or call.kwargs:
+            return False
+
+        run_key = (scope, context, call, holder_obj)
+        if run_key in self._installed_thread_runs:
+            return True
+        self._installed_thread_runs.add(run_key)
+
+        state = solver.state
+        tok = stable_token(holder_obj)
+        site_id = call.call_site.short_id()
+        target_fn_var = solver.variable_factory.make_variable(
+            f"$thread_target@{site_id}@{tok}", VariableKind.TEMPORARY
+        )
+        args_var = solver.variable_factory.make_variable(
+            f"$thread_args@{site_id}@{tok}", VariableKind.TEMPORARY
+        )
+        kwargs_var = solver.variable_factory.make_variable(
+            f"$thread_kwargs@{site_id}@{tok}", VariableKind.TEMPORARY
+        )
+
+        def wire_non_none(field_name: str, dst_var: Variable) -> None:
+            raw_src = state.raw_field(scope, context, holder_obj, attr(field_name))
+            dst_ctx = state.get_variable(scope, context, dst_var)
+            guard = GuardNode(
+                lambda _edge, pts: PointsToSet.from_objects(
+                    (
+                        obj
+                        for obj in pts
+                        if not (isinstance(obj, ConstantObject) and obj.value is None)
+                    ),
+                    arena=state.arena,
+                )
+            )
+            state._add_points_flow_edge(
+                PointerFlowEdge(state.normal_node(raw_src), guard, PointerFlowKind.NORMAL)
+            )
+            state._add_points_flow_edge(
+                PointerFlowEdge(guard, state.normal_node(dst_ctx), PointerFlowKind.NORMAL)
+            )
+
+        wire_non_none("_target", target_fn_var)
+        wire_non_none("_args", args_var)
+        wire_non_none("_kwargs", kwargs_var)
+
+        solver.add_constraint(
+            scope,
+            context,
+            CallConstraint(
+                callee=target_fn_var,
+                args=(args_var,),
+                kwargs=((None, kwargs_var),),
+                target=call.target,
+                call_site=call.call_site,
+                starred=(True,),
             ),
         )
         return True
@@ -1679,6 +1859,7 @@ class PythonCallService(Processor):
                     (
                         "$optional_callee@fstr_",
                         "$optional_callee@protocol_",
+                        "$optional_callee@truth_",
                         "$optional_callee@binop:",
                         "$optional_callee@rbinop:",
                         "$optional_callee@unaryop:",
@@ -1720,6 +1901,9 @@ class PythonCallService(Processor):
             return True
 
         if self._handle_asyncio_run_call(solver, scope, context, call, method_obj):
+            return True
+
+        if self._handle_threading_run_call(solver, scope, context, call, method_obj, holder_obj):
             return True
 
         self_var = solver.state.get_variable(
@@ -1888,6 +2072,20 @@ class PythonCallService(Processor):
             return True
 
         func_ir: IRFunc = func_obj.alloc_site.stmt
+        if (
+            call.callee.name.startswith(
+                (
+                    "$optional_callee@fstr_",
+                    "$optional_callee@protocol_",
+                    "$optional_callee@truth_",
+                )
+            )
+            and not getattr(func_ir, "is_static_method", False)
+            and func_ir.args.args
+            and func_ir.args.args[0].arg == "self"
+        ):
+            return True
+
         binding = self._validate_call(solver, scope, context, func_ir, call)
         if binding.definitely_invalid:
             return True
@@ -2387,17 +2585,64 @@ class PythonCallService(Processor):
                     f"$dstar@{call.call_site.short_id()}@{param_name}",
                     VariableKind.TEMPORARY,
                 )
-                for source, _source_var, key_sets in dstar_source_entries:
-                    fields = [key(param_name)]
-                    if key_sets is None or not any(param_name in keys for keys in key_sets):
-                        fields.extend((elem(), value()))
-                    for field in fields:
-                        solver.add_constraint(
-                            scope,
-                            context,
-                            LoadConstraint(base=source, field=field, target=target),
-                        )
-                kwarg_vars[param_name] = state.get_variable(scope, context, target)
+                target_ctx = state.get_variable(scope, context, target)
+                for source, source_var, key_sets in dstar_source_entries:
+                    solver.add_constraint(
+                        scope,
+                        context,
+                        LoadConstraint(base=source, field=key(param_name), target=target),
+                    )
+                    if key_sets is not None and any(param_name in keys for keys in key_sets):
+                        continue
+                    solver.add_constraint(
+                        scope,
+                        context,
+                        LoadConstraint(base=source, field=elem_only(), target=target),
+                    )
+                    seen_non_precise: Set[Any] = set()
+
+                    def forward_imprecise_dstar(
+                        src_var: "Ctx[Variable]" = source_var,
+                        tgt_ctx: "Ctx[Variable]" = target_ctx,
+                        seen: Set[Any] = seen_non_precise,
+                    ) -> None:
+                        for src_obj in state.get_points_to(src_var):
+                            if src_obj in seen:
+                                continue
+                            if (
+                                isinstance(src_obj, DictObject)
+                                and src_obj in state._precise_container_objects
+                            ):
+                                continue
+                            seen.add(src_obj)
+                            if isinstance(src_obj, NativeObject):
+                                solver.handle_new_points_to(
+                                    tgt_ctx,
+                                    scope,
+                                    PointsToSet.singleton(src_obj.child("*"), arena=state.arena),
+                                )
+                            elif isinstance(src_obj, DictViewObject):
+                                state._add_var_points_flow(
+                                    state.raw_field(scope, context, src_obj.instance, elem()),
+                                    tgt_ctx,
+                                )
+                            else:
+                                state._add_var_points_flow(
+                                    state.raw_field(scope, context, src_obj, elem()),
+                                    tgt_ctx,
+                                )
+                                state._add_var_points_flow(
+                                    state.raw_field(scope, context, src_obj, value()),
+                                    tgt_ctx,
+                                )
+
+                    state.dependencies.subscribe(
+                        ("dstar-param-fallback", scope, context, call, source_var, param_name),
+                        (source_var,),
+                        forward_imprecise_dstar,
+                        run_initial=True,
+                    )
+                kwarg_vars[param_name] = target_ctx
 
             positional_defaults = {}
             if func_args.defaults:
@@ -2405,6 +2650,25 @@ class PythonCallService(Processor):
                 for idx, default_expr in enumerate(func_args.defaults):
                     param = positional_params[first_default_idx + idx]
                     positional_defaults[param.arg] = (default_expr, first_default_idx + idx)
+
+            def _bind_positional_default(name: str, target_var: "Ctx[Variable]") -> bool:
+                default_entry = positional_defaults.get(name)
+                if default_entry is None:
+                    return False
+                default_expr, default_idx = default_entry
+                def_scope = callee_obj.container_scope
+                default_ctx = self._materialize_default(
+                    solver=solver,
+                    func_ir=func_ir,
+                    def_scope=def_scope,
+                    def_context=def_scope.context,
+                    param_name=name,
+                    default_index=default_idx,
+                    default_expr=default_expr,
+                    callee_obj=callee_obj,
+                )
+                state._add_var_points_flow(default_ctx, target_var)
+                return True
 
             # Track which parameters have been bound
             arg_index = 0
@@ -2424,32 +2688,18 @@ class PythonCallService(Processor):
                     if arg_index < len(arg_vars):
                         # Bind positional argument to parameter
                         state._add_var_points_flow(arg_vars[arg_index], param_var)
-                        if arg_uncertain[arg_index] and param_name in kwarg_vars:
-                            state._add_var_points_flow(kwarg_vars[param_name], param_var)
+                        if arg_uncertain[arg_index]:
+                            if param_name in kwarg_vars:
+                                state._add_var_points_flow(kwarg_vars[param_name], param_var)
+                            _bind_positional_default(param_name, param_var)
                         arg_index += 1
-                    else:
-                        default_entry = positional_defaults.get(param_name)
-                        if default_entry is not None:
-                            default_expr, default_idx = default_entry
-                            def_scope = callee_obj.container_scope
-                            def_context = def_scope.context
-                            default_ctx = self._materialize_default(
-                                solver=solver,
-                                func_ir=func_ir,
-                                def_scope=def_scope,
-                                def_context=def_context,
-                                param_name=param_name,
-                                default_index=default_idx,
-                                default_expr=default_expr,
-                            )
-                            state._add_var_points_flow(default_ctx, param_var)
-                        else:
-                            solver._unknown_tracker.record(
-                                UnknownKind.MISSING_ARGUMENT,
-                                str(call.call_site),
-                                f"Required positional-only parameter {param_name} not provided",
-                                context=func_name,
-                            )
+                    elif not _bind_positional_default(param_name, param_var):
+                        solver._unknown_tracker.record(
+                            UnknownKind.MISSING_ARGUMENT,
+                            str(call.call_site),
+                            f"Required positional-only parameter {param_name} not provided",
+                            context=func_name,
+                        )
 
             # 2. Handle regular positional/keyword parameters
             # These can be filled by either positional OR keyword arguments
@@ -2467,54 +2717,29 @@ class PythonCallService(Processor):
                     if arg_index < len(arg_vars):
                         # Bind positional argument to parameter
                         state._add_var_points_flow(arg_vars[arg_index], param_var)
-                        if arg_uncertain[arg_index] and param_name in kwarg_vars:
-                            # An unknown-length ``*args`` may or may not reach
-                            # this slot; the explicit keyword remains feasible.
-                            state._add_var_points_flow(kwarg_vars[param_name], param_var)
-                            consumed_kwargs.add(param_name)
+                        if arg_uncertain[arg_index]:
+                            if param_name in kwarg_vars:
+                                # An unknown-length ``*args`` may or may not reach
+                                # this slot; the explicit keyword remains feasible.
+                                state._add_var_points_flow(kwarg_vars[param_name], param_var)
+                                consumed_kwargs.add(param_name)
+                            if param_name not in kwarg_vars or param_name in maybe_dstar_params:
+                                _bind_positional_default(param_name, param_var)
                         arg_index += 1
                     elif param_name in kwarg_vars:
                         # Bind keyword argument to parameter
                         state._add_var_points_flow(kwarg_vars[param_name], param_var)
                         consumed_kwargs.add(param_name)
                         if param_name in maybe_dstar_params:
-                            default_entry = positional_defaults.get(param_name)
-                            if default_entry is not None:
-                                default_expr, default_idx = default_entry
-                                default_ctx = self._materialize_default(
-                                    solver=solver,
-                                    func_ir=func_ir,
-                                    def_scope=callee_obj.container_scope,
-                                    def_context=callee_obj.container_scope.context,
-                                    param_name=param_name,
-                                    default_index=default_idx,
-                                    default_expr=default_expr,
-                                )
-                                state._add_var_points_flow(default_ctx, param_var)
-                    else:
-                        default_entry = positional_defaults.get(param_name)
-                        if default_entry is not None:
-                            default_expr, default_idx = default_entry
-                            def_scope = callee_obj.container_scope
-                            def_context = def_scope.context
-                            default_ctx = self._materialize_default(
-                                solver=solver,
-                                func_ir=func_ir,
-                                def_scope=def_scope,
-                                def_context=def_context,
-                                param_name=param_name,
-                                default_index=default_idx,
-                                default_expr=default_expr,
-                            )
-                            state._add_var_points_flow(default_ctx, param_var)
-                        else:
-                            # Missing required parameter - this is an error in real Python
-                            solver._unknown_tracker.record(
-                                UnknownKind.MISSING_ARGUMENT,
-                                str(call.call_site),
-                                f"Required parameter {param_name} not provided",
-                                context=func_name,
-                            )
+                            _bind_positional_default(param_name, param_var)
+                    elif not _bind_positional_default(param_name, param_var):
+                        # Missing required parameter - this is an error in real Python
+                        solver._unknown_tracker.record(
+                            UnknownKind.MISSING_ARGUMENT,
+                            str(call.call_site),
+                            f"Required parameter {param_name} not provided",
+                            context=func_name,
+                        )
 
             # 3. Handle *args (vararg) - collects remaining positional arguments
             if func_args.vararg:
@@ -2602,6 +2827,7 @@ class PythonCallService(Processor):
                                 param_name=param_name,
                                 default_index=kw_idx,
                                 default_expr=func_args.kw_defaults[kw_idx],
+                                callee_obj=callee_obj,
                             )
                             state._add_var_points_flow(default_ctx, param_var)
                     elif func_args.kw_defaults and kw_idx < len(func_args.kw_defaults):
@@ -2619,6 +2845,7 @@ class PythonCallService(Processor):
                                 param_name=param_name,
                                 default_index=kw_idx,
                                 default_expr=kw_default,
+                                callee_obj=callee_obj,
                             )
                             state._add_var_points_flow(default_ctx, param_var)
                         else:
@@ -2659,6 +2886,7 @@ class PythonCallService(Processor):
                 # Create a dict object to hold the kwargs
                 kwarg_alloc = AllocSite(f"{call.call_site}:**kwargs", AllocKind.DICT)
                 kwarg_dict_obj = DictObject(call_context, kwarg_alloc)
+                state._precise_container_objects.add(kwarg_dict_obj)
 
                 # Add the dict to the kwarg parameter
                 solver.handle_new_points_to(
@@ -2708,24 +2936,115 @@ class PythonCallService(Processor):
                         callee_scope, call_context, kwarg_dict_obj, dict_keys()
                     )
                     state._add_var_points_flow(key_var, keys_field)
+                dict_value_var = state.get_field(
+                    callee_scope,
+                    call_context,
+                    kwarg_dict_obj,
+                    elem(),
+                )
+                dict_only_var = state.get_field(
+                    callee_scope,
+                    call_context,
+                    kwarg_dict_obj,
+                    elem_only(),
+                )
+                dict_keys_var = state.get_field(
+                    callee_scope,
+                    call_context,
+                    kwarg_dict_obj,
+                    dict_keys(),
+                )
                 for keyword_index, source, source_var in dstar_sources:
-                    fields = (elem(), value())
-                    expanded = self._expanded_argument(
-                        solver,
-                        scope,
-                        context,
-                        call,
-                        source,
-                        f"dstar{keyword_index}:rest",
-                        fields,
+                    seen_dstar_objs: Set[Any] = set()
+                    wired_dstar_keys: Set[Tuple[Any, str]] = set()
+
+                    def forward_dstar_to_kwargs(
+                        src_var: "Ctx[Variable]" = source_var,
+                        kw_idx: int = keyword_index,
+                        seen: Set[Any] = seen_dstar_objs,
+                        wired_keys: Set[Tuple[Any, str]] = wired_dstar_keys,
+                    ) -> None:
+                        for src_obj in state.get_points_to(src_var):
+                            if src_obj in seen:
+                                continue
+                            seen.add(src_obj)
+                            if (
+                                isinstance(src_obj, DictObject)
+                                and src_obj in state._precise_container_objects
+                            ):
+                                src_elem_only = state.raw_field(
+                                    scope, context, src_obj, elem_only()
+                                )
+                                state._add_var_points_flow(src_elem_only, dict_value_var)
+                                state._add_var_points_flow(src_elem_only, dict_only_var)
+                                src_keys_ctx = state.raw_field(scope, context, src_obj, dict_keys())
+
+                                def copy_precise_dstar_keys(
+                                    s_obj: "AbstractObject" = src_obj,
+                                    k_ctx: "Ctx[Variable]" = src_keys_ctx,
+                                ) -> None:
+                                    for k_obj in state.get_points_to(k_ctx):
+                                        if not isinstance(k_obj, ConstantObject) or not isinstance(
+                                            k_obj.value, str
+                                        ):
+                                            continue
+                                        k_name = k_obj.value
+                                        if k_name in consumed_kwargs:
+                                            continue
+                                        edge_id = (s_obj, k_name)
+                                        if edge_id in wired_keys:
+                                            continue
+                                        wired_keys.add(edge_id)
+                                        src_kf = state.raw_field(scope, context, s_obj, key(k_name))
+                                        dst_kf = state.get_field(
+                                            callee_scope,
+                                            call_context,
+                                            kwarg_dict_obj,
+                                            key(k_name),
+                                        )
+                                        state._add_var_points_flow(src_kf, dst_kf)
+                                        state._add_var_points_flow(src_kf, dict_value_var)
+                                        solver.handle_new_points_to(
+                                            dict_keys_var,
+                                            callee_scope,
+                                            PointsToSet.singleton(k_obj, arena=state.arena),
+                                        )
+
+                                state.dependencies.subscribe(
+                                    (
+                                        "dstar-forward-keys",
+                                        scope,
+                                        context,
+                                        call,
+                                        kw_idx,
+                                        src_obj,
+                                    ),
+                                    (src_keys_ctx,),
+                                    copy_precise_dstar_keys,
+                                    run_initial=True,
+                                )
+                            elif isinstance(src_obj, NativeObject):
+                                child_pts = PointsToSet.singleton(
+                                    src_obj.child("*"), arena=state.arena
+                                )
+                                solver.handle_new_points_to(dict_value_var, callee_scope, child_pts)
+                                solver.handle_new_points_to(dict_only_var, callee_scope, child_pts)
+                            elif isinstance(src_obj, DictViewObject):
+                                src_elem = state.raw_field(scope, context, src_obj.instance, elem())
+                                state._add_var_points_flow(src_elem, dict_value_var)
+                                state._add_var_points_flow(src_elem, dict_only_var)
+                            else:
+                                for fld in (elem(), value()):
+                                    src_fld = state.raw_field(scope, context, src_obj, fld)
+                                    state._add_var_points_flow(src_fld, dict_value_var)
+                                    state._add_var_points_flow(src_fld, dict_only_var)
+
+                    state.dependencies.subscribe(
+                        ("dstar-forward", scope, context, call, keyword_index),
+                        (source_var,),
+                        forward_dstar_to_kwargs,
+                        run_initial=True,
                     )
-                    dict_value_var = state.get_field(
-                        callee_scope,
-                        call_context,
-                        kwarg_dict_obj,
-                        elem(),
-                    )
-                    state._add_var_points_flow(expanded, dict_value_var)
             elif remaining_kwargs:
                 # Unexpected keyword arguments and no **kwargs to catch them
                 extra_kw_names = ", ".join(remaining_kwargs.keys())

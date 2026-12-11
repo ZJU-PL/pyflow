@@ -1,4 +1,8 @@
 class ABCMeta(type):
+    _abc_registry = set()
+    _abc_cache = set()
+    _abc_negative_cache = set()
+
     def __new__(mcs, name, bases, namespace, **kwargs):
         cls = super().__new__(mcs, name, bases, namespace, **kwargs)
         cls.__abstractmethods__ = frozenset(

@@ -568,6 +568,16 @@ def extract_scc_summaries(
     precise_container_objects = frozenset(
         sub_state._precise_container_objects - sub_solver._hydrated_precise_containers
     )
+    sequence_copy_sources = {
+        seq_obj: src_entry
+        for seq_obj, src_entry in sub_state._sequence_copy_sources.items()
+        if seq_obj not in sub_solver._hydrated_sequence_copy_sources
+    }
+    sequence_copy_indices: Dict[Any, FrozenSet[int]] = {}
+    for seq_obj, indices in sub_state._sequence_copy_indices.items():
+        diff = set(indices) - sub_solver._hydrated_sequence_copy_indices.get(seq_obj, set())
+        if diff:
+            sequence_copy_indices[seq_obj] = frozenset(diff)
     internal_scopes = (
         {
             k: v
@@ -812,6 +822,8 @@ def extract_scc_summaries(
         dynamic_attr_written=dynamic_attr_written,
         populated_protocol_fields=populated_protocol_fields,
         precise_container_objects=precise_container_objects,
+        sequence_copy_sources=sequence_copy_sources,
+        sequence_copy_indices=sequence_copy_indices,
         internal_scopes=internal_scopes,
         obj_scopes=obj_scopes,
         cell_vars=cell_vars,
