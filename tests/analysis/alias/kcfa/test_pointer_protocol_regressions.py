@@ -232,17 +232,29 @@ coroutine = consume()
     assert result.complete
 
 
-def test_string_iteration_is_reported_incomplete():
+def test_string_and_bytes_iteration_preserve_element_types():
     result = _run("""
 text = 'ab'
 for ch in text:
     got = ch
+blob = b'ab'
+for byte in blob:
+    got_byte = byte
+as_list = list(text)
+list_item = as_list[0]
+byte_iter = iter(blob)
+iter_byte = next(byte_iter)
 """)
 
-    assert not result.complete
+    assert result.complete
     assert result.fixpoint_complete
     assert result.stop_reason == "fixpoint"
-    assert result.incomplete_reason == "semantic_incomplete"
+    assert result.points_to_query("got").complete
+    assert any("builtin_instance of 'str'" in obj for obj in _points(result, "got"))
+    assert result.points_to_query("got_byte").complete
+    assert any("builtin_instance of 'int'" in obj for obj in _points(result, "got_byte"))
+    assert any("builtin_instance of 'str'" in obj for obj in _points(result, "list_item"))
+    assert any("builtin_instance of 'int'" in obj for obj in _points(result, "iter_byte"))
 
 
 def test_iteration_is_schedule_independent():

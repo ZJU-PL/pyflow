@@ -221,6 +221,61 @@ class BuiltinAPIHandler:
             message="iteration over a string/bytes value yields characters, which are not modelled",
         )
 
+    def _emit_string_iteration_values(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        source_points: "PointsToSet",
+        target_var: "Variable",
+        stmt,
+    ) -> None:
+        """Emit conservative element types for ``str`` and ``bytes`` iteration.
+
+        A string iterator yields newly-created one-character strings; a bytes
+        iterator yields integer values.  The analysis does not track the
+        concrete character or byte value, but retaining the result's builtin
+        type is enough to preserve subsequent calls, attributes, and aliases.
+        The summary objects are allocated at the iteration call site and are
+        therefore distinct from the source string itself.
+        """
+        if self._solver is None:
+            return
+        result_objects = []
+        seen_types: Set[str] = set()
+        for obj in source_points:
+            if isinstance(obj, ConstantObject):
+                if isinstance(obj.value, bytes):
+                    builtin_type = "int"
+                elif isinstance(obj.value, str):
+                    builtin_type = "str"
+                else:
+                    continue
+            elif isinstance(obj, BuiltinInstanceObject) and obj.builtin_type in {"str", "bytes"}:
+                builtin_type = "int" if obj.builtin_type == "bytes" else "str"
+            elif getattr(getattr(obj, "alloc_site", None), "kind", None) is AllocKind.STRING:
+                # AllocKind.STRING represents a string result.  Bytes results
+                # are represented by BuiltinInstanceObject("bytes") above.
+                builtin_type = "str"
+            else:
+                continue
+            if builtin_type in seen_types:
+                continue
+            seen_types.add(builtin_type)
+            result_objects.append(
+                BuiltinInstanceObject(
+                    context=context,
+                    alloc_site=AllocSite(stmt=stmt, kind=AllocKind.OBJECT),
+                    builtin_type=builtin_type,
+                )
+            )
+        if result_objects:
+            target_ctx = self.state.get_variable(scope, context, target_var)
+            self._solver.handle_new_points_to(
+                target_ctx,
+                scope,
+                PointsToSet.from_objects(result_objects, arena=self.state.arena),
+            )
+
     def _defer_on_source(
         self,
         dependency_key,
@@ -1023,7 +1078,7 @@ class BuiltinAPIHandler:
             points = self.state.get_points_to(source_ctx)
             if not points:
                 return
-            self._note_unmodelled_string_iteration(scope, context, points, note_target or elem_var)
+            self._emit_string_iteration_values(scope, context, points, elem_var, call.stmt)
             for field in (elem(), dict_keys()):
                 if field not in self._iteration_fields(points):
                     continue
@@ -2447,7 +2502,13 @@ class BuiltinAPIHandler:
             points = self.state.get_points_to(source_ctx)
             if not points:
                 return
-            self._note_unmodelled_string_iteration(scope, context, points, call.target)
+            string_elem_var = self._make_temp_var("iter_string_elem", call)
+            self._emit_string_iteration_values(scope, context, points, string_elem_var, call.stmt)
+            solver.add_constraint(
+                scope,
+                context,
+                StoreConstraint(base=call.target, field=elem(), source=string_elem_var),
+            )
             for field, suffix in ((elem(), "elem"), (dict_keys(), "key")):
                 if field not in self._iteration_fields(points):
                     continue
