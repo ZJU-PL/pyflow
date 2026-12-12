@@ -1174,6 +1174,7 @@ class _ReflectionBuiltinsMixin:
         solver = self._solver
         if solver is None or not call.args:
             return constraints
+        self._install_user_special_method_call(scope, context, call, call.args[0], "__dir__")
 
         arg_ctx = self.state.get_variable(scope, context, call.args[0])
         target_ctx = self.state.get_variable(scope, context, call.target)

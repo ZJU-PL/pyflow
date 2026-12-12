@@ -348,29 +348,42 @@ class _SolverClassConstructionMixin:
                         class_scope,
                         PointsToSet.from_objects(values, arena=state.arena),
                     )
-                else:
-                    # The class body may not have allocated the member value
-                    # yet.  Pinning an UNKNOWN object here made enum __init__
-                    # payloads permanently empty; wait for the real value.
-                    value_source = source_ctx if source_ctx is not None else class_field
-                    state.dependencies.subscribe(
-                        ("enum-member-value", class_obj, name),
-                        (value_source,),
-                        lambda value_field=value_field, value_source=value_source: (
-                            self.handle_new_points_to(
-                                value_field,
-                                class_scope,
-                                PointsToSet.from_objects(
-                                    (
-                                        obj
-                                        for obj in state.get_points_to(value_source)
-                                        if obj != member
-                                    ),
-                                    arena=state.arena,
-                                ),
-                            )
-                        ),
-                    )
+                # Always subscribe to ``class_field`` (and ``source_ctx`` when
+                # distinct) rather than relying on whichever happened to be
+                # populated first.  Under FIFO vs LIFO, a class-body expression
+                # referencing an enclosing variable (``A = _t``) writes into
+                # ``class_field`` asynchronously, whereas a synthetic local
+                # ``source_ctx`` may stay empty.
+                value_sources = (
+                    (class_field, source_ctx)
+                    if source_ctx is not None and source_ctx != class_field
+                    else (class_field,)
+                )
+
+                def sync_enum_value(
+                    value_field=value_field,
+                    value_sources=value_sources,
+                    member=member,
+                ) -> None:
+                    objs = [
+                        obj
+                        for src in value_sources
+                        for obj in state.get_points_to(src)
+                        if obj != member
+                    ]
+                    if objs:
+                        self.handle_new_points_to(
+                            value_field,
+                            class_scope,
+                            PointsToSet.from_objects(objs, arena=state.arena),
+                        )
+
+                state.dependencies.subscribe(
+                    ("enum-member-value", class_obj, name),
+                    value_sources,
+                    sync_enum_value,
+                    run_initial=True,
+                )
                 self._install_enum_member_init(
                     class_obj,
                     member,

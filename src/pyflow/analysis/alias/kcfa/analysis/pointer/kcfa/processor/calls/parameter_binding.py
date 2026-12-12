@@ -60,12 +60,26 @@ class _ParameterBindingMixin:
             f"$expand@{call.call_site.short_id()}@{label}",
             VariableKind.TEMPORARY,
         )
+        handler = (
+            solver.builtin_manager.get_handler() if solver.builtin_manager is not None else None
+        )
         for field in fields:
-            solver.add_constraint(
-                scope,
-                context,
-                LoadConstraint(base=source, field=field, target=target),
-            )
+            if field == elem() and handler is not None:
+                for sub_c in handler._emit_iterable_elem_reads(
+                    scope,
+                    context,
+                    call,
+                    source,
+                    target,
+                    f"star_expand_{label}",
+                ):
+                    solver.add_constraint(scope, context, sub_c)
+            else:
+                solver.add_constraint(
+                    scope,
+                    context,
+                    LoadConstraint(base=source, field=field, target=target),
+                )
         return solver.state.get_variable(scope, context, target)
 
     def _install_parameter_flows(

@@ -28,6 +28,7 @@ from ..object import (
 )
 from ..pointer_flow_graph import NormalNode
 from ..points_to_set import PointsToSet
+from ..stable_key import stable_token
 from ..type_ref import TypeRefKind
 from ..variable import Variable, VariableKind
 from pyflow.analysis.alias.kcfa.ir.ir_statements import IRCall
@@ -262,7 +263,9 @@ class BuiltinAPIHandler(
         if solver is None:
             return
 
-        method_var = self._make_temp_var(f"optional_callee@protocol_{method_name}", call)
+        method_var = self._make_temp_var(
+            f"optional_callee@protocol_{method_name}_{stable_token(receiver)}", call
+        )
         seen_instances: Set[InstanceObject] = set()
         installed_call = False
 

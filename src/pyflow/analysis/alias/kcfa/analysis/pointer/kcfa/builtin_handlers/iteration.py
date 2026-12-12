@@ -924,6 +924,7 @@ class _IterationBuiltinsMixin:
                     note_target=call.target,
                 )
             )
+            self._install_user_special_method_call(scope, context, call, sequence_var, "__len__")
             rev_method = self._make_temp_var("optional_callee@reversed_dunder", call)
             rev_iter = self._make_temp_var("reversed_custom", call)
             constraints.append(
@@ -977,6 +978,15 @@ class _IterationBuiltinsMixin:
             return
         key_var = next((val for name, val in call.kwargs if name == "key"), None)
         if key_var is None:
+            for item_var in item_vars:
+                self._install_user_special_method_call(
+                    scope,
+                    context,
+                    call,
+                    item_var,
+                    "__lt__",
+                    call_args=(item_var,),
+                )
             return
         key_ctx = self.state.get_variable(scope, context, key_var)
         filtered_key = self._make_temp_var("key_fn", call)
@@ -1013,6 +1023,14 @@ class _IterationBuiltinsMixin:
                         target=result_var,
                         call_site=call.call_site,
                     ),
+                )
+                self._install_user_special_method_call(
+                    scope,
+                    context,
+                    call,
+                    result_var,
+                    "__lt__",
+                    call_args=(result_var,),
                 )
 
         self._defer_on_source(
@@ -1150,8 +1168,13 @@ class _IterationBuiltinsMixin:
         constraints = []
         if not call.target:
             return constraints
-        if len(call.args) > 1:
-            constraints.append(CopyConstraint(source=call.args[1], target=call.target))
+        start_var = (
+            call.args[1]
+            if len(call.args) > 1
+            else next((val for name, val in call.kwargs if name == "start"), None)
+        )
+        if start_var is not None:
+            constraints.append(CopyConstraint(source=start_var, target=call.target))
         else:
             constraints.append(
                 AllocConstraint(
@@ -1165,6 +1188,36 @@ class _IterationBuiltinsMixin:
 
         source_var = call.args[0]
         target_var = call.target
+        sum_item_var = self._make_temp_var("sum_item", call)
+        constraints.extend(
+            self._emit_iterable_elem_reads(
+                scope,
+                context,
+                call,
+                source_var,
+                sum_item_var,
+                "sum_item",
+                note_target=call.target,
+            )
+        )
+        self._install_user_special_method_call(
+            scope,
+            context,
+            call,
+            target_var,
+            "__add__",
+            call_args=(sum_item_var,),
+            forward_result=True,
+        )
+        self._install_user_special_method_call(
+            scope,
+            context,
+            call,
+            sum_item_var,
+            "__radd__",
+            call_args=(target_var,),
+            forward_result=True,
+        )
         last: set = set()
 
         def emit() -> None:

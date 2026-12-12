@@ -173,8 +173,10 @@ class partialmethod:
     def __get__(self, obj, cls=None):
         if obj is None:
 
-            def _method(target, *args, **keywords):
-                return self.func(target, *self.args, *args, **self.keywords, **keywords)
+            def _method(*args, **keywords):
+                if args:
+                    return self.func(args[0], *self.args, *args[1:], **self.keywords, **keywords)
+                return self.func(obj, *self.args, **self.keywords, **keywords)
 
             return _method
 

@@ -4560,3 +4560,123 @@ _s2 = "{x.label}".format(x=FmtHost())
             "label(",
         ):
             assert any(hook in ce for ce in callees), (policy, hook, sorted(callees))
+
+
+def test_enum_closure_value_order_invariance_star_deque_and_partialmethod() -> None:
+    """Enum closure values (FIFO==LIFO), *deque/*custom_iterable unpacking, and partialmethod."""
+    source = """
+import collections
+import enum
+import functools
+
+class TagEnum:
+    pass
+
+class TagDeque:
+    pass
+
+class TagIter:
+    pass
+
+class TagPartial:
+    pass
+
+def make_enum_val():
+    payload = TagEnum()
+
+    class Color(enum.Enum):
+        RED = payload
+
+    return Color["RED"].value
+
+out_enum = make_enum_val()
+
+def first_vararg(*args):
+    return args[0]
+
+dq = collections.deque([TagDeque()])
+out_deque = first_vararg(*dq)
+
+class CustomIter:
+    def __iter__(self):
+        return iter([TagIter()])
+
+out_custom_iter = first_vararg(*CustomIter())
+
+class Service:
+    def pick(self, v):
+        return v
+
+    pick_default = functools.partialmethod(pick, TagPartial())
+
+out_partial = Service().pick_default()
+"""
+    results = {
+        policy: PointerAnalysis(source, k=1, worklist_policy=policy).run()
+        for policy in ("fifo", "lifo")
+    }
+    expected = {
+        "out_enum": "TagEnum()",
+        "out_deque": "TagDeque()",
+        "out_custom_iter": "TagIter()",
+        "out_partial": "TagPartial()",
+    }
+    for policy, res in results.items():
+        assert res.complete, f"expected complete analysis under {policy}"
+        assert not [u for u in res.unknown_details() if u.get("kind") == "invalid_call"]
+        for var, tag in expected.items():
+            assert any(tag in o for o in res.points_to(var)), f"{policy}: {var} missing {tag}"
+    for var in expected:
+        assert _points(results["fifo"], var) == _points(results["lifo"], var)
+
+    res_k0 = PointerAnalysis(source, k=0, worklist_policy="fifo").run()
+    assert res_k0.complete
+    assert any("TagEnum()" in o for o in res_k0.points_to("out_enum"))
+
+
+def test_sum_add_dir_reversed_len_and_cmp_to_key_protocol_hooks() -> None:
+    """sum(__add__), dir(__dir__), reversed(__len__ fallback), and sorted(key=cmp_to_key)."""
+    source = """
+import functools
+
+class TagSum:
+    pass
+
+class SumBox:
+    def __init__(self, v):
+        self.v = v
+
+    def __add__(self, other):
+        return SumBox(other.v)
+
+out_sum = sum([SumBox(TagSum())], SumBox(None)).v
+
+class CustomDir:
+    def __dir__(self):
+        return ["x"]
+
+_d = dir(CustomDir())
+
+class CustomRev:
+    def __len__(self):
+        return 1
+
+    def __getitem__(self, idx):
+        return TagSum()
+
+out_rev = next(reversed(CustomRev()))
+
+def my_cmp(a, b):
+    return 0
+
+_sorted = sorted([TagSum(), TagSum()], key=functools.cmp_to_key(my_cmp))
+"""
+    for policy in ("fifo", "lifo"):
+        res = PointerAnalysis(source, k=1, worklist_policy=policy).run()
+        assert res.complete
+        assert not [u for u in res.unknown_details() if u.get("kind") == "invalid_call"]
+        assert any("TagSum()" in o for o in res.points_to("out_sum"))
+        assert any("TagSum()" in o for o in res.points_to("out_rev"))
+        callees = {ce for _, ce in res.call_edges()}
+        for hook in ("__add__(", "__dir__(", "__len__(", "__getitem__(", "my_cmp("):
+            assert any(hook in ce for ce in callees), (policy, hook, sorted(callees))
