@@ -20,8 +20,8 @@ from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.pointer_flow_graph import 
     NormalNode,
 )
 from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.processor import Processor
-from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.processor.normal_call import (
-    NormalCallProcessor,
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.processor.calls import (
+    PythonCallService,
 )
 from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.solver import PointerSolver
 from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.state import PointerAnalysisState
@@ -157,7 +157,7 @@ def test_unsupported_builtin_gets_unknown_result_and_diagnostic(
     )
     builtin = ObjectFactory.create_builtin_function("unsupported", simple_context)
 
-    assert NormalCallProcessor()._handle_builtin_call(
+    assert PythonCallService()._handle_builtin_call(
         solver, module_scope, simple_context, call, builtin
     )
     scope, node, pts = state._worklist.pop()

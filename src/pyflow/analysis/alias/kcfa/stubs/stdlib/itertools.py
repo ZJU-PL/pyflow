@@ -6,6 +6,17 @@ def chain(*iterables):
     return result
 
 
+def _chain_from_iterable(iterables):
+    result = []
+    for iterable in iterables:
+        for item in iterable:
+            result.append(item)
+    return result
+
+
+chain.from_iterable = _chain_from_iterable
+
+
 def count(start=0, step=1):
     n = start
     while True:
@@ -161,3 +172,20 @@ def combinations_with_replacement(iterable, r):
     for item in pool:
         result.append((item,))
     return result
+
+
+def pairwise(iterable):
+    it = iter(iterable)
+    prev = next(it, None)
+    result = []
+    for item in it:
+        result.append((prev, item))
+        prev = item
+    return result
+
+
+def batched(iterable, n, *, strict=False):
+    items = list(iterable)
+    if not items:
+        return []
+    return [tuple(items)]

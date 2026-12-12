@@ -28,10 +28,10 @@ class ClosureAnalysis(ScopeAnalysis[Set[str]]):
         s_colle = VarCollector(ctx="store")
         s_colle.visit(fn.func_def.args)
         free_vars.difference_update(s_colle.get_vars())
-        for cls in fn.classes:
-            fact.update(self.analyze_class(cls, {*()}))
-        for fn in fn.funcs:
-            fact.update(self.analyze_function(fn, {*()}))
+        for child_cls in fn.classes:
+            fact.update(self.analyze_class(child_cls, {*()}))
+        for child_fn in fn.funcs:
+            fact.update(self.analyze_function(child_fn, {*()}))
         for stmt in fn.cfg.stmts:
             s_colle.visit(stmt)
         fact.difference_update(s_colle.get_vars())
@@ -46,10 +46,10 @@ class ClosureAnalysis(ScopeAnalysis[Set[str]]):
         self.liveness_driver.analyze(cls)
         result = self.liveness_driver.results
         free_vars = result["out"][cls.cfg.entry_blk]
-        for cls in cls.classes:
-            fact.update(self.analyze_class(cls, {*()}))
-        for fn in cls.funcs:
-            fact.update(self.analyze_function(fn, {*()}))
+        for child_cls in cls.classes:
+            fact.update(self.analyze_class(child_cls, {*()}))
+        for child_fn in cls.funcs:
+            fact.update(self.analyze_function(child_fn, {*()}))
         fact.update(free_vars)
         if self.in_place:
             cls.class_def.set_cell_vars(fact)

@@ -42,7 +42,7 @@ from .type_ref import (
 from .type_universe import TypeUniverse
 from .class_semantics import ClassSemantics
 from .solver import PointerSolver
-from .ir_translator import IRTranslator
+from .translator import IRTranslator
 from .constraints import (
     Constraint,
     CopyConstraint,
@@ -55,7 +55,7 @@ from .constraints import (
     ConstraintManager,
 )
 from .class_hierarchy import ClassHierarchyManager, MROError
-from .builtin_api_handler import BuiltinAPIHandler, BuiltinSummaryManager
+from .builtin_handlers import BuiltinAPIHandler, BuiltinSummaryManager
 
 __all__ = [
     # Main entry points

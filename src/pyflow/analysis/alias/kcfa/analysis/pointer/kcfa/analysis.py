@@ -39,10 +39,10 @@ class PointerAnalysis(AnalysisDriver):
         from .config import Config
         from .state import PointerAnalysisState
         from .solver import PointerSolver
-        from .ir_translator import IRTranslator
+        from .translator import IRTranslator
         from .context_selector import ContextSelector, parse_policy
         from .class_hierarchy import ClassHierarchyManager
-        from .builtin_api_handler import BuiltinSummaryManager
+        from .builtin_handlers import BuiltinSummaryManager
         from pyflow.analysis.alias.kcfa.world import World
         from .debug_monitor import DebugMonitor
 

@@ -9,22 +9,27 @@ from ..object import (
     AllocKind,
     AllocSite,
     BuiltinInstanceObject,
+    ClassObject,
     ConstantObject,
     DictObject,
+    InstanceObject,
     ListObject,
     SetObject,
     TupleObject,
 )
-from ..heap_model import dict_keys, elem, elem_only, key
+from ..heap_model import attr, dict_keys, elem, elem_only, key
 from ..points_to_set import PointsToSet
 from ..constraints import (
     AllocConstraint,
+    AttrReadConstraint,
+    CallConstraint,
     CopyConstraint,
     LoadSubscrConstraint,
     StoreSubscrConstraint,
     LoadConstraint,
     StoreConstraint,
 )
+from ..context import CallSite
 from ..variable import Variable, VariableKind
 from ..stable_key import stable_token
 from pyflow.analysis.alias.kcfa.ir.ir_statements import IRAssign
@@ -263,26 +268,33 @@ class ContainerProcessor(Processor):
                 (AllocKind.LIST, ListObject),
                 (AllocKind.TUPLE, TupleObject),
             ):
-                if not any(isinstance(obj, cls_type) for obj in base_objects):
+                matched = any(isinstance(obj, cls_type) for obj in base_objects)
+                if not matched and kind is AllocKind.TUPLE:
+                    matched = any(
+                        isinstance(obj, InstanceObject)
+                        and solver._is_namedtuple_class(obj.class_obj)
+                        for obj in base_objects
+                    )
+                if not matched:
                     continue
                 slice_key = ("load-slice", scope, scope.context, c, kind)
                 if slice_key in self._installed_slice_ops:
                     continue
                 self._installed_slice_ops.add(slice_key)
+                c_tok = stable_token((scope, scope.context, c.base, c.index, c.target))
                 site_stmt = self._slice_alloc_sites.get(slice_key)
                 if site_stmt is None:
+                    # Use a non-literal rval (not ast.List/ast.Tuple) so slice
+                    # results are never mistaken for 0-element literal
+                    # sequences by ``star_lengths`` or
+                    # ``_literal_sequence_length``.
                     site_stmt = IRAssign(
                         ast.Assign(
                             targets=[ast.Name(id=f"$slice_res_{kind.value}", ctx=ast.Store())],
-                            value=(
-                                ast.List(elts=[], ctx=ast.Load())
-                                if kind is AllocKind.LIST
-                                else ast.Tuple(elts=[], ctx=ast.Load())
-                            ),
+                            value=ast.Constant(value=None),
                         )
                     )
                     self._slice_alloc_sites[slice_key] = site_stmt
-                c_tok = stable_token((scope, scope.context, c.base, c.index, c.target))
                 slice_var = Variable(
                     name=f"$slice_result@{c_tok}@{kind.value}", kind=VariableKind.TEMPORARY
                 )
@@ -310,6 +322,63 @@ class ContainerProcessor(Processor):
             and not (isinstance(obj, BuiltinInstanceObject) and obj.builtin_type == "slice")
             for obj in pts
         )
+        # Dispatch user-defined ``__index__`` when an instance is used as a
+        # sequence subscript index (e.g. ``xs[idx_obj]``).
+        for idx_obj in pts:
+            if not isinstance(idx_obj, InstanceObject):
+                continue
+            idx_cls = getattr(idx_obj, "class_obj", None)
+            if not isinstance(idx_cls, ClassObject):
+                continue
+            has_index = False
+            for type_ref in state.types.mro(state.types.ref(idx_cls)):
+                target = getattr(type_ref, "target", None)
+                if isinstance(target, ClassObject):
+                    try:
+                        if "__index__" in target.ir.get_definitely_declared_names():
+                            has_index = True
+                            break
+                    except Exception:
+                        continue
+            if not has_index:
+                continue
+            idx_key = ("subscr-index-dunder", scope, scope.context, c, idx_obj)
+            if idx_key in self._installed_slice_ops:
+                continue
+            self._installed_slice_ops.add(idx_key)
+            tok = stable_token(idx_key)
+            idx_holder = Variable(f"$index_recv@{tok}", VariableKind.TEMPORARY)
+            idx_holder_ctx = state.get_variable(scope, scope.context, idx_holder)
+            solver.handle_new_points_to(
+                idx_holder_ctx,
+                scope,
+                PointsToSet.singleton(idx_obj, arena=state.arena),
+            )
+            idx_fn = Variable(f"$index_fn@{tok}", VariableKind.TEMPORARY)
+            idx_site = CallSite(
+                statement=c.site if c.site is not None else idx_cls.ir,
+                scope_name=scope.stmt.get_qualname(),
+            )
+            solver.add_constraint(
+                scope,
+                scope.context,
+                AttrReadConstraint(
+                    base=idx_holder,
+                    attr="__index__",
+                    target=idx_fn,
+                    call_site=idx_site,
+                ),
+            )
+            solver._schedule_optional_call(
+                scope,
+                scope.context,
+                state.get_variable(scope, scope.context, idx_fn),
+                idx_key,
+                lambda _callee: (),
+                (),
+                None,
+                idx_site,
+            )
         if pts:
             has_str_base = any(
                 (isinstance(obj, BuiltinInstanceObject) and obj.builtin_type == "str")

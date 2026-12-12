@@ -128,7 +128,42 @@ class ClassSemantics:
                 run_initial=False,
             )
 
-    def refresh_variants(self, owner: ClassObject) -> None:
+    def _subscribe_base_hierarchy(
+        self,
+        owner: ClassObject,
+        base_refs: Sequence[TypeRef],
+    ) -> None:
+        state = self._state
+
+        def _refresh() -> None:
+            before = state.class_variants(owner)
+            self.refresh_variants(owner)
+            if state.class_variants(owner) != before:
+                state.notify_class_variants_growth(owner)
+                for fld, sel in list(state._class_inheritance_lookups.get(owner, ())):
+                    state.refresh_class_inheritance(owner, fld, sel)
+            state.release_class_binding_if_feasible(owner)
+
+        for ref in base_refs:
+            if ref.kind is not TypeRefKind.USER or not isinstance(ref.target, ClassObject):
+                continue
+            if ref.target == owner:
+                continue
+            state.dependencies.subscribe(
+                ("base-hierarchy", owner, ref.target),
+                (("class-hierarchy", ref.target), ("class-variants", ref.target)),
+                _refresh,
+                run_initial=False,
+            )
+
+    def refresh_variants(
+        self, owner: ClassObject, _visiting: Optional[Set[ClassObject]] = None
+    ) -> None:
+        if _visiting is None:
+            _visiting = set()
+        if owner in _visiting:
+            return
+        _visiting.add(owner)
         state = self._state
         if not owner.base_variables:
             metaclass_refs = self.metaclass_refs_for_class(owner)
@@ -186,6 +221,23 @@ class ClassSemantics:
 
         for selected in product(*sequence_options):
             base_refs = tuple(base_ref for sequence in selected for base_ref in sequence)
+            self._subscribe_base_hierarchy(owner, base_refs)
+            pending_base = False
+            for base_ref in base_refs:
+                if (
+                    base_ref.kind is TypeRefKind.USER
+                    and isinstance(base_ref.target, ClassObject)
+                    and base_ref.target != owner
+                    and base_ref.target.base_variables
+                ):
+                    base_cls = base_ref.target
+                    if not self.variants(base_cls) and not self.invalid_variants(base_cls):
+                        self.refresh_variants(base_cls, _visiting)
+                    if not self.variants(base_cls) and not self.invalid_variants(base_cls):
+                        pending_base = True
+                        break
+            if pending_base:
+                continue
             try:
                 mro_tail = state.types.c3_mro_for_bases(base_refs)
             except MROError as error:

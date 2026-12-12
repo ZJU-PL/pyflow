@@ -101,6 +101,7 @@ class ThreeAddressTransformer(NodeTransformer):
         self.typing_protocol_names = set()
         self.typing_overload_names = set()
         self._func_depth = 0
+        self._comp_var_counter = 0
 
     def resolve_single_Assign(self, tgt, value, stmt):
         """
@@ -408,7 +409,116 @@ class ThreeAddressTransformer(NodeTransformer):
             ins = ast.AsyncFor(target=comp.target, iter=comp.iter, body=body, orelse=[])
         return ins
 
+    @staticmethod
+    def _collect_comp_target_names(target: ast.AST) -> List[str]:
+        names: List[str] = []
+        stack = [target]
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, ast.Name):
+                if cur.id not in names:
+                    names.append(cur.id)
+            elif isinstance(cur, (ast.Tuple, ast.List)):
+                stack.extend(reversed(cur.elts))
+            elif isinstance(cur, ast.Starred):
+                stack.append(cur.value)
+        return names
+
+    @classmethod
+    def _rename_comp_ast(cls, node: ast.AST, mapping: Dict[str, str]) -> ast.AST:
+        """Alpha-rename comprehension-local names while respecting nested scopes."""
+        if not mapping:
+            return node
+
+        class _Renamer(ast.NodeTransformer):
+            def __init__(self, active: Dict[str, str]):
+                self.active = active
+
+            def visit_Name(self, n: ast.Name):
+                new_id = self.active.get(n.id)
+                if new_id is not None:
+                    return ast.copy_location(ast.Name(id=new_id, ctx=n.ctx), n)
+                return n
+
+            def visit_NamedExpr(self, n: ast.NamedExpr):
+                # PEP 572 walrus target binds in the enclosing scope; only value is renamed.
+                n.value = self.visit(n.value)
+                return n
+
+            def visit_Lambda(self, n: ast.Lambda):
+                # Default expressions evaluate in the enclosing comprehension scope.
+                n.args.defaults = [self.visit(d) for d in n.args.defaults]
+                n.args.kw_defaults = [
+                    self.visit(d) if d is not None else None for d in n.args.kw_defaults
+                ]
+                bound = set()
+                for arg in list(n.args.posonlyargs) + list(n.args.args) + list(n.args.kwonlyargs):
+                    bound.add(arg.arg)
+                if n.args.vararg is not None:
+                    bound.add(n.args.vararg.arg)
+                if n.args.kwarg is not None:
+                    bound.add(n.args.kwarg.arg)
+                inner_map = {k: v for k, v in self.active.items() if k not in bound}
+                if inner_map:
+                    n.body = _Renamer(inner_map).visit(n.body)
+                return n
+
+            def _visit_nested_comp(self, n):
+                if n.generators:
+                    # Outermost iter of nested comprehension evaluates in enclosing scope.
+                    n.generators[0].iter = self.visit(n.generators[0].iter)
+                bound: Set[str] = set()
+                for gen in n.generators:
+                    bound.update(cls._collect_comp_target_names(gen.target))
+                inner_map = {k: v for k, v in self.active.items() if k not in bound}
+                if not inner_map:
+                    return n
+                sub = _Renamer(inner_map)
+                for idx, gen in enumerate(n.generators):
+                    if idx > 0:
+                        gen.iter = sub.visit(gen.iter)
+                    gen.ifs = [sub.visit(cond) for cond in gen.ifs]
+                if isinstance(n, ast.DictComp):
+                    n.key = sub.visit(n.key)
+                    n.value = sub.visit(n.value)
+                else:
+                    n.elt = sub.visit(n.elt)
+                return n
+
+            visit_ListComp = _visit_nested_comp
+            visit_SetComp = _visit_nested_comp
+            visit_DictComp = _visit_nested_comp
+            visit_GeneratorExp = _visit_nested_comp
+
+        return _Renamer(mapping).visit(node)
+
+    def _alpha_rename_comprehension(self, node):
+        """Isolate Python 3 comprehension loop targets so inlining never shadows outer vars."""
+        target_names: List[str] = []
+        for comp in node.generators:
+            for name in self._collect_comp_target_names(comp.target):
+                if name not in target_names:
+                    target_names.append(name)
+        if not target_names:
+            return node
+        comp_id = self._comp_var_counter
+        self._comp_var_counter += 1
+        mapping = {name: f"__pyflow_comp_{comp_id}_{name}" for name in target_names}
+        cloned = copy.deepcopy(node)
+        for idx, comp in enumerate(cloned.generators):
+            if idx > 0:
+                comp.iter = self._rename_comp_ast(comp.iter, mapping)
+            comp.target = self._rename_comp_ast(comp.target, mapping)
+            comp.ifs = [self._rename_comp_ast(cond, mapping) for cond in comp.ifs]
+        if isinstance(cloned, ast.DictComp):
+            cloned.key = self._rename_comp_ast(cloned.key, mapping)
+            cloned.value = self._rename_comp_ast(cloned.value, mapping)
+        else:
+            cloned.elt = self._rename_comp_ast(cloned.elt, mapping)
+        return cloned
+
     def visit_ListComp(self, node):
+        node = self._alpha_rename_comprehension(node)
         list_l, list_s = self.tmp_gen()
         list_init = ast.Assign(targets=[list_s], value=ast.List(elts=[], ctx=Load()))
         ast.copy_location(list_init, node)
@@ -432,6 +542,7 @@ class ThreeAddressTransformer(NodeTransformer):
         return blk, list_l
 
     def visit_SetComp(self, node):
+        node = self._alpha_rename_comprehension(node)
         set_l, set_s = self.tmp_gen()
         set_init = ast.Assign(targets=[set_s], value=ast.Set(elts=[], ctx=Load()))
         ast.copy_location(set_init, node)
@@ -532,6 +643,7 @@ class ThreeAddressTransformer(NodeTransformer):
         return [fn], call_elt
 
     def visit_DictComp(self, node):
+        node = self._alpha_rename_comprehension(node)
         dict_l, dict_s = self.tmp_gen()
         dict_init = ast.Assign(targets=[dict_s], value=ast.Dict(keys=[], values=[]))
         ast.copy_location(dict_init, node)

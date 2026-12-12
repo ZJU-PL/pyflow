@@ -4,10 +4,26 @@ BOM_UTF8 = b"\xef\xbb\xbf"
 
 
 class CodecInfo:
-    def __init__(self, encode, decode, name="utf-8"):
+    def __init__(
+        self,
+        encode,
+        decode,
+        streamreader=None,
+        streamwriter=None,
+        incrementalencoder=None,
+        incrementaldecoder=None,
+        name="utf-8",
+        *,
+        _is_text_encoding=None,
+    ):
         self.encode = encode
         self.decode = decode
+        self.streamreader = streamreader
+        self.streamwriter = streamwriter
+        self.incrementalencoder = incrementalencoder
+        self.incrementaldecoder = incrementaldecoder
         self.name = name
+        self._is_text_encoding = _is_text_encoding
 
 
 def encode(obj, encoding="utf-8", errors="strict"):

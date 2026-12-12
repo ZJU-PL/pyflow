@@ -9,7 +9,7 @@ from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.constraints import (
     StoreConstraint,
 )
 from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.heap_model import FieldKind
-from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.ir_translator import IRTranslator
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.translator import IRTranslator
 from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.object import AllocKind
 from pyflow.analysis.alias.kcfa.ir.ir_statements import IRAssign, IRModule
 

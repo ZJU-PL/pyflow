@@ -1,4 +1,4 @@
-from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.builtin_api_handler import (
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.builtin_handlers import (
     BuiltinAPIHandler,
     BuiltinSummaryManager,
 )

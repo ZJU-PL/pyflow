@@ -256,7 +256,7 @@ def namedtuple(typename, field_names, *, rename=False, defaults=None, module=Non
             # The pointer solver models this helper field-by-field; a loop of
             # dynamic ``setattr`` calls collapsed every field into the generic
             # dynamic-attribute cell.
-            _namedtuple_init(obj, field_names, args, kwargs)
+            _namedtuple_init(obj, field_names, args, kwargs, defaults)
             return obj
 
         def __iter__(self):
@@ -265,7 +265,18 @@ def namedtuple(typename, field_names, *, rename=False, defaults=None, module=Non
         def _asdict(self):
             return {name: getattr(self, name) for name in fields}
 
+        @classmethod
+        def _make(cls, iterable):
+            return cls(*iterable)
+
+        def _replace(self, **kwargs):
+            data = self._asdict()
+            data.update(kwargs)
+            return type(self)(**data)
+
         def __getitem__(self, index):
+            if isinstance(index, slice):
+                return tuple([getattr(self, name) for name in fields[index]])
             return getattr(self, fields[index])
 
     _NamedTuple.__name__ = typename

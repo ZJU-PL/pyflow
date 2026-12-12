@@ -9,9 +9,9 @@ from .processor import Processor
 from .compose_processor import ComposeProcessor
 from .container import ContainerProcessor
 from .super_resolve import SuperResolveProcessor
-from .normal_call import CallResolver, NormalCallProcessor, PythonCallService
+from .calls import PythonCallService
 from .generator import GeneratorProcessor
-from .attribute_semantics import AttributeResolver, AttributeSemanticsProcessor
+from .attributes import AttributeResolver
 from .base_resolution import BaseResolutionProcessor
 from typing import TYPE_CHECKING
 
@@ -23,11 +23,8 @@ __all__ = [
     "ComposeProcessor",
     "ContainerProcessor",
     "SuperResolveProcessor",
-    "NormalCallProcessor",
     "PythonCallService",
-    "CallResolver",
     "GeneratorProcessor",
-    "AttributeSemanticsProcessor",
     "AttributeResolver",
     "BaseResolutionProcessor",
 ]

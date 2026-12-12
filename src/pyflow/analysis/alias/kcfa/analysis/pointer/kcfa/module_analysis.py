@@ -27,8 +27,8 @@ from .class_hierarchy import ClassHierarchyManager
 from .config import Config
 from .context import Scope
 from .context_selector import ContextSelector, parse_policy
-from .builtin_api_handler import BuiltinSummaryManager
-from .ir_translator import IRTranslator
+from .builtin_handlers import BuiltinSummaryManager
+from .translator import IRTranslator
 from .module_summary import ClassSummary, FunctionSummary, ModuleSummary, SCCSummaryPayload
 from .object import AllocKind, AllocSite, ConstantObject, ModuleObject
 from .pointer_flow_graph import NormalNode, PointerFlowGraph

@@ -512,7 +512,7 @@ def test_collections_namedtuple_string_field_spec() -> None:
     assert _has_list(_points(result, "r"))
 
 
-def test_metaclass_getattr_is_reported_incomplete() -> None:
+def test_metaclass_getattr_modeled_and_getattribute_reported_incomplete() -> None:
     result = PointerAnalysis(
         textwrap.dedent("""
             class Meta(type):
@@ -528,9 +528,26 @@ def test_metaclass_getattr_is_reported_incomplete() -> None:
     ).run()
 
     query = result.points_to_query("r")
-    assert query.complete is False
+    assert query.complete is True
+    assert _has_list(_points(result, "r"))
+
+    result_ga = PointerAnalysis(
+        textwrap.dedent("""
+            class MetaGA(type):
+                def __getattribute__(cls, name):
+                    return [1]
+
+            class D(metaclass=MetaGA):
+                pass
+
+            r2 = D.anything
+            """),
+        k=1,
+    ).run()
+    query_ga = result_ga.points_to_query("r2")
+    assert query_ga.complete is False
     assert any(
-        reason["kind"] == "metaclass_getattr_unmodeled" for reason in result.incomplete_reasons()
+        reason["kind"] == "metaclass_getattr_unmodeled" for reason in result_ga.incomplete_reasons()
     )
 
 

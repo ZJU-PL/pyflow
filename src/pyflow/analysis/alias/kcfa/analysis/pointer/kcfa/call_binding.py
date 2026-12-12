@@ -14,7 +14,7 @@ from enum import Enum
 from itertools import product
 from typing import FrozenSet, Optional, Tuple
 
-from .object import ConstantObject
+from .object import ConstantObject, TupleObject
 from .variable import VariableKind
 
 
@@ -41,6 +41,8 @@ def star_lengths(state, source_var) -> Optional[FrozenSet[int]]:
     if points_to.is_empty():
         return None
     for obj in points_to:
+        if not isinstance(obj, TupleObject):
+            return None
         stmt = getattr(obj.alloc_site, "stmt", None)
         rval = stmt.get_rval() if hasattr(stmt, "get_rval") else None
         # Tuple length is immutable, unless the literal contains starred elements

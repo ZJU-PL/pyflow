@@ -1,0 +1,639 @@
+"""Core AttributeResolver dispatching field reads, metadata, and attribute constraints."""
+
+from __future__ import annotations
+
+import ast
+from typing import Any, Dict, Optional, Set, Tuple, TYPE_CHECKING
+
+from pyflow.analysis.alias.kcfa.ir.ir_statements import IRAssign
+
+from ..processor import Processor
+from ...constraints import AllocConstraint
+from ...context import Ctx
+from ...heap_model import (
+    DYNAMIC_ATTR_NAME,
+    Field,
+    FieldKind,
+    attr,
+    dynamic_attr,
+    elem,
+    key,
+    unknown,
+)
+from ...object import (
+    AllocKind,
+    AllocSite,
+    BuiltinMethodObject,
+    ClassObject,
+    ConstantObject,
+    DictViewObject,
+    FunctionObject,
+    InstanceObject,
+    ObjectFactory,
+    SuperObject,
+    TupleObject,
+)
+from ...points_to_set import PointsToSet
+from ...stable_key import stable_token
+from ...type_ref import TypeRef, TypeRefKind
+from ...variable import Variable, VariableKind
+
+if TYPE_CHECKING:
+    from ...constraints import Constraint
+    from ...context import AbstractContext, Scope
+    from ...object import AbstractObject
+    from ...solver import PointerSolver
+
+from .metaclass_and_descriptors import _MetaclassAndDescriptorsMixin
+from .super_lookup import _SuperLookupMixin
+from .instance_ops import _InstanceAttributeOpsMixin
+
+__all__ = ["AttributeResolver"]
+
+
+class AttributeResolver(
+    _MetaclassAndDescriptorsMixin,
+    _SuperLookupMixin,
+    _InstanceAttributeOpsMixin,
+    Processor,
+):
+    """Apply Python attribute read and write semantics during solving."""
+
+    _READ_INTERCEPT_SKIP = {"__getattribute__", "__getattr__"}
+    # Attributes defined directly on ``object`` never fall back to instance
+    # ``__getattr__`` unless the class overrides ``__getattribute__``.
+    _OBJECT_OWNED_ATTRS = frozenset(
+        {
+            "__class__",
+            "__delattr__",
+            "__dir__",
+            "__doc__",
+            "__eq__",
+            "__format__",
+            "__ge__",
+            "__getattribute__",
+            "__getstate__",
+            "__gt__",
+            "__hash__",
+            "__init__",
+            "__init_subclass__",
+            "__le__",
+            "__lt__",
+            "__module__",
+            "__ne__",
+            "__new__",
+            "__reduce__",
+            "__reduce_ex__",
+            "__repr__",
+            "__setattr__",
+            "__sizeof__",
+            "__str__",
+            "__subclasshook__",
+            "__dict__",
+            "__weakref__",
+        }
+    )
+    _WRITE_INTERCEPT_SKIP = {"__setattr__"}
+    _DUNDER_GETATTRIBUTE = attr("__getattribute__")
+    _DUNDER_GETATTR = attr("__getattr__")
+    _DUNDER_SETATTR = attr("__setattr__")
+    _DUNDER_DELATTR = attr("__delattr__")
+    _DUNDER_GET = attr("__get__")
+    _DUNDER_SET = attr("__set__")
+    _DUNDER_DELETE = attr("__delete__")
+    _DYNAMIC_ATTR_FIELD = dynamic_attr()
+
+    #: Builtin metamethods that ``super()`` may reach through ``type`` or
+    #: the implicit ``object`` base.
+    _BUILTIN_METAMETHODS = {"__call__", "__new__", "__init__", "__init_subclass__"}
+
+    _METADATA_NAMES = {"__name__", "__qualname__", "__module__", "__doc__"}
+
+    def __init__(self) -> None:
+        self._const_alloc_sites: Dict[str, AllocSite] = {}
+        self._installed_field_lookups = set()
+        self._installed_builtin_super = set()
+        self._class_lookup_sources = {}
+        self._instance_lookup_sources = {}
+        self._plain_instance_sources = {}
+        self._active_class_bindings = set()
+        self._pending_class_binding_consumers = {}
+        self._active_class_hooks = set()
+        self._class_hook_bindings = {}
+        self._pending_class_hook_callbacks = {}
+        self._active_getters = set()
+        self._pending_getter_callbacks = {}
+        self._descriptor_magic_watchers = {}
+        self._class_hierarchy_tuples: Dict[Tuple[ClassObject, str], TupleObject] = {}
+        self._class_hierarchy_tuple_subscriptions: Set[Tuple[ClassObject, str]] = set()
+
+    def handle_dunder_read(
+        self,
+        solver: "PointerSolver",
+        scope: "Scope",
+        context: "AbstractContext",
+        base_obj: "AbstractObject",
+        field: Field,
+        target,
+    ) -> bool:
+        """Resolve Python special-method reads on ``base_obj.class_obj`` only."""
+        if field.kind is not FieldKind.ATTRIBUTE or not isinstance(base_obj, InstanceObject):
+            return False
+        state = solver.state
+        target_ctx = (
+            target if isinstance(target, Ctx) else state.get_variable(scope, context, target)
+        )
+        self._install_class_lookup(
+            solver,
+            scope,
+            base_obj.class_obj,
+            field,
+            target_ctx,
+            instance_obj=base_obj,
+        )
+        return True
+
+    def handle_field_read(
+        self,
+        solver: "PointerSolver",
+        scope: "Scope",
+        context: "AbstractContext",
+        base_obj: "AbstractObject",
+        field: Field,
+        target,
+    ) -> bool:
+        """Resolve semantic attribute reads over exact raw heap fields."""
+        if field.kind is not FieldKind.ATTRIBUTE:
+            return False
+        state = solver.state
+        target_ctx = (
+            target if isinstance(target, Ctx) else state.get_variable(scope, context, target)
+        )
+        if getattr(target_ctx.content, "name", "").startswith(
+            "$optional_callee@fstr_"
+        ) and not isinstance(base_obj, InstanceObject):
+            return True
+        if isinstance(base_obj, InstanceObject) and field.name == "__dict__":
+            # ``obj.__dict__`` is a live view over the instance's attribute
+            # cells, not an independent dictionary.  Redirecting reads and
+            # writes through this view keeps ``obj.__dict__[k] = v`` and
+            # ``obj.k = v`` consistent.
+            view = DictViewObject(
+                context=base_obj.context,
+                alloc_site=AllocSite(f"<dict-view:{stable_token(base_obj)}>", AllocKind.DICT),
+                instance=base_obj,
+            )
+            solver.handle_new_points_to(
+                target_ctx, scope, PointsToSet.singleton(view, arena=state.arena)
+            )
+            return True
+        if isinstance(base_obj, InstanceObject):
+            raw_instance = state.raw_field(scope, context, base_obj, field)
+            # Instance dictionary entries are already values, including plain
+            # functions and explicitly bound methods.  Only values found on
+            # the class participate in descriptor binding.  A direct edge is
+            # also reusable when this lookup is requested again.
+            state._add_var_points_flow(raw_instance, target_ctx)
+            self._install_class_lookup(
+                solver,
+                scope,
+                base_obj.class_obj,
+                field,
+                target_ctx,
+                instance_obj=base_obj,
+            )
+            return True
+        if isinstance(base_obj, ClassObject):
+            if (
+                field.kind is FieldKind.ATTRIBUTE
+                and field.name == "_make"
+                and solver._is_namedtuple_class(base_obj)
+            ):
+                solver.handle_new_points_to(
+                    target_ctx,
+                    scope,
+                    PointsToSet.singleton(
+                        BuiltinMethodObject(
+                            context=base_obj.context,
+                            alloc_site=AllocSite(
+                                stmt=f"<builtin_method:_make:{stable_token(base_obj)}>",
+                                kind=AllocKind.BUILTIN,
+                            ),
+                            method_name="_make",
+                            receiver=base_obj,
+                        ),
+                        arena=state.arena,
+                    ),
+                )
+                return True
+            if field.kind is FieldKind.ATTRIBUTE and field.name == "__subclasses__":
+                solver.handle_new_points_to(
+                    target_ctx,
+                    scope,
+                    PointsToSet.singleton(
+                        BuiltinMethodObject(
+                            context=base_obj.context,
+                            alloc_site=AllocSite(
+                                stmt=f"<builtin_method:__subclasses__:{stable_token(base_obj)}>",
+                                kind=AllocKind.BUILTIN,
+                            ),
+                            method_name="__subclasses__",
+                            receiver=base_obj,
+                        ),
+                        arena=state.arena,
+                    ),
+                )
+                return True
+            if field.kind is FieldKind.ATTRIBUTE and field.name in {"__bases__", "__mro__"}:
+                self._install_class_hierarchy_tuple(solver, scope, base_obj, field.name, target_ctx)
+                return True
+            if field.kind is FieldKind.ATTRIBUTE and self._install_metadata(
+                solver, scope, base_obj, field, target_ctx
+            ):
+                return True
+            if field.kind is FieldKind.ATTRIBUTE and field.name == "__class__":
+                # ``Cls.__class__`` is the metaclass, not the class itself.
+                state = solver.state
+                class_scope = base_obj.container_scope
+                for meta_var in base_obj.metaclass_variables:
+                    meta_ctx = state.get_variable(class_scope, class_scope.context, meta_var)
+                    for meta_obj in state.get_points_to(meta_ctx):
+                        solver.handle_new_points_to(
+                            target_ctx,
+                            scope,
+                            PointsToSet.singleton(meta_obj, arena=state.arena),
+                        )
+                return True
+            self._install_class_lookup(solver, scope, base_obj, field, target_ctx)
+            if (
+                field.kind is FieldKind.ATTRIBUTE
+                and field.name
+                and field.name
+                not in {
+                    "__init__",
+                    "__new__",
+                    "__call__",
+                    "__getattribute__",
+                    "__setattr__",
+                    "__delattr__",
+                }
+            ):
+                self._install_metaclass_lookup(solver, scope, base_obj, field, target_ctx)
+            if field.kind is FieldKind.ATTRIBUTE and field.name:
+                if field.name not in self._READ_INTERCEPT_SKIP and not self._class_mro_declares(
+                    solver, base_obj, field.name
+                ):
+                    self._install_metaclass_getattr_hook(
+                        solver, scope, base_obj, field.name, target_ctx
+                    )
+                # Metaclass ``__getattribute__`` may intercept arbitrary class
+                # attributes; report the gap rather than returning a complete
+                # set without it.
+                if self._metaclass_declares(solver, base_obj, "__getattribute__"):
+                    solver.mark_semantic_incomplete(
+                        variables=(target_ctx,),
+                        scopes=(scope,),
+                        kind="metaclass_getattr_unmodeled",
+                        message=("metaclass __getattribute__ is not modeled"),
+                    )
+            if field.kind is FieldKind.ATTRIBUTE and field.name == "__getitem__":
+                # ``Box[int]`` invokes ``Box.__class_getitem__`` (a
+                # classmethod) rather than the class's own ``__getitem__``.
+                # Without this fallback every generic user class subscription
+                # produced an empty, "complete" points-to set.
+                self._install_class_lookup(
+                    solver, scope, base_obj, attr("__class_getitem__"), target_ctx
+                )
+                if (
+                    not self._class_mro_declares(solver, base_obj, "__class_getitem__")
+                    and not self._metaclass_declares(solver, base_obj, "__getitem__")
+                    and not solver._is_enum_class(base_obj)
+                ):
+                    # ``typing.Generic`` / PEP 585 aliases are native.  A
+                    # sound over-approximation of ``Box[int]`` is ``Box``;
+                    # otherwise generic-alias construction produced nothing.
+                    solver.handle_new_points_to(
+                        target_ctx,
+                        scope,
+                        PointsToSet.singleton(
+                            BuiltinMethodObject(
+                                context=base_obj.context,
+                                alloc_site=AllocSite(
+                                    stmt="<builtin_method:__class_getitem__>",
+                                    kind=AllocKind.BUILTIN,
+                                ),
+                                method_name="__class_getitem__",
+                                receiver=base_obj,
+                            ),
+                            arena=state.arena,
+                        ),
+                    )
+                    solver.mark_semantic_incomplete(
+                        variables=(target_ctx,),
+                        scopes=(scope,),
+                        kind="class_subscription",
+                        message=(
+                            "class subscription has no modeled " "__class_getitem__/__getitem__"
+                        ),
+                    )
+            return True
+        if isinstance(base_obj, SuperObject):
+            if (
+                field.kind is FieldKind.ATTRIBUTE
+                and field.name == "__get__"
+                and base_obj.receiver is None
+            ):
+                solver.handle_new_points_to(
+                    target_ctx,
+                    scope,
+                    PointsToSet.singleton(
+                        BuiltinMethodObject(
+                            context=base_obj.context,
+                            alloc_site=AllocSite(
+                                stmt="<builtin_method:__get__>", kind=AllocKind.BUILTIN
+                            ),
+                            method_name="__get__",
+                            receiver=base_obj,
+                        ),
+                        arena=solver.state.arena,
+                    ),
+                )
+                return True
+            self._install_super_lookup(solver, scope, base_obj, field, target_ctx)
+            return True
+        if isinstance(base_obj, FunctionObject):
+            if field.kind is FieldKind.ATTRIBUTE and self._install_metadata(
+                solver, scope, base_obj, field, target_ctx
+            ):
+                return True
+        return False
+
+    def _install_metadata(
+        self,
+        solver: "PointerSolver",
+        scope: "Scope",
+        base_obj,
+        field: Field,
+        target_ctx: "Ctx[Any]",
+    ) -> bool:
+        """Expose constant ``__name__``/``__qualname__``/``__module__``/``__doc__``."""
+        if field.name not in self._METADATA_NAMES:
+            return False
+        ir = getattr(base_obj, "ir", None)
+        if ir is None or not hasattr(ir, "get_qualname"):
+            return False
+        qualname = ir.get_qualname()
+        if field.name == "__name__":
+            value = ir.name if hasattr(ir, "name") else qualname.rsplit(".", 1)[-1]
+        elif field.name == "__qualname__":
+            value = qualname
+        elif field.name == "__module__":
+            module = getattr(getattr(base_obj, "container_scope", None), "module", None)
+            value = module.stmt.get_qualname() if module is not None else None
+        else:
+            ast_node = ir.get_ast() if hasattr(ir, "get_ast") else None
+            value = ast.get_docstring(ast_node) if ast_node is not None else None
+        if value is None:
+            return True
+        const = ConstantObject(
+            base_obj.context,
+            AllocSite(
+                f"<{type(base_obj).__name__}-{field.name}:{stable_token(base_obj)}>",
+                AllocKind.CONSTANT,
+            ),
+            value,
+        )
+        solver.handle_new_points_to(
+            target_ctx,
+            scope,
+            PointsToSet.singleton(const, arena=solver.state.arena),
+        )
+        return True
+
+    def _resolve_type_ref_object(
+        self, solver: "PointerSolver", base_obj: ClassObject, type_ref: TypeRef
+    ) -> Optional["AbstractObject"]:
+        if type_ref.kind is TypeRefKind.USER and isinstance(type_ref.target, ClassObject):
+            return type_ref.target
+        if type_ref.target is not None:
+            return type_ref.target
+        if type_ref.kind is TypeRefKind.BUILTIN and type_ref.name:
+            if type_ref.name in solver.BUILTIN_FUNCTIONS:
+                return ObjectFactory.create_builtin_function(type_ref.name, base_obj.context)
+            return ObjectFactory.create_builtin_class(type_ref.name, base_obj.context)
+        return None
+
+    def _install_class_hierarchy_tuple(
+        self,
+        solver: "PointerSolver",
+        scope: "Scope",
+        base_obj: ClassObject,
+        attr_name: str,
+        target_ctx: "Ctx[Any]",
+    ) -> None:
+        """Expose ``cls.__bases__`` and ``cls.__mro__`` as reactive tuples."""
+        state = solver.state
+        cache_key = (base_obj, attr_name)
+        tuple_obj = self._class_hierarchy_tuples.get(cache_key)
+        if tuple_obj is None:
+            tuple_obj = TupleObject(
+                base_obj.context,
+                AllocSite(f"<class-{attr_name}:{stable_token(base_obj)}>", AllocKind.TUPLE),
+            )
+            self._class_hierarchy_tuples[cache_key] = tuple_obj
+
+        solver.handle_new_points_to(
+            target_ctx,
+            scope,
+            PointsToSet.singleton(tuple_obj, arena=state.arena),
+        )
+
+        if cache_key in self._class_hierarchy_tuple_subscriptions:
+            return
+        self._class_hierarchy_tuple_subscriptions.add(cache_key)
+        elem_var = state.get_field(base_obj.container_scope, base_obj.context, tuple_obj, elem())
+
+        def sync() -> None:
+            state.classes.refresh_variants(base_obj)
+            variants = state.classes.variants(base_obj)
+            sequences = []
+            for variant in variants:
+                if attr_name == "__mro__":
+                    sequences.append(variant.mro)
+                elif variant.effective_bases:
+                    sequences.append(variant.effective_bases)
+                elif not base_obj.base_variables:
+                    sequences.append((TypeRef.builtin("object"),))
+            if not sequences and attr_name == "__mro__":
+                sequences.append((TypeRef.user(base_obj), TypeRef.builtin("object")))
+            for sequence in sequences:
+                for index, ref in enumerate(sequence):
+                    obj = self._resolve_type_ref_object(solver, base_obj, ref)
+                    if obj is None:
+                        continue
+                    pts = PointsToSet.singleton(obj, arena=state.arena)
+                    idx_var = state.get_field(
+                        base_obj.container_scope, base_obj.context, tuple_obj, key(index)
+                    )
+                    solver.handle_new_points_to(idx_var, base_obj.container_scope, pts)
+                    solver.handle_new_points_to(elem_var, base_obj.container_scope, pts)
+
+        state.dependencies.subscribe(
+            ("class-hierarchy-tuple", base_obj, attr_name),
+            (("class-variants", base_obj),),
+            sync,
+            run_initial=True,
+        )
+
+    @staticmethod
+    def _class_declares(class_obj: ClassObject, name: str) -> bool:
+        try:
+            return name in class_obj.ir.get_definitely_declared_names()
+        except Exception:
+            return False
+
+    def _class_mro_declares(
+        self, solver: "PointerSolver", class_obj: ClassObject, name: str
+    ) -> bool:
+        for type_ref in solver.state.types.mro(solver.state.types.ref(class_obj)):
+            if (
+                type_ref.kind is TypeRefKind.USER
+                and isinstance(type_ref.target, ClassObject)
+                and self._class_declares(type_ref.target, name)
+            ):
+                return True
+        return False
+
+    def _metaclass_declares(
+        self, solver: "PointerSolver", class_obj: ClassObject, name: str
+    ) -> bool:
+        state = solver.state
+        scope = class_obj.container_scope
+        for meta_var in class_obj.metaclass_variables:
+            meta_ctx = state.get_variable(scope, scope.context, meta_var)
+            for meta_obj in state.get_points_to(meta_ctx):
+                if not isinstance(meta_obj, ClassObject):
+                    continue
+                for type_ref in state.types.mro(state.types.ref(meta_obj)):
+                    if (
+                        type_ref.kind is TypeRefKind.USER
+                        and isinstance(type_ref.target, ClassObject)
+                        and self._class_declares(type_ref.target, name)
+                    ):
+                        return True
+        return False
+
+    @staticmethod
+    def _is_dataclass_class(class_obj: ClassObject) -> bool:
+        """Whether ``class_obj`` has a ``@dataclass`` style decorator."""
+        stmt = getattr(getattr(class_obj, "alloc_site", None), "stmt", None)
+        if stmt is None:
+            return False
+        for decorator in getattr(stmt, "decorator_list", ()) or ():
+            expr = decorator.func if isinstance(decorator, ast.Call) else decorator
+            if isinstance(expr, ast.Name) and expr.id == "dataclass":
+                return True
+            if isinstance(expr, ast.Attribute) and expr.attr == "dataclass":
+                return True
+        return False
+
+    @staticmethod
+    def _resolve_attr(attr_value: Any) -> Tuple[Field, str]:
+        if isinstance(attr_value, Field) and attr_value.kind == FieldKind.UNKNOWN:
+            # Dynamic attribute names share one cell so that a read of any
+            # name can observe a write of an unknown name.
+            field = dynamic_attr()
+        elif isinstance(attr_value, Field):
+            field = attr_value
+        elif isinstance(attr_value, str):
+            field = attr(attr_value if attr_value else DYNAMIC_ATTR_NAME)
+        else:
+            field = unknown()
+        if field.kind == FieldKind.ATTRIBUTE and field.name:
+            return field, field.name
+        return field, DYNAMIC_ATTR_NAME
+
+    def _make_const_name_var(
+        self,
+        solver: "PointerSolver",
+        scope: "Scope",
+        name: str,
+        call_site,
+    ) -> Variable:
+        token = self._attr_token(name)
+        var_name = f"$const_attr_{call_site.short_id()}_{token}"
+        var = Variable(name=var_name, kind=VariableKind.TEMPORARY)
+        alloc_site = self._const_alloc_sites.get(var_name)
+        if alloc_site is None:
+            assign = ast.Assign(
+                targets=[ast.Name(id=var_name, ctx=ast.Store())],
+                value=ast.Constant(value=name),
+            )
+            const_assign = IRAssign(assign)
+            alloc_site = AllocSite.from_ir_node(const_assign, AllocKind.CONSTANT)
+            self._const_alloc_sites[var_name] = alloc_site
+        solver.add_constraint(
+            scope,
+            scope.context,
+            AllocConstraint(target=var, alloc_site=alloc_site),
+        )
+        return var
+
+    @staticmethod
+    def _attr_token(name: str) -> str:
+        return "".join(ch if (ch.isalnum() or ch in "._") else "_" for ch in name)
+
+    @staticmethod
+    def _make_temp_var(prefix: str, call_site, token: Optional[str] = None) -> Variable:
+        suffix = f"@{token}" if token else ""
+        return Variable(
+            name=f"${prefix}@{call_site.short_id()}{suffix}",
+            kind=VariableKind.TEMPORARY,
+        )
+
+    @staticmethod
+    def _make_object_var(
+        solver: "PointerSolver",
+        scope: "Scope",
+        obj: "AbstractObject",
+        prefix: str,
+        call_site,
+        token: str,
+    ) -> Variable:
+        var = Variable(
+            name=f"${prefix}@{call_site.short_id()}@{token}",
+            kind=VariableKind.TEMPORARY,
+        )
+        ctx_var = solver.state.get_variable(scope, scope.context, var)
+        solver.handle_new_points_to(
+            ctx_var, scope, PointsToSet.singleton(obj, arena=solver.state.arena)
+        )
+        return var
+
+    def _get_class_field(
+        self,
+        solver: "PointerSolver",
+        scope: "Scope",
+        class_obj: "ClassObject",
+        field: Field,
+        *,
+        instance_obj: Optional[InstanceObject] = None,
+    ) -> "Ctx[Any]":
+        lookup_var = Variable(
+            name=(
+                f"$class_lookup@{stable_token(class_obj)}@"
+                f"{stable_token(field)}@"
+                f"{stable_token(instance_obj) if instance_obj else 'class'}"
+            ),
+            kind=VariableKind.TEMPORARY,
+        )
+        lookup_ctx = solver.state.get_variable(scope, scope.context, lookup_var)
+        self._install_class_lookup(
+            solver,
+            scope,
+            class_obj,
+            field,
+            lookup_ctx,
+            instance_obj=instance_obj,
+        )
+        return lookup_ctx

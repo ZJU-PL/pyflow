@@ -1720,7 +1720,7 @@ sh_del_val = sh._deleted_via_desc
 
 
 def test_translation_boundaries_do_not_swallow_timeout_error(monkeypatch):
-    from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.ir_translator import IRTranslator
+    from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.translator import IRTranslator
 
     pa = PointerAnalysis("def f():\n    return 1\nx = f()\n")
 
@@ -3400,3 +3400,886 @@ for ent in os.scandir("."):
         assert any("2" in obj for obj in res.points_to("out2", scope="main"))
         assert any("DynVal()" in obj for obj in res.points_to("g1", scope="main"))
         assert any("DynVal()" in obj for obj in res.points_to("g2", scope="main"))
+
+
+def test_vars_reactive_no_mro_method_leak_and_order_invariant() -> None:
+    """vars(inst) must expose own instance attributes reactively without leaking class methods."""
+    source = """
+class Box:
+    def __init__(self, x, **extra):
+        self.x = x
+        vars(self).update(extra)
+
+    def helper_method(self):
+        return 1
+
+    def dump(self):
+        d = vars(self)
+        keys = []
+        vals = []
+        for k, v in d.items():
+            keys.append(k)
+            vals.append(v)
+        return keys, vals
+
+class Marker:
+    pass
+
+class ExtraVal:
+    pass
+
+b = Box(Marker(), extra=ExtraVal())
+b.later = ExtraVal()
+ks, vs = b.dump()
+k_elem = ks[0]
+v_elem = vs[0]
+extra_attr = b.extra
+"""
+    results = {}
+    for policy in ("fifo", "lifo"):
+        res = PointerAnalysis(source, k=1, worklist_policy=policy).run()
+        v_pts = res.points_to("v_elem")
+        k_pts = res.points_to("k_elem")
+        extra_pts = res.points_to("extra_attr")
+        assert any("Marker()" in o for o in v_pts)
+        assert any("ExtraVal()" in o for o in v_pts)
+        assert any("ExtraVal()" in o for o in extra_pts)
+        assert not any("__init__" in o or "helper_method" in o for o in v_pts)
+        assert not any("__init__" in o or "helper_method" in o for o in k_pts)
+        results[policy] = (k_pts, v_pts, extra_pts)
+    assert results["fifo"] == results["lifo"]
+
+
+def test_dir_reactive_object_fields_and_no_unknown_name_order_invariant() -> None:
+    """dir(inst) must react to late attribute writes and never emit '<unknown>'."""
+    source = """
+class Item:
+    pass
+
+def inspect(x, dyn_name):
+    names = dir(x)
+    setattr(x, dyn_name, 1)
+    x.late_attr = 2
+    return names[0]
+
+def unknown_str():
+    return "dyn" if True else str(1)
+
+item = Item()
+item.early_attr = 0
+out = inspect(item, unknown_str())
+"""
+    pts_by_policy = {}
+    for policy in ("fifo", "lifo"):
+        res = PointerAnalysis(source, k=1, worklist_policy=policy).run()
+        pts = res.points_to("out")
+        assert any("late_attr" in o for o in pts)
+        assert any("early_attr" in o for o in pts)
+        assert not any("<unknown>" in o for o in pts)
+        pts_by_policy[policy] = pts
+    assert pts_by_policy["fifo"] == pts_by_policy["lifo"]
+
+
+def test_namedtuple_fields_and_init_reactive_order_invariant() -> None:
+    """namedtuple field specs and instance initialization must be worklist-order invariant."""
+    source = """
+from collections import namedtuple
+
+Category = namedtuple("Category", ["name", "items"])
+
+class Payload:
+    pass
+
+def build():
+    c = Category(name="tags", items=[Payload()])
+    return c.items[0], list(c._asdict().keys())[0]
+
+item_out, key_out = build()
+"""
+    pts_by_policy = {}
+    for policy in ("fifo", "lifo"):
+        res = PointerAnalysis(source, k=1, worklist_policy=policy).run()
+        item_pts = res.points_to("item_out")
+        key_pts = res.points_to("key_out")
+        assert any("Payload()" in o for o in item_pts)
+        assert any("name" in o or "items" in o for o in key_pts)
+        pts_by_policy[policy] = (item_pts, key_pts)
+    assert pts_by_policy["fifo"] == pts_by_policy["lifo"]
+
+
+def test_dynamic_type_name_reactive_order_invariant() -> None:
+    """3-arg type(name, bases, ns) must resolve dynamic names identically under FIFO and LIFO."""
+    source = """
+class Base:
+    pass
+
+class Tag:
+    pass
+
+_SENTINEL = type("_Sentinel", (Base,), {"tag": Tag()})
+inst = _SENTINEL()
+out = inst.tag
+"""
+    pts_by_policy = {}
+    for policy in ("fifo", "lifo"):
+        res = PointerAnalysis(source, k=1, worklist_policy=policy).run()
+        cls_pts = res.points_to("_SENTINEL")
+        out_pts = res.points_to("out")
+        assert any("_Sentinel" in o for o in cls_pts)
+        assert not any("<dynamic_type>" in o for o in cls_pts)
+        assert any("Tag()" in o for o in out_pts)
+        pts_by_policy[policy] = (cls_pts, out_pts)
+    assert pts_by_policy["fifo"] == pts_by_policy["lifo"]
+
+
+def test_pending_class_call_multi_context_enum_order_invariant() -> None:
+    """Pending class-call subscriptions must be scoped by (scope, context) across call sites."""
+    source = """
+from enum import Enum
+
+class Status(str, Enum):
+    READY = "ready"
+    FAILED = "failed"
+
+def parse_status(raw):
+    return Status(raw)
+
+def c1():
+    return parse_status("ready")
+
+def c2():
+    return parse_status("failed")
+
+def c3():
+    return parse_status("ready")
+
+r1 = c1()
+r2 = c2()
+r3 = c3()
+"""
+    pts_by_policy = {}
+    for policy in ("fifo", "lifo"):
+        res = PointerAnalysis(source, k=1, analyze_all_scopes=True, worklist_policy=policy).run()
+        pts_by_policy[policy] = (
+            res.points_to("r1"),
+            res.points_to("r2"),
+            res.points_to("r3"),
+        )
+        for pts in pts_by_policy[policy]:
+            assert pts
+    assert pts_by_policy["fifo"] == pts_by_policy["lifo"]
+
+
+def test_super_class_cell_isolated_across_sibling_classes_audit_mode() -> None:
+    """Implicit __class__ cell must stay per defining class and never leak via module globals."""
+    source = """
+from nonexistent_external_pkg import BaseLayer
+
+class Linear(BaseLayer):
+    def __init__(self, in_features, out_features):
+        super().__init__()
+        self.in_features = in_features
+        self.out_features = out_features
+
+class ColumnLinear(Linear):
+    def __init__(self, in_features, out_features):
+        super().__init__(in_features, out_features)
+
+class Norm(BaseLayer):
+    def __init__(self, dim):
+        super().__init__()
+        self.dim = dim
+
+x = ColumnLinear(4, 8)
+y = Norm(4)
+"""
+    res = PointerAnalysis(source, k=1, analyze_all_scopes=True).run()
+    invalid = [u for u in res.unknown_details() if u.get("kind") == "invalid_call"]
+    assert not invalid
+
+
+def test_starred_tuple_slice_and_polymorphic_star_args_preserve_call_edges() -> None:
+    """Tuple slices must not be treated as 0-length literals, and polymorphic *args must retry."""
+    source = """
+class Token:
+    pass
+
+def target_impl(url, a, b):
+    return b
+
+def dispatch_slice(pattern):
+    return target_impl("u", *pattern[1:])
+
+row = ("re", "alpha", Token())
+out_slice = dispatch_slice(row)
+
+def poly_target(x, y, z):
+    return z
+
+def dispatch_poly(flag):
+    args = (1,)
+    if flag:
+        args = (1, 2, Token())
+    return poly_target(*args)
+
+out_poly = dispatch_poly(True)
+"""
+    for policy in ("fifo", "lifo"):
+        res = PointerAnalysis(source, k=1, worklist_policy=policy).run()
+        assert any("Token()" in o for o in res.points_to("out_slice"))
+        assert any("Token()" in o for o in res.points_to("out_poly"))
+        slice_invalids = [
+            u
+            for u in res.unknown_details()
+            if u.get("kind") == "invalid_call" and u.get("context", "").endswith("target_impl")
+        ]
+        assert not slice_invalids
+
+
+def test_polymorphic_list_demote_order_invariant_and_codecs_info_kwargs() -> None:
+    """List positional demotion must keep elem_only <= elem, and codecs.CodecInfo accepts stdlib kwargs."""
+    source = """
+import codecs
+
+class Val:
+    pass
+
+def helper(flag):
+    container = {"k": 1} if flag else [Val(), 2]
+    if not flag:
+        container.pop(0)
+    return container.get("missing", 0) if flag else container[0]
+
+a = helper(True)
+b = helper(False)
+
+def enc(x):
+    return (b"", 0)
+
+def dec(x):
+    return ("", 0)
+
+info = codecs.CodecInfo(
+    name="cp424",
+    encode=enc,
+    decode=dec,
+    incrementalencoder=None,
+    incrementaldecoder=None,
+    streamreader=None,
+    streamwriter=None,
+)
+"""
+    pts_by_policy = {}
+    for policy in ("fifo", "lifo"):
+        res = PointerAnalysis(source, k=1, worklist_policy=policy).run()
+        assert not [u for u in res.unknown_details() if u.get("kind") == "invalid_call"]
+        pts_by_policy[policy] = (res.points_to("a"), res.points_to("b"))
+    assert pts_by_policy["fifo"] == pts_by_policy["lifo"]
+    assert any("Val()" in o for o in pts_by_policy["fifo"][1])
+
+
+def test_enum_call_lookup_and_temp_skip_soundness() -> None:
+    """Calling Enum(val) must return installed members without creating $tmp enum members."""
+    source = """
+from enum import Enum
+
+class TagPayload:
+    pass
+
+class TagSecond:
+    pass
+
+class Code(Enum):
+    OK = (200, TagPayload())
+    ERR = (500, TagSecond())
+
+    def __init__(self, num, payload):
+        self.num = num
+        self.payload = payload
+
+m1 = Code["OK"]
+out_by_name = m1.payload
+m2 = Code((500, Code.ERR.payload))
+out_by_call = m2.payload
+"""
+    for policy in ("fifo", "lifo"):
+        res = PointerAnalysis(source, k=1, worklist_policy=policy).run()
+        assert not [u for u in res.unknown_details() if u.get("kind") == "invalid_call"]
+        assert any("TagPayload()" in o for o in res.points_to("out_by_name"))
+        assert any("TagSecond()" in o for o in res.points_to("out_by_call"))
+        assert not any("$tmp_" in o for o in res.points_to("m2"))
+
+
+def test_super_property_invokes_parent_getter_soundness() -> None:
+    """super().prop must invoke the parent @property getter rather than returning MethodObject."""
+    source = """
+class TagBaseProp:
+    pass
+
+class TagSubProp:
+    pass
+
+class Base:
+    def __init__(self):
+        self._x = TagBaseProp()
+
+    @property
+    def x(self):
+        return self._x
+
+    @x.setter
+    def x(self, val):
+        self._x = val
+
+class Sub(Base):
+    @property
+    def x(self):
+        return (super().x, TagSubProp())
+
+s = Sub()
+out_base, out_sub = s.x
+"""
+    for policy in ("fifo", "lifo"):
+        res = PointerAnalysis(source, k=1, worklist_policy=policy).run()
+        q = res.points_to_query("out_base")
+        assert q.complete
+        assert any("TagBaseProp()" in o for o in q.objects)
+        assert not any("fn [property]" in o or "fn [x.setter]" in o for o in q.objects)
+        assert any("TagSubProp()" in o for o in res.points_to("out_sub"))
+
+
+def test_base_hierarchy_mro_propagation_order_invariant() -> None:
+    """Derived classes must subscribe to base class variants so inherited MRO is order-invariant."""
+    source = """
+from enum import IntFlag, auto
+
+class Perm(IntFlag):
+    R = auto()
+    W = auto()
+
+class TagR:
+    pass
+
+class TagW:
+    pass
+
+def check(p):
+    if p == Perm.R:
+        return TagR()
+    return TagW()
+
+combined = Perm.R | Perm.W
+out = check(combined)
+"""
+    edges = {}
+    pts = {}
+    for policy in ("fifo", "lifo"):
+        res = PointerAnalysis(source, k=1, worklist_policy=policy).run()
+        # Strip random temp filename from module scope string
+        edges[policy] = {(cs.split("]:", 1)[-1], ce) for cs, ce in res.call_edges()}
+        pts[policy] = (res.points_to("combined"), res.points_to("out"))
+        assert any("fn __or__(" in ce for _, ce in res.call_edges())
+        assert res.points_to("combined")
+    assert edges["fifo"] == edges["lifo"]
+    assert pts["fifo"] == pts["lifo"]
+
+
+def test_namedtuple_defaults_and_super_descriptor_soundness() -> None:
+    """namedtuple defaults= must populate trailing fields and super().desc must invoke __get__."""
+    source = """
+from collections import namedtuple
+from functools import cached_property
+
+class TagX:
+    pass
+
+class TagDef:
+    pass
+
+class TagDesc:
+    pass
+
+class TagCP:
+    pass
+
+Pair = namedtuple("Pair", ["a", "b"], defaults=[TagDef()])
+p = Pair(TagX())
+out_a = p.a
+out_def = p.b
+
+class MyDesc:
+    def __get__(self, inst, owner=None):
+        return TagDesc()
+
+class Base:
+    d = MyDesc()
+
+    @cached_property
+    def cp(self):
+        return TagCP()
+
+class Sub(Base):
+    def get_d(self):
+        return super().d
+
+    def get_cp(self):
+        return super().cp
+
+s = Sub()
+out_super_desc = s.get_d()
+out_super_cp = s.get_cp()
+"""
+    for policy in ("fifo", "lifo"):
+        res = PointerAnalysis(source, k=1, worklist_policy=policy).run()
+        assert any("TagX()" in o for o in res.points_to("out_a"))
+        assert any("TagDef()" in o for o in res.points_to("out_def"))
+        assert any("TagDesc()" in o for o in res.points_to("out_super_desc"))
+        assert any("TagCP()" in o for o in res.points_to("out_super_cp"))
+
+
+def test_itertools_chain_from_iterable_and_sum_list_flattening() -> None:
+    """itertools.chain.from_iterable and sum(lists, []) must preserve flattened element points-to."""
+    source = """
+import itertools
+
+class TagA:
+    pass
+
+class TagB:
+    pass
+
+nested_chain = [[TagA()], [TagB()]]
+chained = list(itertools.chain.from_iterable(nested_chain))
+out_chain = chained[0]
+
+nested_sum = [[TagA()], [TagB()]]
+flat_sum = sum(nested_sum, [])
+out_sum = flat_sum[0]
+"""
+    for policy in ("fifo", "lifo"):
+        res = PointerAnalysis(source, k=1, worklist_policy=policy).run()
+        chain_pts = res.points_to("out_chain")
+        sum_pts = res.points_to("out_sum")
+        assert any("TagA()" in o for o in chain_pts)
+        assert any("TagB()" in o for o in chain_pts)
+        assert any("TagA()" in o for o in sum_pts)
+        assert any("TagB()" in o for o in sum_pts)
+
+
+def test_contextlib_closing_and_contextmanager_exception_throw() -> None:
+    """contextlib.closing must call .close(), and @contextmanager must throw exceptions into the generator."""
+    source = """
+import contextlib
+
+class TagClosed:
+    pass
+
+class TagHandled:
+    pass
+
+class Boom(Exception):
+    pass
+
+class Resource:
+    def close(self):
+        return TagClosed()
+
+with contextlib.closing(Resource()) as r:
+    pass
+
+handled = []
+
+@contextlib.contextmanager
+def catcher():
+    try:
+        yield r
+    except Boom as exc:
+        handled.append(TagHandled())
+
+try:
+    with catcher():
+        raise Boom()
+except Boom:
+    pass
+
+out_handled = handled[0]
+"""
+    for policy in ("fifo", "lifo"):
+        res = PointerAnalysis(source, k=1, worklist_policy=policy).run()
+        assert any("fn close(" in ce for _, ce in res.call_edges())
+        assert any("TagHandled()" in o for o in res.points_to("out_handled"))
+
+
+def test_generator_throw_routes_exception_and_yield_value() -> None:
+    """generator.throw(exc) must propagate exc into except clauses and return the next yielded value."""
+    source = """
+class CustomErr(Exception):
+    pass
+
+class TagRecovered:
+    pass
+
+caught_box = []
+
+def gen():
+    try:
+        yield 1
+    except CustomErr as exc:
+        caught_box.append(exc)
+        yield TagRecovered()
+
+g = gen()
+first = next(g)
+out_yielded = g.throw(CustomErr())
+out_caught = caught_box[0]
+"""
+    for policy in ("fifo", "lifo"):
+        res = PointerAnalysis(source, k=1, worklist_policy=policy).run()
+        assert any("TagRecovered()" in o for o in res.points_to("out_yielded"))
+        assert any("CustomErr()" in o for o in res.points_to("out_caught"))
+
+
+def test_isinstance_invokes_metaclass_instancecheck_and_subclasshook() -> None:
+    """isinstance(x, C) must invoke user-defined __instancecheck__ and __subclasshook__ hooks."""
+    source = """
+from abc import ABC
+
+class TagCheck:
+    pass
+
+class TagHook:
+    pass
+
+seen_ic = []
+seen_sh = []
+
+class Meta(type):
+    def __instancecheck__(cls, inst):
+        seen_ic.append(TagCheck())
+        return True
+
+class VirtualBase(metaclass=Meta):
+    pass
+
+class HookBase(ABC):
+    @classmethod
+    def __subclasshook__(cls, sub):
+        seen_sh.append(TagHook())
+        return True
+
+class Sample:
+    pass
+
+s = Sample()
+r1 = isinstance(s, VirtualBase)
+r2 = isinstance(s, HookBase)
+out_ic = seen_ic[0]
+out_sh = seen_sh[0]
+"""
+    for policy in ("fifo", "lifo"):
+        res = PointerAnalysis(source, k=1, worklist_policy=policy).run()
+        callees = {ce for _, ce in res.call_edges()}
+        assert any("__instancecheck__(" in ce for ce in callees)
+        assert any("__subclasshook__(" in ce for ce in callees)
+        assert any("TagCheck()" in o for o in res.points_to("out_ic"))
+        assert any("TagHook()" in o for o in res.points_to("out_sh"))
+
+
+def test_metaclass_descriptor_and_property_invoke_get_on_class() -> None:
+    """Accessing a descriptor or @property defined on a metaclass via C.attr must invoke __get__."""
+    source = """
+class TagDescVal:
+    pass
+
+class TagPropVal:
+    pass
+
+class MetaDesc:
+    def __get__(self, inst, owner=None):
+        return TagDescVal()
+
+class Meta(type):
+    d = MetaDesc()
+
+    @property
+    def p(cls):
+        return TagPropVal()
+
+class Target(metaclass=Meta):
+    pass
+
+out_desc = Target.d
+out_prop = Target.p
+"""
+    for policy in ("fifo", "lifo"):
+        res = PointerAnalysis(source, k=1, worklist_policy=policy).run()
+        assert any("TagDescVal()" in o for o in res.points_to("out_desc"))
+        assert any("TagPropVal()" in o for o in res.points_to("out_prop"))
+
+
+def test_enum_alias_member_preserves_member_value() -> None:
+    """Enum alias assignments (ALIAS = MEMBER) must preserve the aliased member and its .value."""
+    source = """
+from enum import Enum
+
+class TagAlpha:
+    pass
+
+class Kind(Enum):
+    ALPHA = TagAlpha()
+    ALIAS = ALPHA
+
+out_val = Kind.ALIAS.value
+out_item = Kind["ALIAS"].value
+"""
+    for policy in ("fifo", "lifo"):
+        res = PointerAnalysis(source, k=1, worklist_policy=policy).run()
+        assert any("TagAlpha()" in o for o in res.points_to("out_val"))
+        assert any("TagAlpha()" in o for o in res.points_to("out_item"))
+
+
+def test_lru_cache_attribute_arg_and_polymorphic_star_args_no_stale_invalid_call() -> None:
+    """@lru_cache(obj.LIMIT) must not hang or lose calls, and polymorphic *args must not emit stale invalid_call."""
+    source = """
+import functools
+
+class TagCached:
+    pass
+
+class TagPoly:
+    pass
+
+class Config:
+    LIMIT = 32
+
+cfg = Config()
+
+@functools.lru_cache(cfg.LIMIT)
+def compute(x):
+    return TagCached()
+
+out_cached = compute(1)
+
+def poly_fn(a, b, c):
+    return c
+
+def run_poly(flag):
+    t = (1,)
+    if flag:
+        t = (1, 2, TagPoly())
+    return poly_fn(*t)
+
+out_poly = run_poly(True)
+"""
+    pts_by_policy = {}
+    for policy in ("fifo", "lifo"):
+        res = PointerAnalysis(source, k=1, worklist_policy=policy).run()
+        assert not [u for u in res.unknown_details() if u.get("kind") == "invalid_call"]
+        out_cached = res.points_to("out_cached")
+        out_poly = res.points_to("out_poly")
+        assert any("TagCached()" in o for o in out_cached)
+        assert any("TagPoly()" in o for o in out_poly)
+        pts_by_policy[policy] = (out_cached, out_poly)
+    assert pts_by_policy["fifo"] == pts_by_policy["lifo"]
+
+
+def test_comprehension_target_does_not_shadow_outer_closure_cell() -> None:
+    """Python 3 comprehension targets must be isolated and must not clobber outer closure cells."""
+    source = """
+class TagOuter:
+    pass
+
+class TagOther:
+    pass
+
+def make_hop(x):
+    def hop():
+        v = x
+        items = [x for x in [v] if x is not None]
+        return items[0]
+    return hop
+
+out_closure = make_hop(TagOuter())()
+
+x = TagOuter()
+_ = [x for x in [TagOther()]]
+out_preserved = x
+"""
+    for policy in ("fifo", "lifo"):
+        res = PointerAnalysis(source, k=1, worklist_policy=policy).run()
+        assert any("TagOuter()" in o for o in res.points_to("out_closure"))
+        assert any("TagOuter()" in o for o in res.points_to("out_preserved"))
+        assert not any("TagOther()" in o for o in res.points_to("out_preserved"))
+
+
+def test_three_level_nested_nonlocal_write_reaches_outer_binder() -> None:
+    """A nonlocal write two scopes deep must update the actual enclosing binder, not an intermediate scope."""
+    source = """
+class TagWritten:
+    pass
+
+def level1():
+    v = None
+    def level2():
+        def level3():
+            nonlocal v
+            v = TagWritten()
+        level3()
+    level2()
+    return v
+
+out = level1()
+"""
+    for policy in ("fifo", "lifo"):
+        res = PointerAnalysis(source, k=1, worklist_policy=policy).run()
+        assert any("TagWritten()" in o for o in res.points_to("out"))
+
+
+def test_nested_descriptor_class_set_name_no_false_invalid_call() -> None:
+    """__set_name__ must only fire on descriptor instances, not unbound methods of nested classes."""
+    source = """
+class TagDesc:
+    pass
+
+seen = []
+
+class Host:
+    class Desc:
+        def __set_name__(self, owner, name):
+            seen.append(name)
+
+        def __get__(self, inst, owner=None):
+            return TagDesc()
+
+    attr = Desc()
+
+out = Host().attr
+out_name = seen[0]
+"""
+    for policy in ("fifo", "lifo"):
+        res = PointerAnalysis(source, k=1, worklist_policy=policy).run()
+        assert not [u for u in res.unknown_details() if u.get("kind") == "invalid_call"]
+        assert any("TagDesc()" in o for o in res.points_to("out"))
+        assert any("attr" in o for o in res.points_to("out_name"))
+
+
+def test_globals_write_and_getitem_iter_fallback_and_itertools_pairwise_batched() -> None:
+    """globals()[k]=v, legacy __getitem__ iteration, and itertools.pairwise/batched must be sound."""
+    source = """
+import itertools
+
+class TagGlob:
+    pass
+
+class TagSeq:
+    pass
+
+class TagPair:
+    pass
+
+class TagBatch:
+    pass
+
+globals()["_DYN_G"] = TagGlob()
+out_glob = _DYN_G
+
+class LegacySeq:
+    def __getitem__(self, i):
+        if i == 0:
+            return TagSeq()
+        raise IndexError
+
+out_seq = list(LegacySeq())[0]
+out_pair = list(itertools.pairwise([1, TagPair()]))[0][1]
+out_batch = list(itertools.batched([TagBatch(), 1], 2))[0][0]
+"""
+    for policy in ("fifo", "lifo"):
+        res = PointerAnalysis(source, k=1, worklist_policy=policy).run()
+        assert any("TagGlob()" in o for o in res.points_to("out_glob"))
+        assert any("TagSeq()" in o for o in res.points_to("out_seq"))
+        assert any("TagPair()" in o for o in res.points_to("out_pair"))
+        assert any("TagBatch()" in o for o in res.points_to("out_batch"))
+
+
+def test_metaclass_protocols_issubclass_index_hash_and_namedtuple_make_slice() -> None:
+    """Metaclass __iter__/__getattr__/__setattr__/__subclasscheck__, __index__/__hash__, and NamedTuple._make/slice."""
+    source = """
+import collections
+import typing
+
+class TagIter:
+    pass
+
+class TagAttr:
+    pass
+
+class TagSet:
+    pass
+
+class TagNT:
+    pass
+
+seen = []
+
+class Meta(type):
+    def __iter__(cls):
+        return iter([TagIter()])
+
+    def __getattr__(cls, name):
+        return TagAttr()
+
+    def __setattr__(cls, name, val):
+        seen.append(val)
+        super().__setattr__(name, val)
+
+    def __subclasscheck__(cls, sub):
+        seen.append(sub)
+        return True
+
+class Cls(metaclass=Meta):
+    pass
+
+Cls.dyn_written = TagSet()
+out_meta_iter = list(Cls)[0]
+out_meta_getattr = Cls.missing_attr
+_ = issubclass(TagSet, Cls)
+
+class IdxKey:
+    def __index__(self):
+        return 0
+
+    def __hash__(self):
+        return 42
+
+ik = IdxKey()
+d = {ik: TagNT()}
+xs = [TagNT()]
+out_idx = xs[ik]
+
+NT1 = collections.namedtuple("NT1", ["a", "b"])
+out_nt1_make = NT1._make([TagNT(), 1]).a
+out_nt1_slice = NT1(1, TagNT())[1:][0]
+
+class NT2(typing.NamedTuple):
+    a: object
+    b: object
+
+out_nt2_make = NT2._make([TagNT(), 1]).a
+out_nt2_slice = NT2(1, TagNT())[1:][0]
+"""
+    for policy in ("fifo", "lifo"):
+        res = PointerAnalysis(source, k=1, worklist_policy=policy).run()
+        callees = {ce for _, ce in res.call_edges()}
+        assert any("__iter__(" in ce for ce in callees)
+        assert any("__getattr__(" in ce for ce in callees)
+        assert any("__setattr__(" in ce for ce in callees)
+        assert any("__subclasscheck__(" in ce for ce in callees)
+        assert any("__index__(" in ce for ce in callees)
+        assert any("__hash__(" in ce for ce in callees)
+        assert any("TagIter()" in o for o in res.points_to("out_meta_iter"))
+        assert any("TagAttr()" in o for o in res.points_to("out_meta_getattr"))
+        assert any("TagNT()" in o for o in res.points_to("out_idx"))
+        assert any("TagNT()" in o for o in res.points_to("out_nt1_make"))
+        assert any("TagNT()" in o for o in res.points_to("out_nt1_slice"))
+        assert any("TagNT()" in o for o in res.points_to("out_nt2_make"))
+        assert any("TagNT()" in o for o in res.points_to("out_nt2_slice"))

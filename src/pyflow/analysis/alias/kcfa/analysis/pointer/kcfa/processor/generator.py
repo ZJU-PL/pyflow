@@ -58,9 +58,9 @@ class GeneratorProcessor(Processor):
         self._generator_funcs = set()
         self._checked_funcs = set()
         if call_service is None:
-            from .normal_call import NormalCallProcessor
+            from .calls import PythonCallService
 
-            call_service = NormalCallProcessor()
+            call_service = PythonCallService()
         self._call_service = call_service
 
     def _is_generator_function(self, func_ir: IRFunc, solver: "PointerSolver") -> bool:
@@ -167,6 +167,14 @@ class GeneratorProcessor(Processor):
             solver, scope, context, func_ir, call, leading_positional=leading_positional
         )
         if binding.definitely_invalid:
+            self._call_service._subscribe_invalid_star_call(
+                solver,
+                scope,
+                context,
+                call,
+                ("gen", func_obj),
+                lambda: self._handle_generator_call(solver, scope, context, call, func_obj),
+            )
             return True
 
         # Create generator object allocation
@@ -286,6 +294,14 @@ class GeneratorProcessor(Processor):
             solver, scope, context, func_ir, call, leading_positional=leading_positional
         )
         if binding.definitely_invalid:
+            self._call_service._subscribe_invalid_star_call(
+                solver,
+                scope,
+                context,
+                call,
+                ("coro", func_obj),
+                lambda: self._handle_coroutine_call(solver, scope, context, call, func_obj),
+            )
             return True
 
         # Create coroutine object allocation

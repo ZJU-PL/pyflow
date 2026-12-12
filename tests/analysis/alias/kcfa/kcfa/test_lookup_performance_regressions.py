@@ -25,7 +25,7 @@ from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.object import (
 )
 from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.points_to_set import PointsToSet
 from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.processor import Processor
-from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.processor.attribute_semantics import (
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.processor.attributes import (
     AttributeResolver,
 )
 from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.solver import PointerSolver

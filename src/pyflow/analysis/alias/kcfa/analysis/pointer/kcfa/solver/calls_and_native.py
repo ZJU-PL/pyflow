@@ -1,0 +1,963 @@
+"""Call constraint dispatch, native summary return effects, and builtin/object/type calls."""
+
+from __future__ import annotations
+
+import ast
+import logging
+from fnmatch import fnmatchcase
+from typing import Tuple, TYPE_CHECKING
+
+from pyflow.analysis.alias.kcfa.ir.ir_statements import IRCall
+
+from ..builtin_types import BUILTIN_EXCEPTION_NAMES
+from ..constraints import AllocConstraint, CallConstraint, LoadConstraint, StoreConstraint
+from ..context import AbstractContext, Ctx, Scope
+from ..events import PointerEvent, PointerEventKind
+from ..heap_model import attr, dict_keys, elem, key
+from ..object import (
+    AbstractObject,
+    AllocKind,
+    AllocSite,
+    BuiltinClassObject,
+    BuiltinFunctionObject,
+    BuiltinMethodObject,
+    ClassObject,
+    ConstantObject,
+    FunctionObject,
+    InstanceObject,
+    MethodObject,
+    NativeObject,
+    SuperObject,
+    TypeNewObject,
+    canonicalize_native_access_path,
+)
+from ..points_to_set import PointsToSet
+from ..unknown_tracker import UnknownKind
+from ..variable import Variable, VariableKind
+
+logger = logging.getLogger(__name__)
+
+
+class _SolverCallsAndNativeMixin:
+    """Call constraint dispatch, native summary return effects, and builtin/object/type calls."""
+
+    def _apply_call(
+        self, scope: "Scope", variable: "Ctx", c: "CallConstraint", pts: "PointsToSet"
+    ) -> bool:
+        """Apply call constraint: target = callee(args...)."""
+        context = scope.context
+        # logger.info(f"Applying call constraint: {c.call_site} -> {pts}")
+
+        # Debug monitoring: record call constraint processing
+        if self._debug_monitor and self._debug_monitor.enabled:
+            self._debug_monitor.record_call_constraint_processed(
+                call_site=str(c.call_site), callee_var=str(variable), callee_pts_size=len(pts)
+            )
+
+        # Check for empty callee
+        if len(pts) == 0:
+            if self._debug_monitor and self._debug_monitor.enabled:
+                self._debug_monitor.record_call_failed(
+                    call_site=str(c.call_site),
+                    reason="empty_callee",
+                    details="Callee points-to set is empty",
+                )
+            return False
+
+        changed = False
+        for callee_obj in pts:
+            self.state.record_semantic_event(
+                PointerEvent(PointerEventKind.CALL, scope, context, c, callee_obj)
+            )
+            self._apply_configured_return_effects(scope, context, c, callee_obj)
+            if (
+                isinstance(callee_obj, FunctionObject)
+                and callee_obj.ir.get_qualname() in {"dataclasses.asdict", "dataclasses.astuple"}
+                and self._handle_dataclass_conversion(scope, context, c, callee_obj)
+            ):
+                changed = True
+                continue
+            # logger.info(f"Handling function call: {c.call_site} -> {callee_obj.alloc_site.stmt}\n    {type(callee_obj)} {type(callee_obj.alloc_site.stmt)}")
+            if isinstance(callee_obj, NativeObject):
+                changed = self._handle_native_call(scope, context, c, callee_obj)
+            elif self.processor.handle_call(self, variable, scope, c, callee_obj):
+                changed = True
+            else:
+                self._unknown_tracker.record(
+                    UnknownKind.CALLEE_NON_CALLABLE,
+                    str(c.call_site),
+                    f"Attempting to call non-callable: {callee_obj.kind.value}",
+                    context=str(callee_obj),
+                )
+
+                # Debug monitoring: record non-callable
+                if self._debug_monitor and self._debug_monitor.enabled:
+                    self._debug_monitor.record_call_failed(
+                        call_site=str(c.call_site),
+                        reason="non_callable",
+                        details=f"Object kind: {callee_obj.kind.value}",
+                    )
+
+                if self.config.verbose:
+                    logger.warning(f"[UNKNOWN] Non-callable at {c.call_site}: {callee_obj}")
+
+                """
+                if c.target:
+                    unknown_alloc = AllocSite(
+                        file=c.call_site,
+                        line=0,
+                        col=0,
+                        kind=AllocKind.UNKNOWN,
+                        scope=scope,
+                        name=f"unknown_noncallable_{c.call_site}",
+                        stmt=None
+                    )
+                    target_var = self.state.get_variable(scope, context, c.target)
+                    unknown_obj = AbstractObject(unknown_alloc, scope.context)
+                    self.state._worklist.add((scope, target_var, PointsToSet.singleton(unknown_obj)))
+                    changed = True
+                """
+
+        return changed
+
+    def _handle_native_call(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        callee_obj: "NativeObject",
+    ) -> bool:
+        """Model an unanalyzed native call while preserving its result flow."""
+        exhaustive = self._has_exhaustive_native_summary(callee_obj)
+        if not exhaustive:
+            affected = [self.state.get_variable(scope, context, argument) for argument in call.args]
+            affected.extend(
+                self.state.get_variable(scope, context, argument) for _, argument in call.kwargs
+            )
+            if call.target is not None:
+                affected.append(self.state.get_variable(scope, context, call.target))
+            self.mark_semantic_incomplete(
+                variables=affected,
+                scopes=(scope,) if call.target is None else (),
+                kind="native_effect",
+                message="native call has no exhaustive effect summary",
+            )
+        if call.target is None or exhaustive:
+            return True
+        target = self.state.get_variable(scope, context, call.target)
+        result_path = f"{callee_obj.access_path}.<return>"
+        # Native helper chains such as ``im = im.convert(mode)`` would
+        # otherwise grow ``...convert.<return>.convert.<return>...`` on every
+        # worklist visit.  Collapse repeated identical method/return cycles;
+        # the abstract object identity is stable for the same method chain.
+        method = callee_obj.access_path.rsplit(".", 1)[-1]
+        cycle = f".{method}.<return>"
+        while result_path.endswith(cycle + cycle):
+            result_path = result_path[: -len(cycle)]
+        result_path = canonicalize_native_access_path(result_path)
+        result = NativeObject(
+            context=context,
+            alloc_site=AllocSite(f"<native:{result_path}>", AllocKind.NATIVE),
+            access_path=result_path,
+        )
+        self.state._worklist.add(
+            (
+                scope,
+                self.state.normal_node(target),
+                PointsToSet.singleton(result, arena=self.state.arena),
+            )
+        )
+        return True
+
+    def _matching_native_effects(self, access_path: str):
+        effects = self.config.native_effects or ()
+        if not effects:
+            return ()
+        if effects is not self._native_effects_ref:
+            self._native_effects_ref = effects
+            self._native_effect_match_cache.clear()
+            self._native_exhaustive_cache.clear()
+        cached = self._native_effect_match_cache.get(access_path)
+        if cached is not None:
+            return cached
+        matched = tuple(
+            effect for effect in effects if fnmatchcase(access_path, effect.get("access_path", ""))
+        )
+        self._native_effect_match_cache[access_path] = matched
+        return matched
+
+    def _has_exhaustive_native_summary(self, callee_obj: "NativeObject") -> bool:
+        effects = self.config.native_effects or ()
+        if not effects:
+            return False
+        access_path = callee_obj.access_path
+        if effects is not self._native_effects_ref:
+            self._native_effects_ref = effects
+            self._native_effect_match_cache.clear()
+            self._native_exhaustive_cache.clear()
+        cached = self._native_exhaustive_cache.get(access_path)
+        if cached is not None:
+            return cached
+        result = any(
+            effect.get("exhaustive", False) for effect in self._matching_native_effects(access_path)
+        )
+        self._native_exhaustive_cache[access_path] = result
+        return result
+
+    def _apply_configured_return_effects(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        callee_obj: "AbstractObject",
+    ) -> None:
+        effects = self.config.native_effects or ()
+        if not effects:
+            return
+        access_path = self._configured_access_path(callee_obj)
+        if access_path is None:
+            return
+        if access_path in {"copy.copy", "copy.deepcopy"} and call.args:
+            arg_ctx = self.state.get_variable(scope, context, call.args[0])
+            hook_name = "__copy__" if access_path == "copy.copy" else "__deepcopy__"
+            memo_var = None
+            if hook_name == "__deepcopy__":
+                memo_var = self.variable_factory.make_variable(
+                    f"$deepcopy_memo@{call.call_site.short_id()}", VariableKind.TEMPORARY
+                )
+                self.add_constraint(
+                    scope,
+                    context,
+                    AllocConstraint(
+                        target=memo_var,
+                        alloc_site=AllocSite(call.call_site.statement, AllocKind.DICT),
+                    ),
+                )
+
+            def install_copy_hooks() -> None:
+                for obj in self.state.get_points_to(arg_ctx):
+                    if not isinstance(obj, InstanceObject):
+                        continue
+                    self._install_optional_object_method_call(
+                        scope,
+                        context,
+                        owner=obj,
+                        field=attr(hook_name),
+                        key_=("copy-protocol", hook_name, obj, call),
+                        args_factory=(lambda _callee, mv=memo_var: (mv,) if mv is not None else ()),
+                        kwargs=(),
+                        target=call.target,
+                        call_site=call.call_site,
+                    )
+
+            self.state.dependencies.subscribe(
+                ("copy-protocol-arg", scope, context, call, access_path),
+                (arg_ctx,),
+                install_copy_hooks,
+                run_initial=True,
+            )
+
+        if access_path in {"pickle.dumps", "pickle.dump"} and call.args:
+            arg_ctx = self.state.get_variable(scope, context, call.args[0])
+            proto_var = self.variable_factory.make_variable(
+                f"$pickle_proto@{call.call_site.short_id()}", VariableKind.TEMPORARY
+            )
+            proto_ctx = self.state.get_variable(scope, context, proto_var)
+            self.handle_new_points_to(
+                proto_ctx,
+                scope,
+                PointsToSet.singleton(
+                    ConstantObject(
+                        context,
+                        AllocSite(call.call_site.statement, AllocKind.CONSTANT),
+                        4,
+                    ),
+                    arena=self.state.arena,
+                ),
+            )
+
+            def install_pickle_hooks() -> None:
+                for obj in self.state.get_points_to(arg_ctx):
+                    if not isinstance(obj, InstanceObject):
+                        continue
+                    for dunder, args_f in (
+                        ("__getstate__", lambda _c: ()),
+                        ("__reduce__", lambda _c: ()),
+                        ("__reduce_ex__", lambda _c, pv=proto_var: (pv,)),
+                    ):
+                        self._install_optional_object_method_call(
+                            scope,
+                            context,
+                            owner=obj,
+                            field=attr(dunder),
+                            key_=("pickle-protocol", dunder, obj, call),
+                            args_factory=args_f,
+                            kwargs=(),
+                            target=None,
+                            call_site=call.call_site,
+                        )
+
+            self.state.dependencies.subscribe(
+                ("pickle-protocol-arg", scope, context, call, access_path),
+                (arg_ctx,),
+                install_pickle_hooks,
+                run_initial=True,
+            )
+
+        matched_effects = self._matching_native_effects(access_path)
+        if not matched_effects:
+            return
+        target = (
+            self.state.get_variable(scope, context, call.target)
+            if call.target is not None
+            else None
+        )
+        for effect in matched_effects:
+            if effect.get("native_only") and not isinstance(callee_obj, NativeObject):
+                continue
+            kind = effect.get("kind")
+            if kind == "return_argument" and target is not None:
+                for argument in self._native_effect_variables(call, effect):
+                    source = self.state.get_variable(scope, context, argument)
+                    self.state._add_var_points_flow(source, target)
+            elif kind == "await_sequence" and call.target is not None:
+                # ``asyncio.gather(*coros)`` awaits every coroutine and
+                # produces a sequence of their results.  Model the target as
+                # an awaitable whose ``$await_result`` is a list of results.
+                self.add_constraint(
+                    scope,
+                    context,
+                    AllocConstraint(
+                        target=call.target,
+                        alloc_site=AllocSite(call.call_site.statement, AllocKind.COROUTINE),
+                    ),
+                )
+                results_var = self.variable_factory.make_variable(
+                    f"$await_seq_results@{call.call_site.short_id()}",
+                    VariableKind.TEMPORARY,
+                )
+                self.add_constraint(
+                    scope,
+                    context,
+                    AllocConstraint(
+                        target=results_var,
+                        alloc_site=AllocSite(call.call_site.statement, AllocKind.LIST),
+                    ),
+                )
+                seq_args = []
+                selectors = effect.get("arguments", ())
+                if "*" in selectors:
+                    seq_args.extend(call.iter_args())
+                    seq_args.extend(
+                        (variable, kw_name is None) for kw_name, variable in call.kwargs
+                    )
+                else:
+                    seq_args.extend(
+                        (arg, False) for arg in self._native_effect_variables(call, effect)
+                    )
+                for index, (argument, is_starred) in enumerate(seq_args):
+                    elem_var = self.variable_factory.make_variable(
+                        f"$await_seq@{call.call_site.short_id()}@{index}",
+                        VariableKind.TEMPORARY,
+                    )
+                    if is_starred:
+                        star_item_var = self.variable_factory.make_variable(
+                            f"$await_star@{call.call_site.short_id()}@{index}",
+                            VariableKind.TEMPORARY,
+                        )
+                        self.add_constraint(
+                            scope,
+                            context,
+                            LoadConstraint(base=argument, field=elem(), target=star_item_var),
+                        )
+                        self.add_constraint(
+                            scope,
+                            context,
+                            LoadConstraint(
+                                base=star_item_var,
+                                field=attr("$await_result"),
+                                target=elem_var,
+                            ),
+                        )
+                    else:
+                        self.add_constraint(
+                            scope,
+                            context,
+                            LoadConstraint(
+                                base=argument,
+                                field=attr("$await_result"),
+                                target=elem_var,
+                            ),
+                        )
+                        self.add_constraint(
+                            scope,
+                            context,
+                            LoadConstraint(base=argument, field=elem(), target=elem_var),
+                        )
+                    self.add_constraint(
+                        scope,
+                        context,
+                        StoreConstraint(base=results_var, field=elem(), source=elem_var),
+                    )
+                self.add_constraint(
+                    scope,
+                    context,
+                    StoreConstraint(
+                        base=call.target,
+                        field=attr("$await_result"),
+                        source=results_var,
+                    ),
+                )
+            elif kind == "wrap_await_argument" and call.target is not None:
+                self.add_constraint(
+                    scope,
+                    context,
+                    AllocConstraint(
+                        target=call.target,
+                        alloc_site=AllocSite(call.call_site.statement, AllocKind.COROUTINE),
+                    ),
+                )
+                for index, argument in enumerate(self._native_effect_variables(call, effect)):
+                    wrapped_var = self.variable_factory.make_variable(
+                        f"$wrap_await@{call.call_site.short_id()}@{index}",
+                        VariableKind.TEMPORARY,
+                    )
+                    self.add_constraint(
+                        scope,
+                        context,
+                        LoadConstraint(
+                            base=argument,
+                            field=attr("$await_result"),
+                            target=wrapped_var,
+                        ),
+                    )
+                    self.add_constraint(
+                        scope,
+                        context,
+                        StoreConstraint(
+                            base=call.target,
+                            field=attr("$await_result"),
+                            source=wrapped_var,
+                        ),
+                    )
+            elif kind == "call_in_awaitable" and call.args:
+                func_var = call.args[0]
+                is_first_starred = bool(call.starred and call.starred[0])
+                forwarded_args = call.args[1:] if not is_first_starred else ()
+                forwarded_starred = call.starred[1:] if not is_first_starred else ()
+                result_var = (
+                    self.variable_factory.make_variable(
+                        f"$to_thread_res@{call.call_site.short_id()}",
+                        VariableKind.TEMPORARY,
+                    )
+                    if call.target is not None
+                    else None
+                )
+                if is_first_starred:
+                    callee_elem = self.variable_factory.make_variable(
+                        f"$to_thread_callee@{call.call_site.short_id()}",
+                        VariableKind.TEMPORARY,
+                    )
+                    self.add_constraint(
+                        scope,
+                        context,
+                        LoadConstraint(base=func_var, field=elem(), target=callee_elem),
+                    )
+                    func_var = callee_elem
+                    forwarded_args = call.args
+                    forwarded_starred = call.starred
+                self.add_constraint(
+                    scope,
+                    context,
+                    CallConstraint(
+                        callee=func_var,
+                        args=forwarded_args,
+                        kwargs=call.kwargs,
+                        target=result_var,
+                        call_site=call.call_site,
+                        starred=forwarded_starred,
+                    ),
+                )
+                if call.target is not None and result_var is not None:
+                    self.add_constraint(
+                        scope,
+                        context,
+                        AllocConstraint(
+                            target=call.target,
+                            alloc_site=AllocSite(call.call_site.statement, AllocKind.COROUTINE),
+                        ),
+                    )
+                    self.add_constraint(
+                        scope,
+                        context,
+                        StoreConstraint(
+                            base=call.target,
+                            field=attr("$await_result"),
+                            source=result_var,
+                        ),
+                    )
+            elif kind == "await_argument" and target is not None:
+                # ``asyncio.run(coro)`` returns the awaited coroutine value.
+                for argument in self._native_effect_variables(call, effect):
+                    self.add_constraint(
+                        scope,
+                        context,
+                        LoadConstraint(
+                            base=argument,
+                            field=attr("$await_result"),
+                            target=call.target,
+                        ),
+                    )
+                    self.add_constraint(
+                        scope,
+                        context,
+                        LoadConstraint(base=argument, field=elem(), target=call.target),
+                    )
+            elif kind == "return_receiver" and target is not None:
+                receiver = self._configured_receiver(callee_obj, context)
+                if receiver is not None:
+                    self.state._worklist.add(
+                        (
+                            scope,
+                            self.state.normal_node(target),
+                            PointsToSet.singleton(receiver, arena=self.state.arena),
+                        )
+                    )
+            elif kind == "return_fresh" and target is not None:
+                fresh_kind_name = str(effect.get("alloc_kind", "unknown")).upper()
+                fresh_kind = getattr(AllocKind, fresh_kind_name, AllocKind.UNKNOWN)
+                fresh = AbstractObject(
+                    context=context,
+                    alloc_site=AllocSite(call.call_site.statement, fresh_kind),
+                )
+                self.state._worklist.add(
+                    (
+                        scope,
+                        self.state.normal_node(target),
+                        PointsToSet.singleton(fresh, arena=self.state.arena),
+                    )
+                )
+            elif kind == "return_native" and call.target is not None:
+                result_path = canonicalize_native_access_path(f"{access_path}.<return>")
+                result = NativeObject(
+                    context=context,
+                    alloc_site=AllocSite(stmt=f"<native:{result_path}>", kind=AllocKind.NATIVE),
+                    access_path=result_path,
+                )
+                self.state._worklist.add(
+                    (
+                        scope,
+                        self.state.normal_node(target),
+                        PointsToSet.singleton(result, arena=self.state.arena),
+                    )
+                )
+            elif kind == "return_sequence" and call.target is not None:
+                self.add_constraint(
+                    scope,
+                    context,
+                    AllocConstraint(
+                        target=call.target,
+                        alloc_site=AllocSite(call.call_site.statement, AllocKind.LIST),
+                    ),
+                )
+                for index, argument in enumerate(self._native_effect_variables(call, effect)):
+                    elem_var = self.variable_factory.make_variable(
+                        f"$effect_elem@{call.call_site.short_id()}@{index}",
+                        VariableKind.TEMPORARY,
+                    )
+                    self.add_constraint(
+                        scope,
+                        context,
+                        LoadConstraint(base=argument, field=elem(), target=elem_var),
+                    )
+                    self.add_constraint(
+                        scope,
+                        context,
+                        StoreConstraint(
+                            base=call.target,
+                            field=elem(),
+                            source=elem_var,
+                        ),
+                    )
+
+        for effect in matched_effects:
+            if effect.get("native_only") and not isinstance(callee_obj, NativeObject):
+                continue
+            kind = effect.get("kind")
+            if kind == "write_argument_field":
+                receivers = self._effect_variables(call, effect.get("arguments", ()))
+                values = self._effect_variables(call, effect.get("values", ("*",)))
+                field_name = effect.get("field")
+                field = (
+                    attr(field_name)
+                    if isinstance(field_name, str) and field_name != "*"
+                    else unknown()
+                )
+                for receiver in receivers:
+                    for value_var in values:
+                        self.add_constraint(
+                            scope,
+                            context,
+                            StoreConstraint(
+                                base=receiver,
+                                field=field,
+                                source=value_var,
+                            ),
+                        )
+            elif kind == "escape_argument":
+                for argument in self._effect_variables(call, effect.get("arguments", ("*",))):
+                    argument_ctx = self.state.get_variable(scope, context, argument)
+                    self.state.dependencies.subscribe(
+                        ("native-escape", call, effect.get("access_path"), argument_ctx),
+                        (argument_ctx,),
+                        lambda argument_ctx=argument_ctx: self.state.mark_escaped(
+                            self.state.get_points_to(argument_ctx)
+                        ),
+                    )
+
+    @staticmethod
+    def _configured_access_path(callee_obj: "AbstractObject") -> str | None:
+        if isinstance(callee_obj, NativeObject):
+            return callee_obj.access_path
+        if isinstance(callee_obj, (FunctionObject, ClassObject)):
+            module = getattr(callee_obj.container_scope, "module", None)
+            filename = str(getattr(getattr(module, "stmt", None), "filename", ""))
+            if "/stubs/" in filename or "\\stubs\\" in filename:
+                return callee_obj.ir.get_qualname()
+        return None
+
+    @staticmethod
+    def _configured_receiver(callee_obj, context):
+        if isinstance(callee_obj, MethodObject) and callee_obj.instance_obj is not None:
+            return callee_obj.instance_obj
+        if isinstance(callee_obj, NativeObject) and "." in callee_obj.access_path:
+            receiver_path = callee_obj.access_path.rsplit(".", 1)[0]
+            return NativeObject(
+                context=context,
+                alloc_site=AllocSite(f"<native:{receiver_path}>", AllocKind.NATIVE),
+                access_path=receiver_path,
+            )
+        return None
+
+    @classmethod
+    def _native_effect_variables(cls, call: "CallConstraint", effect: dict):
+        """Resolve positional, keyword, and wildcard effect selectors."""
+        return cls._effect_variables(call, effect.get("arguments", ()))
+
+    @staticmethod
+    def _effect_variables(call: "CallConstraint", selectors):
+        selected = []
+        keyword_map = {name: variable for name, variable in call.kwargs if name is not None}
+        for selector in selectors:
+            if selector == "*":
+                selected.extend(call.args)
+                selected.extend(variable for _, variable in call.kwargs)
+            elif isinstance(selector, int) and 0 <= selector < len(call.args):
+                selected.append(call.args[selector])
+            elif isinstance(selector, str) and selector in keyword_map:
+                selected.append(keyword_map[selector])
+        return tuple(selected)
+
+    def _handle_builtin_call(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        builtin_obj: "AbstractObject",
+        *,
+        allow_empty_attr_name: bool = False,
+    ) -> bool:
+        """Handle builtin call: use builtin API handler to generate constraints.
+
+        This method delegates to the BuiltinAPIHandler which creates appropriate
+        constraints and PFG edges for builtin operations.
+        """
+        if not self.builtin_manager:
+            logger.debug("Cannot handle builtin call: no builtin manager")
+            return False
+
+        # Get the builtin API handler
+        handler = self.builtin_manager.get_handler()
+        if not handler:
+            logger.debug("Builtin handler not initialized")
+            return False
+
+        if (
+            isinstance(builtin_obj, BuiltinMethodObject)
+            and builtin_obj.method_name == "__get__"
+            and isinstance(getattr(builtin_obj, "receiver", None), SuperObject)
+        ):
+            super_recv = builtin_obj.receiver
+            if call.target is None:
+                return True
+            target = self.state.get_variable(scope, context, call.target)
+            inst_ctx = (
+                self.state.get_variable(scope, context, call.args[0])
+                if len(call.args) >= 1
+                else None
+            )
+            owner_ctx = (
+                self.state.get_variable(scope, context, call.args[1])
+                if len(call.args) >= 2
+                else None
+            )
+
+            def bind_super() -> None:
+                cand_objs = []
+                if inst_ctx is not None:
+                    cand_objs.extend(
+                        o
+                        for o in self.state.get_points_to(inst_ctx)
+                        if not (isinstance(o, ConstantObject) and o.value is None)
+                    )
+                if not cand_objs and owner_ctx is not None:
+                    cand_objs.extend(self.state.get_points_to(owner_ctx))
+                bound_super_objects = [
+                    SuperObject(
+                        context=super_recv.context,
+                        alloc_site=AllocSite(call.call_site.statement, AllocKind.OBJECT),
+                        start_type=super_recv.start_type,
+                        receiver=recv_obj,
+                        receiver_type=self.state.types.instance_type(recv_obj),
+                    )
+                    for recv_obj in cand_objs
+                ]
+                if bound_super_objects:
+                    self.handle_new_points_to(
+                        target,
+                        scope,
+                        PointsToSet.from_objects(bound_super_objects, self.state.arena),
+                    )
+
+            deps = tuple(d for d in (inst_ctx, owner_ctx) if d is not None)
+            if deps:
+                self.state.dependencies.subscribe(
+                    ("super-get", scope, context, call, super_recv), deps, bind_super
+                )
+            bind_super()
+            return True
+
+        if (
+            isinstance(builtin_obj, BuiltinMethodObject)
+            and builtin_obj.method_name == "__class_getitem__"
+        ):
+            receiver = getattr(builtin_obj, "receiver", None)
+            if (
+                isinstance(receiver, (ClassObject, BuiltinClassObject, BuiltinFunctionObject))
+                and call.target is not None
+            ):
+                target = self.state.get_variable(scope, context, call.target)
+                self.handle_new_points_to(
+                    target, scope, PointsToSet.singleton(receiver, arena=self.state.arena)
+                )
+                return True
+
+        if isinstance(builtin_obj, BuiltinMethodObject) and builtin_obj.method_name in {
+            "__new__",
+            "__init__",
+            "__init_subclass__",
+        }:
+            receiver = getattr(builtin_obj, "receiver", None)
+            if isinstance(receiver, BuiltinFunctionObject):
+                if receiver.function_name in (
+                    {"object"}
+                    | self.state.BUILTIN_METHOD_BASES
+                    | {"int", "float", "bool"}
+                    | BUILTIN_EXCEPTION_NAMES
+                ):
+                    if builtin_obj.method_name == "__new__":
+                        handled = self._handle_object_new_call(scope, context, call)
+                        if (
+                            receiver.function_name in BUILTIN_EXCEPTION_NAMES
+                            and call.target is not None
+                        ):
+                            self._populate_exception_args(
+                                scope, context, call, call.target, call.args[1:]
+                            )
+                        if (
+                            receiver.function_name in {"list", "dict", "set", "frozenset", "tuple"}
+                            and len(call.args) >= 2
+                            and call.target is not None
+                        ):
+                            elem_var = self.variable_factory.make_variable(
+                                f"$builtin_new_elem@{call.call_site.short_id()}"
+                            )
+                            self.add_constraint(
+                                scope,
+                                context,
+                                LoadConstraint(base=call.args[1], field=elem(), target=elem_var),
+                            )
+                            self.add_constraint(
+                                scope,
+                                context,
+                                StoreConstraint(base=call.target, field=elem(), source=elem_var),
+                            )
+                            if receiver.function_name == "dict":
+                                keys_var = self.variable_factory.make_variable(
+                                    f"$builtin_new_keys@{call.call_site.short_id()}"
+                                )
+                                self.add_constraint(
+                                    scope,
+                                    context,
+                                    LoadConstraint(
+                                        base=call.args[1], field=dict_keys(), target=keys_var
+                                    ),
+                                )
+                                self.add_constraint(
+                                    scope,
+                                    context,
+                                    StoreConstraint(
+                                        base=call.target, field=dict_keys(), source=keys_var
+                                    ),
+                                )
+                        return handled
+                    if receiver.function_name in BUILTIN_EXCEPTION_NAMES:
+                        recv_var = getattr(builtin_obj, "receiver_var", None)
+                        is_bound_self = recv_var is not None and any(
+                            isinstance(obj, InstanceObject)
+                            for obj in self.state.get_points_to(
+                                self.state.get_variable(scope, context, recv_var)
+                            )
+                        )
+                        if is_bound_self:
+                            self._populate_exception_args(scope, context, call, recv_var, call.args)
+                        elif call.args:
+                            self._populate_exception_args(
+                                scope, context, call, call.args[0], call.args[1:]
+                            )
+                    return True
+                if receiver.function_name == "type" and builtin_obj.method_name == "__new__":
+                    return self._handle_type_new_call(scope, context, call)
+
+        builtin_name = getattr(builtin_obj, "function_name", None) or getattr(
+            builtin_obj, "builtin_name", None
+        )
+        if builtin_name in {"exec", "eval", "compile"}:
+            return self._handle_dynamic_code_builtin(scope, context, call, builtin_name)
+        if builtin_name == "type" and len(call.args) >= 3:
+            return self._handle_dynamic_type_call(scope, context, call)
+        if builtin_name in {"getattr", "setattr", "delattr", "hasattr"} and len(call.args) >= 2:
+            name_ctx = self.state.get_variable(scope, context, call.args[1])
+            self.state.dependencies.subscribe(
+                ("builtin-attribute-name", scope, context, call, builtin_obj),
+                (name_ctx,),
+                lambda: self._handle_builtin_call(scope, context, call, builtin_obj),
+            )
+            if not allow_empty_attr_name and self.state.get_points_to(name_ctx).is_empty():
+                self._pending_empty_attr_builtins.append((scope, context, call, builtin_obj))
+                return True
+
+        # Delegate to handler to generate constraints
+        try:
+            constraints = handler.handle_builtin_call(scope, context, call, builtin_obj)
+
+            # Add all generated constraints to the solver
+            for constraint in constraints:
+                self.add_constraint(scope, context, constraint)
+
+            return len(constraints) > 0 or handler.is_precise_builtin(builtin_obj)
+        finally:
+            ...
+
+    def _populate_exception_args(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        exc_var: "Variable",
+        pos_args: Tuple["Variable", ...],
+    ) -> None:
+        """Populate ``exc.args`` tuple when calling ``Exception.__new__``/``__init__``."""
+        all_args = tuple(pos_args) + tuple(arg for _, arg in call.kwargs)
+        args_var = self.variable_factory.make_variable(
+            f"$exc_super_args@{call.call_site.short_id()}"
+        )
+        tuple_site_stmt = IRCall(
+            ast.Call(func=ast.Name(id="tuple", ctx=ast.Load()), args=[], keywords=[])
+        )
+        self.add_constraint(
+            scope,
+            context,
+            AllocConstraint(
+                target=args_var,
+                alloc_site=AllocSite(stmt=tuple_site_stmt, kind=AllocKind.TUPLE),
+            ),
+        )
+        self.add_constraint(
+            scope,
+            context,
+            StoreConstraint(base=exc_var, field=attr("args"), source=args_var),
+        )
+        for index, argument in enumerate(all_args):
+            self.add_constraint(
+                scope,
+                context,
+                StoreConstraint(base=args_var, field=key(index), source=argument),
+            )
+            self.add_constraint(
+                scope,
+                context,
+                StoreConstraint(base=args_var, field=elem(), source=argument),
+            )
+
+    def _handle_object_new_call(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+    ) -> bool:
+        """Model ``object.__new__(cls, *args)`` as an instance of ``cls``."""
+        if not call.args or call.target is None:
+            return True
+        cls_var = self.state.get_variable(scope, context, call.args[0])
+        target = self.state.get_variable(scope, context, call.target)
+
+        def allocate() -> None:
+            for obj in self.state.get_points_to(cls_var):
+                if not isinstance(obj, ClassObject):
+                    continue
+                fact = (target, call.call_site, obj)
+                if fact in self._scheduled_optional_calls:
+                    continue
+                self._scheduled_optional_calls.add(fact)
+                alloc_site = AllocSite(call.call_site.statement, AllocKind.INSTANCE)
+                alloc_context = context
+                if self.context_selector:
+                    alloc_context = self.context_selector.select_alloc_context(
+                        context, alloc_site, obj
+                    )
+                instance = InstanceObject(alloc_context, alloc_site, obj)
+                self.handle_new_points_to(
+                    target, scope, PointsToSet.singleton(instance, arena=self.state.arena)
+                )
+
+        self.state.dependencies.subscribe(
+            ("object-new", call.call_site, cls_var), (cls_var,), allocate
+        )
+        allocate()
+        return True
+
+    def _handle_type_new_call(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+    ) -> bool:
+        """Model ``type.__new__(mcls, name, bases, ns)``.
+
+        The concrete class is owned by the class-construction machinery, so
+        publish a marker and let that machinery substitute the class object it
+        is currently building.  This keeps ``super().__new__(...)`` working in
+        metaclasses without inventing a fresh class identity.
+        """
+        if call.target is None:
+            return True
+        target = self.state.get_variable(scope, context, call.target)
+        marker = TypeNewObject(
+            context=context,
+            alloc_site=AllocSite(call.call_site.statement, AllocKind.CLASS),
+        )
+        self.handle_new_points_to(
+            target, scope, PointsToSet.singleton(marker, arena=self.state.arena)
+        )
+        return True

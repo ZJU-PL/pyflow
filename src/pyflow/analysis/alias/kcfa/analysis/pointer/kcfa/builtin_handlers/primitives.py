@@ -1,0 +1,931 @@
+"""Scalar, numeric, buffer, string, exception, and generic builtin handlers."""
+
+from __future__ import annotations
+
+import ast
+import logging
+from typing import TYPE_CHECKING, Any, List, Optional, Set, Tuple
+
+from ..builtin_types import BUILTIN_EXCEPTION_NAMES
+from ..constraints import (
+    AllocConstraint,
+    CallConstraint,
+    CopyConstraint,
+    LoadConstraint,
+    StoreConstraint,
+)
+from ..heap_model import attr, elem, elem_only, key
+from ..object import (
+    AllocKind,
+    AllocSite,
+    BuiltinInstanceObject,
+    BuiltinMethodObject,
+    ConstantObject,
+    ListObject,
+    ObjectFactory,
+    TupleObject,
+)
+from ..pointer_flow_graph import NormalNode
+from ..points_to_set import PointsToSet
+from ..variable import Variable, VariableKind
+from pyflow.analysis.alias.kcfa.ir.ir_statements import IRCall
+
+if TYPE_CHECKING:
+    from ..config import Config
+    from ..constraints import Constraint
+    from ..context import AbstractContext, Ctx, Scope
+    from ..object import AbstractObject
+    from ..solver import PointerSolver
+    from ..state import PointerAnalysisState
+    from ..variable import FieldAccess
+
+logger = logging.getLogger(__name__)
+EXCEPTION_BUILTINS = BUILTIN_EXCEPTION_NAMES
+
+
+class _PrimitiveBuiltinsMixin:
+    """Scalar, numeric, buffer, string, exception, and generic builtin handlers."""
+
+    def _handle_len(
+        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
+    ) -> List["Constraint"]:
+        """Handle len(obj)."""
+        constraints = []
+
+        if call.args:
+            self._mark_opaque_truth_protocol_incomplete(scope, context, call, "len")
+            self._install_user_special_method_call(scope, context, call, call.args[0], "__len__")
+
+        if call.target:
+            # Create int object
+            alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.INTEGER)
+            constraints.append(AllocConstraint(target=call.target, alloc_site=alloc_site))
+
+        return constraints
+
+    def _handle_open(
+        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
+    ) -> List["Constraint"]:
+        """Handle open() by returning a modeled file instance."""
+        if call.target:
+            target_ctx = self.state.get_variable(scope, context, call.target)
+            file_obj = ObjectFactory.create_builtin_instance("file", context, call.stmt)
+            self.state._worklist.add(
+                (
+                    scope,
+                    self.state.normal_node(target_ctx),
+                    PointsToSet.singleton(file_obj, arena=self.state.arena),
+                )
+            )
+        return []
+
+    def _handle_enter_method(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        method_obj: "BuiltinMethodObject",
+    ) -> List["Constraint"]:
+        """Handle ``__enter__`` on a builtin context manager.
+
+        Native context managers such as file objects return themselves from
+        ``__enter__``.  Propagating the receiver keeps their members visible
+        inside the ``with`` body instead of replacing them with an opaque
+        summary object.
+        """
+        if call.target:
+            target_ctx = self.state.get_variable(scope, context, call.target)
+            self.state._worklist.add(
+                (
+                    scope,
+                    self.state.normal_node(target_ctx),
+                    PointsToSet.singleton(method_obj.receiver, arena=self.state.arena),
+                )
+            )
+        return []
+
+    def _handle_bool(
+        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
+    ) -> List["Constraint"]:
+        """Handle bool(obj)."""
+        constraints = []
+
+        if call.args:
+            self._mark_opaque_truth_protocol_incomplete(scope, context, call, "bool")
+            self._install_user_truth_protocol(scope, context, call, call.args[0])
+
+        if call.target:
+            alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.BOOLEAN)
+            constraints.append(AllocConstraint(target=call.target, alloc_site=alloc_site))
+
+        return constraints
+
+    def _handle_int(
+        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
+    ) -> List["Constraint"]:
+        """Handle int(obj)."""
+        constraints = []
+        if call.args:
+            self._install_user_special_method_call(scope, context, call, call.args[0], "__int__")
+            self._install_user_special_method_call(scope, context, call, call.args[0], "__index__")
+
+        if call.target:
+            alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.INTEGER)
+            constraints.append(AllocConstraint(target=call.target, alloc_site=alloc_site))
+
+        return constraints
+
+    def _handle_float(
+        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
+    ) -> List["Constraint"]:
+        """Handle float(obj)."""
+        constraints = []
+        if call.args:
+            self._install_user_special_method_call(scope, context, call, call.args[0], "__float__")
+            self._install_user_special_method_call(scope, context, call, call.args[0], "__index__")
+
+        if call.target:
+            alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.FLOAT)
+            constraints.append(AllocConstraint(target=call.target, alloc_site=alloc_site))
+
+        return constraints
+
+    def _handle_str(
+        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
+    ) -> List["Constraint"]:
+        """Handle str(obj)."""
+        constraints = []
+        if call.args:
+            self._install_user_special_method_call(scope, context, call, call.args[0], "__str__")
+            self._install_user_special_method_call(scope, context, call, call.args[0], "__repr__")
+
+        if call.target:
+            alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.STRING)
+            constraints.append(AllocConstraint(target=call.target, alloc_site=alloc_site))
+
+        return constraints
+
+    def _handle_repr(
+        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
+    ) -> List["Constraint"]:
+        """Handle repr(obj) / ascii(obj)."""
+        if call.args:
+            self._install_user_special_method_call(scope, context, call, call.args[0], "__repr__")
+        return self._handle_generic_precise(scope, context, call)
+
+    def _handle_format(
+        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
+    ) -> List["Constraint"]:
+        """Handle format(value, format_spec)."""
+        if call.args:
+            spec_var = call.args[1] if len(call.args) > 1 else None
+            self._emit_user_format_hooks(
+                scope, context, call, call.args[0], include_format=True, spec_var=spec_var
+            )
+        return self._handle_generic_precise(scope, context, call)
+
+    def _handle_hash(
+        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
+    ) -> List["Constraint"]:
+        """Handle hash(obj)."""
+        if call.args:
+            self._install_user_special_method_call(scope, context, call, call.args[0], "__hash__")
+        return self._handle_generic_precise(scope, context, call)
+
+    def _handle_slice(
+        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
+    ) -> List["Constraint"]:
+        """Allocate a ``slice`` object recognized by container subscripting."""
+        if not call.target:
+            return []
+        target_var = self.state.get_variable(scope, context, call.target)
+        slice_obj = BuiltinInstanceObject(
+            context=context,
+            alloc_site=AllocSite(stmt=call.stmt, kind=AllocKind.OBJECT),
+            builtin_type="slice",
+        )
+        self.state._worklist.add(
+            (
+                scope,
+                NormalNode(target_var),
+                PointsToSet.singleton(slice_obj, arena=self.state.arena),
+            )
+        )
+        return []
+
+    def _handle_round(
+        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
+    ) -> List["Constraint"]:
+        """Handle round(obj[, ndigits])."""
+        if call.args:
+            self._install_user_special_method_call(
+                scope,
+                context,
+                call,
+                call.args[0],
+                "__round__",
+                call_args=call.args[1:],
+                forward_result=True,
+            )
+        return self._handle_generic_precise(scope, context, call)
+
+    def _handle_abs(
+        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
+    ) -> List["Constraint"]:
+        """Handle abs(obj)."""
+        if call.args:
+            self._install_user_special_method_call(
+                scope,
+                context,
+                call,
+                call.args[0],
+                "__abs__",
+                forward_result=True,
+            )
+        return self._handle_generic_precise(scope, context, call)
+
+    def _handle_bytes(
+        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
+    ) -> List["Constraint"]:
+        """Handle bytes(obj)."""
+        if call.args:
+            self._install_user_special_method_call(scope, context, call, call.args[0], "__bytes__")
+        return self._handle_generic_precise(scope, context, call)
+
+    def _handle_bytearray(
+        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
+    ) -> List["Constraint"]:
+        """Handle mutable bytearray(...) buffers as mutable containers."""
+        if call.args:
+            self._install_user_special_method_call(scope, context, call, call.args[0], "__bytes__")
+            self._install_user_special_method_call(scope, context, call, call.args[0], "__index__")
+        return self._handle_list_constructor(scope, context, call)
+
+    def _handle_memoryview(
+        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
+    ) -> List["Constraint"]:
+        """Handle ``memoryview(obj)`` with bidirectional element aliasing to ``obj``."""
+        if not call.target:
+            return []
+        solver = self._solver
+        if solver is None:
+            return []
+        mv_obj = BuiltinInstanceObject(
+            context=context,
+            alloc_site=AllocSite(stmt=call.stmt, kind=AllocKind.OBJECT),
+            builtin_type="memoryview",
+        )
+        target_ctx = self.state.get_variable(scope, context, call.target)
+        solver.handle_new_points_to(
+            target_ctx, scope, PointsToSet.singleton(mv_obj, arena=self.state.arena)
+        )
+        if call.args:
+            buf_var = call.args[0]
+            mv_elem = self.state.get_field(scope, context, mv_obj, elem())
+            wired_buffers: Set["AbstractObject"] = set()
+
+            def link_buffer() -> None:
+                buf_ctx = self.state.get_variable(scope, context, buf_var)
+                for buf_obj in self.state.get_points_to(buf_ctx):
+                    if buf_obj in wired_buffers:
+                        continue
+                    wired_buffers.add(buf_obj)
+                    buf_elem = self.state.get_field(scope, context, buf_obj, elem())
+                    self.state._add_var_points_flow(buf_elem, mv_elem)
+                    self.state._add_var_points_flow(mv_elem, buf_elem)
+                    if isinstance(buf_obj, ListObject):
+                        buf_only = self.state.get_field(scope, context, buf_obj, elem_only())
+                        self.state._add_var_points_flow(mv_elem, buf_only)
+
+            self._defer_on_source(
+                ("memoryview-buffer", scope, context, call),
+                scope,
+                context,
+                buf_var,
+                link_buffer,
+            )
+        return []
+
+    def _handle_memoryview_tolist(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        method_obj: "BuiltinMethodObject",
+    ) -> List["Constraint"]:
+        """Return a list containing elements from ``memoryview.tolist()``."""
+        if not call.target:
+            return []
+        constraints: List["Constraint"] = [
+            AllocConstraint(
+                target=call.target, alloc_site=AllocSite(stmt=call.stmt, kind=AllocKind.LIST)
+            )
+        ]
+        if method_obj.receiver_var is not None:
+            elem_var = self._make_temp_var("mv_tolist_elem", call)
+            constraints.extend(
+                [
+                    LoadConstraint(base=method_obj.receiver_var, field=elem(), target=elem_var),
+                    StoreConstraint(base=call.target, field=elem(), source=elem_var),
+                ]
+            )
+        return constraints
+
+    def _handle_memoryview_view(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        method_obj: "BuiltinMethodObject",
+    ) -> List["Constraint"]:
+        """Forward ``memoryview.toreadonly()`` / ``memoryview.cast(...)`` to alias receiver."""
+        if call.target and method_obj.receiver_var is not None:
+            return [CopyConstraint(source=method_obj.receiver_var, target=call.target)]
+        return []
+
+    def _handle_pow(
+        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
+    ) -> List["Constraint"]:
+        """Handle ``pow(base, exp[, mod])`` with user ``__pow__``/``__rpow__`` dispatch."""
+        if call.args:
+            self._install_user_special_method_call(
+                scope,
+                context,
+                call,
+                call.args[0],
+                "__pow__",
+                call_args=call.args[1:],
+                forward_result=True,
+            )
+        if len(call.args) >= 2:
+            self._install_user_special_method_call(
+                scope,
+                context,
+                call,
+                call.args[1],
+                "__rpow__",
+                call_args=(call.args[0],),
+                forward_result=True,
+            )
+        return self._handle_generic_precise(scope, context, call)
+
+    def _handle_divmod(
+        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
+    ) -> List["Constraint"]:
+        """Handle ``divmod(a, b)`` with tuple return and user ``__divmod__``/``__rdivmod__``."""
+        if len(call.args) >= 2:
+            self._install_user_special_method_call(
+                scope,
+                context,
+                call,
+                call.args[0],
+                "__divmod__",
+                call_args=(call.args[1],),
+                forward_result=True,
+            )
+            self._install_user_special_method_call(
+                scope,
+                context,
+                call,
+                call.args[1],
+                "__rdivmod__",
+                call_args=(call.args[0],),
+                forward_result=True,
+            )
+        if not call.target:
+            return []
+        scalar_var = self._make_temp_var("divmod_scalar", call)
+        return [
+            AllocConstraint(
+                target=call.target, alloc_site=AllocSite(stmt=call.stmt, kind=AllocKind.TUPLE)
+            ),
+            AllocConstraint(
+                target=scalar_var,
+                alloc_site=AllocSite(stmt=call.stmt, kind=AllocKind.INTEGER),
+            ),
+            StoreConstraint(base=call.target, field=key(0), source=scalar_var),
+            StoreConstraint(base=call.target, field=key(1), source=scalar_var),
+            StoreConstraint(base=call.target, field=elem(), source=scalar_var),
+        ]
+
+    def _handle_complex(
+        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
+    ) -> List["Constraint"]:
+        """Handle ``complex(...)`` with user ``__complex__``/``__float__``/``__index__``."""
+        if call.args:
+            self._install_user_special_method_call(
+                scope,
+                context,
+                call,
+                call.args[0],
+                "__complex__",
+                forward_result=True,
+            )
+            self._install_user_special_method_call(scope, context, call, call.args[0], "__float__")
+            self._install_user_special_method_call(scope, context, call, call.args[0], "__index__")
+        return self._handle_generic_precise(scope, context, call)
+
+    def _handle_all_any(
+        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
+    ) -> List["Constraint"]:
+        """Handle ``all(iterable)`` and ``any(iterable)``."""
+        constraints: List["Constraint"] = []
+        if call.args:
+            elem_var = self._make_temp_var("bool_iter_elem", call)
+            constraints.extend(
+                self._emit_iterable_elem_reads(
+                    scope, context, call, call.args[0], elem_var, "all_any", note_target=call.target
+                )
+            )
+            self._install_user_truth_protocol(scope, context, call, elem_var)
+        if call.target:
+            alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.BOOLEAN)
+            constraints.append(AllocConstraint(target=call.target, alloc_site=alloc_site))
+        return constraints
+
+    def _handle_callable(
+        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
+    ) -> List["Constraint"]:
+        """Handle callable(obj)."""
+        constraints = []
+
+        if call.target:
+            alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.BOOLEAN)
+            constraints.append(AllocConstraint(target=call.target, alloc_site=alloc_site))
+
+        return constraints
+
+    def _handle_print(
+        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
+    ) -> List["Constraint"]:
+        """Handle print(*args): its result is ``None`` and carries no capability."""
+        return self._handle_generic_builtin(scope, context, call, "print")
+
+    def _handle_input(
+        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
+    ) -> List["Constraint"]:
+        """Handle ``input(prompt=...)`` returning a ``str``."""
+        constraints: List["Constraint"] = []
+        if call.args:
+            self._install_user_special_method_call(scope, context, call, call.args[0], "__str__")
+            self._install_user_special_method_call(scope, context, call, call.args[0], "__repr__")
+        if call.target:
+            alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.STRING)
+            constraints.append(AllocConstraint(target=call.target, alloc_site=alloc_site))
+        return constraints
+
+    def _handle_generic_precise(
+        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
+    ) -> List["Constraint"]:
+        """Model a scalar builtin with an opaque, capability-free result."""
+        return self._handle_generic_builtin(scope, context, call, "scalar")
+
+    def _handle_bool_result(
+        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
+    ) -> List["Constraint"]:
+        """Model a builtin whose result is a boolean."""
+        return self._handle_bool(scope, context, call)
+
+    def _handle_len_method(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        method_obj: "BuiltinMethodObject",
+    ) -> List["Constraint"]:
+        """Model dunder methods returning an integer (``__len__``, ...)."""
+        return self._handle_len(scope, context, call)
+
+    def _handle_bool_method(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        method_obj: "BuiltinMethodObject",
+    ) -> List["Constraint"]:
+        """Model dunder methods returning a boolean (``__bool__``, ...)."""
+        return self._handle_bool(scope, context, call)
+
+    def _handle_float_method(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        method_obj: "BuiltinMethodObject",
+    ) -> List["Constraint"]:
+        """Model dunder methods returning a float (``__float__``)."""
+        return self._handle_float(scope, context, call)
+
+    def _handle_generic_constructor(
+        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint", builtin_name: str
+    ) -> List["Constraint"]:
+        """Handle generic builtin constructor."""
+        constraints = []
+
+        if call.target:
+            logger.debug(f"Generic constructor: {builtin_name}")
+            alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.OBJECT)
+            constraints.append(AllocConstraint(target=call.target, alloc_site=alloc_site))
+
+        return constraints
+
+    def _handle_exception_constructor(
+        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
+    ) -> List["Constraint"]:
+        """Allocate an exception and retain its constructor arguments in ``args``."""
+        if not call.target:
+            return []
+
+        exception_args = tuple(call.args) + tuple(argument for _, argument in call.kwargs)
+        args_var = Variable(
+            name=f"$exception_args@{call.call_site.short_id()}",
+            kind=VariableKind.TEMPORARY,
+        )
+        constraints: List["Constraint"] = [
+            AllocConstraint(
+                target=call.target,
+                alloc_site=AllocSite(stmt=call.stmt, kind=AllocKind.OBJECT),
+            ),
+            AllocConstraint(
+                target=args_var,
+                alloc_site=AllocSite(stmt=call.stmt, kind=AllocKind.TUPLE),
+            ),
+            StoreConstraint(base=call.target, field=attr("args"), source=args_var),
+        ]
+        for index, argument in enumerate(exception_args):
+            constraints.append(StoreConstraint(base=args_var, field=key(index), source=argument))
+            constraints.append(StoreConstraint(base=args_var, field=elem(), source=argument))
+        return constraints
+
+    def _handle_exception_group_constructor(
+        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
+    ) -> List["Constraint"]:
+        """Model ``ExceptionGroup.exceptions`` as a tuple of its members."""
+        constraints = self._handle_exception_constructor(scope, context, call)
+        if not call.target or len(call.args) < 2:
+            return constraints
+
+        exceptions_var = self._make_temp_var("exception_group_members", call)
+        members_var = self._make_temp_var("exception_group_member", call)
+        alloc_site = self._exception_group_alloc_sites.get(id(call))
+        if alloc_site is None:
+            alloc_site = IRCall(
+                ast.Call(func=ast.Name(id="tuple", ctx=ast.Load()), args=[], keywords=[])
+            )
+            self._exception_group_alloc_sites[id(call)] = alloc_site
+        constraints.extend(
+            [
+                AllocConstraint(
+                    target=exceptions_var,
+                    # ``args`` already allocates a tuple at ``call.stmt``;
+                    # this distinct synthetic site avoids reusing that object.
+                    alloc_site=AllocSite(stmt=alloc_site, kind=AllocKind.TUPLE),
+                ),
+                LoadConstraint(base=call.args[1], field=elem(), target=members_var),
+                StoreConstraint(
+                    base=exceptions_var,
+                    field=elem(),
+                    source=members_var,
+                ),
+                StoreConstraint(
+                    base=call.target,
+                    field=attr("exceptions"),
+                    source=exceptions_var,
+                ),
+            ]
+        )
+        return constraints
+
+    def _handle_generic_builtin(
+        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint", function_name: str
+    ) -> List["Constraint"]:
+        """Handle generic builtin function."""
+        constraints = []
+
+        if call.target:
+            logger.debug(f"Generic builtin function: {function_name}")
+            alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.OBJECT)
+            constraints.append(AllocConstraint(target=call.target, alloc_site=alloc_site))
+
+        return constraints
+
+    def _handle_string_join(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        method_obj: "BuiltinMethodObject",
+    ) -> List["Constraint"]:
+        """Model ``sep.join(iterable)`` producing exact constant strings for short positional sequences."""
+        constraints: List["Constraint"] = []
+        if not call.target:
+            return constraints
+        constraints.append(
+            AllocConstraint(
+                target=call.target,
+                alloc_site=AllocSite(stmt=call.stmt, kind=AllocKind.STRING),
+            )
+        )
+        solver = self._solver
+        if solver is None or not call.args:
+            return constraints
+
+        state = self.state
+        target_ctx = state.get_variable(scope, context, call.target)
+        items_ctx = state.get_variable(scope, context, call.args[0])
+        receiver_ctx = (
+            state.get_variable(scope, context, method_obj.receiver_var)
+            if getattr(method_obj, "receiver_var", None) is not None
+            else None
+        )
+        dep_key = ("str-join", scope, context, call, method_obj)
+        watched: Set[Any] = {items_ctx}
+        if receiver_ctx is not None:
+            watched.add(receiver_ctx)
+        emitted_values: Set[str] = set()
+
+        def emit_joined() -> None:
+            seps: Set[str] = set()
+            recv = getattr(method_obj, "receiver", None)
+            if isinstance(recv, ConstantObject) and isinstance(recv.value, str):
+                seps.add(recv.value)
+            if receiver_ctx is not None:
+                for obj in state.get_points_to(receiver_ctx):
+                    if isinstance(obj, ConstantObject) and isinstance(obj.value, str):
+                        seps.add(obj.value)
+            if not seps:
+                return
+
+            new_watchers: List[Any] = []
+            produced: List[str] = []
+            for seq_obj in state.get_points_to(items_ctx):
+                if not isinstance(seq_obj, (ListObject, TupleObject)):
+                    continue
+                pos_choices: List[List[str]] = []
+                valid_seq = True
+                for idx in range(6):
+                    f_ctx = state._field_ctx_cache.get((seq_obj, key(idx)))
+                    if f_ctx is None:
+                        fa = state._field_accesses.get((seq_obj, key(idx)))
+                        if fa is not None:
+                            f_ctx = state.raw_field(scope, context, seq_obj, key(idx))
+                    if f_ctx is None:
+                        break
+                    if f_ctx not in watched:
+                        watched.add(f_ctx)
+                        new_watchers.append(f_ctx)
+                    consts = sorted(
+                        {
+                            obj.value
+                            for obj in state.get_points_to(f_ctx)
+                            if isinstance(obj, ConstantObject) and isinstance(obj.value, str)
+                        }
+                    )
+                    if not consts:
+                        valid_seq = False
+                        break
+                    pos_choices.append(consts)
+                if not valid_seq or not pos_choices:
+                    continue
+                total = len(seps)
+                for choices in pos_choices:
+                    total *= len(choices)
+                    if total > 128:
+                        break
+                if total > 128:
+                    continue
+                from itertools import product
+
+                for sep in seps:
+                    for combo in product(*pos_choices):
+                        val = sep.join(combo)
+                        if val not in emitted_values:
+                            emitted_values.add(val)
+                            produced.append(val)
+
+            if new_watchers:
+                state.dependencies.subscribe(
+                    ("str-join-fields", scope, context, call, method_obj, len(watched)),
+                    tuple(watched),
+                    emit_joined,
+                )
+            if produced:
+                const_objs = [
+                    ConstantObject(
+                        context,
+                        AllocSite(f"<str-join:{val}>", AllocKind.CONSTANT),
+                        val,
+                    )
+                    for val in produced
+                ]
+                solver.handle_new_points_to(
+                    target_ctx, scope, PointsToSet.from_objects(const_objs, arena=state.arena)
+                )
+
+        state.dependencies.subscribe(dep_key, tuple(watched), emit_joined)
+        emit_joined()
+        return constraints
+
+    def _handle_string_result(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        method_obj: "BuiltinMethodObject",
+    ) -> List["Constraint"]:
+        """Model a ``str`` method that returns another string.
+
+        Keeping the result typed as a string is what makes chains such as
+        ``name.strip().lower().split(",")`` resolve; the previous generic
+        handler returned an untyped object that broke the chain.
+        """
+        constraints: List["Constraint"] = []
+        if method_obj.method_name == "format":
+            for idx, (arg_var, is_starred) in enumerate(call.iter_args()):
+                if is_starred:
+                    elem_var = self._make_temp_var(f"str_fmt_star_{idx}", call)
+                    constraints.append(LoadConstraint(base=arg_var, field=elem(), target=elem_var))
+                    self._emit_user_format_hooks(
+                        scope, context, call, elem_var, include_format=True
+                    )
+                else:
+                    self._emit_user_format_hooks(scope, context, call, arg_var, include_format=True)
+            for idx, (kw_name, kw_var) in enumerate(call.kwargs):
+                if kw_name is None:
+                    elem_var = self._make_temp_var(f"str_fmt_kw_{idx}", call)
+                    constraints.append(LoadConstraint(base=kw_var, field=elem(), target=elem_var))
+                    self._emit_user_format_hooks(
+                        scope, context, call, elem_var, include_format=True
+                    )
+                else:
+                    self._emit_user_format_hooks(scope, context, call, kw_var, include_format=True)
+        elif method_obj.method_name == "format_map" and call.args:
+            elem_var = self._make_temp_var("str_fmt_map_val", call)
+            constraints.append(LoadConstraint(base=call.args[0], field=elem(), target=elem_var))
+            self._emit_user_format_hooks(scope, context, call, elem_var, include_format=True)
+        if call.target:
+            constraints.append(
+                AllocConstraint(
+                    target=call.target,
+                    alloc_site=AllocSite(stmt=call.stmt, kind=AllocKind.STRING),
+                )
+            )
+        return constraints
+
+    def _handle_string_split(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        method_obj: "BuiltinMethodObject",
+    ) -> List["Constraint"]:
+        """Model ``split``/``splitlines``/``partition``: a sequence of strings."""
+        constraints: List["Constraint"] = []
+        if not call.target:
+            return constraints
+        constraints.append(
+            AllocConstraint(
+                target=call.target,
+                alloc_site=AllocSite(stmt=call.stmt, kind=AllocKind.LIST),
+            )
+        )
+        solver = self._solver
+        if solver is None or method_obj.method_name != "split" or len(call.args) > 1 or call.kwargs:
+            element_var = self._make_temp_var("str_split_elem", call)
+            constraints.append(
+                AllocConstraint(
+                    target=element_var,
+                    alloc_site=AllocSite(stmt=call.stmt, kind=AllocKind.STRING),
+                )
+            )
+            constraints.append(StoreConstraint(base=call.target, field=key(0), source=element_var))
+            constraints.append(StoreConstraint(base=call.target, field=elem(), source=element_var))
+            return constraints
+
+        state = self.state
+        receiver_ctx = (
+            state.get_variable(scope, context, method_obj.receiver_var)
+            if getattr(method_obj, "receiver_var", None) is not None
+            else None
+        )
+        sep_ctx = state.get_variable(scope, context, call.args[0]) if call.args else None
+        watched = [ctx for ctx in (receiver_ctx, sep_ctx) if ctx is not None]
+        emitted_parts: Set[Tuple[int, str]] = set()
+        emitted_fallback = False
+
+        def emit_fallback() -> None:
+            nonlocal emitted_fallback
+            if emitted_fallback:
+                return
+            emitted_fallback = True
+            element_var = self._make_temp_var("str_split_elem", call)
+            solver.add_constraint(
+                scope,
+                context,
+                AllocConstraint(
+                    target=element_var,
+                    alloc_site=AllocSite(stmt=call.stmt, kind=AllocKind.STRING),
+                ),
+            )
+            solver.add_constraint(
+                scope, context, StoreConstraint(base=call.target, field=key(0), source=element_var)
+            )
+            solver.add_constraint(
+                scope, context, StoreConstraint(base=call.target, field=elem(), source=element_var)
+            )
+
+        def emit_split() -> None:
+            recv_objs = []
+            recv = getattr(method_obj, "receiver", None)
+            if isinstance(recv, ConstantObject) and isinstance(recv.value, str):
+                recv_objs.append(recv)
+            if receiver_ctx is not None:
+                recv_objs.extend(state.get_points_to(receiver_ctx))
+            if not recv_objs:
+                return
+
+            if sep_ctx is not None:
+                sep_objs = list(state.get_points_to(sep_ctx))
+                if not sep_objs:
+                    return
+            else:
+                sep_objs = [None]
+
+            const_strings = []
+            for obj in recv_objs:
+                if isinstance(obj, ConstantObject) and isinstance(obj.value, str):
+                    const_strings.append(obj.value)
+                else:
+                    emit_fallback()
+
+            const_seps: List[Optional[str]] = []
+            for sep_obj in sep_objs:
+                if sep_obj is None:
+                    const_seps.append(None)
+                elif isinstance(sep_obj, ConstantObject) and (
+                    isinstance(sep_obj.value, str) or sep_obj.value is None
+                ):
+                    const_seps.append(sep_obj.value)
+                else:
+                    emit_fallback()
+
+            for text in dict.fromkeys(const_strings):
+                for sep in dict.fromkeys(const_seps):
+                    if sep == "":
+                        continue
+                    parts = text.split(sep)
+                    if len(parts) > 32:
+                        emit_fallback()
+                        continue
+                    for idx, part in enumerate(parts):
+                        if (idx, part) in emitted_parts:
+                            continue
+                        emitted_parts.add((idx, part))
+                        part_var = self._make_temp_var(f"str_split_part_{idx}", call)
+                        part_ctx = state.get_variable(scope, context, part_var)
+                        part_obj = ConstantObject(
+                            context,
+                            AllocSite(stmt=call.stmt, kind=AllocKind.CONSTANT),
+                            part,
+                        )
+                        solver.handle_new_points_to(
+                            part_ctx, scope, PointsToSet.singleton(part_obj, arena=state.arena)
+                        )
+                        solver.add_constraint(
+                            scope,
+                            context,
+                            StoreConstraint(base=call.target, field=key(idx), source=part_var),
+                        )
+                        solver.add_constraint(
+                            scope,
+                            context,
+                            StoreConstraint(base=call.target, field=elem(), source=part_var),
+                        )
+
+        if watched:
+            state.dependencies.subscribe(
+                ("str-split", scope, context, call, method_obj),
+                tuple(watched),
+                emit_split,
+                run_initial=True,
+            )
+        else:
+            emit_split()
+        return constraints
+
+    def _handle_generic_method(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        method_obj: "BuiltinMethodObject",
+    ) -> List["Constraint"]:
+        """Handle generic builtin method."""
+        constraints = []
+
+        if call.target:
+            logger.debug(f"Generic builtin method: {method_obj.method_name}")
+            alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.OBJECT)
+            constraints.append(AllocConstraint(target=call.target, alloc_site=alloc_site))
+
+        return constraints

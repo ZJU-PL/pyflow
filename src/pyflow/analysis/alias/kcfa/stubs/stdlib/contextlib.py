@@ -1,18 +1,21 @@
 class _ContextManager:
-    def __init__(self, value):
+    def __init__(self, value, gen=None):
         self._value = value
+        self._gen = gen
 
     def __enter__(self):
         return self._value
 
     def __exit__(self, exc_type, exc, tb):
+        if self._gen is not None and exc is not None:
+            self._gen.throw(exc)
         return False
 
 
 def contextmanager(func):
     def wrapper(*args, **kwargs):
         gen = func(*args, **kwargs)
-        return _ContextManager(next(gen))
+        return _ContextManager(next(gen), gen)
 
     wrapper.__wrapped__ = func
     return wrapper
@@ -59,6 +62,7 @@ class closing:
         return self._thing
 
     def __exit__(self, exc_type, exc, tb):
+        self._thing.close()
         return False
 
 
