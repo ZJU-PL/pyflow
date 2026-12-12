@@ -758,8 +758,13 @@ class _SolverCallsAndNativeMixin:
             "__init_subclass__",
         }:
             receiver = getattr(builtin_obj, "receiver", None)
-            if isinstance(receiver, BuiltinFunctionObject):
-                if receiver.function_name in (
+            recv_builtin_name = (
+                receiver.function_name
+                if isinstance(receiver, BuiltinFunctionObject)
+                else (receiver.builtin_name if isinstance(receiver, BuiltinClassObject) else None)
+            )
+            if recv_builtin_name is not None:
+                if recv_builtin_name in (
                     {"object"}
                     | self.state.BUILTIN_METHOD_BASES
                     | {"int", "float", "bool"}
@@ -767,15 +772,12 @@ class _SolverCallsAndNativeMixin:
                 ):
                     if builtin_obj.method_name == "__new__":
                         handled = self._handle_object_new_call(scope, context, call)
-                        if (
-                            receiver.function_name in BUILTIN_EXCEPTION_NAMES
-                            and call.target is not None
-                        ):
+                        if recv_builtin_name in BUILTIN_EXCEPTION_NAMES and call.target is not None:
                             self._populate_exception_args(
                                 scope, context, call, call.target, call.args[1:]
                             )
                         if (
-                            receiver.function_name in {"list", "dict", "set", "frozenset", "tuple"}
+                            recv_builtin_name in {"list", "dict", "set", "frozenset", "tuple"}
                             and len(call.args) >= 2
                             and call.target is not None
                         ):
@@ -792,7 +794,7 @@ class _SolverCallsAndNativeMixin:
                                 context,
                                 StoreConstraint(base=call.target, field=elem(), source=elem_var),
                             )
-                            if receiver.function_name == "dict":
+                            if recv_builtin_name == "dict":
                                 keys_var = self.variable_factory.make_variable(
                                     f"$builtin_new_keys@{call.call_site.short_id()}"
                                 )
@@ -811,7 +813,7 @@ class _SolverCallsAndNativeMixin:
                                     ),
                                 )
                         return handled
-                    if receiver.function_name in BUILTIN_EXCEPTION_NAMES:
+                    if recv_builtin_name in BUILTIN_EXCEPTION_NAMES:
                         recv_var = getattr(builtin_obj, "receiver_var", None)
                         is_bound_self = recv_var is not None and any(
                             isinstance(obj, InstanceObject)
@@ -826,7 +828,7 @@ class _SolverCallsAndNativeMixin:
                                 scope, context, call, call.args[0], call.args[1:]
                             )
                     return True
-                if receiver.function_name == "type" and builtin_obj.method_name == "__new__":
+                if recv_builtin_name == "type" and builtin_obj.method_name == "__new__":
                     return self._handle_type_new_call(scope, context, call)
 
         builtin_name = getattr(builtin_obj, "function_name", None) or getattr(
@@ -945,14 +947,59 @@ class _SolverCallsAndNativeMixin:
     ) -> bool:
         """Model ``type.__new__(mcls, name, bases, ns)``.
 
-        The concrete class is owned by the class-construction machinery, so
-        publish a marker and let that machinery substitute the class object it
-        is currently building.  This keeps ``super().__new__(...)`` working in
-        metaclasses without inventing a fresh class identity.
+        Inside a metaclass ``__new__`` (where ``mcls`` is a user metaclass
+        ``ClassObject``), the concrete class is owned by class construction, so
+        publish a ``TypeNewObject`` marker.  When called directly as
+        ``type.__new__(type, name, bases, ns)`` outside metaclass construction,
+        delegate to ``_handle_dynamic_type_call`` so the dynamically created
+        class is materialized with its bases and namespace.
         """
         if call.target is None:
             return True
         target = self.state.get_variable(scope, context, call.target)
+        in_dunder_new = getattr(scope.stmt, "name", None) == "__new__"
+        if len(call.args) >= 4 and not (call.starred and call.starred[0]):
+            mcls_ctx = self.state.get_variable(scope, context, call.args[0])
+            shifted_call = CallConstraint(
+                callee=call.callee,
+                args=call.args[1:],
+                kwargs=call.kwargs,
+                target=call.target,
+                call_site=call.call_site,
+                starred=call.starred[1:] if call.starred else (),
+            )
+            emitted_marker = False
+            dispatched_dynamic = False
+
+            def sync_mcls() -> None:
+                nonlocal emitted_marker, dispatched_dynamic
+                mcls_pts = self.state.get_points_to(mcls_ctx)
+                has_type_builtin = any(
+                    (isinstance(obj, BuiltinFunctionObject) and obj.function_name == "type")
+                    or (isinstance(obj, BuiltinClassObject) and obj.builtin_name == "type")
+                    for obj in mcls_pts
+                )
+                has_user_meta = any(isinstance(obj, ClassObject) for obj in mcls_pts)
+                if has_type_builtin and not in_dunder_new and not dispatched_dynamic:
+                    dispatched_dynamic = True
+                    self._handle_dynamic_type_call(scope, context, shifted_call)
+                if (has_user_meta or in_dunder_new) and not emitted_marker:
+                    emitted_marker = True
+                    marker = TypeNewObject(
+                        context=context,
+                        alloc_site=AllocSite(call.call_site.statement, AllocKind.CLASS),
+                    )
+                    self.handle_new_points_to(
+                        target, scope, PointsToSet.singleton(marker, arena=self.state.arena)
+                    )
+
+            self.state.dependencies.subscribe(
+                ("type-new-dispatch", scope, context, call),
+                (mcls_ctx,),
+                sync_mcls,
+                run_initial=True,
+            )
+            return True
         marker = TypeNewObject(
             context=context,
             alloc_site=AllocSite(call.call_site.statement, AllocKind.CLASS),

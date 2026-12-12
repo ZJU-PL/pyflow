@@ -328,6 +328,7 @@ _BUILTIN_METHODS_BY_TYPE["memoryview"] = frozenset(
         "__exit__",
     }
 )
+_BUILTIN_METHODS_BY_TYPE["UnionType"] = frozenset({"__or__", "__ror__"})
 _BUILTIN_METHODS_BY_TYPE["frozenset"] = _BUILTIN_METHODS_BY_TYPE["set"] - frozenset(
     {
         "add",

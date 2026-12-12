@@ -221,6 +221,8 @@ class _SolverFieldsMixin:
                 view_field = self._dict_view_field(c.field)
                 field_access = self.state.raw_field(scope, context, base_obj.instance, view_field)
                 self.state._add_var_points_flow(field_access, target_var)
+                if view_field == self._DYNAMIC_ATTR_FIELD:
+                    self.state.register_dynamic_attr_wildcard_reader(base_obj.instance, target_var)
                 continue
 
             if isinstance(base_obj, NativeObject):
@@ -377,11 +379,13 @@ class _SolverFieldsMixin:
                             in (
                                 {"object", "type"}
                                 | self.state.BUILTIN_METHOD_BASES
-                                | {"int", "float", "bool"}
+                                | {"int", "float", "bool", "complex"}
                                 | BUILTIN_EXCEPTION_NAMES
                             )
-                            and c.field.name in {"__new__", "__init__", "__class_getitem__"}
+                            and c.field.name
+                            in {"__new__", "__init__", "__class_getitem__", "__or__", "__ror__"}
                         )
+                        or (base_obj.function_name == "type" and c.field.name == "__call__")
                         or (
                             base_obj.function_name
                             in {"list", "dict", "tuple", "set", "frozenset", "type"}
@@ -401,26 +405,62 @@ class _SolverFieldsMixin:
                             base_obj.function_name == "dict"
                             and c.field.name in {"fromkeys", "__init__"}
                         )
+                        or (
+                            base_obj.function_name in self.state.BUILTIN_METHOD_BASES
+                            and c.field.name
+                            in self.state._get_builtin_methods_for_type(base_obj.function_name)
+                        )
                     )
                 ) or (
                     isinstance(base_obj, BuiltinClassObject)
-                    and base_obj.builtin_name == "object"
-                    and c.field.name
-                    in {
-                        "__new__",
-                        "__init__",
-                        "__getattribute__",
-                        "__setattr__",
-                        "__delattr__",
-                        "__init_subclass__",
-                    }
+                    and (
+                        (
+                            base_obj.builtin_name == "object"
+                            and c.field.name
+                            in {
+                                "__new__",
+                                "__init__",
+                                "__getattribute__",
+                                "__setattr__",
+                                "__delattr__",
+                                "__init_subclass__",
+                                "__or__",
+                                "__ror__",
+                            }
+                        )
+                        or (
+                            base_obj.builtin_name == "type"
+                            and c.field.name
+                            in {"__call__", "__new__", "__init__", "__or__", "__ror__"}
+                        )
+                        or (
+                            base_obj.builtin_name
+                            in (
+                                self.state.BUILTIN_METHOD_BASES
+                                | {"int", "float", "bool", "complex"}
+                                | BUILTIN_EXCEPTION_NAMES
+                            )
+                            and (
+                                c.field.name
+                                in {"__new__", "__init__", "__class_getitem__", "__or__", "__ror__"}
+                                or (
+                                    base_obj.builtin_name in self.state.BUILTIN_METHOD_BASES
+                                    and c.field.name
+                                    in self.state._get_builtin_methods_for_type(
+                                        base_obj.builtin_name
+                                    )
+                                )
+                            )
+                        )
+                    )
                 ):
-                    # ``object.__new__(cls)`` / ``type.__new__(...)`` / PEP 585
-                    # generic aliases are the hooks custom classes call.
+                    # ``object.__new__(cls)`` / ``type.__new__(...)`` / ``type.__call__(...)`` /
+                    # unbound builtin container methods / PEP 585 & PEP 604 hooks.
                     resolved_method_name = (
                         "__class_getitem__"
                         if isinstance(base_obj, BuiltinFunctionObject)
                         and c.field.name == "__getitem__"
+                        and base_obj.function_name == "type"
                         else c.field.name
                     )
                     method_obj = BuiltinMethodObject(

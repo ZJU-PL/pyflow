@@ -264,15 +264,33 @@ class ContainerProcessor(Processor):
             isinstance(obj, BuiltinInstanceObject) and obj.builtin_type == "slice" for obj in pts
         )
         if has_slice_index:
-            for kind, cls_type in (
-                (AllocKind.LIST, ListObject),
-                (AllocKind.TUPLE, TupleObject),
+            for obj in base_objects:
+                if (
+                    isinstance(obj, InstanceObject)
+                    and state.builtin_base_name(obj.class_obj) is None
+                ):
+                    state.dependencies.subscribe(
+                        ("load-subscr-builtin-base", scope, scope.context, c, obj.class_obj),
+                        (("class-variants", obj.class_obj),),
+                        lambda: self._apply_load_subscr(
+                            solver, scope, index_ctx, c, state.get_points_to(index_ctx)
+                        ),
+                    )
+            for kind, cls_type, builtin_name in (
+                (AllocKind.LIST, ListObject, "list"),
+                (AllocKind.TUPLE, TupleObject, "tuple"),
             ):
                 matched = any(isinstance(obj, cls_type) for obj in base_objects)
-                if not matched and kind is AllocKind.TUPLE:
+                if not matched:
                     matched = any(
                         isinstance(obj, InstanceObject)
-                        and solver._is_namedtuple_class(obj.class_obj)
+                        and (
+                            state.builtin_base_name(obj.class_obj) == builtin_name
+                            or (
+                                kind is AllocKind.TUPLE
+                                and solver._is_namedtuple_class(obj.class_obj)
+                            )
+                        )
                         for obj in base_objects
                     )
                 if not matched:

@@ -138,6 +138,15 @@ class PythonCallService(
             )
         ):
             precise = True
+        elif (
+            isinstance(builtin_obj, BuiltinMethodObject)
+            and builtin_name in {"__new__", "__init__", "__init_subclass__"}
+            and isinstance(
+                getattr(builtin_obj, "receiver", None),
+                (BuiltinClassObject, BuiltinFunctionObject),
+            )
+        ):
+            precise = True
 
         handled = solver._handle_builtin_call(scope, context, call, builtin_obj)
         if precise and handled:

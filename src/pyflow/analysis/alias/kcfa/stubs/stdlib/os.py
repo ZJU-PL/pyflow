@@ -356,6 +356,12 @@ def utime(path, times=None):
     pass
 
 
+def fspath(path):
+    if hasattr(path, "__fspath__"):
+        return path.__fspath__()
+    return path
+
+
 F_OK = 0
 R_OK = 4
 W_OK = 2

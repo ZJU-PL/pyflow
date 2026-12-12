@@ -4385,3 +4385,178 @@ out_enum = DynEnum.A.value
         callees = {ce for _, ce in res.call_edges()}
         assert any("__eq__(" in ce for ce in callees)
         assert any("__lt__(" in ce for ce in callees)
+
+
+def test_class_dunder_dict_builtin_subclass_slice_super_and_unbound_methods() -> None:
+    """Class __dict__, builtin-subclass slice/super, unbound container methods, and type.__call__/__new__."""
+    source = """
+class TagDict:
+    pass
+
+class TagSlice:
+    pass
+
+class TagSuperList:
+    pass
+
+class TagSuperDict:
+    pass
+
+class TagUnboundList:
+    pass
+
+class TagUnboundPop:
+    pass
+
+class TagUnboundDict:
+    pass
+
+class TagUnboundSet:
+    pass
+
+class TagTypeCall:
+    pass
+
+class TagTypeNew:
+    pass
+
+class TagManualNew:
+    pass
+
+class Holder:
+    v = TagDict()
+
+out_cls_dict = Holder.__dict__["v"]
+
+class MyList(list):
+    def push(self, v):
+        super().append(v)
+
+ml_slice = MyList([1, TagSlice()])
+out_sub_slice = ml_slice[1:][0]
+
+ml_super = MyList()
+ml_super.push(TagSuperList())
+out_sub_super_list = ml_super[0]
+
+class MyDict(dict):
+    def put(self, k, v):
+        super().__setitem__(k, v)
+
+md = MyDict()
+md.put("k", TagSuperDict())
+out_sub_super_dict = md["k"]
+
+xs_u = []
+list.append(xs_u, TagUnboundList())
+out_unbound_list_append = xs_u[0]
+out_unbound_list_pop = list.pop([TagUnboundPop()])
+out_unbound_dict_get = dict.get({"k": TagUnboundDict()}, "k")
+s_u = set()
+set.add(s_u, TagUnboundSet())
+out_unbound_set_add = next(iter(s_u))
+
+class Box:
+    def __init__(self, v):
+        self.v = v
+
+out_type_call = type.__call__(Box, TagTypeCall()).v
+Dyn = type.__new__(type, "Dyn", (), {"v": TagTypeNew()})
+out_type_new = Dyn().v
+manual_inst = Box.__new__(Box)
+Box.__init__(manual_inst, TagManualNew())
+out_manual_new = manual_inst.v
+"""
+    results = {
+        policy: PointerAnalysis(source, k=1, worklist_policy=policy).run()
+        for policy in ("fifo", "lifo")
+    }
+    expected = {
+        "out_cls_dict": "TagDict()",
+        "out_sub_slice": "TagSlice()",
+        "out_sub_super_list": "TagSuperList()",
+        "out_sub_super_dict": "TagSuperDict()",
+        "out_unbound_list_append": "TagUnboundList()",
+        "out_unbound_list_pop": "TagUnboundPop()",
+        "out_unbound_dict_get": "TagUnboundDict()",
+        "out_unbound_set_add": "TagUnboundSet()",
+        "out_type_call": "TagTypeCall()",
+        "out_type_new": "TagTypeNew()",
+        "out_manual_new": "TagManualNew()",
+    }
+    for policy, res in results.items():
+        assert res.complete, f"expected complete analysis under {policy}"
+        assert not [u for u in res.unknown_details() if u.get("kind") == "invalid_call"]
+        for var, tag in expected.items():
+            assert any(tag in o for o in res.points_to(var)), f"{policy}: {var} missing {tag}"
+        callees = {ce for _, ce in res.call_edges()}
+        assert any("__init__(" in ce for ce in callees)
+    for var in expected:
+        assert _points(results["fifo"], var) == _points(results["lifo"], var)
+
+
+def test_pep604_union_type_checks_math_fspath_and_str_format_attr_paths() -> None:
+    """PEP 604 union isinstance/issubclass, math/os protocol dunders, and str.format attr chains."""
+    source = """
+import math
+import os
+
+class MetaCheck(type):
+    def __instancecheck__(cls, inst):
+        return True
+
+    def __subclasscheck__(cls, sub):
+        return True
+
+class UnionMember(metaclass=MetaCheck):
+    pass
+
+class Target:
+    pass
+
+_ok_inst = isinstance(Target(), int | UnionMember)
+_ok_sub = issubclass(Target, int | str | UnionMember)
+
+class NumHooks:
+    def __floor__(self):
+        return 1
+
+    def __ceil__(self):
+        return 2
+
+    def __trunc__(self):
+        return 3
+
+_n = NumHooks()
+_f = math.floor(_n)
+_c = math.ceil(_n)
+_t = math.trunc(_n)
+
+class PathLike:
+    def __fspath__(self):
+        return "/tmp/demo"
+
+_p = os.fspath(PathLike())
+
+class FmtHost:
+    @property
+    def label(self):
+        return "ok"
+
+_s1 = "{0.label}".format(FmtHost())
+_s2 = "{x.label}".format(x=FmtHost())
+"""
+    for policy in ("fifo", "lifo"):
+        res = PointerAnalysis(source, k=1, worklist_policy=policy).run()
+        assert not [u for u in res.unknown_details() if u.get("kind") == "invalid_call"]
+        callees = {ce for _, ce in res.call_edges()}
+        for hook in (
+            "__instancecheck__(",
+            "__subclasscheck__(",
+            "__floor__(",
+            "__ceil__(",
+            "__trunc__(",
+            "__fspath__(",
+            "label(",
+        ):
+            assert any(hook in ce for ce in callees), (policy, hook, sorted(callees))

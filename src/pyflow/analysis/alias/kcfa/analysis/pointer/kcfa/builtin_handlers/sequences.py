@@ -17,10 +17,12 @@ from ..constraints import (
     StoreConstraint,
     StoreSubscrConstraint,
 )
-from ..heap_model import dict_keys, elem, elem_only, key
+from ..heap_model import attr, dict_keys, elem, elem_only, key
 from ..object import (
     AllocKind,
     AllocSite,
+    BuiltinClassObject,
+    BuiltinFunctionObject,
     BuiltinInstanceObject,
     BuiltinMethodObject,
     ClassObject,
@@ -778,6 +780,17 @@ class _SequenceBuiltinsMixin:
         points-to sets while still reporting the analysis as complete.
         """
         container_type = self._infer_container_type(method_obj.receiver)
+        if method_obj.method_name in {"__or__", "__ror__"} and (
+            isinstance(
+                method_obj.receiver,
+                (ClassObject, BuiltinClassObject, BuiltinFunctionObject),
+            )
+            or (
+                isinstance(method_obj.receiver, BuiltinInstanceObject)
+                and method_obj.receiver.builtin_type == "UnionType"
+            )
+        ):
+            return self._handle_type_union_binop(scope, context, call, method_obj)
         kind = {
             "list": AllocKind.LIST,
             "tuple": AllocKind.TUPLE,
@@ -884,6 +897,73 @@ class _SequenceBuiltinsMixin:
                     StoreConstraint(base=call.target, field=dict_keys(), source=keys_var)
                 )
         return constraints
+
+    def _handle_type_union_binop(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        method_obj: "BuiltinMethodObject",
+    ) -> List["Constraint"]:
+        """Model PEP 604 ``A | B`` type unions (``types.UnionType``)."""
+        if not call.target or self._solver is None:
+            return []
+        solver = self._solver
+        state = self.state
+        union_obj = BuiltinInstanceObject(
+            context=context,
+            alloc_site=AllocSite(stmt=call.stmt, kind=AllocKind.OBJECT),
+            builtin_type="UnionType",
+        )
+        target_ctx = state.get_variable(scope, context, call.target)
+        solver.handle_new_points_to(
+            target_ctx, scope, PointsToSet.singleton(union_obj, arena=state.arena)
+        )
+        args_tuple = TupleObject(
+            context=context,
+            alloc_site=AllocSite(stmt=call.stmt, kind=AllocKind.TUPLE),
+        )
+        args_attr_ctx = state.raw_field(scope, context, union_obj, attr("__args__"))
+        solver.handle_new_points_to(
+            args_attr_ctx, scope, PointsToSet.singleton(args_tuple, arena=state.arena)
+        )
+        union_elem_ctx = state.raw_field(scope, context, union_obj, elem())
+        tuple_elem_ctx = state.raw_field(scope, context, args_tuple, elem())
+        state._add_var_points_flow(union_elem_ctx, tuple_elem_ctx)
+
+        def publish_member(member_obj: "AbstractObject") -> None:
+            if (
+                isinstance(member_obj, BuiltinInstanceObject)
+                and member_obj.builtin_type == "UnionType"
+            ):
+                nested_elem = state.raw_field(scope, context, member_obj, elem())
+                state._add_var_points_flow(nested_elem, union_elem_ctx)
+            else:
+                solver.handle_new_points_to(
+                    union_elem_ctx,
+                    scope,
+                    PointsToSet.singleton(member_obj, arena=state.arena),
+                )
+
+        publish_member(method_obj.receiver)
+        if call.args:
+            rhs_var = call.args[0]
+            rhs_ctx = state.get_variable(scope, context, rhs_var)
+            seen_rhs: Set["AbstractObject"] = set()
+
+            def sync_rhs() -> None:
+                for obj in state.get_points_to(rhs_ctx):
+                    if obj not in seen_rhs:
+                        seen_rhs.add(obj)
+                        publish_member(obj)
+
+            state.dependencies.subscribe(
+                ("type-union-rhs", scope, context, call, union_obj),
+                (rhs_ctx,),
+                sync_rhs,
+                run_initial=True,
+            )
+        return []
 
     def _handle_container_pop(
         self,

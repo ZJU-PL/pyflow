@@ -523,6 +523,7 @@ class BuiltinAPIHandler(
             "__pow__": self._handle_container_binop,
             "__and__": self._handle_container_binop,
             "__or__": self._handle_container_binop,
+            "__ror__": self._handle_container_binop,
             "__xor__": self._handle_container_binop,
             "__lshift__": self._handle_container_binop,
             "__rshift__": self._handle_container_binop,
@@ -803,6 +804,66 @@ class BuiltinAPIHandler(
 
         elif isinstance(builtin_obj, BuiltinMethodObject):
             # Calling a builtin method
+            recv = getattr(builtin_obj, "receiver", None)
+            if (
+                builtin_obj.receiver_var is not None
+                and builtin_obj.receiver_var.name.startswith("$super_builtin_self@")
+                and recv is not None
+                and self._solver is not None
+            ):
+                recv_ctx = self.state.get_variable(scope, context, builtin_obj.receiver_var)
+                if self.state.get_points_to(recv_ctx).is_empty():
+                    self._solver.handle_new_points_to(
+                        recv_ctx,
+                        scope,
+                        PointsToSet.singleton(recv, arena=self.state.arena),
+                    )
+            if isinstance(recv, (BuiltinFunctionObject, BuiltinClassObject)):
+                recv_type_name = getattr(recv, "function_name", None) or getattr(
+                    recv, "builtin_name", None
+                )
+                if (
+                    builtin_obj.method_name == "__getitem__"
+                    and len(call.args) == 1
+                    and not (call.starred and call.starred[0])
+                ):
+                    return self._handle_class_getitem(scope, context, call, builtin_obj)
+                if (
+                    recv_type_name in self.state.BUILTIN_METHOD_BASES
+                    and builtin_obj.method_name
+                    not in {
+                        "__new__",
+                        "__init__",
+                        "__class_getitem__",
+                        "__subclasses__",
+                        "fromkeys",
+                    }
+                    and not (
+                        builtin_obj.method_name in {"__or__", "__ror__"} and len(call.args) == 1
+                    )
+                    and len(call.args) >= 1
+                    and not (call.starred and call.starred[0])
+                ):
+                    rebound_receiver = BuiltinInstanceObject(
+                        context=builtin_obj.context,
+                        alloc_site=builtin_obj.alloc_site,
+                        builtin_type=recv_type_name,
+                    )
+                    builtin_obj = BuiltinMethodObject(
+                        context=builtin_obj.context,
+                        alloc_site=builtin_obj.alloc_site,
+                        method_name=builtin_obj.method_name,
+                        receiver=rebound_receiver,
+                        receiver_var=call.args[0],
+                    )
+                    call = CallConstraint(
+                        callee=call.callee,
+                        args=call.args[1:],
+                        kwargs=call.kwargs,
+                        target=call.target,
+                        call_site=call.call_site,
+                        starred=call.starred[1:] if call.starred else (),
+                    )
             handler = self._method_handlers.get(builtin_obj.method_name)
             if handler:
                 # Pass both the receiver object and the method object (which has receiver_var)

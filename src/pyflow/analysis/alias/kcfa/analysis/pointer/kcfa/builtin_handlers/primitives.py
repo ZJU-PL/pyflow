@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import _string
 import ast
 import logging
+import string
 from typing import TYPE_CHECKING, Any, List, Optional, Set, Tuple
 
 from ..builtin_types import BUILTIN_EXCEPTION_NAMES
 from ..constraints import (
     AllocConstraint,
+    AttrReadConstraint,
     CallConstraint,
     CopyConstraint,
     LoadConstraint,
+    LoadSubscrConstraint,
     StoreConstraint,
 )
 from ..heap_model import attr, elem, elem_only, key
@@ -27,6 +31,7 @@ from ..object import (
 )
 from ..pointer_flow_graph import NormalNode
 from ..points_to_set import PointsToSet
+from ..stable_key import stable_token
 from ..variable import Variable, VariableKind
 from pyflow.analysis.alias.kcfa.ir.ir_statements import IRCall
 
@@ -759,10 +764,16 @@ class _PrimitiveBuiltinsMixin:
                     )
                 else:
                     self._emit_user_format_hooks(scope, context, call, kw_var, include_format=True)
+            self._install_str_format_field_accesses(
+                scope, context, call, method_obj, is_format_map=False
+            )
         elif method_obj.method_name == "format_map" and call.args:
             elem_var = self._make_temp_var("str_fmt_map_val", call)
             constraints.append(LoadConstraint(base=call.args[0], field=elem(), target=elem_var))
             self._emit_user_format_hooks(scope, context, call, elem_var, include_format=True)
+            self._install_str_format_field_accesses(
+                scope, context, call, method_obj, is_format_map=True
+            )
         if call.target:
             constraints.append(
                 AllocConstraint(
@@ -771,6 +782,181 @@ class _PrimitiveBuiltinsMixin:
                 )
             )
         return constraints
+
+    def _install_str_format_field_accesses(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        method_obj: "BuiltinMethodObject",
+        *,
+        is_format_map: bool,
+    ) -> None:
+        """Emit attribute/subscript reads implied by constant ``str.format`` templates.
+
+        Templates such as ``"{0.a}".format(obj)`` or ``"{x.a[0].b}".format(x=obj)``
+        perform live attribute and subscript lookups on the formatted arguments
+        (triggering properties, descriptors, ``__getattr__``, and ``__getitem__``).
+        """
+        solver = self._solver
+        if solver is None:
+            return
+        state = self.state
+        receiver_ctx = (
+            state.get_variable(scope, context, method_obj.receiver_var)
+            if getattr(method_obj, "receiver_var", None) is not None
+            else None
+        )
+        emitted_templates: Set[str] = set()
+        kw_map = {k: v for k, v in call.kwargs if k is not None}
+        has_starred = any(call.starred)
+        has_double_star = any(k is None for k, _ in call.kwargs)
+
+        def resolve_root(first: Any, auto_idx: int, tag: str) -> Optional[Variable]:
+            if is_format_map:
+                if not call.args:
+                    return None
+                root_var = self._make_temp_var(f"str_fmt_map_root_{tag}", call)
+                solver.add_constraint(
+                    scope,
+                    context,
+                    LoadConstraint(base=call.args[0], field=key(first), target=root_var),
+                )
+                solver.add_constraint(
+                    scope, context, LoadConstraint(base=call.args[0], field=elem(), target=root_var)
+                )
+                return root_var
+            if first == "":
+                idx = auto_idx
+            elif isinstance(first, int):
+                idx = first
+            elif isinstance(first, str):
+                if first in kw_map:
+                    return kw_map[first]
+                if has_double_star:
+                    root_var = self._make_temp_var(f"str_fmt_kwroot_{tag}", call)
+                    for k_name, k_var in call.kwargs:
+                        if k_name is None:
+                            solver.add_constraint(
+                                scope,
+                                context,
+                                LoadConstraint(base=k_var, field=key(first), target=root_var),
+                            )
+                            solver.add_constraint(
+                                scope,
+                                context,
+                                LoadConstraint(base=k_var, field=elem(), target=root_var),
+                            )
+                    return root_var
+                return None
+            else:
+                return None
+            if not has_starred:
+                if 0 <= idx < len(call.args):
+                    return call.args[idx]
+                return None
+            root_var = self._make_temp_var(f"str_fmt_posroot_{tag}", call)
+            for a_idx, (a_var, is_star) in enumerate(call.iter_args()):
+                if is_star:
+                    solver.add_constraint(
+                        scope, context, LoadConstraint(base=a_var, field=elem(), target=root_var)
+                    )
+                elif a_idx == idx:
+                    solver.add_constraint(
+                        scope, context, CopyConstraint(source=a_var, target=root_var)
+                    )
+            return root_var
+
+        def process_template(template: str) -> None:
+            if template in emitted_templates:
+                return
+            emitted_templates.add(template)
+            try:
+                parsed = list(string.Formatter().parse(template))
+            except (ValueError, KeyError, IndexError):
+                return
+            auto_idx = 0
+            field_specs: List[str] = []
+            for _, field_name, format_spec, _ in parsed:
+                if field_name is not None:
+                    field_specs.append(field_name)
+                if format_spec and "{" in format_spec:
+                    try:
+                        for _, nested_name, _, _ in string.Formatter().parse(format_spec):
+                            if nested_name is not None:
+                                field_specs.append(nested_name)
+                    except (ValueError, KeyError, IndexError):
+                        pass
+            for f_pos, field_name in enumerate(field_specs):
+                try:
+                    first, rest_iter = _string.formatter_field_name_split(field_name)
+                    rest = list(rest_iter)
+                except (ValueError, KeyError, IndexError):
+                    continue
+                cur_auto = auto_idx
+                if first == "":
+                    auto_idx += 1
+                if not rest:
+                    continue
+                tag = stable_token((template, f_pos, field_name))
+                cur_var = resolve_root(first, cur_auto, tag)
+                if cur_var is None:
+                    continue
+                for step_idx, (is_attr, seg) in enumerate(rest):
+                    next_var = self._make_temp_var(f"str_fmt_step_{tag}_{step_idx}", call)
+                    if is_attr:
+                        solver.add_constraint(
+                            scope,
+                            context,
+                            AttrReadConstraint(
+                                base=cur_var,
+                                attr=str(seg),
+                                target=next_var,
+                                call_site=call.call_site,
+                            ),
+                        )
+                    else:
+                        idx_var = self._make_temp_var(f"str_fmt_idx_{tag}_{step_idx}", call)
+                        idx_ctx = state.get_variable(scope, context, idx_var)
+                        idx_obj = ConstantObject(
+                            context,
+                            AllocSite(f"<str-fmt-idx:{tag}:{step_idx}>", AllocKind.CONSTANT),
+                            seg,
+                        )
+                        solver.handle_new_points_to(
+                            idx_ctx, scope, PointsToSet.singleton(idx_obj, arena=state.arena)
+                        )
+                        solver.add_constraint(
+                            scope,
+                            context,
+                            LoadSubscrConstraint(
+                                target=next_var,
+                                base=cur_var,
+                                index=idx_var,
+                                site=call.call_site.statement,
+                            ),
+                        )
+                    cur_var = next_var
+                self._emit_user_format_hooks(scope, context, call, cur_var, include_format=True)
+
+        def sync_templates() -> None:
+            recv = getattr(method_obj, "receiver", None)
+            if isinstance(recv, ConstantObject) and isinstance(recv.value, str):
+                process_template(recv.value)
+            if receiver_ctx is not None:
+                for obj in state.get_points_to(receiver_ctx):
+                    if isinstance(obj, ConstantObject) and isinstance(obj.value, str):
+                        process_template(obj.value)
+
+        if receiver_ctx is not None:
+            state.dependencies.subscribe(
+                ("str-format-fields", scope, context, call, method_obj),
+                (receiver_ctx,),
+                sync_templates,
+                run_initial=True,
+            )
+        else:
+            sync_templates()
 
     def _handle_string_split(
         self,

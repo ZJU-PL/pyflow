@@ -6,6 +6,8 @@ nan = float("nan")
 
 
 def ceil(x):
+    if hasattr(x, "__ceil__"):
+        return x.__ceil__()
     return int(x) + (1 if x > int(x) else 0)
 
 
@@ -29,6 +31,8 @@ def factorial(n):
 
 
 def floor(x):
+    if hasattr(x, "__floor__"):
+        return x.__floor__()
     return int(x) if x >= 0 else int(x) - (1 if x != int(x) else 0)
 
 
@@ -133,6 +137,8 @@ def remainder(x, y):
 
 
 def trunc(x):
+    if hasattr(x, "__trunc__"):
+        return x.__trunc__()
     return int(x)
 
 

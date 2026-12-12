@@ -289,23 +289,29 @@ class _ReflectionBuiltinsMixin:
                                 call.call_site,
                             )
 
+        def inspect_target(target_obj: "AbstractObject") -> None:
+            if isinstance(target_obj, ClassObject):
+                inspect_class(target_obj)
+            elif isinstance(target_obj, TupleObject) or (
+                isinstance(target_obj, BuiltinInstanceObject)
+                and target_obj.builtin_type == "UnionType"
+            ):
+                elem_ctx = self.state.raw_field(scope, context, target_obj, elem())
+                if target_obj not in watched_tuples:
+                    watched_tuples.add(target_obj)
+                    self.state.dependencies.subscribe(
+                        (f"{tag}-tuple", scope, context, call, target_obj),
+                        (elem_ctx,),
+                        sync_hooks,
+                        run_initial=False,
+                    )
+                for item in self.state.get_points_to(elem_ctx):
+                    if item is not target_obj:
+                        inspect_target(item)
+
         def sync_hooks() -> None:
             for target_obj in self.state.get_points_to(cls_ctx):
-                if isinstance(target_obj, ClassObject):
-                    inspect_class(target_obj)
-                elif isinstance(target_obj, TupleObject):
-                    elem_ctx = self.state.raw_field(scope, context, target_obj, elem())
-                    if target_obj not in watched_tuples:
-                        watched_tuples.add(target_obj)
-                        self.state.dependencies.subscribe(
-                            (f"{tag}-tuple", scope, context, call, target_obj),
-                            (elem_ctx,),
-                            sync_hooks,
-                            run_initial=False,
-                        )
-                    for item in self.state.get_points_to(elem_ctx):
-                        if isinstance(item, ClassObject):
-                            inspect_class(item)
+                inspect_target(target_obj)
 
         self.state.dependencies.subscribe(
             (f"{tag}-hooks", scope, context, call),
@@ -1307,12 +1313,53 @@ class _ReflectionBuiltinsMixin:
     ) -> List["Constraint"]:
         """Model ``type.__call__(cls, *args)`` as default instantiation.
 
-        Reached through ``super().__call__(...)`` in a metaclass ``__call__``.
-        The builtin method object carries the concrete class in ``receiver``.
+        Reached either through ``super().__call__(...)`` in a metaclass
+        ``__call__`` (where ``method_obj.receiver`` is the concrete
+        ``ClassObject``) or directly via ``type.__call__(Cls, *args)``
+        (where ``method_obj.receiver`` is ``type`` and ``call.args[0]``
+        holds ``Cls``).
         """
         solver = self._solver
         receiver = method_obj.receiver
         if solver is not None and isinstance(receiver, ClassObject):
             solver._handle_class_instantiation(scope, context, call, receiver)
+            return []
+        if (
+            solver is not None
+            and isinstance(receiver, (BuiltinFunctionObject, BuiltinClassObject))
+            and (
+                getattr(receiver, "function_name", None) == "type"
+                or getattr(receiver, "builtin_name", None) == "type"
+            )
+            and len(call.args) >= 1
+            and not (call.starred and call.starred[0])
+        ):
+            cls_ctx = self.state.get_variable(scope, context, call.args[0])
+            shifted_call = CallConstraint(
+                callee=call.callee,
+                args=call.args[1:],
+                kwargs=call.kwargs,
+                target=call.target,
+                call_site=call.call_site,
+                starred=call.starred[1:] if call.starred else (),
+            )
+            dispatched: Set["AbstractObject"] = set()
+
+            def sync_cls() -> None:
+                for cls_obj in self.state.get_points_to(cls_ctx):
+                    if cls_obj in dispatched:
+                        continue
+                    dispatched.add(cls_obj)
+                    if isinstance(cls_obj, ClassObject):
+                        solver._handle_class_instantiation(scope, context, shifted_call, cls_obj)
+                    elif isinstance(cls_obj, (BuiltinFunctionObject, BuiltinClassObject)):
+                        solver._handle_builtin_call(scope, context, shifted_call, cls_obj)
+
+            self.state.dependencies.subscribe(
+                ("type-dunder-call", scope, context, call, method_obj),
+                (cls_ctx,),
+                sync_cls,
+                run_initial=True,
+            )
             return []
         return self._handle_generic_method(scope, context, call, method_obj)

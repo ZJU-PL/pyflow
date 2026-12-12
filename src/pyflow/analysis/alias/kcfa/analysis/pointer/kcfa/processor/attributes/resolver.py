@@ -174,11 +174,11 @@ class AttributeResolver(
             "$optional_callee@fstr_"
         ) and not isinstance(base_obj, InstanceObject):
             return True
-        if isinstance(base_obj, InstanceObject) and field.name == "__dict__":
-            # ``obj.__dict__`` is a live view over the instance's attribute
-            # cells, not an independent dictionary.  Redirecting reads and
-            # writes through this view keeps ``obj.__dict__[k] = v`` and
-            # ``obj.k = v`` consistent.
+        if isinstance(base_obj, (InstanceObject, ClassObject)) and field.name == "__dict__":
+            # ``obj.__dict__`` / ``Cls.__dict__`` is a live view over the
+            # object's attribute cells, not an independent dictionary.
+            # Redirecting reads and writes through this view keeps
+            # ``obj.__dict__[k] = v`` and ``obj.k = v`` consistent.
             view = DictViewObject(
                 context=base_obj.context,
                 alloc_site=AllocSite(f"<dict-view:{stable_token(base_obj)}>", AllocKind.DICT),
@@ -323,6 +323,80 @@ class AttributeResolver(
                         kind="metaclass_getattr_unmodeled",
                         message=("metaclass __getattribute__ is not modeled"),
                     )
+            if field.kind is FieldKind.ATTRIBUTE and field.name == "__new__":
+                from ...builtin_types import BUILTIN_EXCEPTION_NAMES
+
+                def sync_builtin_new() -> None:
+                    for variant in state.classes.variants(base_obj):
+                        has_user_new = any(
+                            ref.kind is TypeRefKind.USER
+                            and isinstance(ref.target, ClassObject)
+                            and self._class_declares(ref.target, "__new__")
+                            for ref in variant.mro
+                        )
+                        if has_user_new:
+                            continue
+                        builtin_base = next(
+                            (
+                                ref.name
+                                for ref in variant.mro
+                                if ref.kind is TypeRefKind.BUILTIN
+                                and ref.name
+                                in (
+                                    {"object"}
+                                    | state.BUILTIN_METHOD_BASES
+                                    | {"int", "float", "bool"}
+                                    | BUILTIN_EXCEPTION_NAMES
+                                )
+                            ),
+                            "object",
+                        )
+                        solver.handle_new_points_to(
+                            target_ctx,
+                            scope,
+                            PointsToSet.singleton(
+                                BuiltinMethodObject(
+                                    context=base_obj.context,
+                                    alloc_site=AllocSite(
+                                        stmt=f"<builtin_method:__new__:{builtin_base}>",
+                                        kind=AllocKind.BUILTIN,
+                                    ),
+                                    method_name="__new__",
+                                    receiver=ObjectFactory.create_builtin_function(
+                                        builtin_base, base_obj.context
+                                    ),
+                                ),
+                                arena=state.arena,
+                            ),
+                        )
+
+                state.dependencies.subscribe(
+                    ("class-builtin-new", scope, context, base_obj, target_ctx),
+                    (("class-variants", base_obj),),
+                    sync_builtin_new,
+                    run_initial=True,
+                )
+            if (
+                field.kind is FieldKind.ATTRIBUTE
+                and field.name in {"__or__", "__ror__"}
+                and not self._metaclass_declares(solver, base_obj, field.name)
+            ):
+                solver.handle_new_points_to(
+                    target_ctx,
+                    scope,
+                    PointsToSet.singleton(
+                        BuiltinMethodObject(
+                            context=base_obj.context,
+                            alloc_site=AllocSite(
+                                stmt=f"<builtin_method:{field.name}:{stable_token(base_obj)}>",
+                                kind=AllocKind.BUILTIN,
+                            ),
+                            method_name=field.name,
+                            receiver=base_obj,
+                        ),
+                        arena=state.arena,
+                    ),
+                )
             if field.kind is FieldKind.ATTRIBUTE and field.name == "__getitem__":
                 # ``Box[int]`` invokes ``Box.__class_getitem__`` (a
                 # classmethod) rather than the class's own ``__getitem__``.

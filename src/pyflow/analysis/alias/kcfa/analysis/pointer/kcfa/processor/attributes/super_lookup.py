@@ -301,7 +301,20 @@ class _SuperLookupMixin:
             and field.name in state._get_builtin_methods_for_type(type_ref.name)
             and receiver is not None
         ):
-            method_receiver = receiver
+            if isinstance(receiver, ClassObject):
+                method_receiver = ObjectFactory.create_builtin_function(
+                    type_ref.name, super_obj.context
+                )
+            else:
+                method_receiver = receiver
+                key = (super_obj, field, type_ref)
+                self_var = Variable(
+                    f"$super_builtin_self@{stable_token(key)}", VariableKind.TEMPORARY
+                )
+                self_ctx = state.get_variable(scope, scope.context, self_var)
+                solver.handle_new_points_to(
+                    self_ctx, scope, PointsToSet.singleton(receiver, arena=state.arena)
+                )
         elif (
             type_ref.name == "object"
             and field.name in {"__init__", "__getattribute__", "__setattr__", "__delattr__"}
