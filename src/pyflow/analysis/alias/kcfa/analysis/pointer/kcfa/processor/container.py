@@ -348,6 +348,14 @@ class ContainerProcessor(Processor):
             idx_cls = getattr(idx_obj, "class_obj", None)
             if not isinstance(idx_cls, ClassObject):
                 continue
+            state.dependencies.subscribe(
+                ("subscr-index-cls", scope, scope.context, c, idx_cls),
+                (("class-variants", idx_cls),),
+                lambda: self._apply_load_subscr(
+                    solver, scope, index_ctx, c, state.get_points_to(index_ctx)
+                ),
+                run_initial=False,
+            )
             has_index = False
             for type_ref in state.types.mro(state.types.ref(idx_cls)):
                 target = getattr(type_ref, "target", None)

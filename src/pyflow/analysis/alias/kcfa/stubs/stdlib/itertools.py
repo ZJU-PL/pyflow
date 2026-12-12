@@ -150,7 +150,7 @@ def permutations(iterable, r=None):
         return []
     result = []
     for item in pool:
-        result.append((item,))
+        result.append(tuple([item] * r))
     return result
 
 
@@ -161,7 +161,7 @@ def combinations(iterable, r):
         return []
     result = []
     for item in pool:
-        result.append((item,))
+        result.append(tuple([item] * r))
     return result
 
 
@@ -170,7 +170,7 @@ def combinations_with_replacement(iterable, r):
     n = len(pool)
     result = []
     for item in pool:
-        result.append((item,))
+        result.append(tuple([item] * r))
     return result
 
 

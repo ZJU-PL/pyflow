@@ -289,7 +289,10 @@ class _ReflectionBuiltinsMixin:
                                 call.call_site,
                             )
 
-        def inspect_target(target_obj: "AbstractObject") -> None:
+        def inspect_target(target_obj: "AbstractObject", visited: Set["AbstractObject"]) -> None:
+            if target_obj in visited:
+                return
+            visited.add(target_obj)
             if isinstance(target_obj, ClassObject):
                 inspect_class(target_obj)
             elif isinstance(target_obj, TupleObject) or (
@@ -306,12 +309,28 @@ class _ReflectionBuiltinsMixin:
                         run_initial=False,
                     )
                 for item in self.state.get_points_to(elem_ctx):
-                    if item is not target_obj:
-                        inspect_target(item)
+                    inspect_target(item, visited)
+            elif (
+                isinstance(target_obj, InstanceObject)
+                and getattr(target_obj.class_obj.ir, "get_qualname", lambda: "")()
+                == "typing._UnionAlias"
+            ):
+                args_ctx = self.state.raw_field(scope, context, target_obj, attr("__args__"))
+                if target_obj not in watched_tuples:
+                    watched_tuples.add(target_obj)
+                    self.state.dependencies.subscribe(
+                        (f"{tag}-union-alias", scope, context, call, target_obj),
+                        (args_ctx,),
+                        sync_hooks,
+                        run_initial=False,
+                    )
+                for item in self.state.get_points_to(args_ctx):
+                    inspect_target(item, visited)
 
         def sync_hooks() -> None:
+            visited: Set["AbstractObject"] = set()
             for target_obj in self.state.get_points_to(cls_ctx):
-                inspect_target(target_obj)
+                inspect_target(target_obj, visited)
 
         self.state.dependencies.subscribe(
             (f"{tag}-hooks", scope, context, call),

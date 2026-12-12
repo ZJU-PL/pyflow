@@ -742,7 +742,9 @@ class _AssignmentsTranslationMixin:
         # Generate LoadSubscrConstraint with index variable for dynamic resolution
         if self.config.index_sensitive:
             constraints.append(
-                LoadSubscrConstraint(base=container_var, index=index_var, target=target_var)
+                LoadSubscrConstraint(
+                    base=container_var, index=index_var, target=target_var, site=stmt
+                )
             )
         else:
             constraints.append(LoadConstraint(base=container_var, field=elem(), target=target_var))

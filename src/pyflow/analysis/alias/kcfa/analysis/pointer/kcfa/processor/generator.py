@@ -235,6 +235,18 @@ class GeneratorProcessor(Processor):
             solver, func_obj, call, scope, callee_scope, context, call_context, self_var=self_var
         )
 
+        # Propagate exceptions raised inside the generator body onto the
+        # generator object so callers resuming it via ``next``/``send`` observe them.
+        callee_raised = solver.state.get_variable(
+            callee_scope,
+            call_context,
+            solver.variable_factory.make_variable("$raised_exception", VariableKind.TEMPORARY),
+        )
+        gen_raised_field = solver.state.raw_field(
+            callee_scope, call_context, gen_obj, attr("$raised_exception")
+        )
+        solver.state._add_var_points_flow(callee_raised, gen_raised_field)
+
         # If there's a call target, point it to the generator object
         if call.target:
             target_var = solver.state.get_variable(scope, context, call.target)

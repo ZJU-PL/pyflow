@@ -4831,3 +4831,136 @@ _r = list(range(RangeIdx()))
             "hit_range(",
         ):
             assert any(hook in ce for ce in callees), (policy, hook, sorted(callees))
+
+
+def test_inherited_hash_and_index_hooks_are_worklist_order_invariant() -> None:
+    """Inherited __hash__ (dict key) and __index__ (subscript) dispatch identically under FIFO and LIFO."""
+    source = """
+from enum import Enum
+
+class KeyEnum(str, Enum):
+    ALPHA = "alpha"
+
+class BaseIdx:
+    def __index__(self):
+        return 0
+
+class SubIdx(BaseIdx):
+    pass
+
+def use_all(xs):
+    mapping = {KeyEnum.ALPHA: xs[SubIdx()]}
+    return mapping[KeyEnum.ALPHA]
+
+class Payload:
+    pass
+
+out = use_all([Payload()])
+"""
+    res_fifo = PointerAnalysis(source, k=1, worklist_policy="fifo").run()
+    res_lifo = PointerAnalysis(source, k=1, worklist_policy="lifo").run()
+    assert res_fifo.complete and res_lifo.complete
+    assert _points(res_fifo, "out") == _points(res_lifo, "out")
+    fifo_callees = {ce for _, ce in res_fifo.call_edges()}
+    lifo_callees = {ce for _, ce in res_lifo.call_edges()}
+    assert fifo_callees == lifo_callees
+    assert any("__hash__(" in ce for ce in fifo_callees)
+    assert any("__index__(" in ce for ce in fifo_callees)
+
+
+def test_isinstance_cyclic_tuple_does_not_recurse_infinitely() -> None:
+    """Cyclic tuple/union classinfo graphs in isinstance/issubclass must terminate cleanly."""
+    source = """
+class Meta(type):
+    def __instancecheck__(cls, inst):
+        return True
+
+class Custom(metaclass=Meta):
+    pass
+
+def build(flag):
+    t = (Custom,)
+    for _ in range(2):
+        t = (t, int) if flag else (str, t)
+    return t
+
+clsinfo = build(True)
+ok = isinstance(1, clsinfo)
+"""
+    res = PointerAnalysis(source, k=1).run()
+    assert res.complete
+    callees = {ce for _, ce in res.call_edges()}
+    assert any("__instancecheck__(" in ce for ce in callees)
+
+
+def test_generator_exception_propagation_nested_asdict_typing_union_and_meta_protocols() -> None:
+    """Generator raised exceptions, recursive dataclasses.asdict, itertools comb_with_replacement, typing.Union, and metaclass __bool__/__len__."""
+    source = """
+import dataclasses
+import itertools
+import typing
+
+class TagGenExc:
+    pass
+
+class TagNestedDC:
+    pass
+
+class TagComb:
+    pass
+
+def raising_gen():
+    raise ValueError(TagGenExc())
+    yield None
+
+try:
+    next(raising_gen())
+except ValueError as err:
+    out_gen_exc = err.args[0]
+
+@dataclasses.dataclass
+class Inner:
+    v: object
+
+@dataclasses.dataclass
+class Outer:
+    inner: Inner
+
+out_nested_asdict = dataclasses.asdict(Outer(Inner(TagNestedDC())))["inner"]["v"]
+out_comb = list(itertools.combinations_with_replacement([TagComb()], 2))[0][1]
+
+class MetaHooks(type):
+    def __bool__(cls):
+        return True
+
+    def __len__(cls):
+        return 1
+
+    def __instancecheck__(cls, inst):
+        return True
+
+class UnionTarget(metaclass=MetaHooks):
+    pass
+
+_b = bool(UnionTarget)
+_n = len(UnionTarget)
+_ok = isinstance(TagComb(), typing.Union[int, UnionTarget])
+"""
+    results = {
+        policy: PointerAnalysis(source, k=1, worklist_policy=policy).run()
+        for policy in ("fifo", "lifo")
+    }
+    expected = {
+        "out_gen_exc": "TagGenExc()",
+        "out_nested_asdict": "TagNestedDC()",
+        "out_comb": "TagComb()",
+    }
+    for policy, res in results.items():
+        assert not [u for u in res.unknown_details() if u.get("kind") == "invalid_call"]
+        for var, tag in expected.items():
+            assert any(tag in o for o in res.points_to(var)), f"{policy}: {var} missing {tag}"
+        callees = {ce for _, ce in res.call_edges()}
+        for hook in ("__bool__(", "__len__(", "__instancecheck__("):
+            assert any(hook in ce for ce in callees), (policy, hook, sorted(callees))
+    for var in expected:
+        assert _points(results["fifo"], var) == _points(results["lifo"], var)

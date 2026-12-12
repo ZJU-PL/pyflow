@@ -624,6 +624,7 @@ class _SolverFieldsMixin:
             return
         self._scheduled_optional_calls.add(watch_key)
         dispatched: Set[AbstractObject] = set()
+        watched_classes: Set[ClassObject] = set()
 
         def sync_hash() -> None:
             for val in state.get_points_to(source_ctx):
@@ -632,6 +633,14 @@ class _SolverFieldsMixin:
                 val_cls = getattr(val, "class_obj", None)
                 if not isinstance(val_cls, ClassObject):
                     continue
+                if val_cls not in watched_classes:
+                    watched_classes.add(val_cls)
+                    state.dependencies.subscribe(
+                        ("hashable-store-cls", watch_key, val_cls),
+                        (("class-variants", val_cls),),
+                        sync_hash,
+                        run_initial=False,
+                    )
                 has_hash = False
                 for type_ref in state.types.mro(state.types.ref(val_cls)):
                     target = getattr(type_ref, "target", None)

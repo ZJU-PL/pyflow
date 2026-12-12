@@ -299,13 +299,16 @@ class _IterationBuiltinsMixin:
         """
         constraints = []
 
-        if call.target and len(call.args) > 0:
+        if len(call.args) > 0:
             iterator_var = call.args[0]
 
             # Load from iterator.elem()
-            constraints.append(LoadConstraint(base=iterator_var, field=elem(), target=call.target))
-            if len(call.args) > 1 and not self._is_for_loop_next_probe(scope, call):
-                constraints.append(CopyConstraint(source=call.args[1], target=call.target))
+            if call.target:
+                constraints.append(
+                    LoadConstraint(base=iterator_var, field=elem(), target=call.target)
+                )
+                if len(call.args) > 1 and not self._is_for_loop_next_probe(scope, call):
+                    constraints.append(CopyConstraint(source=call.args[1], target=call.target))
 
             solver = self._solver
             if solver is not None:

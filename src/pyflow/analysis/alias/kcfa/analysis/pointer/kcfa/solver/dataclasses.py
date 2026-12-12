@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ast
 import logging
-from typing import Any, Optional, Tuple, TYPE_CHECKING
+from typing import Any, Dict, Optional, Set, Tuple, TYPE_CHECKING
 
 from pyflow.analysis.alias.kcfa.ir.ir_statements import IRAssign, IRCall, IRClass, IRCopy
 
@@ -57,49 +57,94 @@ class _SolverDataclassesMixin:
         self.state._precise_container_objects.add(obj)
 
         source_ctx = self.state.get_variable(scope, context, call.args[0])
+        converted_nested: Dict[Tuple[bool, InstanceObject], AbstractObject] = {}
+        populated_pairs: Set[Tuple[AbstractObject, InstanceObject]] = set()
+
+        def populate_instance(target_container: AbstractObject, instance: InstanceObject) -> None:
+            pair = (target_container, instance)
+            if pair in populated_pairs:
+                return
+            populated_pairs.add(pair)
+            specs = [
+                spec
+                for spec in self._dataclass_field_specs(instance.class_obj)
+                if not spec.get("initvar")
+            ]
+            instance_scope = self.state.get_internal_scope(instance) or scope
+            elem_field = self.state.get_field(scope, context, target_container, elem())
+            for index, spec in enumerate(specs):
+                name = spec["name"]
+                source_field = self.state.get_field(
+                    instance_scope, instance.context, instance, attr(name)
+                )
+                field = key(name) if as_dict else key(index)
+                target_field = self.state.get_field(scope, context, target_container, field)
+                self.state._add_var_points_flow(source_field, target_field)
+                self.state._add_var_points_flow(source_field, elem_field)
+
+                def convert_nested(sf=source_field, tf=target_field, ef=elem_field) -> None:
+                    for sub_obj in self.state.get_points_to(sf):
+                        if not isinstance(sub_obj, InstanceObject) or not self._is_dataclass_class(
+                            sub_obj.class_obj
+                        ):
+                            continue
+                        n_key = (as_dict, sub_obj)
+                        nested_container = converted_nested.get(n_key)
+                        if nested_container is None:
+                            nested_container = (DictObject if as_dict else TupleObject)(
+                                context,
+                                AllocSite(
+                                    f"<dataclass-conv:{call.call_site.short_id()}:{stable_token(sub_obj)}>",
+                                    alloc_kind,
+                                ),
+                            )
+                            converted_nested[n_key] = nested_container
+                            self.state._precise_container_objects.add(nested_container)
+                        pts_nested = PointsToSet.singleton(nested_container, arena=self.state.arena)
+                        self.handle_new_points_to(tf, scope, pts_nested)
+                        self.handle_new_points_to(ef, scope, pts_nested)
+                        populate_instance(nested_container, sub_obj)
+
+                self.state.dependencies.subscribe(
+                    (
+                        "dataclass-nested-conv",
+                        scope,
+                        context,
+                        call,
+                        target_container,
+                        instance,
+                        name,
+                    ),
+                    (source_field,),
+                    convert_nested,
+                    run_initial=True,
+                )
+                if as_dict:
+                    key_name = f"$dataclass_asdict_key@{call.call_site.short_id()}@{stable_token(target_container)}@{name}"
+                    key_var = self.variable_factory.make_variable(key_name, VariableKind.TEMPORARY)
+                    key_assign = IRAssign(
+                        ast.Assign(
+                            targets=[ast.Name(id=key_name, ctx=ast.Store())],
+                            value=ast.Constant(value=name),
+                        )
+                    )
+                    self.add_constraint(
+                        scope,
+                        context,
+                        AllocConstraint(
+                            target=key_var,
+                            alloc_site=AllocSite.from_ir_node(key_assign, AllocKind.CONSTANT),
+                        ),
+                    )
+                    keys_field = self.state.get_field(scope, context, target_container, dict_keys())
+                    key_ctx = self.state.get_variable(scope, context, key_var)
+                    self.state._add_var_points_flow(key_ctx, keys_field)
 
         def populate() -> None:
             for instance in self.state.get_points_to(source_ctx):
                 if not isinstance(instance, InstanceObject):
                     continue
-                specs = [
-                    spec
-                    for spec in self._dataclass_field_specs(instance.class_obj)
-                    if not spec.get("initvar")
-                ]
-                instance_scope = self.state.get_internal_scope(instance) or scope
-                for index, spec in enumerate(specs):
-                    name = spec["name"]
-                    source_field = self.state.get_field(
-                        instance_scope, instance.context, instance, attr(name)
-                    )
-                    field = key(name) if as_dict else key(index)
-                    target_field = self.state.get_field(scope, context, obj, field)
-                    self.state._add_var_points_flow(source_field, target_field)
-                    elem_field = self.state.get_field(scope, context, obj, elem())
-                    self.state._add_var_points_flow(source_field, elem_field)
-                    if as_dict:
-                        key_name = f"$dataclass_asdict_key@{call.call_site.short_id()}@{name}"
-                        key_var = self.variable_factory.make_variable(
-                            key_name, VariableKind.TEMPORARY
-                        )
-                        key_assign = IRAssign(
-                            ast.Assign(
-                                targets=[ast.Name(id=key_name, ctx=ast.Store())],
-                                value=ast.Constant(value=name),
-                            )
-                        )
-                        self.add_constraint(
-                            scope,
-                            context,
-                            AllocConstraint(
-                                target=key_var,
-                                alloc_site=AllocSite.from_ir_node(key_assign, AllocKind.CONSTANT),
-                            ),
-                        )
-                        keys_field = self.state.get_field(scope, context, obj, dict_keys())
-                        key_ctx = self.state.get_variable(scope, context, key_var)
-                        self.state._add_var_points_flow(key_ctx, keys_field)
+                populate_instance(obj, instance)
 
         self.state.dependencies.subscribe(
             ("dataclass-conversion", scope, context, call, callee),

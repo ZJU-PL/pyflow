@@ -379,6 +379,7 @@ class _GeneratorAndTupleBuiltinsMixin:
             self._synthetic_alloc_sites[("stop_iter", id(call))] = stop_site
         stop_var = self._make_temp_var("gen_stop_iteration", call)
         ret_var = self._make_temp_var("gen_stop_value", call)
+        raised_var = self._make_temp_var("gen_body_raised", call)
         return [
             AllocConstraint(
                 target=stop_var,
@@ -388,6 +389,11 @@ class _GeneratorAndTupleBuiltinsMixin:
                 base=gen_var,
                 field=attr("$yield_from_return"),
                 target=ret_var,
+            ),
+            LoadConstraint(
+                base=gen_var,
+                field=attr("$raised_exception"),
+                target=raised_var,
             ),
             StoreConstraint(
                 base=stop_var,
@@ -400,6 +406,14 @@ class _GeneratorAndTupleBuiltinsMixin:
             ),
             CopyConstraint(
                 source=stop_var,
+                target=Variable(name="$caught_exception", kind=VariableKind.TEMPORARY),
+            ),
+            CopyConstraint(
+                source=raised_var,
+                target=Variable(name="$raised_exception", kind=VariableKind.TEMPORARY),
+            ),
+            CopyConstraint(
+                source=raised_var,
                 target=Variable(name="$caught_exception", kind=VariableKind.TEMPORARY),
             ),
         ]

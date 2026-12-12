@@ -25,11 +25,30 @@ from collections.abc import (
 TYPE_CHECKING = False
 
 
+class _UnionAlias:
+    def __init__(self, args):
+        self.__args__ = args if isinstance(args, tuple) else (args,)
+
+    def __getitem__(self, parameters):
+        return self
+
+    def __call__(self, *args, **kwargs):
+        return self
+
+    def __or__(self, other):
+        return _UnionAlias((self, other))
+
+    def __ror__(self, other):
+        return _UnionAlias((other, self))
+
+
 class _SpecialForm:
     def __init__(self, name):
         self._name = name
 
     def __getitem__(self, parameters):
+        if self._name in ("Union", "Optional"):
+            return _UnionAlias(parameters)
         return self
 
     def __call__(self, *args, **kwargs):

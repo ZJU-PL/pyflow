@@ -500,6 +500,7 @@ class _SequenceBuiltinsMixin:
                         target=call.target,
                         base=method_obj.receiver_var,
                         index=index_var,
+                        site=call.stmt,
                     )
                 )
             else:
@@ -536,6 +537,7 @@ class _SequenceBuiltinsMixin:
                     target=call.target,
                     base=method_obj.receiver_var,
                     index=index_var,
+                    site=call.stmt,
                 )
             )
 
@@ -1006,6 +1008,7 @@ class _SequenceBuiltinsMixin:
                         target=call.target,
                         base=method_obj.receiver_var,
                         index=key_var,
+                        site=call.stmt,
                     )
                 )
                 if len(call.args) > 1:
@@ -1024,6 +1027,7 @@ class _SequenceBuiltinsMixin:
                         target=call.target,
                         base=method_obj.receiver_var,
                         index=index_var,
+                        site=call.stmt,
                     )
                 )
             else:

@@ -279,6 +279,7 @@ class _MappingBuiltinsMixin:
                     target=call.target,
                     base=method_obj.receiver_var,
                     index=key_var,
+                    site=call.stmt,
                 )
             )
             if len(call.args) > 1:
