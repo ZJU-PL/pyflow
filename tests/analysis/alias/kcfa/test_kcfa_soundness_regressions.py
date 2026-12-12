@@ -4680,3 +4680,154 @@ _sorted = sorted([TagSum(), TagSum()], key=functools.cmp_to_key(my_cmp))
         callees = {ce for _, ce in res.call_edges()}
         for hook in ("__add__(", "__dir__(", "__len__(", "__getitem__(", "my_cmp("):
             assert any(hook in ce for ce in callees), (policy, hook, sorted(callees))
+
+
+def test_function_introspection_literal_star_deque_super_get_and_singledispatch_2arg() -> None:
+    """fn.__defaults__/__kwdefaults__/__closure__, (*deque,), unbound super.__get__, and 2-arg register."""
+    source = """
+import collections
+import functools
+
+class TagDef:
+    pass
+
+class TagKwDef:
+    pass
+
+class TagCell:
+    pass
+
+class TagStar:
+    pass
+
+class TagSuper:
+    pass
+
+class TagSD:
+    pass
+
+def with_defaults(x=TagDef(), *, k=TagKwDef()):
+    return x
+
+out_default = with_defaults.__defaults__[0]
+out_kwdefault = with_defaults.__kwdefaults__["k"]
+
+def make_closure(v):
+    def inner():
+        return v
+
+    return inner
+
+out_closure = make_closure(TagCell()).__closure__[0].cell_contents
+
+dq = collections.deque([TagStar()])
+tup = (None, *dq)
+out_star_deque = tup[1]
+
+class Base:
+    def get(self):
+        return TagSuper()
+
+class Sub(Base):
+    def get(self):
+        return None
+
+bound_sup = super(Sub).__get__(Sub(), Sub)
+out_super = bound_sup.get()
+
+@functools.singledispatch
+def handle(x):
+    return None
+
+def handle_sd(x):
+    return x
+
+handle.register(TagSD, handle_sd)
+out_sd = handle(TagSD())
+"""
+    results = {
+        policy: PointerAnalysis(source, k=1, worklist_policy=policy).run()
+        for policy in ("fifo", "lifo")
+    }
+    expected = {
+        "out_default": "TagDef()",
+        "out_kwdefault": "TagKwDef()",
+        "out_closure": "TagCell()",
+        "out_star_deque": "TagStar()",
+        "out_super": "TagSuper()",
+        "out_sd": "TagSD()",
+    }
+    for policy, res in results.items():
+        assert res.complete, f"expected complete analysis under {policy}"
+        assert not [u for u in res.unknown_details() if u.get("kind") == "invalid_call"]
+        for var, tag in expected.items():
+            assert any(tag in o for o in res.points_to(var)), f"{policy}: {var} missing {tag}"
+    for var in expected:
+        assert _points(results["fifo"], var) == _points(results["lifo"], var)
+
+
+def test_contains_iter_fallback_length_hint_list_eq_and_index_protocol_hooks() -> None:
+    """in/__iter__ fallback, operator.length_hint, list.remove/index/count __eq__, and slice/range/mul __index__."""
+    source = """
+import operator
+
+class IterContainer:
+    def __iter__(self):
+        return iter([1])
+
+_in_ok = 1 in IterContainer()
+
+class HintObj:
+    def __length_hint__(self):
+        return 5
+
+_hint = operator.length_hint(HintObj())
+
+class EqItem:
+    def __eq__(self, other):
+        return True
+
+_xs = [EqItem()]
+_cnt = _xs.count(1)
+_idx = _xs.index(1)
+_xs.remove(1)
+
+def hit_slice():
+    return 1
+
+def hit_mul():
+    return 2
+
+def hit_range():
+    return 3
+
+class SliceIdx:
+    def __index__(self):
+        return hit_slice()
+
+class MulIdx:
+    def __index__(self):
+        return hit_mul()
+
+class RangeIdx:
+    def __index__(self):
+        return hit_range()
+
+_s = [0, 1][SliceIdx() :]
+_m = [0] * MulIdx()
+_r = list(range(RangeIdx()))
+"""
+    for policy in ("fifo", "lifo"):
+        res = PointerAnalysis(source, k=1, worklist_policy=policy).run()
+        assert res.complete
+        assert not [u for u in res.unknown_details() if u.get("kind") == "invalid_call"]
+        callees = {ce for _, ce in res.call_edges()}
+        for hook in (
+            "__iter__(",
+            "__length_hint__(",
+            "__eq__(",
+            "hit_slice(",
+            "hit_mul(",
+            "hit_range(",
+        ):
+            assert any(hook in ce for ce in callees), (policy, hook, sorted(callees))

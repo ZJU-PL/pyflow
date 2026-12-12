@@ -15,17 +15,21 @@ from ...heap_model import (
     Field,
     FieldKind,
     attr,
+    dict_keys,
     dynamic_attr,
     elem,
+    elem_only,
     key,
     unknown,
 )
 from ...object import (
     AllocKind,
     AllocSite,
+    BuiltinInstanceObject,
     BuiltinMethodObject,
     ClassObject,
     ConstantObject,
+    DictObject,
     DictViewObject,
     FunctionObject,
     InstanceObject,
@@ -188,6 +192,12 @@ class AttributeResolver(
                 target_ctx, scope, PointsToSet.singleton(view, arena=state.arena)
             )
             return True
+        if isinstance(base_obj, FunctionObject) and field.kind is FieldKind.ATTRIBUTE:
+            if field.name in {"__defaults__", "__kwdefaults__", "__closure__"}:
+                if self._install_function_introspection_attr(
+                    solver, scope, context, base_obj, field.name, target_ctx
+                ):
+                    return True
         if isinstance(base_obj, MethodObject) and field.kind is FieldKind.ATTRIBUTE:
             if field.name == "__self__":
                 holder = (
@@ -592,6 +602,186 @@ class AttributeResolver(
             return name in class_obj.ir.get_definitely_declared_names()
         except Exception:
             return False
+
+    def _install_function_introspection_attr(
+        self,
+        solver: "PointerSolver",
+        scope: "Scope",
+        context: "AbstractContext",
+        func_obj: FunctionObject,
+        attr_name: str,
+        target_ctx: Ctx,
+    ) -> bool:
+        """Model ``fn.__defaults__``, ``fn.__kwdefaults__``, and ``fn.__closure__``."""
+        state = solver.state
+        func_ir = getattr(func_obj, "ir", None)
+        if func_ir is None:
+            return False
+        call_service = next(
+            (
+                p
+                for p in getattr(solver.processor, "processors", ())
+                if hasattr(p, "_materialize_default")
+            ),
+            None,
+        )
+        def_scope = func_obj.container_scope
+        def_context = def_scope.context
+
+        if attr_name == "__defaults__":
+            func_args = getattr(func_ir, "args", None)
+            defaults = tuple(getattr(func_args, "defaults", None) or ())
+            if not defaults or call_service is None:
+                none_obj = ConstantObject(
+                    func_obj.context,
+                    AllocSite(f"<func-defaults-none:{stable_token(func_obj)}>", AllocKind.CONSTANT),
+                    None,
+                )
+                solver.handle_new_points_to(
+                    target_ctx, scope, PointsToSet.singleton(none_obj, arena=state.arena)
+                )
+                return True
+            positional_params = list(getattr(func_args, "posonlyargs", ()) or ()) + list(
+                getattr(func_args, "args", ()) or ()
+            )
+            first_default_idx = len(positional_params) - len(defaults)
+            tup_obj = TupleObject(
+                func_obj.context,
+                AllocSite(f"<func-defaults:{stable_token(func_obj)}>", AllocKind.TUPLE),
+            )
+            state._precise_container_objects.add(tup_obj)
+            tup_elem = state.raw_field(scope, context, tup_obj, elem())
+            for idx, default_expr in enumerate(defaults):
+                param_name = positional_params[first_default_idx + idx].arg
+                default_ctx = call_service._materialize_default(
+                    solver=solver,
+                    func_ir=func_ir,
+                    def_scope=def_scope,
+                    def_context=def_context,
+                    param_name=param_name,
+                    default_index=first_default_idx + idx,
+                    default_expr=default_expr,
+                    callee_obj=func_obj,
+                )
+                slot_field = state.raw_field(scope, context, tup_obj, key(idx))
+                state._add_var_points_flow(default_ctx, slot_field)
+                state._add_var_points_flow(default_ctx, tup_elem)
+            solver.handle_new_points_to(
+                target_ctx, scope, PointsToSet.singleton(tup_obj, arena=state.arena)
+            )
+            return True
+
+        if attr_name == "__kwdefaults__":
+            func_args = getattr(func_ir, "args", None)
+            kwonlyargs = tuple(getattr(func_args, "kwonlyargs", ()) or ())
+            kw_defaults = tuple(getattr(func_args, "kw_defaults", ()) or ())
+            kw_pairs = [
+                (param.arg, expr, idx)
+                for idx, (param, expr) in enumerate(zip(kwonlyargs, kw_defaults))
+                if expr is not None
+            ]
+            if not kw_pairs or call_service is None:
+                none_obj = ConstantObject(
+                    func_obj.context,
+                    AllocSite(
+                        f"<func-kwdefaults-none:{stable_token(func_obj)}>", AllocKind.CONSTANT
+                    ),
+                    None,
+                )
+                solver.handle_new_points_to(
+                    target_ctx, scope, PointsToSet.singleton(none_obj, arena=state.arena)
+                )
+                return True
+            dict_obj = DictObject(
+                func_obj.context,
+                AllocSite(f"<func-kwdefaults:{stable_token(func_obj)}>", AllocKind.DICT),
+            )
+            state._precise_container_objects.add(dict_obj)
+            dict_elem = state.raw_field(scope, context, dict_obj, elem())
+            dict_key_field = state.raw_field(scope, context, dict_obj, dict_keys())
+            for param_name, default_expr, idx in kw_pairs:
+                default_ctx = call_service._materialize_default(
+                    solver=solver,
+                    func_ir=func_ir,
+                    def_scope=def_scope,
+                    def_context=def_context,
+                    param_name=param_name,
+                    default_index=idx,
+                    default_expr=default_expr,
+                    callee_obj=func_obj,
+                )
+                val_field = state.raw_field(scope, context, dict_obj, key(param_name))
+                state._add_var_points_flow(default_ctx, val_field)
+                state._add_var_points_flow(default_ctx, dict_elem)
+                key_const = ConstantObject(
+                    func_obj.context,
+                    AllocSite(
+                        f"<func-kwdefault-key:{stable_token(func_obj)}:{param_name}>",
+                        AllocKind.CONSTANT,
+                    ),
+                    param_name,
+                )
+                solver.handle_new_points_to(
+                    dict_key_field, scope, PointsToSet.singleton(key_const, arena=state.arena)
+                )
+            solver.handle_new_points_to(
+                target_ctx, scope, PointsToSet.singleton(dict_obj, arena=state.arena)
+            )
+            return True
+
+        if attr_name == "__closure__":
+            captured = {}
+            for name, outer_ctx in state.get_cell_vars(func_obj).items():
+                if getattr(outer_ctx.content, "kind", None) is not VariableKind.GLOBAL:
+                    captured[name] = outer_ctx
+            for name, outer_ctx in state.get_nonlocal_vars(func_obj).items():
+                if getattr(outer_ctx.content, "kind", None) is not VariableKind.GLOBAL:
+                    captured.setdefault(name, outer_ctx)
+            if not captured:
+                none_obj = ConstantObject(
+                    func_obj.context,
+                    AllocSite(f"<func-closure-none:{stable_token(func_obj)}>", AllocKind.CONSTANT),
+                    None,
+                )
+                solver.handle_new_points_to(
+                    target_ctx, scope, PointsToSet.singleton(none_obj, arena=state.arena)
+                )
+                return True
+            closure_tuple = TupleObject(
+                func_obj.context,
+                AllocSite(f"<func-closure:{stable_token(func_obj)}>", AllocKind.TUPLE),
+            )
+            tup_elem = state.raw_field(scope, context, closure_tuple, elem())
+            tup_elem_only = state.raw_field(scope, context, closure_tuple, elem_only())
+            ordered_items = sorted(captured.items())
+            if len(ordered_items) == 1:
+                state._precise_container_objects.add(closure_tuple)
+            for idx, (var_name, outer_ctx) in enumerate(ordered_items):
+                cell_obj = BuiltinInstanceObject(
+                    context=func_obj.context,
+                    alloc_site=AllocSite(
+                        f"<closure-cell:{stable_token(func_obj)}:{var_name}>",
+                        AllocKind.OBJECT,
+                    ),
+                    builtin_type="cell",
+                )
+                contents_field = state.raw_field(scope, context, cell_obj, attr("cell_contents"))
+                state._add_var_points_flow(outer_ctx, contents_field)
+                cell_pts = PointsToSet.singleton(cell_obj, arena=state.arena)
+                solver.handle_new_points_to(
+                    state.raw_field(scope, context, closure_tuple, key(idx)),
+                    scope,
+                    cell_pts,
+                )
+                solver.handle_new_points_to(tup_elem, scope, cell_pts)
+                if len(ordered_items) > 1:
+                    solver.handle_new_points_to(tup_elem_only, scope, cell_pts)
+            solver.handle_new_points_to(
+                target_ctx, scope, PointsToSet.singleton(closure_tuple, arena=state.arena)
+            )
+            return True
+
+        return False
 
     def _class_mro_declares(
         self, solver: "PointerSolver", class_obj: ClassObject, name: str

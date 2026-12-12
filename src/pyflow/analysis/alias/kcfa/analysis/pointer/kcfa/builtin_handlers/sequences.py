@@ -878,7 +878,19 @@ class _SequenceBuiltinsMixin:
                     ]
                 return []
         if kind is None or not call.target or not method_obj.receiver_var:
+            if method_obj.method_name in {"__mul__", "__rmul__"} and self._is_string_like(
+                method_obj.receiver
+            ):
+                for arg in call.args:
+                    self._install_user_special_method_call(scope, context, call, arg, "__index__")
             return []
+
+        if method_obj.method_name in {"__mul__", "__rmul__"} and container_type in {
+            "list",
+            "tuple",
+        }:
+            for arg in call.args:
+                self._install_user_special_method_call(scope, context, call, arg, "__index__")
 
         constraints: List["Constraint"] = [
             AllocConstraint(target=call.target, alloc_site=AllocSite(stmt=call.stmt, kind=kind))
@@ -1106,6 +1118,44 @@ class _SequenceBuiltinsMixin:
         # No-op for pointer analysis
         return []
 
+    def _emit_container_eq_hooks(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        method_obj: "BuiltinMethodObject",
+    ) -> List["Constraint"]:
+        """Invoke ``__eq__`` between container elements and the searched value."""
+        if method_obj.receiver_var is None or not call.args:
+            return []
+        if self._infer_container_type(method_obj.receiver) not in {
+            "list",
+            "tuple",
+            "set",
+            "frozenset",
+        }:
+            return []
+        elem_var = self._make_temp_var(f"seq_eq_elem_{method_obj.method_name}", call)
+        self._install_user_special_method_call(
+            scope, context, call, elem_var, "__eq__", call_args=(call.args[0],)
+        )
+        self._install_user_special_method_call(
+            scope, context, call, call.args[0], "__eq__", call_args=(elem_var,)
+        )
+        return [LoadConstraint(base=method_obj.receiver_var, field=elem(), target=elem_var)]
+
+    def _handle_sequence_search(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        method_obj: "BuiltinMethodObject",
+    ) -> List["Constraint"]:
+        """Handle ``seq.index(x)`` and ``seq.count(x)`` including element ``__eq__`` hooks."""
+        constraints = self._emit_container_eq_hooks(scope, context, call, method_obj)
+        constraints.extend(self._handle_len_method(scope, context, call, method_obj))
+        return constraints
+
     def _handle_set_remove(
         self,
         scope: "Scope",
@@ -1114,13 +1164,16 @@ class _SequenceBuiltinsMixin:
         method_obj: "BuiltinMethodObject",
     ) -> List["Constraint"]:
         """Handle ``set.remove(x)`` and ``list.remove(x)``."""
+        constraints = self._emit_container_eq_hooks(scope, context, call, method_obj)
         if (
             self._infer_container_type(method_obj.receiver) == "list"
             and method_obj.receiver_var is not None
         ):
             self._mark_receiver_list_length_mutated(scope, context, method_obj.receiver_var, call)
-            return self._demote_positional_list(scope, context, call, method_obj.receiver_var)
-        return []
+            constraints.extend(
+                self._demote_positional_list(scope, context, call, method_obj.receiver_var)
+            )
+        return constraints
 
     def _handle_no_effect_method(
         self,

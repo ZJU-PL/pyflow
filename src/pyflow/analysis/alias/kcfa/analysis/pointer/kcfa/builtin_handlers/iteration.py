@@ -1133,6 +1133,8 @@ class _IterationBuiltinsMixin:
     ) -> List["Constraint"]:
         """Handle range(...)."""
         constraints = []
+        for arg in call.args:
+            self._install_user_special_method_call(scope, context, call, arg, "__index__")
 
         if call.target:
             # Create range object

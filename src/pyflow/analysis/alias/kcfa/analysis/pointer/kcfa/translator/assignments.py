@@ -223,6 +223,26 @@ class _AssignmentsTranslationMixin:
 
         return constraints
 
+    def _emit_starred_literal_elements(
+        self, stmt: IRAssign, index: int, source_var: Variable, target_var: Variable
+    ) -> List[Constraint]:
+        """Unpack ``*source`` inside list/tuple/set literals, including custom iterables."""
+        tok = f"{stable_token(stmt)}_{index}"
+        elem_var = self._make_variable(f"$star_elem@{tok}")
+        iter_fn = self._make_variable(f"$optional_callee@star_lit_iter@{tok}")
+        iter_obj = self._make_variable(f"$star_lit_iter_obj@{tok}")
+        next_fn = self._make_variable(f"$optional_callee@star_lit_next@{tok}")
+        site = CallSite(statement=stmt, scope_name=self._get_current_scope_label())
+        return [
+            LoadConstraint(base=source_var, field=elem(), target=elem_var),
+            AttrReadConstraint(base=source_var, attr="__iter__", target=iter_fn, call_site=site),
+            CallConstraint(callee=iter_fn, args=(), kwargs=(), target=iter_obj, call_site=site),
+            LoadConstraint(base=iter_obj, field=elem(), target=elem_var),
+            AttrReadConstraint(base=iter_obj, attr="__next__", target=next_fn, call_site=site),
+            CallConstraint(callee=next_fn, args=(), kwargs=(), target=elem_var, call_site=site),
+            StoreConstraint(base=target_var, field=elem(), source=elem_var),
+        ]
+
     def _translate_assign(self, stmt: IRAssign) -> List["Constraint"]:
         """Translate IRAssign: may allocate objects"""
         constraints = []
@@ -254,12 +274,8 @@ class _AssignmentsTranslationMixin:
                         # at a statically unknown position.
                         precise_positions = False
                         source_var = self._make_variable(elt_expr.value.id)
-                        elem_var = self._make_variable(f"$star_elem@{stable_token(stmt)}_{i}")
-                        constraints.append(
-                            LoadConstraint(base=source_var, field=elem(), target=elem_var)
-                        )
-                        constraints.append(
-                            StoreConstraint(base=target_var, field=elem(), source=elem_var)
+                        constraints.extend(
+                            self._emit_starred_literal_elements(stmt, i, source_var, target_var)
                         )
                     else:
                         precise_positions = False
@@ -370,6 +386,38 @@ class _AssignmentsTranslationMixin:
                     rval.ops[0],
                 )
             )
+            if isinstance(rval.ops[0], (ast.In, ast.NotIn)):
+                # When ``__contains__`` is absent, Python falls back to
+                # iterating the container via ``__iter__`` (and ``__next__``).
+                tok = stable_token(stmt)
+                iter_site = CallSite(statement=stmt, scope_name=self._get_current_scope_label())
+                in_iter_fn = self._make_variable(f"$optional_callee@in_iter@{tok}")
+                in_iter_obj = self._make_variable(f"$in_iter_obj@{tok}")
+                in_next_fn = self._make_variable(f"$optional_callee@in_next@{tok}")
+                constraints.append(
+                    AttrReadConstraint(
+                        base=left, attr="__iter__", target=in_iter_fn, call_site=iter_site
+                    )
+                )
+                constraints.append(
+                    CallConstraint(
+                        callee=in_iter_fn,
+                        args=(),
+                        kwargs=(),
+                        target=in_iter_obj,
+                        call_site=iter_site,
+                    )
+                )
+                constraints.append(
+                    AttrReadConstraint(
+                        base=in_iter_obj, attr="__next__", target=in_next_fn, call_site=iter_site
+                    )
+                )
+                constraints.append(
+                    CallConstraint(
+                        callee=in_next_fn, args=(), kwargs=(), target=None, call_site=iter_site
+                    )
+                )
 
         elif isinstance(rval, ast.Dict):
             alloc_site = AllocSite.from_ir_node(stmt, AllocKind.DICT)
@@ -467,12 +515,8 @@ class _AssignmentsTranslationMixin:
                     elif isinstance(elt_expr, ast.Starred) and isinstance(elt_expr.value, ast.Name):
                         precise_positions = False
                         source_var = self._make_variable(elt_expr.value.id)
-                        elem_var = self._make_variable(f"$star_elem@{stable_token(stmt)}_{i}")
-                        constraints.append(
-                            LoadConstraint(base=source_var, field=elem(), target=elem_var)
-                        )
-                        constraints.append(
-                            StoreConstraint(base=target_var, field=elem(), source=elem_var)
+                        constraints.extend(
+                            self._emit_starred_literal_elements(stmt, i, source_var, target_var)
                         )
                     else:
                         precise_positions = False
@@ -488,12 +532,8 @@ class _AssignmentsTranslationMixin:
                         )
                     elif isinstance(elt_expr, ast.Starred) and isinstance(elt_expr.value, ast.Name):
                         source_var = self._make_variable(elt_expr.value.id)
-                        elem_var = self._make_variable(f"$star_elem@{stable_token(stmt)}_{i}")
-                        constraints.append(
-                            LoadConstraint(base=source_var, field=elem(), target=elem_var)
-                        )
-                        constraints.append(
-                            StoreConstraint(base=target_var, field=elem(), source=elem_var)
+                        constraints.extend(
+                            self._emit_starred_literal_elements(stmt, i, source_var, target_var)
                         )
 
         elif isinstance(rval, ast.JoinedStr):
@@ -623,6 +663,24 @@ class _AssignmentsTranslationMixin:
             )
         ]
 
+    def _emit_slice_index_hooks(self, stmt, slc: ast.Slice) -> List[Constraint]:
+        """Dispatch ``__index__`` on non-None slice bounds (``xs[a:b:c]``)."""
+        constraints: List[Constraint] = []
+        tok = stable_token(stmt)
+        site = CallSite(statement=stmt, scope_name=self._get_current_scope_label())
+        for label, bound_expr in (("lower", slc.lower), ("upper", slc.upper), ("step", slc.step)):
+            if not isinstance(bound_expr, ast.Name):
+                continue
+            bound_var = self._make_variable(bound_expr.id)
+            idx_fn = self._make_variable(f"$optional_callee@slice_index_{label}@{tok}")
+            constraints.append(
+                AttrReadConstraint(base=bound_var, attr="__index__", target=idx_fn, call_site=site)
+            )
+            constraints.append(
+                CallConstraint(callee=idx_fn, args=(), kwargs=(), target=None, call_site=site)
+            )
+        return constraints
+
     def _translate_load_subscr(self, stmt: IRLoadSubscr) -> List["Constraint"]:
         """Translate IRLoadSubscr: target = container[index]"""
         lval = stmt.get_lval().id
@@ -636,6 +694,7 @@ class _AssignmentsTranslationMixin:
         constraints = []
 
         if isinstance(subslice, ast.Slice) and not self.config.index_sensitive:
+            constraints.extend(self._emit_slice_index_hooks(stmt, subslice))
             constraints.append(
                 AllocConstraint(
                     target=target_var,
@@ -649,6 +708,7 @@ class _AssignmentsTranslationMixin:
 
         # Extract index variable for dynamic field resolution
         if isinstance(subslice, ast.Slice):
+            constraints.extend(self._emit_slice_index_hooks(stmt, subslice))
             index_name = f"$index_{stable_token(stmt)}"
             index_var = self._make_variable(index_name)
             slice_assign = IRAssign(
@@ -731,6 +791,7 @@ class _AssignmentsTranslationMixin:
         index_expr = stmt.get_slice()
         call_site = CallSite(statement=stmt, scope_name=self._get_current_scope_label())
         if isinstance(index_expr, ast.Slice):
+            constraints.extend(self._emit_slice_index_hooks(stmt, index_expr))
             # A slice assignment writes elements of ``value_var`` at arbitrary
             # positions in ``container_var``, rather than storing the RHS
             # container itself.  Mirror the element transfer into both

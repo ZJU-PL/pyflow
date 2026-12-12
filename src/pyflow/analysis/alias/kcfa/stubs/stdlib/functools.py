@@ -82,10 +82,13 @@ def singledispatch(func):
             result = implementation(*args, **kwargs)
         return result
 
-    def register(arg):
-        if callable(arg):
-            registered.append(arg)
-            return arg
+    def register(cls, func=None):
+        if func is not None:
+            registered.append(func)
+            return func
+        if callable(cls):
+            registered.append(cls)
+            return cls
 
         def decorator(implementation):
             registered.append(implementation)
@@ -138,10 +141,13 @@ class singledispatchmethod:
         self.func = func
         self.registered = []
 
-    def register(self, arg):
-        if callable(arg):
-            self.registered.append(arg)
-            return arg
+    def register(self, cls, func=None):
+        if func is not None:
+            self.registered.append(func)
+            return func
+        if callable(cls):
+            self.registered.append(cls)
+            return cls
 
         def decorator(implementation):
             self.registered.append(implementation)

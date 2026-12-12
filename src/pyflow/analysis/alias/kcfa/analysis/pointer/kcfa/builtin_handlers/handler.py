@@ -655,9 +655,9 @@ class BuiltinAPIHandler(
             "isdecimal": self._handle_bool_method,
             "find": self._handle_len_method,
             "rfind": self._handle_len_method,
-            "index": self._handle_len_method,
+            "index": self._handle_sequence_search,
             "rindex": self._handle_len_method,
-            "count": self._handle_len_method,
+            "count": self._handle_sequence_search,
             # Memoryview buffer methods
             "tolist": self._handle_memoryview_tolist,
             "tobytes": self._handle_generic_method,

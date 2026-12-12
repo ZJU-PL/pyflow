@@ -705,12 +705,20 @@ class _SolverCallsAndNativeMixin:
             def bind_super() -> None:
                 cand_objs = []
                 if inst_ctx is not None:
+                    inst_pts = self.state.get_points_to(inst_ctx)
+                    if inst_pts.is_empty():
+                        return
                     cand_objs.extend(
                         o
-                        for o in self.state.get_points_to(inst_ctx)
+                        for o in inst_pts
                         if not (isinstance(o, ConstantObject) and o.value is None)
                     )
-                if not cand_objs and owner_ctx is not None:
+                    if (
+                        any(isinstance(o, ConstantObject) and o.value is None for o in inst_pts)
+                        and owner_ctx is not None
+                    ):
+                        cand_objs.extend(self.state.get_points_to(owner_ctx))
+                elif owner_ctx is not None:
                     cand_objs.extend(self.state.get_points_to(owner_ctx))
                 bound_super_objects = [
                     SuperObject(

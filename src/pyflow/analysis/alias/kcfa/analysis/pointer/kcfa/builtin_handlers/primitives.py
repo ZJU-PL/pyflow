@@ -201,6 +201,8 @@ class _PrimitiveBuiltinsMixin:
         self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
     ) -> List["Constraint"]:
         """Allocate a ``slice`` object recognized by container subscripting."""
+        for arg in call.args:
+            self._install_user_special_method_call(scope, context, call, arg, "__index__")
         if not call.target:
             return []
         target_var = self.state.get_variable(scope, context, call.target)
