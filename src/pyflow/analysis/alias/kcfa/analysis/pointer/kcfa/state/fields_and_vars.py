@@ -677,7 +677,14 @@ class _FieldsAndVarsStateMixin:
         if not stmts:
             return False
         for stmt in stmts:
-            if isinstance(stmt, (IRFunc, IRClass)) and stmt.name == name:
+            if isinstance(stmt, IRFunc):
+                if stmt.name == name:
+                    return True
+                # PEP 572 walrus targets inside a generator expression bind in
+                # the enclosing function scope.
+                if stmt.name.startswith("$func_") and name in stmt.get_nonlocal_vars():
+                    return True
+            elif isinstance(stmt, IRClass) and stmt.name == name:
                 return True
             if isinstance(stmt, IRImport):
                 bound = stmt.asname if stmt.asname is not None else stmt.name.split(".", 1)[0]

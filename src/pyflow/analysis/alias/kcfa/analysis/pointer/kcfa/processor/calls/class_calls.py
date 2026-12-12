@@ -7,13 +7,23 @@ import logging
 from itertools import product
 from typing import Any, Optional, TYPE_CHECKING
 
-from pyflow.analysis.alias.kcfa.ir.ir_statements import IRAssign, IRFunc
+from pyflow.analysis.alias.kcfa.ir.ir_statements import IRAssign, IRClass, IRFunc
 
 from ...builtin_types import BUILTIN_EXCEPTION_NAMES
 from ...constraints import AllocConstraint, CallConstraint, LoadConstraint, StoreConstraint
 from ...context import AbstractContext, Ctx, Scope
-from ...heap_model import attr, elem, key, value
-from ...object import AbstractObject, AllocKind, AllocSite, ClassObject
+from ...heap_model import attr, dict_keys, elem, key, value
+from ...object import (
+    AbstractObject,
+    AllocKind,
+    AllocSite,
+    ClassObject,
+    ConstantObject,
+    DictObject,
+    InstanceObject,
+    ListObject,
+    TupleObject,
+)
 from ...points_to_set import PointsToSet
 from ...stable_key import stable_token
 from ...type_ref import ClassConstructionKind, TypeRefKind
@@ -312,6 +322,15 @@ class _ClassCallsMixin:
         if key in self._applied_default_metaclass_calls:
             return
         self._applied_default_metaclass_calls.add(key)
+        if len(call.args) >= 2 and getattr(class_obj.ir, "get_qualname", lambda: "")() in {
+            "enum.Enum",
+            "enum.IntEnum",
+            "enum.StrEnum",
+            "enum.Flag",
+            "enum.IntFlag",
+        }:
+            self._handle_functional_enum_call(solver, scope, call, class_obj)
+            return
         if solver._is_enum_class(class_obj):
             class_scope = solver.state.get_internal_scope(class_obj)
             if class_scope is not None:
@@ -332,6 +351,154 @@ class _ClassCallsMixin:
             ):
                 return
         solver._handle_class_instantiation(scope, scope.context, call, class_obj)
+
+    def _handle_functional_enum_call(
+        self,
+        solver: "PointerSolver",
+        scope: "Scope",
+        call: "CallConstraint",
+        enum_base_cls: "ClassObject",
+    ) -> None:
+        """Model the functional Enum API ``Enum(name, members)`` reactively."""
+        if call.target is None or len(call.args) < 2:
+            return
+        state = solver.state
+        context = scope.context
+        tok = stable_token((scope, context, call.call_site, enum_base_cls))
+        base_var = Variable(f"$func_enum_base@{tok}", VariableKind.TEMPORARY)
+        base_ctx = state.get_variable(scope, context, base_var)
+        solver.handle_new_points_to(
+            base_ctx, scope, PointsToSet.singleton(enum_base_cls, arena=state.arena)
+        )
+        cls_name = f"FunctionalEnum_{tok[:8]}"
+        name_ctx = state.get_variable(scope, context, call.args[0])
+        for obj in state.get_points_to(name_ctx):
+            if isinstance(obj, ConstantObject) and isinstance(obj.value, str) and obj.value:
+                cls_name = obj.value
+                break
+        ast_cls = ast.ClassDef(
+            name=cls_name,
+            bases=[],
+            keywords=[],
+            body=[ast.Pass()],
+            decorator_list=[],
+        )
+        ir_cls = IRClass(f"{scope.stmt.get_qualname()}.{cls_name}", ast_cls)
+        dyn_cls = ClassObject(
+            context=context,
+            alloc_site=AllocSite(stmt=ir_cls, kind=AllocKind.CLASS),
+            container_scope=scope,
+            ir=ir_cls,
+            base_variables=(base_var,),
+            effective_base_variables=(base_var,),
+        )
+        cls_scope = Scope(ir_cls, dyn_cls, context, scope, scope.module)
+        state.set_internal_scope(dyn_cls, cls_scope)
+        state.obj_scope[dyn_cls] = scope
+        state.refresh_class_variants(dyn_cls)
+        target_ctx = state.get_variable(scope, context, call.target)
+        solver.handle_new_points_to(
+            target_ctx, scope, PointsToSet.singleton(dyn_cls, arena=state.arena)
+        )
+
+        members_elem = state.raw_field(cls_scope, context, dyn_cls, elem())
+        installed_members: dict[str, InstanceObject] = {}
+        watched_cells: set = set()
+
+        def ensure_member(member_name: str, val_src=None) -> None:
+            member = installed_members.get(member_name)
+            if member is None:
+                member = InstanceObject(
+                    context=context,
+                    alloc_site=AllocSite(
+                        stmt=f"<func_enum_member:{tok}:{member_name}>",
+                        kind=AllocKind.INSTANCE,
+                    ),
+                    class_obj=dyn_cls,
+                )
+                installed_members[member_name] = member
+                member_scope = Scope(ir_cls, member, context, scope, scope.module)
+                state.set_internal_scope(member, member_scope)
+                state.obj_scope[member] = cls_scope
+                name_const = ConstantObject(
+                    context,
+                    AllocSite(
+                        stmt=f"<func_enum_name:{tok}:{member_name}>", kind=AllocKind.CONSTANT
+                    ),
+                    member_name,
+                )
+                solver.handle_new_points_to(
+                    state.raw_field(member_scope, context, member, attr("_name_")),
+                    member_scope,
+                    PointsToSet.singleton(name_const, arena=state.arena),
+                )
+                m_pts = PointsToSet.singleton(member, arena=state.arena)
+                solver.handle_new_points_to(
+                    state.raw_field(cls_scope, context, dyn_cls, attr(member_name)),
+                    cls_scope,
+                    m_pts,
+                )
+                solver.handle_new_points_to(
+                    state.raw_field(cls_scope, context, dyn_cls, key(member_name)),
+                    cls_scope,
+                    m_pts,
+                )
+                solver.handle_new_points_to(members_elem, cls_scope, m_pts)
+                solver._enum_member_names[dyn_cls].add(member_name)
+            member_scope = state.get_internal_scope(member) or cls_scope
+            val_field = state.raw_field(member_scope, context, member, attr("_value_"))
+            if val_src is not None:
+                state._add_var_points_flow(val_src, val_field)
+
+        names_ctx = state.get_variable(scope, context, call.args[1])
+
+        def watch(cell) -> None:
+            if cell not in watched_cells:
+                watched_cells.add(cell)
+                state.dependencies.subscribe(
+                    ("func-enum-cell", tok, cell),
+                    (cell,),
+                    sync_members,
+                    run_initial=False,
+                )
+
+        def sync_members() -> None:
+            for spec_obj in state.get_points_to(names_ctx):
+                if isinstance(spec_obj, ConstantObject) and isinstance(spec_obj.value, str):
+                    for part in spec_obj.value.replace(",", " ").split():
+                        if part.isidentifier():
+                            ensure_member(part)
+                elif isinstance(spec_obj, DictObject):
+                    dk_cell = state.raw_field(scope, context, spec_obj, dict_keys())
+                    watch(dk_cell)
+                    for k_obj in state.get_points_to(dk_cell):
+                        if isinstance(k_obj, ConstantObject) and isinstance(k_obj.value, str):
+                            ensure_member(
+                                k_obj.value,
+                                state.raw_field(scope, context, spec_obj, key(k_obj.value)),
+                            )
+                elif isinstance(spec_obj, (ListObject, TupleObject)):
+                    el_cell = state.raw_field(scope, context, spec_obj, elem())
+                    watch(el_cell)
+                    for item in state.get_points_to(el_cell):
+                        if isinstance(item, ConstantObject) and isinstance(item.value, str):
+                            ensure_member(item.value)
+                        elif isinstance(item, (ListObject, TupleObject)):
+                            k0_cell = state.raw_field(scope, context, item, key(0))
+                            v1_cell = state.raw_field(scope, context, item, key(1))
+                            watch(k0_cell)
+                            for k_obj in state.get_points_to(k0_cell):
+                                if isinstance(k_obj, ConstantObject) and isinstance(
+                                    k_obj.value, str
+                                ):
+                                    ensure_member(k_obj.value, v1_cell)
+
+        state.dependencies.subscribe(
+            ("func-enum-names", tok),
+            (names_ctx,),
+            sync_members,
+            run_initial=True,
+        )
 
     def _handle_object_call(
         self,

@@ -54,6 +54,7 @@ _BUILTIN_METHODS_BY_TYPE: Dict[str, FrozenSet[str]] = {
             "__len__",
             "__add__",
             "__mul__",
+            "__rmul__",
             "__iadd__",
             "__imul__",
         }
@@ -119,6 +120,7 @@ _BUILTIN_METHODS_BY_TYPE: Dict[str, FrozenSet[str]] = {
             "__len__",
             "__add__",
             "__mul__",
+            "__rmul__",
         }
     ),
     "file": frozenset(
@@ -169,6 +171,7 @@ _BUILTIN_METHODS_BY_TYPE: Dict[str, FrozenSet[str]] = {
             "__add__",
             "__sub__",
             "__mul__",
+            "__rmul__",
             "__truediv__",
             "__floordiv__",
             "__mod__",
@@ -195,6 +198,7 @@ _BUILTIN_METHODS_BY_TYPE: Dict[str, FrozenSet[str]] = {
             "__add__",
             "__sub__",
             "__mul__",
+            "__rmul__",
             "__truediv__",
             "__floordiv__",
             "__mod__",
@@ -214,6 +218,7 @@ _BUILTIN_METHODS_BY_TYPE: Dict[str, FrozenSet[str]] = {
             "__add__",
             "__sub__",
             "__mul__",
+            "__rmul__",
             "__truediv__",
             "__floordiv__",
             "__mod__",
@@ -285,6 +290,7 @@ _BUILTIN_METHODS_BY_TYPE: Dict[str, FrozenSet[str]] = {
             "__contains__",
             "__add__",
             "__mul__",
+            "__rmul__",
             "__mod__",
             "__str__",
             "__repr__",

@@ -29,6 +29,7 @@ from ...object import (
     DictViewObject,
     FunctionObject,
     InstanceObject,
+    MethodObject,
     ObjectFactory,
     SuperObject,
     TupleObject,
@@ -187,6 +188,32 @@ class AttributeResolver(
                 target_ctx, scope, PointsToSet.singleton(view, arena=state.arena)
             )
             return True
+        if isinstance(base_obj, MethodObject) and field.kind is FieldKind.ATTRIBUTE:
+            if field.name == "__self__":
+                holder = (
+                    base_obj.class_obj
+                    if getattr(base_obj.ir, "is_class_method", False)
+                    else base_obj.instance_obj
+                )
+                if holder is not None:
+                    solver.handle_new_points_to(
+                        target_ctx,
+                        scope,
+                        PointsToSet.singleton(holder, arena=state.arena),
+                    )
+                    return True
+            if field.name == "__func__":
+                unbound = (
+                    base_obj.inherit_into(base_obj.class_obj)
+                    if base_obj.instance_obj is not None
+                    else base_obj
+                )
+                solver.handle_new_points_to(
+                    target_ctx,
+                    scope,
+                    PointsToSet.singleton(unbound, arena=state.arena),
+                )
+                return True
         if isinstance(base_obj, InstanceObject):
             raw_instance = state.raw_field(scope, context, base_obj, field)
             # Instance dictionary entries are already values, including plain

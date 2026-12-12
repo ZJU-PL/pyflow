@@ -4283,3 +4283,105 @@ out_nt2_slice = NT2(1, TagNT())[1:][0]
         assert any("TagNT()" in o for o in res.points_to("out_nt1_slice"))
         assert any("TagNT()" in o for o in res.points_to("out_nt2_make"))
         assert any("TagNT()" in o for o in res.points_to("out_nt2_slice"))
+
+
+def test_bound_method_self_func_reflected_mul_and_partial_keywords() -> None:
+    """Bound method __self__/__func__, reflected sequence __rmul__, and partial.keywords must be sound."""
+    source = """
+import functools
+
+class TagSelf:
+    pass
+
+class TagFunc:
+    pass
+
+class TagMul:
+    pass
+
+class TagKw:
+    pass
+
+class Host:
+    def __init__(self):
+        self.v = TagSelf()
+
+    def get_tag(self):
+        return TagFunc()
+
+h = Host()
+bm = h.get_tag
+out_self = bm.__self__.v
+out_func = bm.__func__(h)
+
+out_list_rmul = (2 * [TagMul()])[1]
+out_tuple_rmul = (2 * (TagMul(),))[1]
+
+def kw_fn(x=None):
+    return x
+
+p = functools.partial(kw_fn, x=TagKw())
+out_partial_kw = p.func(**p.keywords)
+"""
+    for policy in ("fifo", "lifo"):
+        res = PointerAnalysis(source, k=1, worklist_policy=policy).run()
+        assert any("TagSelf()" in o for o in res.points_to("out_self"))
+        assert any("TagFunc()" in o for o in res.points_to("out_func"))
+        assert any("TagMul()" in o for o in res.points_to("out_list_rmul"))
+        assert any("TagMul()" in o for o in res.points_to("out_tuple_rmul"))
+        assert any("TagKw()" in o for o in res.points_to("out_partial_kw"))
+
+
+def test_genexp_walrus_in_method_make_dataclass_total_ordering_and_functional_enum() -> None:
+    """Genexp walrus in methods, make_dataclass, @total_ordering, and functional Enum API must be sound."""
+    source = """
+import dataclasses
+import enum
+import functools
+
+class TagWalrus:
+    pass
+
+class TagDC:
+    pass
+
+class TagEnum:
+    pass
+
+class Runner:
+    def go(self):
+        _ = list((last := x) for x in [TagWalrus()])
+        return last
+
+out_walrus = Runner().go()
+
+DynDC = dataclasses.make_dataclass(
+    "DynDC", [("x", object, dataclasses.field(default_factory=TagDC))]
+)
+out_dc = DynDC().x
+
+@functools.total_ordering
+class Box:
+    def __init__(self, n):
+        self.n = n
+
+    def __eq__(self, other):
+        return self.n == other.n
+
+    def __lt__(self, other):
+        return self.n < other.n
+
+_cmp = Box(2) > Box(1)
+
+DynEnum = enum.Enum("DynEnum", [("A", TagEnum())])
+out_enum = DynEnum.A.value
+"""
+    for policy in ("fifo", "lifo"):
+        res = PointerAnalysis(source, k=1, worklist_policy=policy).run()
+        assert not [u for u in res.unknown_details() if u.get("kind") == "invalid_call"]
+        assert any("TagWalrus()" in o for o in res.points_to("out_walrus"))
+        assert any("TagEnum()" in o for o in res.points_to("out_enum"))
+        assert res.points_to("out_dc")
+        callees = {ce for _, ce in res.call_edges()}
+        assert any("__eq__(" in ce for ce in callees)
+        assert any("__lt__(" in ce for ce in callees)

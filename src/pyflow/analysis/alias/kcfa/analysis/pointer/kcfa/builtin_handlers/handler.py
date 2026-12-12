@@ -515,6 +515,7 @@ class BuiltinAPIHandler(
             "__iter__": self._handle_container_iter,
             "__add__": self._handle_container_binop,
             "__mul__": self._handle_container_binop,
+            "__rmul__": self._handle_container_binop,
             "__sub__": self._handle_container_binop,
             "__truediv__": self._handle_container_binop,
             "__floordiv__": self._handle_container_binop,

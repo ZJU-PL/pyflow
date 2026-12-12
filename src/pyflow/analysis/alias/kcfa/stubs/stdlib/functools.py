@@ -2,10 +2,11 @@ class partial:
     def __init__(self, func, *args, **kwargs):
         self.func = func
         self.args = args
+        self.keywords = kwargs
         self.kwargs = kwargs
 
     def __call__(self, *a, **kw):
-        return self.func(*self.args, *a, **self.kwargs, **kw)
+        return self.func(*self.args, *a, **self.keywords, **kw)
 
 
 class _CacheInfo:
@@ -109,6 +110,24 @@ def cmp_to_key(mycmp):
 
 
 def total_ordering(cls):
+    if not hasattr(cls, "__gt__"):
+
+        def __gt__(self, other):
+            return not (self < other) and not (self == other)
+
+        cls.__gt__ = __gt__
+    if not hasattr(cls, "__le__"):
+
+        def __le__(self, other):
+            return (self < other) or (self == other)
+
+        cls.__le__ = __le__
+    if not hasattr(cls, "__ge__"):
+
+        def __ge__(self, other):
+            return not (self < other) or (self == other)
+
+        cls.__ge__ = __ge__
     return cls
 
 

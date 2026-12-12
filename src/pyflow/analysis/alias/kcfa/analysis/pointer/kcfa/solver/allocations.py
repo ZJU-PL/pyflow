@@ -255,7 +255,11 @@ class _SolverAllocationsMixin:
         binders = set(ir_func.get_arg_names())
         ir = self.state.scope_manager.get_ir(ir_func, "ir") or ()
         for stmt in ir:
-            if isinstance(stmt, (IRFunc, IRClass)):
+            if isinstance(stmt, IRFunc):
+                binders.add(stmt.name)
+                if stmt.name.startswith("$func_"):
+                    binders.update(stmt.get_nonlocal_vars())
+            elif isinstance(stmt, IRClass):
                 binders.add(stmt.name)
             elif isinstance(stmt, IRImport):
                 bound = stmt.asname if stmt.asname is not None else stmt.name.split(".", 1)[0]

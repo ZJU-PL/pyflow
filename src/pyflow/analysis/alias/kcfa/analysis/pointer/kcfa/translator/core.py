@@ -477,7 +477,11 @@ class IRTranslator(
         """Collect variable names locally bound by statements in ``scope``."""
         binders: Set[str] = set()
         for stmt in stmts:
-            if isinstance(stmt, (IRFunc, IRClass)):
+            if isinstance(stmt, IRFunc):
+                binders.add(stmt.name)
+                if stmt.name.startswith("$func_"):
+                    binders.update(stmt.get_nonlocal_vars())
+            elif isinstance(stmt, IRClass):
                 binders.add(stmt.name)
             elif isinstance(stmt, IRImport):
                 if stmt.asname is not None:
