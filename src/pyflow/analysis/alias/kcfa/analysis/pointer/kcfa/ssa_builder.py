@@ -594,6 +594,13 @@ def _extract_module_const_info(
     cached = _MODULE_CONST_CACHE.get(cache_key)
     if cached is not None:
         return cached
+    mutated_globals, _, has_dynamic = _collect_module_subscope_globals(mod_scope, scope_manager)
+    if has_dynamic:
+        result: Tuple[FrozenSet[str], Dict[str, Tuple[str, ...]]] = (frozenset(), {})
+        if len(_MODULE_CONST_CACHE) > 256:
+            _MODULE_CONST_CACHE.clear()
+        _MODULE_CONST_CACHE[cache_key] = result
+        return result
     assign_counts: Dict[str, int] = defaultdict(int)
     for st in mod_stmts:
         for s_name in _statement_stores(st, mod_scope, scope_manager):
@@ -607,7 +614,7 @@ def _extract_module_const_info(
         if len(targets) != 1 or not isinstance(targets[0], ast.Name):
             continue
         lhs = targets[0].id
-        if assign_counts.get(lhs, 0) != 1:
+        if assign_counts.get(lhs, 0) != 1 or lhs in mutated_globals:
             continue
         rval = st.get_rval()
         if isinstance(rval, ast.Constant) and rval.value is None:
@@ -617,7 +624,9 @@ def _extract_module_const_info(
             and rval.elts
             and all(isinstance(e, ast.Name) for e in rval.elts)
         ):
-            tuple_consts[lhs] = tuple(e.id for e in rval.elts)
+            elem_names = tuple(e.id for e in rval.elts)
+            if not any(en in mutated_globals or assign_counts.get(en, 0) > 1 for en in elem_names):
+                tuple_consts[lhs] = elem_names
     result = (frozenset(none_consts), tuple_consts)
     if len(_MODULE_CONST_CACHE) > 256:
         _MODULE_CONST_CACHE.clear()
@@ -926,6 +935,14 @@ def build_ssa_scope_plan(
                         frames.append(("resolve", pred))
                 _run_var_stack(var_name, frames)
 
+    assign_counts: Dict[str, int] = defaultdict(int)
+    for st in statements:
+        for s_name in _statement_stores(st, scope, scope_manager):
+            assign_counts[s_name] += 1
+    local_shadowed: Set[str] = set(assign_counts) | set(func_arg_names)
+    if isinstance(scope, IRFunc):
+        local_shadowed |= set(scope.get_nonlocal_vars())
+
     none_const_names: Set[str] = set()
     tuple_class_names: Dict[str, Tuple[str, ...]] = {}
     if not is_module and scope_manager is not None:
@@ -934,13 +951,12 @@ def build_ssa_scope_plan(
             parent = getattr(scope_manager, "father", {}).get(parent)
         if isinstance(parent, IRModule):
             mod_nones, mod_tuples = _extract_module_const_info(parent, scope_manager)
-            none_const_names.update(mod_nones)
-            tuple_class_names.update(mod_tuples)
+            none_const_names.update(n for n in mod_nones if n not in local_shadowed)
+            for t_name, elem_names in mod_tuples.items():
+                if t_name in local_shadowed or any(en in local_shadowed for en in elem_names):
+                    continue
+                tuple_class_names[t_name] = elem_names
 
-    assign_counts: Dict[str, int] = defaultdict(int)
-    for st in statements:
-        for s_name in _statement_stores(st, scope, scope_manager):
-            assign_counts[s_name] += 1
     for st in statements:
         if not isinstance(st, IRAssign):
             continue
@@ -958,7 +974,9 @@ def build_ssa_scope_plan(
             and rval.elts
             and all(isinstance(e, ast.Name) for e in rval.elts)
         ):
-            tuple_class_names[lhs] = tuple(e.id for e in rval.elts)
+            elem_names = tuple(e.id for e in rval.elts)
+            if not any(assign_counts.get(en, 0) > 1 for en in elem_names):
+                tuple_class_names[lhs] = elem_names
 
     def _is_none_expr(expr: ast.expr) -> bool:
         return (isinstance(expr, ast.Constant) and expr.value is None) or (
@@ -1007,16 +1025,26 @@ def build_ssa_scope_plan(
             excl_none: bool,
             cls_names: Tuple[str, ...],
             req_callable: bool = False,
+            stmt_idx: Optional[int] = None,
         ) -> Dict[Tuple[str, int], Tuple[bool, Tuple[Tuple[str, int], ...], bool]]:
             if var_name not in eligible_vars:
                 return {}
-            var_ver = resolve_ver(var_name, read_variable(var_name, search_blk))
+            reads_at_stmt = raw_stmt_reads.get(stmt_idx, {}) if stmt_idx is not None else {}
+            raw_ver = (
+                reads_at_stmt[var_name]
+                if var_name in reads_at_stmt
+                else read_variable(var_name, search_blk)
+            )
+            var_ver = resolve_ver(var_name, raw_ver)
             if var_ver == UNDEF:
                 return {}
             type_vers: List[Tuple[str, int]] = []
             for cn in cls_names:
                 if cn in eligible_vars:
-                    tv = resolve_ver(cn, read_variable(cn, search_blk))
+                    raw_tv = (
+                        reads_at_stmt[cn] if cn in reads_at_stmt else read_variable(cn, search_blk)
+                    )
+                    tv = resolve_ver(cn, raw_tv)
                     if tv == UNDEF:
                         return {}
                     type_vers.append((cn, tv))
@@ -1024,23 +1052,39 @@ def build_ssa_scope_plan(
                     type_vers.append((cn, ENTRY_VER))
             return {(var_name, var_ver): (excl_none, tuple(type_vers), req_callable)}
 
-        def _guards_from_var(var_sym: str, search_blk: _SSABlock, depth: int = 0) -> Tuple[
+        def _guards_from_var(
+            var_sym: str,
+            search_blk: _SSABlock,
+            depth: int = 0,
+            before_pos: Optional[int] = None,
+        ) -> Tuple[
             Dict[Tuple[str, int], Tuple[bool, Tuple[Tuple[str, int], ...], bool]],
             Dict[Tuple[str, int], Tuple[bool, Tuple[Tuple[str, int], ...], bool]],
         ]:
             if depth > 4:
                 return {}, {}
             def_stmt: Optional[IRStatement] = None
-            stmts_slice = search_blk.stmts[:-1] if search_blk is blk else search_blk.stmts
-            for idx_s, cand in reversed(stmts_slice):
+            def_idx: Optional[int] = None
+            def_pos: Optional[int] = None
+            if before_pos is not None:
+                stmts_slice = search_blk.stmts[:before_pos]
+            elif search_blk is blk:
+                stmts_slice = search_blk.stmts[:-1]
+            else:
+                stmts_slice = search_blk.stmts
+            for pos in range(len(stmts_slice) - 1, -1, -1):
+                idx_s, cand = stmts_slice[pos]
                 if var_sym in raw_rpo_stmts_stores.get(idx_s, ()):
                     def_stmt = cand
+                    def_idx = idx_s
+                    def_pos = pos
                     break
 
             if def_stmt is None:
                 # Handle short-circuit ``and`` join blocks where one pred failed on var_sym.
                 if (
                     search_blk is blk
+                    and before_pos is None
                     and len(blk.preds) > 1
                     and all(p in processed_blocks for p in blk.preds)
                 ):
@@ -1056,12 +1100,17 @@ def build_ssa_scope_plan(
                         if (pred, blk) in edge_guards:
                             inherited = _merge_guard_maps(inherited, edge_guards[(pred, blk)])
                         return _merge_guard_maps(inherited, pred_t), {}
-                return _guard_entry(var_sym, search_blk, True, ()), {}
+                branch_idx = (
+                    search_blk.stmts[-1][0]
+                    if search_blk is blk and before_pos is None and search_blk.stmts
+                    else None
+                )
+                return _guard_entry(var_sym, search_blk, True, (), stmt_idx=branch_idx), {}
 
             if isinstance(def_stmt, IRCopy):
                 src_expr = def_stmt.get_rval() if hasattr(def_stmt, "get_rval") else None
                 if isinstance(src_expr, ast.Name):
-                    return _guards_from_var(src_expr.id, search_blk, depth + 1)
+                    return _guards_from_var(src_expr.id, search_blk, depth + 1, before_pos=def_pos)
                 return {}, {}
 
             if isinstance(def_stmt, IRAssign):
@@ -1080,12 +1129,20 @@ def build_ssa_scope_plan(
                         target_name = right.id
                     if target_name is not None:
                         if isinstance(op, ast.IsNot):
-                            return _guard_entry(target_name, search_blk, True, ()), {}
+                            return (
+                                _guard_entry(target_name, search_blk, True, (), stmt_idx=def_idx),
+                                {},
+                            )
                         if isinstance(op, ast.Is):
-                            return {}, _guard_entry(target_name, search_blk, True, ())
+                            return (
+                                {},
+                                _guard_entry(target_name, search_blk, True, (), stmt_idx=def_idx),
+                            )
                 elif isinstance(rval, ast.UnaryOp) and isinstance(rval.op, ast.Not):
                     if isinstance(rval.operand, ast.Name):
-                        sub_t, sub_f = _guards_from_var(rval.operand.id, search_blk, depth + 1)
+                        sub_t, sub_f = _guards_from_var(
+                            rval.operand.id, search_blk, depth + 1, before_pos=def_pos
+                        )
                         return sub_f, sub_t
             elif (
                 isinstance(def_stmt, IRCall)
@@ -1099,12 +1156,25 @@ def build_ssa_scope_plan(
                         if cls_arg in tuple_class_names:
                             return (
                                 _guard_entry(
-                                    var_name, search_blk, False, tuple_class_names[cls_arg]
+                                    var_name,
+                                    search_blk,
+                                    False,
+                                    tuple_class_names[cls_arg],
+                                    stmt_idx=def_idx,
                                 ),
                                 {},
                             )
                         if cls_arg.isidentifier() and cls_arg not in none_const_names:
-                            return _guard_entry(var_name, search_blk, False, (cls_arg,)), {}
+                            return (
+                                _guard_entry(
+                                    var_name,
+                                    search_blk,
+                                    False,
+                                    (cls_arg,),
+                                    stmt_idx=def_idx,
+                                ),
+                                {},
+                            )
             elif (
                 isinstance(def_stmt, IRCall)
                 and def_stmt.get_func_name() == "callable"
@@ -1114,7 +1184,17 @@ def build_ssa_scope_plan(
                 if len(call_args) == 1 and not call_args[0][1]:
                     var_name = call_args[0][0]
                     if not (var_name.startswith("<Constant: ") and var_name.endswith(">")):
-                        return _guard_entry(var_name, search_blk, True, (), req_callable=True), {}
+                        return (
+                            _guard_entry(
+                                var_name,
+                                search_blk,
+                                True,
+                                (),
+                                req_callable=True,
+                                stmt_idx=def_idx,
+                            ),
+                            {},
+                        )
             return {}, {}
 
         t_map, f_map = _guards_from_var(cond_name, blk)

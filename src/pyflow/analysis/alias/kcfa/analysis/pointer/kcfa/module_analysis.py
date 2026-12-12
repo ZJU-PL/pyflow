@@ -410,6 +410,7 @@ def extract_scc_summaries(
     empty_context: "AbstractContext",
 ) -> Dict[IRModule, ModuleSummary]:
     """Extract reusable :class:`ModuleSummary` objects and delta SCC payload."""
+    from .constraints import GuardNarrowConstraint
     from .context import Ctx
     from .object import ClassObject
     from .variable import FieldAccess
@@ -588,6 +589,9 @@ def extract_scc_summaries(
     precise_container_objects = frozenset(
         sub_state._precise_container_objects - sub_solver._hydrated_precise_containers
     )
+    length_mutated_lists = frozenset(
+        sub_state._length_mutated_lists - sub_solver._hydrated_length_mutated_lists
+    )
     sequence_copy_sources = {
         seq_obj: src_entry
         for seq_obj, src_entry in sub_state._sequence_copy_sources.items()
@@ -721,6 +725,9 @@ def extract_scc_summaries(
         for idx, item in enumerate(sub_state._constraint_definitions)
         if idx not in sub_solver._hydrated_def_indices
     )
+    guard_constraints = tuple(
+        item for item in constraint_definitions if isinstance(item[2], GuardNarrowConstraint)
+    )
 
     new_constraints: List[Tuple[Any, Any, Any]] = []
     if not sub_solver._hydrated_constraint_pairs:
@@ -852,6 +859,7 @@ def extract_scc_summaries(
         dynamic_attr_written=dynamic_attr_written,
         populated_protocol_fields=populated_protocol_fields,
         precise_container_objects=precise_container_objects,
+        length_mutated_lists=length_mutated_lists,
         sequence_copy_sources=sequence_copy_sources,
         sequence_copy_indices=sequence_copy_indices,
         internal_scopes=internal_scopes,
@@ -878,6 +886,7 @@ def extract_scc_summaries(
         pfg_node_pts=pfg_node_pts,
         semantic_events=semantic_events,
         constraint_definitions=constraint_definitions,
+        guard_constraints=guard_constraints,
         constraints=tuple(new_constraints),
         escaped_objects=escaped_objects,
         unknown_records=tuple(unknown_records),

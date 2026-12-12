@@ -123,17 +123,26 @@ class DirEntry:
         self.name = name
         self.path = path
 
-    def is_dir(self):
+    def is_dir(self, *, follow_symlinks=True):
         return True
 
-    def is_file(self):
+    def is_file(self, *, follow_symlinks=True):
         return True
 
     def is_symlink(self):
         return False
 
+    def is_junction(self):
+        return False
+
+    def inode(self):
+        return 0
+
     def stat(self, *, follow_symlinks=True):
         return _StatResult()
+
+    def __fspath__(self):
+        return self.path
 
 
 def scandir(path="."):

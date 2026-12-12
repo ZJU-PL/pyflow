@@ -3059,3 +3059,344 @@ dyn_conv, dyn_default = target(**dyn)
     assert any("DefaultMarker" in obj for obj in default_pts)
     assert any("DynMarker" in obj for obj in _points(res, "dyn_conv"))
     assert any("DynMarker" in obj for obj in _points(res, "dyn_default"))
+
+
+def test_dataclass_multi_field_default_factory_order_independent() -> None:
+    """Every dataclass field keeps its own reactive default_factory callback across schedules."""
+    source = """
+from dataclasses import dataclass, field
+
+class BoxTag:
+    pass
+
+def make_box():
+    return [BoxTag()]
+
+@dataclass
+class Holder:
+    items: list = field(default_factory=make_box)
+    flag: bool = field(default=False)
+
+h = Holder()
+out_items = h.items
+out_first = h.items[0]
+out_flag = h.flag
+"""
+    results = [
+        PointerAnalysis(source, k=1, worklist_policy=policy, worklist_seed=seed).run()
+        for policy, seed in (("fifo", 0), ("lifo", 0), ("random", 7))
+    ]
+    for res in results:
+        assert res.complete is True
+        assert any("AllocKind.LIST" in obj for obj in _points(res, "out_items"))
+        assert any("BoxTag()" in obj for obj in _points(res, "out_first"))
+        assert not any("False" in obj for obj in _points(res, "out_items"))
+        assert any("False" in obj for obj in _points(res, "out_flag"))
+        assert _points(res, "out_items") == _points(results[0], "out_items")
+        assert _points(res, "out_first") == _points(results[0], "out_first")
+
+
+def test_nested_global_and_nonlocal_bindings_are_worklist_order_independent() -> None:
+    """Free globals and nonlocal bindings never create disconnected phantom registers."""
+    source = """
+class GlobalTag:
+    pass
+
+class NonlocalTag:
+    pass
+
+def outer(v):
+    state = None
+
+    def reader(x):
+        return (x[:LIMIT], LATE_OBJ)
+
+    def mutator():
+        nonlocal state
+        state = NonlocalTag()
+        return state
+
+    return reader(v), mutator(), state
+
+LIMIT = 16
+LATE_OBJ = GlobalTag()
+"""
+    results = [
+        PointerAnalysis(
+            source,
+            k=1,
+            analyze_all_scopes=True,
+            worklist_policy=policy,
+            worklist_seed=seed,
+        ).run()
+        for policy, seed in (("fifo", 0), ("lifo", 0), ("random", 11))
+    ]
+    for res in results:
+        assert any("16" in obj for obj in res.points_to("LIMIT", scope="__main__.outer.reader"))
+        assert any(
+            "GlobalTag()" in obj for obj in res.points_to("LATE_OBJ", scope="__main__.outer.reader")
+        )
+        assert any("NonlocalTag()" in obj for obj in res.points_to("state", scope="__main__.outer"))
+        assert res.points_to("LIMIT", scope="__main__.outer.reader") == results[0].points_to(
+            "LIMIT", scope="__main__.outer.reader"
+        )
+        assert res.points_to("state", scope="__main__.outer") == results[0].points_to(
+            "state", scope="__main__.outer"
+        )
+
+
+def test_str_split_mixed_constant_and_dynamic_is_monotone_and_order_independent() -> None:
+    """Non-constant receiver strings must not suppress constant split results."""
+    source = """
+from pathlib import Path
+
+def pick(flag, dynamic_text):
+    text = "alpha/beta" if flag else dynamic_text
+    parts = text.split("/")
+    return parts[0], parts[1]
+
+a, b = pick(True, str(object()))
+p_stem = Path("dir/file.txt").stem
+"""
+    results = [
+        PointerAnalysis(source, k=1, worklist_policy=policy, worklist_seed=seed).run()
+        for policy, seed in (("fifo", 0), ("lifo", 0), ("random", 5))
+    ]
+    for res in results:
+        assert any("alpha" in obj or "AllocKind.CONSTANT" in obj for obj in _points(res, "a"))
+        assert any("AllocKind.STRING" in obj for obj in _points(res, "a"))
+        assert _points(res, "a") == _points(results[0], "a")
+        assert _points(res, "b") == _points(results[0], "b")
+        assert _points(res, "p_stem") == _points(results[0], "p_stem")
+
+
+def test_ssa_guard_does_not_narrow_reassigned_variable_or_shadowed_module_tuple() -> None:
+    """Branch guards bind to the SSA version tested, and skip locally shadowed module tuples."""
+    source = """
+class Sentinel:
+    pass
+
+class OuterA:
+    pass
+
+class OuterB:
+    pass
+
+TYPES = (OuterA, OuterB)
+
+def check_reassigned():
+    x = Sentinel()
+    ok = x is not None
+    x = None
+    if ok:
+        return x
+    return Sentinel()
+
+def check_reassigned_isinstance():
+    x = OuterA()
+    ok = isinstance(x, OuterA)
+    x = OuterB()
+    if ok:
+        return x
+    return OuterA()
+
+def check_shadowed_tuple(val):
+    class OuterA:
+        pass
+    if isinstance(val, TYPES):
+        return val
+    return 0
+
+r_none = check_reassigned()
+r_reinst = check_reassigned_isinstance()
+r_shadow = check_shadowed_tuple(OuterA())
+"""
+    res = PointerAnalysis(source, k=1).run()
+    assert any("None" in obj for obj in _points(res, "r_none"))
+    assert any("OuterB()" in obj for obj in _points(res, "r_reinst"))
+    assert any("OuterA()" in obj for obj in _points(res, "r_shadow"))
+
+
+def test_isinstance_collections_abc_and_guard_order_invariance() -> None:
+    """collections.abc virtual ABCs preserve built-in containers and stay order-invariant."""
+    source = """
+from collections.abc import Iterable, Mapping, Sequence
+
+class ValueTag:
+    pass
+
+tag = ValueTag()
+d = {"k": tag}
+xs = [tag]
+s = "hello"
+
+res_map = None
+if isinstance(d, Mapping):
+    res_map = d["k"]
+
+res_seq = None
+if isinstance(xs, Sequence):
+    res_seq = xs[0]
+
+res_iter = None
+if isinstance(s, Iterable):
+    res_iter = s
+"""
+    results = [
+        PointerAnalysis(source, k=1, worklist_policy=policy, worklist_seed=seed).run()
+        for policy, seed in (("fifo", 0), ("lifo", 0), ("random", 3))
+    ]
+    for res in results:
+        assert any("ValueTag()" in obj for obj in _points(res, "res_map"))
+        assert any("ValueTag()" in obj for obj in _points(res, "res_seq"))
+        assert any("'hello'" in obj for obj in _points(res, "res_iter"))
+        assert _points(res, "res_map") == _points(results[0], "res_map")
+        assert _points(res, "res_seq") == _points(results[0], "res_seq")
+        assert _points(res, "res_iter") == _points(results[0], "res_iter")
+
+
+def test_list_length_mutations_and_dynamic_bytes_indexing_are_sound() -> None:
+    """append/extend/pop invalidate literal negative offsets, and bytes[i] yields int."""
+    source = """
+class TagA: pass
+class TagB: pass
+class TagC: pass
+
+a = TagA()
+b = TagB()
+c = TagC()
+
+xs_pop = [a, b]
+xs_pop.pop()
+r_pop_neg1 = xs_pop[-1]
+
+xs_app = [a, b]
+xs_app.append(c)
+r_app_neg2 = xs_app[-2]
+r_app_pos0 = xs_app[0]
+
+xs_ext = [a, b]
+xs_ext.extend([c])
+r_ext_neg2 = xs_ext[-2]
+
+raw = b"xyz"
+idx = len(xs_app)
+r_byte = raw[idx]
+"""
+    for policy in ("fifo", "lifo"):
+        res = PointerAnalysis(source, k=1, worklist_policy=policy).run()
+        assert res.complete is True
+        assert any("TagA()" in obj for obj in _points(res, "r_pop_neg1"))
+        assert any("TagB()" in obj for obj in _points(res, "r_app_neg2"))
+        assert any("TagA()" in obj for obj in _points(res, "r_app_pos0"))
+        assert not any("TagB()" in obj for obj in _points(res, "r_app_pos0"))
+        assert any("TagB()" in obj for obj in _points(res, "r_ext_neg2"))
+        assert any("AllocKind.INTEGER" in obj for obj in _points(res, "r_byte"))
+
+
+def test_modular_summary_hydrates_ssa_guard_constraints(tmp_path) -> None:
+    """Hydrated module summaries must keep SSA GuardNarrowConstraint subscriptions active."""
+    helper = tmp_path / "helper.py"
+    helper.write_text(
+        """
+def wrap(cls=None):
+    def do_wrap(c):
+        return c
+    if cls is None:
+        return do_wrap
+    return do_wrap(cls)
+
+@wrap
+class HelperCls:
+    pass
+""",
+        encoding="utf-8",
+    )
+    entry = tmp_path / "entry.py"
+    entry.write_text(
+        """
+from helper import wrap
+
+@wrap
+class EntryCls:
+    pass
+
+inst = EntryCls()
+""",
+        encoding="utf-8",
+    )
+    for k in (0, 1):
+        res_mod = PointerAnalysis.from_project(
+            entry, project_path=tmp_path, k=k, modular_summaries=True
+        ).run()
+        res_full = PointerAnalysis.from_project(
+            entry, project_path=tmp_path, k=k, modular_summaries=False
+        ).run()
+        assert any("EntryCls" in obj for obj in res_mod.points_to("EntryCls", scope="entry"))
+        assert any("EntryCls()" in obj for obj in res_mod.points_to("inst", scope="entry"))
+        assert res_mod.points_to("inst", scope="entry") == res_full.points_to("inst", scope="entry")
+
+
+def test_polymorphic_dict_update_module_getattr_and_os_direntry(tmp_path) -> None:
+    """Polymorphic dict.update, multi-caller PEP 562 __getattr__, and os.DirEntry work cleanly."""
+    dyn_mod = tmp_path / "dyn_mod.py"
+    dyn_mod.write_text(
+        """
+class DynVal:
+    pass
+
+def __getattr__(name):
+    return DynVal()
+""",
+        encoding="utf-8",
+    )
+    entry = tmp_path / "main.py"
+    entry.write_text(
+        """
+import os
+import dyn_mod
+
+class Base:
+    def __init__(self):
+        self._tag = 1
+
+class SubDict(Base, dict):
+    def __init__(self, mapping=None):
+        super().__init__()
+        self.update(mapping or {})
+
+class Item1:
+    def run(self):
+        return 1
+
+class Item2:
+    def run(self):
+        return 2
+
+d1 = SubDict({"a": Item1()})
+d2 = SubDict({"b": Item2()})
+out1 = d1["a"].run()
+out2 = d2["b"].run()
+
+def f1():
+    return dyn_mod.alpha
+
+def f2():
+    return dyn_mod.alpha
+
+g1 = f1()
+g2 = f2()
+
+for ent in os.scandir("."):
+    is_d = ent.is_dir(follow_symlinks=False)
+    is_f = ent.is_file(follow_symlinks=False)
+""",
+        encoding="utf-8",
+    )
+    for k in (0, 1):
+        res = PointerAnalysis.from_project(entry, project_path=tmp_path, k=k).run()
+        assert not [u for u in res.unknown_details() if u.get("kind") == "invalid_call"]
+        assert any("1" in obj for obj in res.points_to("out1", scope="main"))
+        assert any("2" in obj for obj in res.points_to("out2", scope="main"))
+        assert any("DynVal()" in obj for obj in res.points_to("g1", scope="main"))
+        assert any("DynVal()" in obj for obj in res.points_to("g2", scope="main"))

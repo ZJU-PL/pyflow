@@ -477,6 +477,7 @@ class PointerSolver:
         self._hydrated_dynamic_attr_written: Set[Any] = set()
         self._hydrated_populated_protocol_fields: Set[Any] = set()
         self._hydrated_precise_containers: Set[Any] = set()
+        self._hydrated_length_mutated_lists: Set[Any] = set()
         self._hydrated_sequence_copy_sources: Set[Any] = set()
         self._hydrated_sequence_copy_indices: Dict[Any, Set[int]] = defaultdict(set)
         self._hydrated_internal_scope_keys: Set[Any] = set()
@@ -513,6 +514,8 @@ class PointerSolver:
         self._flushed_empty_subscripts: Set[Any] = set()
         self._pending_empty_attr_builtins: list = []
         self._flushed_empty_attr_builtins: Set[Any] = set()
+        self._pending_empty_type_guards: list = []
+        self._flushed_empty_type_guards: Set[Any] = set()
 
     def register_post_fixpoint_check(self, check) -> None:
         self._post_fixpoint_checks.append(check)
@@ -580,6 +583,20 @@ class PointerSolver:
                 continue
             self._handle_builtin_call(scope, context, call, builtin_obj, allow_empty_attr_name=True)
             added = True
+        return added
+
+    def _flush_pending_empty_type_guards(self) -> bool:
+        if not self._pending_empty_type_guards:
+            return False
+        added = False
+        pending = self._pending_empty_type_guards
+        self._pending_empty_type_guards = []
+        for guard_key, flush_cb in pending:
+            if guard_key in self._flushed_empty_type_guards:
+                continue
+            self._flushed_empty_type_guards.add(guard_key)
+            if flush_cb():
+                added = True
         return added
 
     def _reset_iteration_state(self) -> None:
@@ -1112,7 +1129,8 @@ class PointerSolver:
         if not has_work and self._iteration < self.config.max_iterations:
             flushed_sub = self._flush_pending_empty_subscripts()
             flushed_attr = self._flush_pending_empty_attr_builtins()
-            if flushed_sub or flushed_attr:
+            flushed_guards = self._flush_pending_empty_type_guards()
+            if flushed_sub or flushed_attr or flushed_guards:
                 has_work = (
                     not self.state._worklist.empty()
                     or bool(self.state._static_constraints)
@@ -1313,6 +1331,47 @@ class PointerSolver:
         tgt = self.state.get_variable(scope, context, c.target)
         self.state._add_var_points_flow(src, tgt)
 
+    def _class_has_dynamic_instancecheck(self, cls_obj: ClassObject) -> bool:
+        """Return True when ``isinstance(x, cls_obj)`` cannot be decided from MRO alone."""
+        if cls_obj in self._opaque_isinstance_classes:
+            return True
+        if getattr(getattr(cls_obj.ir, "stmt", None), "_pyflow_protocol", False):
+            return True
+        variants = self.state.class_variants(cls_obj)
+        if not variants:
+            return True
+        for variant in variants:
+            if variant.widened or variant.metaclass.is_opaque:
+                return True
+            if variant.metaclass.kind is TypeRefKind.USER and isinstance(
+                variant.metaclass.target, ClassObject
+            ):
+                m_variants = self.state.class_variants(variant.metaclass.target)
+                if not m_variants:
+                    return True
+                for m_var in m_variants:
+                    if m_var.widened:
+                        return True
+                    for m_ref in m_var.mro:
+                        if m_ref.kind is TypeRefKind.USER and isinstance(m_ref.target, ClassObject):
+                            declared = m_ref.target.ir.get_definitely_declared_names()
+                            if "__instancecheck__" in declared or "__subclasscheck__" in declared:
+                                return True
+            for ref in variant.mro:
+                if ref.target is not None and isinstance(ref.target, ClassObject):
+                    if getattr(getattr(ref.target.ir, "stmt", None), "_pyflow_protocol", False):
+                        return True
+                    if "__subclasshook__" in ref.target.ir.get_definitely_declared_names():
+                        return True
+                ref_name = (
+                    ref.target.ir.get_qualname()
+                    if ref.target is not None and hasattr(ref.target, "ir")
+                    else ref.name
+                )
+                if ref_name and ref_name.rsplit(".", 1)[-1] == "Protocol":
+                    return True
+        return False
+
     def _object_matches_guard_types(
         self, obj: AbstractObject, allowed_types: Tuple[AbstractObject, ...]
     ) -> bool:
@@ -1339,44 +1398,17 @@ class PointerSolver:
         class_objs = {t for t in allowed_types if isinstance(t, ClassObject)}
         if "object" in builtin_names:
             return True
+        for cls_obj in class_objs:
+            if self._class_has_dynamic_instancecheck(cls_obj):
+                return True
 
         if isinstance(obj, InstanceObject):
-            for cls_obj in class_objs:
-                if cls_obj in self._opaque_isinstance_classes:
-                    return True
-                if getattr(getattr(cls_obj.ir, "stmt", None), "_pyflow_protocol", False):
-                    return True
-                for variant in self.state.class_variants(cls_obj):
-                    if variant.widened or variant.metaclass.is_opaque:
-                        return True
-                    if variant.metaclass.kind is TypeRefKind.USER and isinstance(
-                        variant.metaclass.target, ClassObject
-                    ):
-                        for m_var in self.state.class_variants(variant.metaclass.target):
-                            for m_ref in m_var.mro:
-                                if (
-                                    m_ref.kind is TypeRefKind.USER
-                                    and isinstance(m_ref.target, ClassObject)
-                                    and "__instancecheck__"
-                                    in m_ref.target.ir.get_definitely_declared_names()
-                                ):
-                                    return True
-                    for ref in variant.mro:
-                        if getattr(
-                            getattr(getattr(ref, "target", None), "ir", None), "stmt", None
-                        ) is not None and getattr(ref.target.ir.stmt, "_pyflow_protocol", False):
-                            return True
-                        ref_name = (
-                            ref.target.ir.get_qualname()
-                            if ref.target is not None and hasattr(ref.target, "ir")
-                            else ref.name
-                        )
-                        if ref_name and ref_name.rsplit(".", 1)[-1] == "Protocol":
-                            return True
             variants = self.state.class_variants(obj.class_obj)
             if not variants:
                 return True
             for variant in variants:
+                if variant.widened:
+                    return True
                 for ref in variant.mro:
                     if ref.target in class_objs:
                         return True
@@ -1449,12 +1481,22 @@ class PointerSolver:
                             if (
                                 m_ref.kind is TypeRefKind.USER
                                 and isinstance(m_ref.target, ClassObject)
-                                and "__call__" in m_ref.target.ir.get_definitely_declared_names()
+                                and (
+                                    "__call__" in m_ref.target.ir.get_definitely_declared_names()
+                                    or self.state._field_accesses.get(
+                                        (m_ref.target, attr("__call__"))
+                                    )
+                                    is not None
+                                )
                             ):
                                 return True
                 for ref in variant.mro:
                     if ref.target is not None and isinstance(ref.target, ClassObject):
-                        if "__call__" in ref.target.ir.get_definitely_declared_names():
+                        if (
+                            "__call__" in ref.target.ir.get_definitely_declared_names()
+                            or self.state._field_accesses.get((ref.target, attr("__call__")))
+                            is not None
+                        ):
                             return True
                     elif ref.kind.name == "BUILTIN":
                         if ref.name in {"type", "function"}:
@@ -1476,11 +1518,42 @@ class PointerSolver:
 
         type_ctxs = tuple(self.state.get_variable(scope, context, tv) for tv in c.type_vars)
         seen_forwarded: Set[AbstractObject] = set()
+        guard_key = ("guard-narrow", scope, context, c)
+        watched_variants: Set[Any] = set()
+        watched_call_fields: Set[Any] = set()
+        pending_registered = False
 
-        def forward() -> None:
+        def watch_variant(cls_obj: ClassObject) -> None:
+            if cls_obj in watched_variants:
+                return
+            watched_variants.add(cls_obj)
+            self.state.dependencies.subscribe(
+                ("guard-narrow-variant", guard_key, cls_obj),
+                (("class-variants", cls_obj),),
+                forward,
+                run_initial=False,
+            )
+
+        def watch_call_field(cls_obj: ClassObject) -> None:
+            if cls_obj in watched_call_fields:
+                return
+            watched_call_fields.add(cls_obj)
+            cls_scope = self.state.get_internal_scope(cls_obj)
+            if cls_scope is None:
+                return
+            call_field = self.state.raw_field(cls_scope, cls_obj.context, cls_obj, attr("__call__"))
+            self.state.dependencies.subscribe(
+                ("guard-narrow-call", guard_key, cls_obj),
+                (call_field,),
+                forward,
+                run_initial=False,
+            )
+
+        def forward(allow_unready: bool = False) -> bool:
+            nonlocal pending_registered
             src_pts = self.state.get_points_to(src)
             if not src_pts:
-                return
+                return False
             allowed: List[AbstractObject] = []
             types_ready = True
             for t_ctx in type_ctxs:
@@ -1489,7 +1562,29 @@ class PointerSolver:
                     types_ready = False
                     break
                 allowed.extend(t_pts)
+            if type_ctxs and not types_ready and not allow_unready:
+                if not pending_registered:
+                    pending_registered = True
+                    self._pending_empty_type_guards.append((guard_key, lambda: forward(True)))
+                return False
             allowed_tuple = tuple(allowed) if types_ready else ()
+            if allowed_tuple:
+                for t_obj in allowed_tuple:
+                    if isinstance(t_obj, ClassObject):
+                        watch_variant(t_obj)
+                        t_variants = self.state.class_variants(t_obj)
+                        if not t_variants and not allow_unready:
+                            if not pending_registered:
+                                pending_registered = True
+                                self._pending_empty_type_guards.append(
+                                    (guard_key, lambda: forward(True))
+                                )
+                            return False
+                        for tv in t_variants:
+                            if tv.metaclass.kind is TypeRefKind.USER and isinstance(
+                                tv.metaclass.target, ClassObject
+                            ):
+                                watch_variant(tv.metaclass.target)
 
             batch: List[AbstractObject] = []
             for obj in src_pts:
@@ -1497,6 +1592,25 @@ class PointerSolver:
                     continue
                 if c.exclude_none and isinstance(obj, ConstantObject) and obj.value is None:
                     continue
+                if isinstance(obj, InstanceObject):
+                    if c.require_callable or allowed_tuple:
+                        watch_variant(obj.class_obj)
+                        obj_variants = self.state.class_variants(obj.class_obj)
+                        if not obj_variants and not allow_unready:
+                            if not pending_registered:
+                                pending_registered = True
+                                self._pending_empty_type_guards.append(
+                                    (guard_key, lambda: forward(True))
+                                )
+                            continue
+                        if c.require_callable:
+                            watch_call_field(obj.class_obj)
+                            for ov in obj_variants:
+                                for ref in ov.mro:
+                                    if ref.target is not None and isinstance(
+                                        ref.target, ClassObject
+                                    ):
+                                        watch_call_field(ref.target)
                 if c.require_callable and not self._is_callable_object(obj):
                     continue
                 if allowed_tuple and not self._object_matches_guard_types(obj, allowed_tuple):
@@ -1508,12 +1622,14 @@ class PointerSolver:
                 self.handle_new_points_to(
                     tgt, scope, PointsToSet.from_objects(batch, arena=self.state.arena)
                 )
-            elif not seen_forwarded:
+                return True
+            if not seen_forwarded:
                 self._dead_guarded_vars.add(tgt)
+            return False
 
         deps = (src, *type_ctxs) if type_ctxs else (src,)
         self.state.dependencies.subscribe(
-            ("guard-narrow", scope, context, c),
+            guard_key,
             deps,
             forward,
             run_initial=True,
@@ -3531,6 +3647,12 @@ class PointerSolver:
             if track_hydrated:
                 self._hydrated_precise_containers.update(payload.precise_container_objects)
 
+        if payload.length_mutated_lists:
+            for list_obj in payload.length_mutated_lists:
+                state.mark_list_length_mutated(list_obj)
+            if track_hydrated:
+                self._hydrated_length_mutated_lists.update(payload.length_mutated_lists)
+
         for seq_obj, src_entry in payload.sequence_copy_sources.items():
             state._sequence_copy_sources[seq_obj] = src_entry
             if track_hydrated:
@@ -3827,6 +3949,9 @@ class PointerSolver:
                     message=reason["message"],
                 )
 
+        for g_scope, g_context, g_constraint in payload.guard_constraints:
+            self._apply_guard_narrow(g_scope, g_context, g_constraint)
+
         if not payload.semantic_complete:
             self._semantic_complete = False
         if not payload.frontend_complete:
@@ -3989,7 +4114,7 @@ class PointerSolver:
         """Model PEP 562 module-level ``__getattr__(name)`` fallbacks."""
         getattr_var = Variable(name="__getattr__", kind=VariableKind.GLOBAL)
         getattr_ctx = self.state.get_variable(module_scope, module_scope.context, getattr_var)
-        token = stable_token(module_obj)
+        token = stable_token((scope, context, module_obj, target))
         installed: set = set()
 
         def emit() -> None:
@@ -4034,7 +4159,7 @@ class PointerSolver:
             )
 
         self.state.dependencies.subscribe(
-            ("module-getattr", module_obj, attr_name, target),
+            ("module-getattr", scope, context, module_obj, attr_name, target),
             (getattr_ctx,),
             emit,
         )
@@ -5277,6 +5402,8 @@ class PointerSolver:
                     "default_name": None,
                     "init": True,
                     "kw_only": False,
+                    "has_dynamic_args": bool(call.get_args())
+                    or any(keyword is None for keyword, _ in call.get_keywords()),
                 }
                 for keyword, argument in call.get_keywords():
                     if keyword == "default_factory":
@@ -5317,6 +5444,8 @@ class PointerSolver:
                         "init": ir_spec.get("init", init),
                         "kw_only": ir_spec.get("kw_only", kw_only),
                         "default_name": ir_spec.get("default_name"),
+                        "is_field_call": (name in field_calls)
+                        and not ir_spec.get("has_dynamic_args"),
                         "initvar": is_initvar,
                         "owner": owner,
                         "node": node,
@@ -5419,27 +5548,181 @@ class PointerSolver:
                 state.arena,
             )
         default_owner = spec.get("owner", class_obj)
+        class_scope = state.get_internal_scope(default_owner)
+        is_field_call = bool(spec.get("is_field_call"))
         default_name = spec.get("default_name")
+
+        def _invoke_or_collect_factories(factory_values) -> None:
+            for factory in factory_values:
+                if isinstance(factory, InstanceObject) and (
+                    getattr(factory.class_obj.ir, "get_qualname", lambda: "")().rsplit(".", 1)[-1]
+                    == "_DataclassSentinel"
+                ):
+                    continue
+                f_name = getattr(factory, "builtin_name", None)
+                f_name = f_name or getattr(factory, "function_name", None)
+                obj_type_pair = {
+                    "list": (ListObject, AllocKind.LIST),
+                    "dict": (DictObject, AllocKind.DICT),
+                    "set": (SetObject, AllocKind.SET),
+                    "tuple": (TupleObject, AllocKind.TUPLE),
+                    "frozenset": (SetObject, AllocKind.SET),
+                }.get(f_name or "")
+                if obj_type_pair is not None:
+                    obj_type, alloc_kind = obj_type_pair
+                    defaults.append(
+                        obj_type(
+                            instance_ctx,
+                            AllocSite(
+                                f"<dataclass-factory:{stable_token(class_obj)}:{name}>",
+                                alloc_kind,
+                            ),
+                        )
+                    )
+                elif (
+                    target_vars
+                    and target_scope is not None
+                    and isinstance(
+                        factory,
+                        (
+                            FunctionObject,
+                            MethodObject,
+                            ClassObject,
+                            InstanceObject,
+                            NativeObject,
+                        ),
+                    )
+                ):
+                    call_key = (
+                        "dataclass-factory-call",
+                        class_obj,
+                        name,
+                        instance_obj,
+                        factory,
+                        tuple(target_vars),
+                    )
+                    if call_key not in self._scheduled_optional_calls:
+                        self._scheduled_optional_calls.add(call_key)
+                        call_ctx = target_scope.context
+                        callee_var = Variable(
+                            name=(
+                                f"$dataclass_factory_fn@{stable_token(class_obj)}:{name}"
+                                f"@{stable_token(instance_obj)}@{stable_token(factory)}"
+                            ),
+                            kind=VariableKind.TEMPORARY,
+                        )
+                        callee_ctx = state.get_variable(target_scope, call_ctx, callee_var)
+                        self.handle_new_points_to(
+                            callee_ctx,
+                            target_scope,
+                            PointsToSet.singleton(factory, arena=state.arena),
+                        )
+                        result_var = Variable(
+                            name=(
+                                f"$dataclass_factory_res@{stable_token(class_obj)}:{name}"
+                                f"@{stable_token(instance_obj)}@{stable_token(factory)}"
+                            ),
+                            kind=VariableKind.TEMPORARY,
+                        )
+                        result_ctx = state.get_variable(target_scope, call_ctx, result_var)
+                        for dst in target_vars:
+                            state._add_var_points_flow(result_ctx, dst)
+                        self.add_constraint(
+                            target_scope,
+                            call_ctx,
+                            CallConstraint(
+                                callee=callee_var,
+                                args=(),
+                                kwargs=(),
+                                target=result_var,
+                                call_site=CallSite(
+                                    statement=class_obj.ir,
+                                    scope_name=class_obj.ir.get_qualname(),
+                                    index=41,
+                                ),
+                            ),
+                        )
+                else:
+                    fallback_scope = target_scope or class_scope
+                    self.mark_semantic_incomplete(
+                        variables=target_vars,
+                        scopes=(
+                            ()
+                            if target_vars
+                            else ((fallback_scope,) if fallback_scope is not None else ())
+                        ),
+                        kind="dataclass_default",
+                        message=(f"dataclass field {name} default_factory " "was not modeled"),
+                    )
+
+        defaults = []
+        if is_field_call:
+            owner_scope = class_scope or default_owner.container_scope
+            if factory_name:
+                factory_var_kind = (
+                    VariableKind.TEMPORARY if factory_name.startswith("$") else VariableKind.GLOBAL
+                )
+                factory_ctxs = [
+                    state.get_variable(
+                        owner_scope,
+                        owner_scope.context,
+                        Variable(factory_name, factory_var_kind),
+                    )
+                ]
+                if class_scope is not None:
+                    local_ctx = state.get_variable(
+                        class_scope,
+                        class_scope.context,
+                        Variable(factory_name, VariableKind.LOCAL),
+                    )
+                    if local_ctx not in factory_ctxs:
+                        factory_ctxs.append(local_ctx)
+                if on_field_change is not None:
+                    state.dependencies.subscribe(
+                        ("dataclass-factory-var", class_obj, name, instance_obj),
+                        tuple(factory_ctxs),
+                        on_field_change,
+                        run_initial=False,
+                    )
+                direct_factories = []
+                for f_ctx in factory_ctxs:
+                    direct_factories.extend(state.get_points_to(f_ctx))
+                if direct_factories:
+                    _invoke_or_collect_factories(dict.fromkeys(direct_factories))
+                if not defaults:
+                    return None
+                return PointsToSet.from_objects(defaults, arena=state.arena)
+            if default_name:
+                default_var = Variable(
+                    default_name,
+                    VariableKind.TEMPORARY if default_name.startswith("$") else VariableKind.GLOBAL,
+                )
+                default_ctx = state.get_variable(owner_scope, owner_scope.context, default_var)
+                direct_defaults = state.get_points_to(default_ctx)
+                if direct_defaults.is_empty():
+                    return None
+                return direct_defaults
+            # ``field(...)`` with neither ``default`` nor ``default_factory`` (e.g. ``field(init=False)``)
+            return None
+
+        candidate_values = []
         if default_name:
-            owner_scope = state.get_internal_scope(default_owner) or default_owner.container_scope
+            owner_scope = class_scope or default_owner.container_scope
             default_var = Variable(
                 default_name,
                 VariableKind.TEMPORARY if default_name.startswith("$") else VariableKind.GLOBAL,
             )
             default_ctx = state.get_variable(owner_scope, owner_scope.context, default_var)
-            default_values = state.get_points_to(default_ctx)
-            if not default_values.is_empty():
-                return default_values
-        class_scope = state.get_internal_scope(default_owner)
-        if class_scope is None:
-            return None
-        class_field = state.raw_field(class_scope, default_owner.context, default_owner, attr(name))
-        class_values = state.get_points_to(class_field)
-        if class_values.is_empty():
+            candidate_values.extend(state.get_points_to(default_ctx))
+        if class_scope is not None:
+            class_field = state.raw_field(
+                class_scope, default_owner.context, default_owner, attr(name)
+            )
+            candidate_values.extend(state.get_points_to(class_field))
+        if not candidate_values:
             return None
 
-        defaults = []
-        for obj in class_values:
+        for obj in dict.fromkeys(candidate_values):
             if isinstance(obj, InstanceObject):
                 owner_name = getattr(obj.class_obj.ir, "get_qualname", lambda: "")()
                 short_name = owner_name.rsplit(".", 1)[-1]
@@ -5470,111 +5753,7 @@ class PointerSolver:
                         )
                     ]
                     if factory_values:
-                        for factory in factory_values:
-                            factory_name = getattr(factory, "builtin_name", None)
-                            factory_name = factory_name or getattr(factory, "function_name", None)
-                            object_type = {
-                                "list": (ListObject, AllocKind.LIST),
-                                "dict": (DictObject, AllocKind.DICT),
-                                "set": (SetObject, AllocKind.SET),
-                                "tuple": (TupleObject, AllocKind.TUPLE),
-                                "frozenset": (SetObject, AllocKind.SET),
-                            }.get(factory_name or "")
-                            if object_type is not None:
-                                obj_type, alloc_kind = object_type
-                                defaults.append(
-                                    obj_type(
-                                        instance_ctx,
-                                        AllocSite(
-                                            f"<dataclass-factory:{stable_token(class_obj)}:{name}>",
-                                            alloc_kind,
-                                        ),
-                                    )
-                                )
-                            elif (
-                                target_vars
-                                and target_scope is not None
-                                and isinstance(
-                                    factory,
-                                    (
-                                        FunctionObject,
-                                        MethodObject,
-                                        ClassObject,
-                                        InstanceObject,
-                                        NativeObject,
-                                    ),
-                                )
-                            ):
-                                call_key = (
-                                    "dataclass-factory-call",
-                                    class_obj,
-                                    name,
-                                    instance_obj,
-                                    factory,
-                                    tuple(target_vars),
-                                )
-                                if call_key not in self._scheduled_optional_calls:
-                                    self._scheduled_optional_calls.add(call_key)
-                                    call_ctx = target_scope.context
-                                    callee_var = Variable(
-                                        name=(
-                                            f"$dataclass_factory_fn@{stable_token(class_obj)}:{name}"
-                                            f"@{stable_token(instance_obj)}@{stable_token(factory)}"
-                                        ),
-                                        kind=VariableKind.TEMPORARY,
-                                    )
-                                    callee_ctx = state.get_variable(
-                                        target_scope, call_ctx, callee_var
-                                    )
-                                    self.handle_new_points_to(
-                                        callee_ctx,
-                                        target_scope,
-                                        PointsToSet.singleton(factory, arena=state.arena),
-                                    )
-                                    result_var = Variable(
-                                        name=(
-                                            f"$dataclass_factory_res@{stable_token(class_obj)}:{name}"
-                                            f"@{stable_token(instance_obj)}@{stable_token(factory)}"
-                                        ),
-                                        kind=VariableKind.TEMPORARY,
-                                    )
-                                    result_ctx = state.get_variable(
-                                        target_scope, call_ctx, result_var
-                                    )
-                                    for dst in target_vars:
-                                        state._add_var_points_flow(result_ctx, dst)
-                                    self.add_constraint(
-                                        target_scope,
-                                        call_ctx,
-                                        CallConstraint(
-                                            callee=callee_var,
-                                            args=(),
-                                            kwargs=(),
-                                            target=result_var,
-                                            call_site=CallSite(
-                                                statement=class_obj.ir,
-                                                scope_name=class_obj.ir.get_qualname(),
-                                                index=41,
-                                            ),
-                                        ),
-                                    )
-                            else:
-                                fallback_scope = target_scope or class_scope
-                                self.mark_semantic_incomplete(
-                                    variables=target_vars,
-                                    scopes=(
-                                        ()
-                                        if target_vars
-                                        else (
-                                            (fallback_scope,) if fallback_scope is not None else ()
-                                        )
-                                    ),
-                                    kind="dataclass_default",
-                                    message=(
-                                        f"dataclass field {name} default_factory " "was not modeled"
-                                    ),
-                                )
-                        continue
+                        _invoke_or_collect_factories(factory_values)
                     for default in state.get_points_to(default_field):
                         if (
                             isinstance(default, InstanceObject)
@@ -5754,28 +5933,31 @@ class PointerSolver:
                                 )
                             )
 
-                        def fill_initvar(
-                            name=name,
-                            spec=spec,
-                            temp_ctx=temp_ctx,
-                        ) -> None:
-                            values = self._dataclass_state_defaults(
-                                class_obj,
-                                name,
-                                spec,
-                                instance_ctx,
-                                target_vars=(temp_ctx,),
-                                target_scope=instance_scope,
-                                instance_obj=instance_obj,
-                                on_field_change=fill_initvar,
-                            )
-                            if values is not None:
-                                self.handle_new_points_to(temp_ctx, instance_scope, values)
+                        def _make_fill_initvar(
+                            field_name: str,
+                            field_spec: dict,
+                            target_ctx,
+                        ):
+                            def _fill_initvar() -> None:
+                                values = self._dataclass_state_defaults(
+                                    class_obj,
+                                    field_name,
+                                    field_spec,
+                                    instance_ctx,
+                                    target_vars=(target_ctx,),
+                                    target_scope=instance_scope,
+                                    instance_obj=instance_obj,
+                                    on_field_change=_fill_initvar,
+                                )
+                                if values is not None:
+                                    self.handle_new_points_to(target_ctx, instance_scope, values)
+
+                            return _fill_initvar
 
                         self.state.dependencies.subscribe(
                             ("dataclass-initvar", class_obj, name, instance_obj),
                             tuple(source_cells),
-                            fill_initvar,
+                            _make_fill_initvar(name, spec, temp_ctx),
                             run_initial=True,
                         )
                 continue
@@ -5820,35 +6002,38 @@ class PointerSolver:
                     )
                 )
 
-            def fill_default(
-                name=name,
-                spec=spec,
-                field_ctx=field_ctx,
-            ) -> None:
-                defaults = self._dataclass_state_defaults(
-                    class_obj,
-                    name,
-                    spec,
-                    instance_ctx,
-                    target_vars=(field_ctx,),
-                    target_scope=instance_scope,
-                    instance_obj=instance_obj,
-                    on_field_change=fill_default,
-                )
-                if defaults is None:
-                    return
-                temp = Variable(
-                    name=f"$dataclass_default@{stable_token(class_obj)}:{name}",
-                    kind=VariableKind.TEMPORARY,
-                )
-                temp_ctx = self.state.get_variable(instance_scope, instance_ctx, temp)
-                self.handle_new_points_to(temp_ctx, instance_scope, defaults)
-                self.state._add_var_points_flow(temp_ctx, field_ctx)
+            def _make_fill_default(
+                field_name: str,
+                field_spec: dict,
+                target_field_ctx,
+            ):
+                def _fill_default() -> None:
+                    defaults = self._dataclass_state_defaults(
+                        class_obj,
+                        field_name,
+                        field_spec,
+                        instance_ctx,
+                        target_vars=(target_field_ctx,),
+                        target_scope=instance_scope,
+                        instance_obj=instance_obj,
+                        on_field_change=_fill_default,
+                    )
+                    if defaults is None:
+                        return
+                    temp = Variable(
+                        name=f"$dataclass_default@{stable_token(class_obj)}:{field_name}",
+                        kind=VariableKind.TEMPORARY,
+                    )
+                    temp_ctx = self.state.get_variable(instance_scope, instance_ctx, temp)
+                    self.handle_new_points_to(temp_ctx, instance_scope, defaults)
+                    self.state._add_var_points_flow(temp_ctx, target_field_ctx)
+
+                return _fill_default
 
             self.state.dependencies.subscribe(
                 ("dataclass-default", class_obj, name, instance_obj),
                 tuple(source_cells),
-                fill_default,
+                _make_fill_default(name, spec, field_ctx),
                 run_initial=True,
             )
             if not source_cells and spec.get("init"):

@@ -26,6 +26,7 @@ from ..constraints import (
     StoreConstraint,
 )
 from ..variable import Variable, VariableKind
+from ..stable_key import stable_token
 from pyflow.analysis.alias.kcfa.ir.ir_statements import IRAssign
 
 if TYPE_CHECKING:
@@ -180,6 +181,23 @@ class ContainerProcessor(Processor):
         for base_obj in base_objects:
             if not isinstance(base_obj, (ListObject, TupleObject)):
                 continue
+            if isinstance(base_obj, ListObject):
+                state = solver.state
+
+                def fallback_elem(b_obj=base_obj) -> None:
+                    if state.is_list_length_mutated(b_obj):
+                        solver.add_constraint(
+                            scope,
+                            scope.context,
+                            LoadConstraint(c.base, elem(), c.target),
+                        )
+
+                state.dependencies.subscribe(
+                    ("load-neg-list-len", scope, scope.context, c, base_obj),
+                    (("list-length-mutated", base_obj),),
+                    fallback_elem,
+                    run_initial=True,
+                )
             length = self._literal_sequence_length(base_obj)
             if length is None or index_value < -length:
                 continue
@@ -264,11 +282,12 @@ class ContainerProcessor(Processor):
                         )
                     )
                     self._slice_alloc_sites[slice_key] = site_stmt
+                c_tok = stable_token((scope, scope.context, c.base, c.index, c.target))
                 slice_var = Variable(
-                    name=f"$slice_result@{id(c)}@{kind.value}", kind=VariableKind.TEMPORARY
+                    name=f"$slice_result@{c_tok}@{kind.value}", kind=VariableKind.TEMPORARY
                 )
                 slice_elem = Variable(
-                    name=f"$slice_elem@{id(c)}@{kind.value}", kind=VariableKind.TEMPORARY
+                    name=f"$slice_elem@{c_tok}@{kind.value}", kind=VariableKind.TEMPORARY
                 )
                 solver.add_constraint(
                     scope,
@@ -304,10 +323,11 @@ class ContainerProcessor(Processor):
             ):
                 self._installed_slice_ops.add(("load-subscr-str", scope, scope.context, c))
                 target_ctx = state.get_variable(scope, scope.context, c.target)
+                c_tok = stable_token((scope, scope.context, c.base, c.index, c.target))
                 str_obj = AbstractObject(
                     context=scope.context,
                     alloc_site=AllocSite(
-                        stmt=c.site if c.site is not None else f"<str-subscr:{id(c)}>",
+                        stmt=c.site if c.site is not None else f"<str-subscr:{c_tok}>",
                         kind=AllocKind.STRING,
                     ),
                 )
@@ -323,6 +343,7 @@ class ContainerProcessor(Processor):
             )
             if has_bytes_base:
                 target_ctx = state.get_variable(scope, scope.context, c.target)
+                c_tok = stable_token((scope, scope.context, c.base, c.index, c.target))
                 if (has_slice_index or non_slice_non_const) and (
                     "load-subscr-bytes-slice",
                     scope,
@@ -335,7 +356,7 @@ class ContainerProcessor(Processor):
                     bytes_obj = BuiltinInstanceObject(
                         context=scope.context,
                         alloc_site=AllocSite(
-                            stmt=c.site if c.site is not None else f"<bytes-subscr:{id(c)}>",
+                            stmt=c.site if c.site is not None else f"<bytes-subscr:{c_tok}>",
                             kind=AllocKind.OBJECT,
                         ),
                         builtin_type="bytes",
@@ -346,20 +367,24 @@ class ContainerProcessor(Processor):
                         PointsToSet.singleton(bytes_obj, arena=state.arena),
                     )
                 if (
-                    any(
+                    non_slice_non_const
+                    or any(
                         isinstance(idx.value, int) and not isinstance(idx.value, bool)
                         for idx in constant_indices
                     )
-                    and ("load-subscr-bytes-int", scope, scope.context, c)
-                    not in self._installed_slice_ops
-                ):
+                ) and (
+                    "load-subscr-bytes-int",
+                    scope,
+                    scope.context,
+                    c,
+                ) not in self._installed_slice_ops:
                     self._installed_slice_ops.add(
                         ("load-subscr-bytes-int", scope, scope.context, c)
                     )
                     int_obj = AbstractObject(
                         context=scope.context,
                         alloc_site=AllocSite(
-                            stmt=c.site if c.site is not None else f"<bytes-idx:{id(c)}>",
+                            stmt=c.site if c.site is not None else f"<bytes-idx:{c_tok}>",
                             kind=AllocKind.INTEGER,
                         ),
                     )
@@ -374,7 +399,10 @@ class ContainerProcessor(Processor):
             and idx.value < 0
             and any(
                 isinstance(base_obj, (ListObject, TupleObject))
-                and self._literal_sequence_length(base_obj) is None
+                and (
+                    self._literal_sequence_length(base_obj) is None
+                    or (isinstance(base_obj, ListObject) and state.is_list_length_mutated(base_obj))
+                )
                 for base_obj in base_objects
             )
             for idx in constant_indices
@@ -440,7 +468,8 @@ class ContainerProcessor(Processor):
             else:
                 unknown_index = True
         if has_slice_index:
-            slice_src = Variable(name=f"$slice_store_elem@{id(c)}", kind=VariableKind.TEMPORARY)
+            c_tok = stable_token((scope, scope.context, c.base, c.index, c.source))
+            slice_src = Variable(name=f"$slice_store_elem@{c_tok}", kind=VariableKind.TEMPORARY)
             solver.add_constraint(scope, scope.context, LoadConstraint(c.source, elem(), slice_src))
             solver.add_constraint(scope, scope.context, StoreConstraint(c.base, elem(), slice_src))
             solver.add_constraint(

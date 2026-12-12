@@ -1368,6 +1368,30 @@ class BuiltinAPIHandler:
 
     # ===== List Methods =====
 
+    def _mark_receiver_list_length_mutated(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        receiver_var: "Variable",
+        call: "CallConstraint",
+    ) -> None:
+        """Mark all current and future ``ListObject`` receivers as length-mutated."""
+        if self.state is None:
+            return
+        base_ctx_var = self.state.get_variable(scope, context, receiver_var)
+
+        def propagate() -> None:
+            for obj in self.state.get_points_to(base_ctx_var):
+                if isinstance(obj, ListObject):
+                    self.state.mark_list_length_mutated(obj)
+
+        self.state.dependencies.subscribe(
+            ("list-len-mutate", scope, context, call, receiver_var),
+            (base_ctx_var,),
+            propagate,
+            run_initial=True,
+        )
+
     def _handle_list_append(
         self,
         scope: "Scope",
@@ -1384,6 +1408,7 @@ class BuiltinAPIHandler:
         constraints = []
 
         if len(call.args) > 0 and method_obj.receiver_var:
+            self._mark_receiver_list_length_mutated(scope, context, method_obj.receiver_var, call)
             # Get the first argument (the item to append)
             item_var = call.args[0]
 
@@ -1426,6 +1451,7 @@ class BuiltinAPIHandler:
 
         # Similar to append, but loads from iterable
         if len(call.args) > 0 and method_obj.receiver_var:
+            self._mark_receiver_list_length_mutated(scope, context, method_obj.receiver_var, call)
             iterable_var = call.args[0]
             elem_var = self._make_temp_var("list_extend_elem", call)
             constraints.append(
@@ -1466,6 +1492,7 @@ class BuiltinAPIHandler:
         constraints = []
 
         if len(call.args) > 1 and method_obj.receiver_var:
+            self._mark_receiver_list_length_mutated(scope, context, method_obj.receiver_var, call)
             item_var = call.args[1]  # Second arg is the item
             # Add constraint to store item to receiver.elem()
             constraints.append(
@@ -1499,6 +1526,8 @@ class BuiltinAPIHandler:
         """
         constraints = []
 
+        if method_obj.receiver_var:
+            self._mark_receiver_list_length_mutated(scope, context, method_obj.receiver_var, call)
         if call.target and method_obj.receiver_var:
             if len(call.args) > 0:
                 index_var = call.args[0]
@@ -1878,8 +1907,10 @@ class BuiltinAPIHandler:
             return constraints
 
         container_type = self._infer_container_type(method_obj.receiver)
-        if container_type == "list" and len(call.args) > 0:
-            constraints.extend(self._demote_positional_list(call, method_obj.receiver_var))
+        if container_type == "list":
+            self._mark_receiver_list_length_mutated(scope, context, method_obj.receiver_var, call)
+            if len(call.args) > 0:
+                constraints.extend(self._demote_positional_list(call, method_obj.receiver_var))
         if not call.target:
             return constraints
         if container_type == "dict":
@@ -2053,7 +2084,7 @@ class BuiltinAPIHandler:
                                 )
 
                 self.state.dependencies.subscribe(
-                    ("dict-update-named-kwargs", scope, context, call),
+                    ("dict-update-named-kwargs", scope, context, call, recv_var),
                     (recv_ctx,),
                     sync_named_kwargs,
                     run_initial=True,
@@ -2146,6 +2177,7 @@ class BuiltinAPIHandler:
                                         scope,
                                         context,
                                         call,
+                                        recv_var,
                                         src_idx,
                                         src_obj,
                                     ),
@@ -2186,6 +2218,7 @@ class BuiltinAPIHandler:
                                             scope,
                                             context,
                                             call,
+                                            recv_var,
                                             src_idx,
                                             src_obj,
                                             dst_obj,
@@ -2212,7 +2245,7 @@ class BuiltinAPIHandler:
                                     )
 
                     self.state.dependencies.subscribe(
-                        ("dict-update-known-key-sources", scope, context, call, src_idx),
+                        ("dict-update-known-key-sources", scope, context, call, recv_var, src_idx),
                         (src_var_ctx, recv_ctx),
                         sync_known_keys,
                         run_initial=True,
@@ -2228,7 +2261,11 @@ class BuiltinAPIHandler:
                     )
 
             self._defer_on_source(
-                ("dict-update-source", scope, context, call, index), scope, context, source, emit
+                ("dict-update-source", scope, context, call, recv_var, index),
+                scope,
+                context,
+                source,
+                emit,
             )
 
         return constraints
@@ -5643,7 +5680,6 @@ class BuiltinAPIHandler:
                     const_strings.append(obj.value)
                 else:
                     emit_fallback()
-                    return
 
             const_seps: List[Optional[str]] = []
             for sep_obj in sep_objs:
@@ -5655,7 +5691,6 @@ class BuiltinAPIHandler:
                     const_seps.append(sep_obj.value)
                 else:
                     emit_fallback()
-                    return
 
             for text in dict.fromkeys(const_strings):
                 for sep in dict.fromkeys(const_seps):
@@ -5664,7 +5699,7 @@ class BuiltinAPIHandler:
                     parts = text.split(sep)
                     if len(parts) > 32:
                         emit_fallback()
-                        return
+                        continue
                     for idx, part in enumerate(parts):
                         if (idx, part) in emitted_parts:
                             continue

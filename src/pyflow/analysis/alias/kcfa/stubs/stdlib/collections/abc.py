@@ -3,6 +3,10 @@ class _ABCType:
     def __class_getitem__(cls, item):
         return cls
 
+    @classmethod
+    def __subclasshook__(cls, C):
+        return NotImplemented
+
 
 class Awaitable(_ABCType):
     pass

@@ -541,6 +541,7 @@ class PointerAnalysisState:
         #: fallback until a mutation introduces an elem-only value.
         self._precise_container_objects: Set["AbstractObject"] = set()
         self._precise_container_targets: Set["Ctx[Variable]"] = set()
+        self._length_mutated_lists: Set["AbstractObject"] = set()
         self._sequence_copy_sources: Dict[
             "AbstractObject", Tuple["Scope", "AbstractContext", "Variable", "Variable"]
         ] = {}
@@ -622,6 +623,15 @@ class PointerAnalysisState:
 
     def is_escaped(self, obj: "AbstractObject") -> bool:
         return obj in self._escaped_objects
+
+    def mark_list_length_mutated(self, obj: "AbstractObject") -> None:
+        """Record that ``obj`` had its length mutated, invalidating literal negative indexing."""
+        if obj not in self._length_mutated_lists:
+            self._length_mutated_lists.add(obj)
+            self.dependencies.notify_growth(("list-length-mutated", obj))
+
+    def is_list_length_mutated(self, obj: "AbstractObject") -> bool:
+        return obj in self._length_mutated_lists
 
     @property
     def semantic_events(self):
@@ -1550,8 +1560,45 @@ class PointerAnalysisState:
                 captured = self._heap.get_nonlocal_vars(func_obj).get(var.name)
                 if captured is not None:
                     return captured
+            cur = scope.parent
+            seen_scopes = set()
+            first_func: Optional["Scope"] = None
+            while cur is not None and cur not in seen_scopes:
+                seen_scopes.add(cur)
+                if cur is scope.module or isinstance(getattr(cur, "stmt", None), IRModule):
+                    break
+                cur_stmt = getattr(cur, "stmt", None)
+                if isinstance(cur_stmt, IRFunc):
+                    if first_func is None:
+                        first_func = cur
+                    if var.name in cur_stmt.get_global_vars():
+                        break
+                    for candidate_kind in (
+                        VariableKind.CELL,
+                        VariableKind.LOCAL,
+                        VariableKind.PARAMETER,
+                    ):
+                        found = self._get_variable_direct(
+                            cur, cur.context, var.name, candidate_kind
+                        )
+                        if found is not None:
+                            return found
+                    if self._ir_func_binds_name(cur_stmt, var.name):
+                        return self.get_variable(
+                            cur,
+                            cur.context,
+                            self._variable_factory.make_variable(var.name, VariableKind.LOCAL),
+                        )
+                cur = getattr(cur, "parent", None)
+            if first_func is not None:
+                return self.get_variable(
+                    first_func,
+                    first_func.context,
+                    self._variable_factory.make_variable(var.name, VariableKind.LOCAL),
+                )
             owner_scope = scope.parent
             owner_context = scope.parent.context
+            var_kind = VariableKind.LOCAL
         elif var_kind == VariableKind.CELL:
             from .object import FunctionObject, GeneratorObject, CoroutineObject
 
@@ -1564,16 +1611,6 @@ class PointerAnalysisState:
                 captured = self._heap.get_cell_vars(func_obj).get(var.name)
                 if captured is not None:
                     return captured
-                module_scope = getattr(func_obj.container_scope, "module", None) or scope.module
-                if module_scope is not None:
-                    module_global = self._get_variable_direct(
-                        module_scope,
-                        module_scope.context,
-                        var.name,
-                        VariableKind.GLOBAL,
-                    )
-                    if module_global is not None:
-                        return module_global
             owner_scope = scope.parent or scope
             owner_context = owner_scope.context if owner_scope else context
             cur = owner_scope
@@ -1581,6 +1618,9 @@ class PointerAnalysisState:
             while cur is not None and cur not in seen_scopes:
                 seen_scopes.add(cur)
                 if cur is scope.module or isinstance(getattr(cur, "stmt", None), IRModule):
+                    break
+                cur_stmt = getattr(cur, "stmt", None)
+                if isinstance(cur_stmt, IRFunc) and var.name in cur_stmt.get_global_vars():
                     break
                 for candidate_kind in (
                     VariableKind.CELL,
@@ -1590,26 +1630,24 @@ class PointerAnalysisState:
                     found = self._get_variable_direct(cur, cur.context, var.name, candidate_kind)
                     if found is not None:
                         return found
-                cur_stmt = getattr(cur, "stmt", None)
-                if isinstance(cur_stmt, IRFunc):
-                    if var.name in cur_stmt.get_global_vars():
-                        break
-                    if self._ir_func_binds_name(cur_stmt, var.name):
-                        return self.get_variable(
-                            cur,
-                            cur.context,
-                            self._variable_factory.make_variable(var.name, VariableKind.LOCAL),
-                        )
+                if isinstance(cur_stmt, IRFunc) and self._ir_func_binds_name(cur_stmt, var.name):
+                    return self.get_variable(
+                        cur,
+                        cur.context,
+                        self._variable_factory.make_variable(var.name, VariableKind.LOCAL),
+                    )
                 cur = getattr(cur, "parent", None)
-            if scope.module is not None:
-                module_global = self._get_variable_direct(
-                    scope.module,
-                    scope.module.context,
-                    var.name,
-                    VariableKind.GLOBAL,
+            module_scope = (
+                getattr(getattr(func_obj, "container_scope", None), "module", None)
+                if isinstance(func_obj, FunctionObject)
+                else None
+            ) or scope.module
+            if module_scope is not None:
+                return self.get_variable(
+                    module_scope,
+                    module_scope.context,
+                    self._variable_factory.make_variable(var.name, VariableKind.GLOBAL),
                 )
-                if module_global is not None:
-                    return module_global
         else:
             owner_scope = scope
             owner_context = context
