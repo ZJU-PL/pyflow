@@ -413,7 +413,7 @@ Options:
 - ``--project-root PATH``: kcfa only; project source root for imports
   (default: inferred from the entry file)
 - ``--max-iterations N``: kcfa only; solver work-item budget
-  (default: 500000)
+  (default: 10000000)
 - ``--max-points-to-size N``: kcfa only; widen points-to sets at this size
   (default: 200; widened queries are reported incomplete)
 - ``--max-seconds N``: Time budget across all files (default: 30); exhaustion
