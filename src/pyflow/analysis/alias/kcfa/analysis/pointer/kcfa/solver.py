@@ -989,6 +989,24 @@ class PointerSolver:
         bases = attribute_bases.get(constraint.callee.name)
         return bool(bases) and bool(bases & super_names)
 
+    def _dead_guarded_derived_targets(
+        self, constraints: List[Tuple["Scope", "Constraint"]]
+    ) -> Set[Tuple["Scope", "Variable"]]:
+        """Index variables populated by one-step attribute/copy from dead vars."""
+        dead_vars = self._dead_guarded_vars
+        if not dead_vars:
+            return set()
+        derived: Set[Tuple[Scope, Variable]] = set()
+        get_var = self.state.get_variable
+        for sc, c in constraints:
+            if isinstance(c, AttrReadConstraint):
+                if get_var(sc, sc.context, c.base) in dead_vars:
+                    derived.add((sc, c.target))
+            elif isinstance(c, CopyConstraint):
+                if get_var(sc, sc.context, c.source) in dead_vars:
+                    derived.add((sc, c.target))
+        return derived
+
     def _is_guard_pruned_callee(
         self, scope: "Scope", constraint: "CallConstraint", callee: Ctx[Any]
     ) -> bool:
@@ -997,18 +1015,9 @@ class PointerSolver:
             return False
         if callee in self._dead_guarded_vars:
             return True
-        for sc, c in self.state.constraints.all():
-            if sc is not scope:
-                continue
-            if isinstance(c, AttrReadConstraint) and c.target == constraint.callee:
-                base_ctx = self.state.get_variable(scope, scope.context, c.base)
-                if base_ctx in self._dead_guarded_vars:
-                    return True
-            elif isinstance(c, CopyConstraint) and c.target == constraint.callee:
-                src_ctx = self.state.get_variable(scope, scope.context, c.source)
-                if src_ctx in self._dead_guarded_vars:
-                    return True
-        return False
+        return (scope, constraint.callee) in self._dead_guarded_derived_targets(
+            self.state.constraints.all()
+        )
 
     def _record_empty_callees(self) -> None:
         """Make unresolved calls fail-visible after the points-to fixpoint."""
@@ -1016,6 +1025,8 @@ class PointerSolver:
         super_names = self._super_bound_variable_names()
         attribute_bases = self._attribute_base_names()
         constraints = self.state.constraints.all()
+        dead_derived_targets = self._dead_guarded_derived_targets(constraints)
+        dead_guarded_vars = self._dead_guarded_vars
         callable_sites = self._sites_with_callable_targets(constraints)
         for scope, constraint in constraints:
             if (scope, constraint) in self._summarized_constraints:
@@ -1038,7 +1049,9 @@ class PointerSolver:
             callee = self.state.get_variable(scope, scope.context, constraint.callee)
             if not self.state.get_points_to(callee).is_empty():
                 continue
-            if self._is_guard_pruned_callee(scope, constraint, callee):
+            if dead_guarded_vars and (
+                callee in dead_guarded_vars or (scope, constraint.callee) in dead_derived_targets
+            ):
                 continue
             key = (scope, constraint)
             if key in seen:
@@ -3351,6 +3364,8 @@ class PointerSolver:
             if existing is not None:
                 return existing
 
+        is_summary_solver = getattr(self, "_is_summary_solver", False)
+
         mod_obj = summary.canonical_module_obj
         if mod_obj is None:
             empty_ctx = self.context_selector.empty_context() if self.context_selector else context
@@ -3395,7 +3410,24 @@ class PointerSolver:
             return mod_obj
         self._hydrated_scc_ids.add(payload.scc_uid)
 
-        is_summary_solver = getattr(self, "_is_summary_solver", False)
+        self._hydrate_scc_payload(
+            payload,
+            summary=summary,
+            module_ir=module_ir,
+            is_summary_solver=is_summary_solver,
+            handle_closability=True,
+        )
+        return mod_obj
+
+    def _hydrate_scc_payload(
+        self,
+        payload,
+        *,
+        summary,
+        module_ir,
+        is_summary_solver: bool,
+        handle_closability: bool,
+    ) -> None:
         track_hydrated = is_summary_solver
         state = self.state
         arena = state.arena
@@ -3420,7 +3452,7 @@ class PointerSolver:
                 for k, obj in payload.heap_objects.items():
                     if k not in heap_objs:
                         heap_objs[k] = obj
-            if track_hydrated:
+            if track_hydrated and state._heap._dirty_obj_keys is None:
                 self._hydrated_heap_keys.update(payload.heap_objects)
 
         if payload.internal_scopes:
@@ -3445,7 +3477,7 @@ class PointerSolver:
 
         if payload.ssa_live_bindings:
             ssa_live_map.update(payload.ssa_live_bindings)
-            if track_hydrated:
+            if track_hydrated and state._dirty_ssa_live_keys is None:
                 self._hydrated_ssa_live_keys.update(payload.ssa_live_bindings)
 
         for fn_obj, vars_map in payload.cell_vars.items():
@@ -3481,7 +3513,7 @@ class PointerSolver:
                         field_ctx_cache[pair] = payload.field_ctx_cache_entries.get(pair) or Ctx(
                             pair[0].context, None, fa
                         )
-            if track_hydrated:
+            if track_hydrated and state._dirty_field_access_keys is None:
                 self._hydrated_field_access_keys.update(payload.field_accesses)
 
         if payload.field_presence:
@@ -3551,6 +3583,8 @@ class PointerSolver:
             state._effective_base_sequences[key_pair].update(seqs)
             if track_hydrated:
                 self._hydrated_effective_bases[key_pair].update(seqs)
+        if payload.effective_base_sequences:
+            state._builtin_base_name_cache.clear()
 
         for cls_obj, slots in payload.class_slots.items():
             state._class_slots[cls_obj] = slots
@@ -3605,8 +3639,6 @@ class PointerSolver:
                 existing_bucket = heap_regs.get(reg_bucket_key)
                 if existing_bucket is None:
                     heap_regs[reg_bucket_key] = dict(reg_entries)
-                elif existing_bucket.keys().isdisjoint(reg_entries):
-                    existing_bucket.update(reg_entries)
                 else:
                     for reg_name_key, cvar in reg_entries.items():
                         if reg_name_key not in existing_bucket:
@@ -3659,12 +3691,7 @@ class PointerSolver:
             if can_bulk:
                 env.update(items)
                 if track_hydrated:
-                    if baseline_pts_map.keys().isdisjoint(items):
-                        baseline_pts_map.update(items)
-                    else:
-                        for cvar, pts in items.items():
-                            prev_h = baseline_pts_map.get(cvar)
-                            baseline_pts_map[cvar] = pts if prev_h is None else prev_h.union(pts)
+                    baseline_pts_map.update(items)
                 continue
 
             for cvar, pts in items.items():
@@ -3805,27 +3832,26 @@ class PointerSolver:
         if not payload.frontend_complete:
             self.mark_frontend_incomplete()
 
-        if not payload.fixpoint_complete:
-            if not is_summary_solver:
-                budget_msg = (
-                    f"module summary for {summary.module_name} did not converge "
-                    "within summary budget"
-                )
-                self.mark_semantic_incomplete(
-                    variables=tuple(payload.incomplete_budget_vars),
-                    scopes=tuple(payload.all_scopes),
-                    kind=UnknownKind.SOLVER_BUDGET.value,
-                    message=budget_msg,
-                )
-            if module_ir is not None:
-                self._non_closable_modules.add(module_ir)
-            for scc_mod_obj in payload.internal_scopes:
-                if isinstance(scc_mod_obj, ModuleObject):
-                    self._non_closable_modules.add(scc_mod_obj.ir)
-        else:
-            self._closed_function_summaries.update(payload.closed_functions)
-
-        return mod_obj
+        if handle_closability:
+            if not payload.fixpoint_complete:
+                if not is_summary_solver:
+                    budget_msg = (
+                        f"module summary for {summary.module_name} did not converge "
+                        "within summary budget"
+                    )
+                    self.mark_semantic_incomplete(
+                        variables=tuple(payload.incomplete_budget_vars),
+                        scopes=tuple(payload.all_scopes),
+                        kind=UnknownKind.SOLVER_BUDGET.value,
+                        message=budget_msg,
+                    )
+                if module_ir is not None:
+                    self._non_closable_modules.add(module_ir)
+                for scc_mod_obj in payload.internal_scopes:
+                    if isinstance(scc_mod_obj, ModuleObject):
+                        self._non_closable_modules.add(scc_mod_obj.ir)
+            else:
+                self._closed_function_summaries.update(payload.closed_functions)
 
     def materialize_module(
         self,

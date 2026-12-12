@@ -11,6 +11,9 @@ from pathlib import Path
 
 from pyflow.analysis.alias.flow_sensitive import HeapAnalysis
 from pyflow.analysis.alias.kcfa import PointerAnalysis
+from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.config import (
+    DEFAULT_MAX_ITERATIONS,
+)
 from pyflow.cli.analysis_budget import (
     AnalysisBudgetExceeded,
     analysis_time_budget,
@@ -91,7 +94,10 @@ def add_alias_parser(subparsers):
         "--max-iterations",
         type=_positive_int,
         default=None,
-        help=("kcfa engine only: solver work-item budget " "(default: backend default, 500000)"),
+        help=(
+            "kcfa engine only: solver work-item budget "
+            f"(default: backend default, {DEFAULT_MAX_ITERATIONS})"
+        ),
     )
     parser.add_argument(
         "--max-points-to-size",

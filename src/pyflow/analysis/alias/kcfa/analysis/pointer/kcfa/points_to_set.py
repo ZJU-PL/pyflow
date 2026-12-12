@@ -424,11 +424,17 @@ class PointsToSet:
         return self.bind_to_holder(bind_class, holder)
 
     def union(self, other: "PointsToSet") -> "PointsToSet":
+        if self is other:
+            return self
         arena = self.arena
         other_arena = other.arena
         if arena is other_arena:
             if arena is None:
                 return _EMPTY_PTS
+            if not (other.objs_mask or other.classmethods_mask or other.instancemethods_mask):
+                return self
+            if not (self.objs_mask or self.classmethods_mask or self.instancemethods_mask):
+                return other
             left = self
             right = other
         elif arena is not None:
@@ -519,6 +525,12 @@ class PointsToSet:
         return bool(mask & (1 << object_id))
 
     def __sub__(self, other: "PointsToSet") -> "PointsToSet":
+        if not (self.objs_mask or self.classmethods_mask or self.instancemethods_mask):
+            return self
+        if self is other:
+            return _EMPTY_PTS if self.arena is None else PointsToSet.empty(self.arena)
+        if not (other.objs_mask or other.classmethods_mask or other.instancemethods_mask):
+            return self
         arena = self.arena
         other_arena = other.arena
         if arena is other_arena:

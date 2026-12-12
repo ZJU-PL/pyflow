@@ -317,6 +317,11 @@ def solve_dependency_scc(
     )
     sub_state._pointer_flow_graph = PointerFlowGraph()
     sub_state._dirty_env_keys = set()
+    sub_state._heap._dirty_obj_keys = set()
+    sub_state._dirty_field_access_keys = set()
+    sub_state._dirty_field_presence_keys = set()
+    sub_state._dirty_internal_scope_keys = set()
+    sub_state._dirty_ssa_live_keys = set()
     sub_class_hierarchy = ClassHierarchyManager()
     sub_builtin_manager = BuiltinSummaryManager(sub_config)
     sub_call_service = PythonCallService()
@@ -529,36 +534,51 @@ def extract_scc_summaries(
                 if super_mask and (delta.objs_mask & super_mask):
                     payload_super_vars.add(key_var)
 
-    heap_objects = (
-        {
+    if sub_state._heap._dirty_obj_keys is not None:
+        heap_objects = {
+            k: sub_state._heap.objects[k]
+            for k in sub_state._heap._dirty_obj_keys
+            if k not in sub_solver._hydrated_heap_keys and k in sub_state._heap.objects
+        }
+    elif len(sub_state._heap.objects) > len(sub_solver._hydrated_heap_keys):
+        heap_objects = {
             k: obj
             for k, obj in sub_state._heap.objects.items()
             if k not in sub_solver._hydrated_heap_keys
         }
-        if len(sub_state._heap.objects) > len(sub_solver._hydrated_heap_keys)
-        else {}
-    )
-    field_accesses = (
-        {
+    else:
+        heap_objects = {}
+    if sub_state._dirty_field_access_keys is not None:
+        field_accesses = {
+            k: sub_state._field_accesses[k]
+            for k in sub_state._dirty_field_access_keys
+            if k not in sub_solver._hydrated_field_access_keys and k in sub_state._field_accesses
+        }
+    elif len(sub_state._field_accesses) > len(sub_solver._hydrated_field_access_keys):
+        field_accesses = {
             k: fa
             for k, fa in sub_state._field_accesses.items()
             if k not in sub_solver._hydrated_field_access_keys
         }
-        if len(sub_state._field_accesses) > len(sub_solver._hydrated_field_access_keys)
-        else {}
-    )
+    else:
+        field_accesses = {}
     field_ctx_cache_entries = {
         pair: Ctx(pair[0].context, None, fa) for pair, fa in field_accesses.items()
     }
-    field_presence = (
-        {
+    if sub_state._dirty_field_presence_keys is not None:
+        field_presence = {
+            k: sub_state._field_presence[k]
+            for k in sub_state._dirty_field_presence_keys
+            if k not in sub_solver._hydrated_field_presence_keys and k in sub_state._field_presence
+        }
+    elif len(sub_state._field_presence) > len(sub_solver._hydrated_field_presence_keys):
+        field_presence = {
             k: v
             for k, v in sub_state._field_presence.items()
             if k not in sub_solver._hydrated_field_presence_keys
         }
-        if len(sub_state._field_presence) > len(sub_solver._hydrated_field_presence_keys)
-        else {}
-    )
+    else:
+        field_presence = {}
     dynamic_attr_written = frozenset(
         sub_state._dynamic_attr_written - sub_solver._hydrated_dynamic_attr_written
     )
@@ -578,15 +598,20 @@ def extract_scc_summaries(
         diff = set(indices) - sub_solver._hydrated_sequence_copy_indices.get(seq_obj, set())
         if diff:
             sequence_copy_indices[seq_obj] = frozenset(diff)
-    internal_scopes = (
-        {
+    if sub_state._dirty_internal_scope_keys is not None:
+        internal_scopes = {
+            k: sub_state._internal_scope[k]
+            for k in sub_state._dirty_internal_scope_keys
+            if k not in sub_solver._hydrated_internal_scope_keys and k in sub_state._internal_scope
+        }
+    elif len(sub_state._internal_scope) > len(sub_solver._hydrated_internal_scope_keys):
+        internal_scopes = {
             k: v
             for k, v in sub_state._internal_scope.items()
             if k not in sub_solver._hydrated_internal_scope_keys
         }
-        if len(sub_state._internal_scope) > len(sub_solver._hydrated_internal_scope_keys)
-        else {}
-    )
+    else:
+        internal_scopes = {}
     obj_scopes = (
         {
             k: v
@@ -647,15 +672,20 @@ def extract_scc_summaries(
         if diff:
             dataclass_field_names[cls_obj] = frozenset(diff)
 
-    ssa_live_bindings = (
-        {
+    if sub_state._dirty_ssa_live_keys is not None:
+        ssa_live_bindings = {
+            k: sub_state._ssa_live_bindings[k]
+            for k in sub_state._dirty_ssa_live_keys
+            if k not in sub_solver._hydrated_ssa_live_keys and k in sub_state._ssa_live_bindings
+        }
+    elif len(sub_state._ssa_live_bindings) > len(sub_solver._hydrated_ssa_live_keys):
+        ssa_live_bindings = {
             k: v
             for k, v in sub_state._ssa_live_bindings.items()
             if k not in sub_solver._hydrated_ssa_live_keys
         }
-        if len(sub_state._ssa_live_bindings) > len(sub_solver._hydrated_ssa_live_keys)
-        else {}
-    )
+    else:
+        ssa_live_bindings = {}
 
     escaped_objects = frozenset(sub_state._escaped_objects - sub_solver._hydrated_escaped)
     raw_call_edges = sub_state.call_graph.get_edges()
@@ -875,30 +905,34 @@ def extract_scc_summaries(
         classes: Dict[str, ClassSummary] = {}
         visible_allocs: Set[AllocSite] = set()
 
-        for key_var, pts in sub_state._env.items():
-            if type(key_var) is not Ctx or key_var.scope != mod_scope:
-                continue
-            content = key_var.content
-            if not isinstance(content, Variable) or content.kind is not VariableKind.GLOBAL:
-                continue
-            if getattr(content, "ssa_version", None) is not None:
-                continue
-            if pts.is_empty():
-                continue
-            exports[content.name] = pts
-            for obj in pts:
-                visible_allocs.add(obj.alloc_site)
-                if obj.alloc_site.kind == AllocKind.FUNCTION and content.name not in functions:
-                    fn_ir = obj.alloc_site.stmt
-                    functions[content.name] = closed_functions.get(
-                        fn_ir,
-                        FunctionSummary(name=content.name, func_ir=fn_ir),
-                    )
-                elif obj.alloc_site.kind == AllocKind.CLASS and content.name not in classes:
-                    classes[content.name] = ClassSummary(
-                        name=content.name,
-                        alloc_site=obj.alloc_site,
-                    )
+        global_bucket = sub_state._heap.heap.get((mod_scope,))
+        if global_bucket:
+            sub_env = sub_state._env
+            for reg_name_key, key_var in global_bucket.items():
+                if type(reg_name_key) is not str or key_var.scope != mod_scope:
+                    continue
+                content = key_var.content
+                if not isinstance(content, Variable) or content.kind is not VariableKind.GLOBAL:
+                    continue
+                if getattr(content, "ssa_version", None) is not None:
+                    continue
+                pts = sub_env.get(key_var)
+                if pts is None or pts.is_empty():
+                    continue
+                exports[content.name] = pts
+                for obj in pts:
+                    visible_allocs.add(obj.alloc_site)
+                    if obj.alloc_site.kind == AllocKind.FUNCTION and content.name not in functions:
+                        fn_ir = obj.alloc_site.stmt
+                        functions[content.name] = closed_functions.get(
+                            fn_ir,
+                            FunctionSummary(name=content.name, func_ir=fn_ir),
+                        )
+                    elif obj.alloc_site.kind == AllocKind.CLASS and content.name not in classes:
+                        classes[content.name] = ClassSummary(
+                            name=content.name,
+                            alloc_site=obj.alloc_site,
+                        )
 
         summaries[mod_ir] = ModuleSummary(
             module_name=mod_ir.get_qualname(),

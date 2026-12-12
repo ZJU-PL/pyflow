@@ -636,18 +636,24 @@ def build_ssa_scope_plan(
     if not statements or not isinstance(scope, (IRFunc, IRModule)):
         return None
 
+    stmt_loads_cache: List[Set[str]] = []
+    stmt_stores_cache: List[Set[str]] = []
     for stmt in statements:
+        loads = _statement_loads(stmt, scope, include_exprs=True)
         if (
             (isinstance(stmt, IRCall) and stmt.func_name in _DYNAMIC_NAMESPACE_BUILTINS)
-            or (_statement_loads(stmt, scope) & _DYNAMIC_NAMESPACE_BUILTINS)
+            or (loads & _DYNAMIC_NAMESPACE_BUILTINS)
             or (isinstance(stmt, IRLoadAttr) and stmt.get_attr() in _DYNAMIC_NAMESPACE_BUILTINS)
         ):
             return None
+        stores = _statement_stores(stmt, scope, scope_manager)
+        stmt_loads_cache.append(loads)
+        stmt_stores_cache.append(stores)
 
     is_module = isinstance(scope, IRModule)
     candidate_names: Set[str] = set()
-    for stmt in statements:
-        candidate_names.update(_statement_stores(stmt, scope, scope_manager))
+    for stores in stmt_stores_cache:
+        candidate_names.update(stores)
     if isinstance(scope, IRFunc):
         candidate_names.update(scope.get_arg_names())
         excluded = (
@@ -694,8 +700,8 @@ def build_ssa_scope_plan(
     for blk in rpo_blocks:
         defined_in_blk: Set[str] = set()
         for stmt_idx, stmt in blk.stmts:
-            loads = _statement_loads(stmt, scope, include_exprs=True)
-            stores = _statement_stores(stmt, scope, scope_manager)
+            loads = stmt_loads_cache[stmt_idx]
+            stores = stmt_stores_cache[stmt_idx]
             raw_rpo_stmts_loads[stmt_idx] = loads
             raw_rpo_stmts_stores[stmt_idx] = stores
             for name in loads:

@@ -89,24 +89,6 @@ class PythonCallService(Processor):
         self._applied_default_metaclass_calls = set()
         self._installed_thread_runs = set()
 
-    def handle_new_constraint(
-        self,
-        solver: "PointerSolver",
-        scope: "Scope",
-        constraint: "Constraint",
-    ) -> bool:
-        return False
-
-    def handle_constraint(
-        self,
-        solver: "PointerSolver",
-        target: "Ctx[Any]",
-        scope: "Scope",
-        constraint: "Constraint",
-        pts: "PointsToSet",
-    ) -> bool:
-        return False
-
     def handle_call(
         self,
         solver: "PointerSolver",

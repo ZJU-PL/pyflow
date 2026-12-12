@@ -17,6 +17,7 @@ from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.type_ref import TypeRefKin
 from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.config import (
     Config,
     DEFAULT_MAX_ITERATIONS,
+    DEFAULT_SUMMARY_MAX_ITERATIONS,
 )
 from pyflow.analysis.alias.kcfa.analysis.dataflow.driver import (
     DataflowAnalysisDriver,
@@ -323,11 +324,14 @@ first = error.args[0]
 
     def test_config_from_empty_dict_uses_dataclass_defaults(self) -> None:
         assert Config.from_dict({}) == Config()
-        assert Config().max_iterations == DEFAULT_MAX_ITERATIONS == 500_000
+        assert Config().max_iterations == DEFAULT_MAX_ITERATIONS == 10_000_000
+        assert Config().summary_max_iterations == DEFAULT_SUMMARY_MAX_ITERATIONS == 2_000_000
         assert Config().max_import_depth == -1
 
     def test_public_pointer_analysis_uses_shared_default_solver_budget(self) -> None:
-        assert PointerAnalysis("pass")._max_iterations == DEFAULT_MAX_ITERATIONS
+        pa = PointerAnalysis("pass")
+        assert pa._max_iterations == DEFAULT_MAX_ITERATIONS
+        assert pa._summary_max_iterations == DEFAULT_SUMMARY_MAX_ITERATIONS
 
     def test_config_uses_k_when_policy_is_omitted_and_rejects_conflicts(self) -> None:
         assert Config.from_dict({"k": 3}).context_policy == "3-cfa"

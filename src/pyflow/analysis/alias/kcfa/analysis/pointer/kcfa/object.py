@@ -244,6 +244,7 @@ class AbstractObject:
     context: "AbstractContext"
     alloc_site: AllocSite
     _cached_hash: int = field(init=False, repr=False, compare=False)
+    _cached_identity: Tuple[Any, ...] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         # Include subclass identity (receiver, defining scope, class, etc.).
@@ -254,6 +255,7 @@ class AbstractObject:
         if compare_fields is None:
             compare_fields = _get_compare_fields(cls)
         identity = tuple(getattr(self, name) for name in compare_fields)
+        object.__setattr__(self, "_cached_identity", identity)
         object.__setattr__(self, "_cached_hash", hash(identity))
 
     def __hash__(self) -> int:
@@ -262,15 +264,11 @@ class AbstractObject:
     def __eq__(self, other: object) -> bool:
         if self is other:
             return True
-        cls = type(self)
-        if type(other) is not cls:
+        if type(other) is not type(self):
             return False
         if self._cached_hash != other._cached_hash:
             return False
-        for name in _get_compare_fields(cls):
-            if getattr(self, name) != getattr(other, name):
-                return False
-        return True
+        return self._cached_identity == other._cached_identity
 
     def __str__(self) -> str:
         """String representation showing site and context."""

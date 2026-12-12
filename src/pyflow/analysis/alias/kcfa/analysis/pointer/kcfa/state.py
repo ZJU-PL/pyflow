@@ -481,6 +481,9 @@ class Worklist:
         return len(self.items_list)
 
 
+_MISSING_CACHE = object()
+
+
 class PointerAnalysisState:
     """Unified analysis state container.
 
@@ -507,6 +510,7 @@ class PointerAnalysisState:
         self._empty_pts = PointsToSet.empty(self.arena)
         from .type_universe import TypeUniverse
 
+        self._builtin_base_name_cache: Dict[Any, Optional[str]] = {}
         self.types = TypeUniverse(self)
         self._env: Dict["Variable", PointsToSet] = {}
         self._heap = HeapModel()
@@ -568,6 +572,10 @@ class PointerAnalysisState:
         self._construction_inputs_sealed = False
         self._ssa_live_bindings: Dict[Tuple[Any, str], FrozenSet[Variable]] = {}
         self._dirty_env_keys: Optional[Set[Any]] = None
+        self._dirty_field_access_keys: Optional[Set[Any]] = None
+        self._dirty_field_presence_keys: Optional[Set[Any]] = None
+        self._dirty_internal_scope_keys: Optional[Set[Any]] = None
+        self._dirty_ssa_live_keys: Optional[Set[Any]] = None
         self._super_vars: Set[Any] = set()
         from .class_semantics import ClassSemantics
 
@@ -594,7 +602,10 @@ class PointerAnalysisState:
         self, ir_scope: Any, name: str, live_vars: Iterable[Variable]
     ) -> None:
         """Record final/live SSA variable versions for source-level queries."""
-        self._ssa_live_bindings[(ir_scope, name)] = frozenset(live_vars)
+        key = (ir_scope, name)
+        self._ssa_live_bindings[key] = frozenset(live_vars)
+        if self._dirty_ssa_live_keys is not None:
+            self._dirty_ssa_live_keys.add(key)
 
     def is_superseded_ssa_variable(self, ir_scope: Any, var: Any) -> bool:
         """Return True when ``var`` is a strongly-updated intermediate SSA version."""
@@ -649,6 +660,8 @@ class PointerAnalysisState:
 
     def set_internal_scope(self, obj, scope):
         self._internal_scope[obj] = scope
+        if self._dirty_internal_scope_keys is not None:
+            self._dirty_internal_scope_keys.add(obj)
 
     def get_internal_scope(self, obj) -> Scope:
         return self._internal_scope.get(obj, None)
@@ -901,8 +914,11 @@ class PointerAnalysisState:
         must_exist: bool = False,
     ) -> None:
         """Record a monotone may/must-exist fact for ``obj.field``."""
-        _, old_must = self._field_presence.get((obj, field), (False, False))
-        self._field_presence[(obj, field)] = (True, old_must or must_exist)
+        key_pair = (obj, field)
+        _, old_must = self._field_presence.get(key_pair, (False, False))
+        self._field_presence[key_pair] = (True, old_must or must_exist)
+        if self._dirty_field_presence_keys is not None:
+            self._dirty_field_presence_keys.add(key_pair)
 
     def get_attribute_presence(
         self,
@@ -1037,6 +1053,8 @@ class PointerAnalysisState:
 
     def notify_class_variants_growth(self, owner: "ClassObject") -> None:
         """Notify owner-specific and global class-hierarchy subscribers."""
+        self.types._user_mro_cache.pop(owner, None)
+        self._builtin_base_name_cache.pop(owner, None)
         self.dependencies.notify_growth(("class-variants", owner))
         self.dependencies.notify_growth(("class-variants-any",))
 
@@ -1149,6 +1167,7 @@ class PointerAnalysisState:
         if sequence in self._effective_base_sequences[key]:
             return False
         self._effective_base_sequences[key].add(sequence)
+        self._builtin_base_name_cache.clear()
 
         self._update_singleton_class_hierarchy(owner)
         self.refresh_class_variants(owner)
@@ -1260,30 +1279,44 @@ class PointerAnalysisState:
         """
         if class_obj is None:
             return None
+        cached = self._builtin_base_name_cache.get(class_obj, _MISSING_CACHE)
+        if cached is not _MISSING_CACHE:
+            return cached
+        result: Optional[str] = None
         for type_ref in self.types.mro(self.types.ref(class_obj)):
             if getattr(type_ref, "kind", None) is TypeRefKind.BUILTIN and (
                 type_ref.name in self.BUILTIN_METHOD_BASES
             ):
-                return type_ref.name
-        pending = [class_obj]
-        seen = set()
-        while pending:
-            cur = pending.pop(0)
-            if cur in seen:
-                continue
-            seen.add(cur)
-            for position in range(len(getattr(cur, "base_variables", ()) or ())):
-                for sequence in self._effective_base_sequences.get((cur, position), ()):
-                    for ref in sequence:
-                        if getattr(ref, "kind", None) is TypeRefKind.BUILTIN and (
-                            ref.name in self.BUILTIN_METHOD_BASES
-                        ):
-                            return ref.name
-                        if getattr(ref, "kind", None) is TypeRefKind.USER and isinstance(
-                            ref.target, ClassObject
-                        ):
-                            pending.append(ref.target)
-        return None
+                result = type_ref.name
+                break
+        if result is None:
+            pending = [class_obj]
+            seen = set()
+            while pending:
+                cur = pending.pop(0)
+                if cur in seen:
+                    continue
+                seen.add(cur)
+                for position in range(len(getattr(cur, "base_variables", ()) or ())):
+                    for sequence in self._effective_base_sequences.get((cur, position), ()):
+                        for ref in sequence:
+                            if getattr(ref, "kind", None) is TypeRefKind.BUILTIN and (
+                                ref.name in self.BUILTIN_METHOD_BASES
+                            ):
+                                result = ref.name
+                                break
+                            if getattr(ref, "kind", None) is TypeRefKind.USER and isinstance(
+                                ref.target, ClassObject
+                            ):
+                                pending.append(ref.target)
+                        if result is not None:
+                            break
+                    if result is not None:
+                        break
+                if result is not None:
+                    break
+        self._builtin_base_name_cache[class_obj] = result
+        return result
 
     def class_base_validity(
         self,
@@ -1427,6 +1460,8 @@ class PointerAnalysisState:
         key_pair = (obj, field)
         self._field_accesses[key_pair] = field_access
         self._field_ctx_cache[key_pair] = Ctx(obj.context, None, field_access)
+        if self._dirty_field_access_keys is not None:
+            self._dirty_field_access_keys.add(key_pair)
 
     @property
     def scope_manager(self) -> "ScopeManager":
@@ -1476,9 +1511,33 @@ class PointerAnalysisState:
     def get_variable(
         self, scope: "Scope", context: "AbstractContext", var: "Variable"
     ) -> "Ctx[Variable]":
+        var_kind = var.kind
+        var_name = var.name
+        ssa_version = var.ssa_version
+        if (
+            ssa_version is None
+            and var_kind in (VariableKind.LOCAL, VariableKind.PARAMETER, VariableKind.TEMPORARY)
+            and not var_name.startswith("$const")
+        ):
+            registers = self._heap.heap.get((context, scope))
+            if registers is not None:
+                cvar = registers.get(var_name)
+                if cvar is not None:
+                    return cvar
+            resolved_var = (
+                var
+                if type(var) is Variable
+                else self._variable_factory.make_variable(var_name, var_kind)
+            )
+            cvar = Ctx(context, scope, resolved_var)
+            if registers is None:
+                self._heap.heap[(context, scope)] = {var_name: cvar}
+            else:
+                registers[var_name] = cvar
+            return cvar
+
         owner_scope = scope
         owner_context = context
-        var_kind = getattr(var, "kind", VariableKind.LOCAL)
 
         if var_kind == VariableKind.GLOBAL:
             owner_scope = scope.module

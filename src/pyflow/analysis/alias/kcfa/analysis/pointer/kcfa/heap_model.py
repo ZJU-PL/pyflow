@@ -257,6 +257,7 @@ class HeapModel:
         self.heap = {}
         self.field_accesses = {}
         self.objects = {}
+        self._dirty_obj_keys: Optional[Set[Any]] = None
         self.cell_vars = {}
         self.global_vars = {}
         self.nonlocal_vars = {}
@@ -320,7 +321,10 @@ class HeapModel:
         self, scope: "Scope", context: "AbstractContext", c: "AllocSite", o: "AbstractObject"
     ):
         # print(f"New object: {o}")
-        self.objects[(scope, context, c.stmt, c.kind)] = o
+        key = (scope, context, c.stmt, c.kind)
+        self.objects[key] = o
+        if self._dirty_obj_keys is not None:
+            self._dirty_obj_keys.add(key)
 
     def get_obj(
         self, scope: "Scope", context: "AbstractContext", c: "AllocSite"

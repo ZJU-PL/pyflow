@@ -24,6 +24,10 @@ def _describe_uncached(value: Any) -> str:
     if isinstance(value, Enum):
         return f"{type(value).__qualname__}:{value.value}"
     if isinstance(value, ast.AST):
+        if isinstance(value, ast.Module):
+            body = getattr(value, "body", ())
+            head = _describe(body[0]) if body else ""
+            return _fold_description(f"Module:{len(body)}:{head}")
         lineno = getattr(value, "lineno", None)
         col = getattr(value, "col_offset", None)
         if lineno is not None and col is not None:
@@ -45,6 +49,10 @@ def _describe_uncached(value: Any) -> str:
         node = get_ast()
         get_qualname = getattr(value, "get_qualname", None)
         qualname = get_qualname() if callable(get_qualname) else None
+        if isinstance(node, ast.Module) and qualname is not None:
+            return _fold_description(
+                f"{type(value).__module__}.{type(value).__qualname__}:{qualname!r}"
+            )
         return _fold_description(
             f"{type(value).__module__}.{type(value).__qualname__}:"
             f"{qualname!r}:{_describe(node)}"

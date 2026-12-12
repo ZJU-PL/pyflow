@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Dict, Optional, Set, Tuple
 
 from .object import (
     AbstractObject,
@@ -58,10 +58,18 @@ class TypeUniverse:
 
     def __init__(self, state: "PointerAnalysisState") -> None:
         self._state = state
+        self._user_ref_cache: Dict[ClassObject, TypeRef] = {}
+        self._user_mro_cache: Dict[ClassObject, Tuple[TypeRef, ...]] = {}
+        self._builtin_mro_cache: Dict[str, Tuple[TypeRef, ...]] = {}
+        self._object_ref = TypeRef.builtin("object")
 
     def ref(self, obj: AbstractObject) -> TypeRef:
         if isinstance(obj, ClassObject):
-            return TypeRef.user(obj)
+            cached = self._user_ref_cache.get(obj)
+            if cached is None:
+                cached = TypeRef.user(obj)
+                self._user_ref_cache[obj] = cached
+            return cached
         if isinstance(obj, BuiltinClassObject):
             return TypeRef.builtin(obj.builtin_name, obj)
         if isinstance(obj, BuiltinFunctionObject):
@@ -86,25 +94,37 @@ class TypeUniverse:
 
     def mro(self, type_ref: TypeRef) -> Tuple[TypeRef, ...]:
         if type_ref.kind is TypeRefKind.USER and isinstance(type_ref.target, ClassObject):
-            variants = self._state.classes.variants(type_ref.target)
+            target = type_ref.target
+            cached = self._user_mro_cache.get(target)
+            if cached is not None:
+                return cached
+            variants = self._state.classes.variants(target)
             if variants:
                 # Callers needing alternative-sensitive behavior iterate the
                 # variants directly.  This merged view remains conservative.
                 refs = []
                 for variant in variants:
                     refs.extend(variant.mro)
-                return tuple(dict.fromkeys(refs))
+                result = tuple(dict.fromkeys(refs))
+                self._user_mro_cache[target] = result
+                return result
             hierarchy = self._state.class_hierarchy
             if hierarchy is not None:
                 try:
-                    return tuple(TypeRef.user(obj) for obj in hierarchy.get_mro(type_ref.target))
+                    return tuple(TypeRef.user(obj) for obj in hierarchy.get_mro(target))
                 except Exception:
                     pass
             return (type_ref,)
         if type_ref.kind is TypeRefKind.BUILTIN:
-            if type_ref.name == "object":
-                return (type_ref,)
-            return (type_ref, TypeRef.builtin("object"))
+            name = type_ref.name
+            if type_ref.target is None:
+                cached = self._builtin_mro_cache.get(name)
+                if cached is not None:
+                    return cached
+            result = (type_ref,) if name == "object" else (type_ref, self._object_ref)
+            if type_ref.target is None:
+                self._builtin_mro_cache[name] = result
+            return result
         return (type_ref,)
 
     def c3_mro_for_bases(self, bases: Tuple[TypeRef, ...]) -> Tuple[TypeRef, ...]:

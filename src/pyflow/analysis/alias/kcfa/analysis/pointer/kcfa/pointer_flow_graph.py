@@ -246,6 +246,9 @@ class SelectorNode(PointerFlowNode):
         return pts
 
 
+_EMPTY_EDGES = frozenset()
+
+
 class PointerFlowGraph:
     """Store and evaluate points-to inclusion edges.
 
@@ -291,40 +294,61 @@ class PointerFlowGraph:
         edge_flow = self._edge_object_flow
         debug_monitor = self._debug_monitor
         track_debug = bool(debug_monitor and debug_monitor.enabled and debug_monitor.track_pfg)
-        for succ_edge in edges:
-            succ_pts = succ_edge.flow_through(pts)
-            if succ_pts.is_empty():
-                continue
-            target = succ_edge.target
-            succ_pts = target.flow_through(succ_edge, succ_pts)
-            if succ_pts.is_empty():
-                continue
+        if debug_monitor is not None:
+            for succ_edge in edges:
+                succ_pts = succ_edge.flow_through(pts)
+                if succ_pts.is_empty():
+                    continue
+                target = succ_edge.target
+                succ_pts = target.flow_through(succ_edge, succ_pts)
+                if succ_pts.is_empty():
+                    continue
 
-            # Track edge activation
-            num_objects = len(succ_pts)
-            edge_counts[succ_edge] = edge_counts.get(succ_edge, 0) + 1
-            edge_flow[succ_edge] = edge_flow.get(succ_edge, 0) + num_objects
+                num_objects = len(succ_pts)
+                edge_counts[succ_edge] = edge_counts.get(succ_edge, 0) + 1
+                edge_flow[succ_edge] = edge_flow.get(succ_edge, 0) + num_objects
 
-            # Debug monitoring
-            if track_debug:
-                edge_id = self._edge_ids[succ_edge]
-                debug_monitor.record_pfg_edge_activated(edge_id, num_objects)
+                if track_debug:
+                    edge_id = self._edge_ids.get(succ_edge)
+                    if edge_id is None:
+                        edge_id = f"pfg-edge-{len(self._edge_ids)}"
+                        self._edge_ids[succ_edge] = edge_id
+                    debug_monitor.record_pfg_edge_activated(edge_id, num_objects)
 
-            result.append((target, succ_pts))
+                result.append((target, succ_pts))
+        else:
+            for succ_edge in edges:
+                succ_pts = succ_edge.flow_through(pts)
+                if succ_pts.is_empty():
+                    continue
+                target = succ_edge.target
+                succ_pts = target.flow_through(succ_edge, succ_pts)
+                if not succ_pts.is_empty():
+                    result.append((target, succ_pts))
         return result
 
     def add_edge(self, edge: PointerFlowEdge) -> bool:
         """Add ``edge`` and return whether it was new to the graph."""
-        if edge not in self.edges:
-            self.succs.setdefault(edge.source, {*()}).add(edge)
-            self.preds.setdefault(edge.target, {*()}).add(edge)
-            self.nodes.add(edge.source)
-            self.nodes.add(edge.target)
-            self.edges.add(edge)
-            self._edge_ids[edge] = f"pfg-edge-{len(self._edge_ids)}"
-            return True
-        else:
+        if edge in self.edges:
             return False
+        self.edges.add(edge)
+        src = edge.source
+        tgt = edge.target
+        succ_set = self.succs.get(src)
+        if succ_set is None:
+            self.succs[src] = {edge}
+        else:
+            succ_set.add(edge)
+        pred_set = self.preds.get(tgt)
+        if pred_set is None:
+            self.preds[tgt] = {edge}
+        else:
+            pred_set.add(edge)
+        self.nodes.add(src)
+        self.nodes.add(tgt)
+        if self._debug_monitor is not None:
+            self._edge_ids[edge] = f"pfg-edge-{len(self._edge_ids)}"
+        return True
 
     def flow_through_edge(self, edge: PointerFlowEdge, pts: "PointsToSet") -> "PointsToSet":
         """Apply both edge-level and target-node flow transformations."""
@@ -332,11 +356,11 @@ class PointerFlowGraph:
 
     def get_succs(self, var: PointerFlowNode) -> Set[PointerFlowEdge]:
         """Return outgoing edges for ``var``."""
-        return self.succs.get(var, {*()})
+        return self.succs.get(var, _EMPTY_EDGES)
 
     def get_preds(self, var: PointerFlowNode) -> Set[PointerFlowEdge]:
         """Return incoming edges for ``var``."""
-        return self.preds.get(var, {*()})
+        return self.preds.get(var, _EMPTY_EDGES)
 
     def get_nodes(self) -> Set[PointerFlowNode]:
         """Return all nodes currently present in the graph."""
