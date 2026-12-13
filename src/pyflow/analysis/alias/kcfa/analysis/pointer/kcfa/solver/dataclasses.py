@@ -8,7 +8,7 @@ from typing import Any, Dict, Optional, Set, Tuple, TYPE_CHECKING
 
 from pyflow.analysis.alias.kcfa.ir.ir_statements import IRAssign, IRCall, IRClass, IRCopy
 
-from ..constraints import AllocConstraint, CallConstraint, LoadConstraint
+from ..constraints import AllocConstraint, CallConstraint, LoadConstraint, StoreConstraint
 from ..context import AbstractContext, CallSite, Scope
 from ..heap_model import Field, attr, dict_keys, elem, elem_only, key
 from ..object import (
@@ -49,6 +49,15 @@ class _SolverDataclassesMixin:
             return False
         as_dict = callee.ir.get_qualname() == "dataclasses.asdict"
         target = self.state.get_variable(scope, context, call.target)
+        factory_kw_name = "dict_factory" if as_dict else "tuple_factory"
+        factory_var = None
+        if len(call.args) >= 2:
+            factory_var = call.args[1]
+        else:
+            for kw_name, kw_val in call.kwargs:
+                if kw_name == factory_kw_name:
+                    factory_var = kw_val
+                    break
         alloc_kind = AllocKind.DICT if as_dict else AllocKind.TUPLE
         obj = (DictObject if as_dict else TupleObject)(
             context, AllocSite(call.call_site.statement, alloc_kind)
@@ -56,9 +65,44 @@ class _SolverDataclassesMixin:
         self.handle_new_points_to(target, scope, PointsToSet.singleton(obj, arena=self.state.arena))
         self.state._precise_container_objects.add(obj)
 
+        factory_list_var = None
+        if factory_var is not None:
+            factory_list_name = (
+                f"$dataclass_factory_arg@{call.call_site.short_id()}@{stable_token(callee)}"
+            )
+            factory_list_var = self.variable_factory.make_variable(
+                factory_list_name, VariableKind.TEMPORARY
+            )
+            list_assign = IRAssign(
+                ast.Assign(
+                    targets=[ast.Name(id=factory_list_name, ctx=ast.Store())],
+                    value=ast.List(elts=[], ctx=ast.Load()),
+                )
+            )
+            self.add_constraint(
+                scope,
+                context,
+                AllocConstraint(
+                    target=factory_list_var,
+                    alloc_site=AllocSite.from_ir_node(list_assign, AllocKind.LIST),
+                ),
+            )
+            self.add_constraint(
+                scope,
+                context,
+                CallConstraint(
+                    callee=factory_var,
+                    args=(factory_list_var,),
+                    kwargs=(),
+                    target=call.target,
+                    call_site=call.call_site,
+                ),
+            )
+
         source_ctx = self.state.get_variable(scope, context, call.args[0])
         converted_nested: Dict[Tuple[bool, InstanceObject], AbstractObject] = {}
         populated_pairs: Set[Tuple[AbstractObject, InstanceObject]] = set()
+        factory_emitted: Set[Tuple[InstanceObject, str]] = set()
 
         def populate_instance(target_container: AbstractObject, instance: InstanceObject) -> None:
             pair = (target_container, instance)
@@ -139,6 +183,66 @@ class _SolverDataclassesMixin:
                     keys_field = self.state.get_field(scope, context, target_container, dict_keys())
                     key_ctx = self.state.get_variable(scope, context, key_var)
                     self.state._add_var_points_flow(key_ctx, keys_field)
+                    if (
+                        factory_list_var is not None
+                        and target_container is obj
+                        and (instance, name) not in factory_emitted
+                    ):
+                        factory_emitted.add((instance, name))
+                        pair_name = f"$dataclass_asdict_pair@{call.call_site.short_id()}@{stable_token(instance)}@{name}"
+                        pair_var = self.variable_factory.make_variable(
+                            pair_name, VariableKind.TEMPORARY
+                        )
+                        pair_assign = IRAssign(
+                            ast.Assign(
+                                targets=[ast.Name(id=pair_name, ctx=ast.Store())],
+                                value=ast.Tuple(elts=[], ctx=ast.Load()),
+                            )
+                        )
+                        val_var = self.variable_factory.make_variable(
+                            f"$dataclass_asdict_val@{call.call_site.short_id()}@{stable_token(instance)}@{name}",
+                            VariableKind.TEMPORARY,
+                        )
+                        val_ctx = self.state.get_variable(scope, context, val_var)
+                        self.state._add_var_points_flow(target_field, val_ctx)
+                        self.add_constraint(
+                            scope,
+                            context,
+                            AllocConstraint(
+                                target=pair_var,
+                                alloc_site=AllocSite.from_ir_node(pair_assign, AllocKind.TUPLE),
+                            ),
+                        )
+                        self.add_constraint(
+                            scope, context, StoreConstraint(pair_var, key(0), key_var)
+                        )
+                        self.add_constraint(
+                            scope, context, StoreConstraint(pair_var, key(1), val_var)
+                        )
+                        self.add_constraint(
+                            scope, context, StoreConstraint(pair_var, elem(), key_var)
+                        )
+                        self.add_constraint(
+                            scope, context, StoreConstraint(pair_var, elem(), val_var)
+                        )
+                        self.add_constraint(
+                            scope, context, StoreConstraint(factory_list_var, elem(), pair_var)
+                        )
+                elif (
+                    factory_list_var is not None
+                    and target_container is obj
+                    and (instance, name) not in factory_emitted
+                ):
+                    factory_emitted.add((instance, name))
+                    val_var = self.variable_factory.make_variable(
+                        f"$dataclass_astuple_val@{call.call_site.short_id()}@{stable_token(instance)}@{name}",
+                        VariableKind.TEMPORARY,
+                    )
+                    val_ctx = self.state.get_variable(scope, context, val_var)
+                    self.state._add_var_points_flow(target_field, val_ctx)
+                    self.add_constraint(
+                        scope, context, StoreConstraint(factory_list_var, elem(), val_var)
+                    )
 
         def populate() -> None:
             for instance in self.state.get_points_to(source_ctx):

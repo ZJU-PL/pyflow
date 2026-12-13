@@ -400,6 +400,14 @@ class _AssignmentsTranslationMixin:
                     rval.ops[0],
                 )
             )
+            if isinstance(rval.ops[0], ast.NotEq):
+                # In Python 3, ``a != b`` falls back to ``not (a == b)`` when
+                # ``__ne__`` is not overridden; dispatch ``__eq__`` into a
+                # throwaway variable so custom ``__eq__`` hooks are reached.
+                eq_fallback_var = self._make_variable(f"$ne_eq_fallback@{stable_token(stmt)}")
+                constraints.extend(
+                    self._translate_binary_op(left, right, eq_fallback_var, ast.Eq())
+                )
             if isinstance(rval.ops[0], (ast.In, ast.NotIn)):
                 # When ``__contains__`` is absent, Python falls back to
                 # iterating the container via ``__iter__`` (and ``__next__``).

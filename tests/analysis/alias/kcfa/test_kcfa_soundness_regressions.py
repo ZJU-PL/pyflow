@@ -5232,3 +5232,130 @@ out_ud = collections.UserDict({"k": TagUD()}).get("k")
     assert {ce for _, ce in results["fifo"].call_edges()} == {
         ce for _, ce in results["lifo"].call_edges()
     }
+
+
+def test_wave12_annotations_class_reassign_yield_from_throw_set_update_and_protocol_hooks() -> None:
+    """fn/cls __annotations__, inst.__class__ reassignment, yield-from throw, set.update(*iters), namedtuple match, != -> __eq__, bin/__index__, and asdict dict_factory."""
+    source = """
+import collections
+import dataclasses
+
+class TagFnAnn:
+    pass
+
+class TagClsAnn:
+    pass
+
+class TagReassign:
+    pass
+
+class TagYFThrow:
+    pass
+
+class TagSetUpd:
+    pass
+
+class TagNTMatch:
+    pass
+
+class TagDF:
+    pass
+
+def mark_ne_eq():
+    return True
+
+def mark_bin_index():
+    return 65
+
+def mark_dict_factory(pairs):
+    return dict(pairs)
+
+ann_fn_val = TagFnAnn()
+def annotated_fn(x: ann_fn_val):
+    return x
+out_fn_ann = annotated_fn.__annotations__["x"]
+
+ann_cls_val = TagClsAnn()
+class AnnotatedCls:
+    x: ann_cls_val
+out_cls_ann = AnnotatedCls.__annotations__["x"]
+
+class OldCls:
+    def get(self):
+        return None
+
+class NewCls:
+    def get(self):
+        return self.v
+
+inst = OldCls()
+inst.v = TagReassign()
+inst.__class__ = NewCls
+out_reassign = inst.get()
+
+def sub_gen():
+    try:
+        yield None
+    except ValueError as err:
+        yield err.args[0]
+
+def outer_gen():
+    yield from sub_gen()
+
+it = outer_gen()
+next(it)
+out_yf_throw = it.throw(ValueError(TagYFThrow()))
+
+s = set()
+s.update([None], [TagSetUpd()])
+out_set_upd = next(iter(s))
+
+NT = collections.namedtuple("NT", ["a", "b"])
+match NT(None, TagNTMatch()):
+    case NT(_, out_nt_match):
+        pass
+
+class EqOnly:
+    def __eq__(self, other):
+        return mark_ne_eq()
+
+_ne_ok = EqOnly() != EqOnly()
+
+class IdxObj:
+    def __index__(self):
+        return mark_bin_index()
+
+_bin_s = bin(IdxObj()) + oct(IdxObj()) + hex(IdxObj()) + chr(IdxObj())
+
+@dataclasses.dataclass
+class Rec:
+    v: object
+
+out_df = dataclasses.asdict(Rec(TagDF()), dict_factory=mark_dict_factory)["v"]
+"""
+    results = {
+        policy: PointerAnalysis(source, k=1, worklist_policy=policy).run()
+        for policy in ("fifo", "lifo")
+    }
+    expected = {
+        "out_fn_ann": "TagFnAnn()",
+        "out_cls_ann": "TagClsAnn()",
+        "out_reassign": "TagReassign()",
+        "out_yf_throw": "TagYFThrow()",
+        "out_set_upd": "TagSetUpd()",
+        "out_nt_match": "TagNTMatch()",
+        "out_df": "TagDF()",
+    }
+    for policy, res in results.items():
+        assert not [u for u in res.unknown_details() if u.get("kind") == "invalid_call"]
+        for var, tag in expected.items():
+            assert any(tag in o for o in res.points_to(var)), f"{policy}: {var} missing {tag}"
+        callees = {ce for _, ce in res.call_edges()}
+        for hook in ("fn mark_ne_eq(", "fn mark_bin_index(", "fn mark_dict_factory("):
+            assert any(hook in ce for ce in callees), (policy, hook, sorted(callees))
+    assert results["fifo"].complete == results["lifo"].complete
+    for var in expected:
+        assert _points(results["fifo"], var) == _points(results["lifo"], var)
+    assert {ce for _, ce in results["fifo"].call_edges()} == {
+        ce for _, ce in results["lifo"].call_edges()
+    }

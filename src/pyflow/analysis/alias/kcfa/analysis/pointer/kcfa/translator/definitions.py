@@ -69,6 +69,7 @@ class _DefinitionsTranslationMixin:
             else func_var
         )
         constraints.append(AllocConstraint(target=target_alloc_var, alloc_site=func_alloc))
+        constraints.extend(self._function_annotations(stmt, target_alloc_var))
 
         type_params = getattr(getattr(stmt, "stmt", None), "type_params", ())
         if type_params:
@@ -228,31 +229,84 @@ class _DefinitionsTranslationMixin:
 
         return func_var, constraints
 
-    def _class_annotations(self, ir_cls: "IRClass", class_var: "Variable") -> List["Constraint"]:
-        """Expose a class's annotated field names through ``__annotations__``.
+    def _annotation_value_var(
+        self,
+        annotation: Optional[ast.expr],
+        token: str,
+        index: int,
+        constraints: List["Constraint"],
+    ) -> "Variable":
+        """Resolve an annotation expression to its variable or synthetic allocation."""
+        if isinstance(annotation, ast.Name):
+            return self._make_variable(annotation.id)
+        value_name = f"$annotation_value@{token}@{index}"
+        value_var = self._make_variable(value_name)
+        if isinstance(annotation, ast.Constant):
+            value_stmt = IRAssign(
+                ast.Assign(
+                    targets=[ast.Name(id=value_name, ctx=ast.Store())],
+                    value=annotation,
+                )
+            )
+            constraints.append(
+                AllocConstraint(
+                    target=value_var,
+                    alloc_site=AllocSite.from_ir_node(value_stmt, AllocKind.CONSTANT),
+                )
+            )
+            return value_var
+        value_stmt = IRAssign(
+            ast.Assign(
+                targets=[ast.Name(id=value_name, ctx=ast.Store())],
+                value=ast.Constant(value=None),
+            )
+        )
+        constraints.append(
+            AllocConstraint(
+                target=value_var,
+                alloc_site=AllocSite.from_ir_node(value_stmt, AllocKind.UNKNOWN),
+            )
+        )
+        return value_var
 
-        ``dataclasses``, ``attrs`` and friends read ``cls.__annotations__`` to
-        discover fields; without it the dataclass stub generated an empty
-        ``__init__`` and every user dataclass lost its attributes.
-        """
-        body = getattr(getattr(ir_cls, "stmt", None), "body", ()) or ()
-        names = [
-            node.target.id
-            for node in body
-            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)
-        ]
-        if not names:
+    def _function_annotations(self, ir_fn: "IRFunc", func_var: "Variable") -> List["Constraint"]:
+        """Expose a function's parameter and return annotations through ``__annotations__``."""
+        fn_ast = getattr(ir_fn, "stmt", None)
+        if not isinstance(fn_ast, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return []
+        entries: List[Tuple[str, ast.expr]] = []
+        args_node = fn_ast.args
+        for arg in (
+            *(getattr(args_node, "posonlyargs", ()) or ()),
+            *args_node.args,
+            *args_node.kwonlyargs,
+        ):
+            if arg.annotation is not None:
+                entries.append((arg.arg, arg.annotation))
+        if args_node.vararg is not None and args_node.vararg.annotation is not None:
+            entries.append((args_node.vararg.arg, args_node.vararg.annotation))
+        if args_node.kwarg is not None and args_node.kwarg.annotation is not None:
+            entries.append((args_node.kwarg.arg, args_node.kwarg.annotation))
+        if fn_ast.returns is not None:
+            entries.append(("return", fn_ast.returns))
+        if not entries:
             return []
         constraints: List["Constraint"] = []
-        token = stable_token(ir_cls)
-        annotations_var = self._make_variable(f"$class_annotations@{token}")
+        token = f"fn_{stable_token(ir_fn)}"
+        annotations_var = self._make_variable(f"$func_annotations@{token}")
+        ann_site = IRAssign(
+            ast.Assign(
+                targets=[ast.Name(id=annotations_var.name, ctx=ast.Store())],
+                value=ast.Dict(keys=[], values=[]),
+            )
+        )
         constraints.append(
             AllocConstraint(
                 target=annotations_var,
-                alloc_site=AllocSite(stmt=ir_cls, kind=AllocKind.DICT),
+                alloc_site=AllocSite.from_ir_node(ann_site, AllocKind.DICT),
             )
         )
-        for index, name in enumerate(names):
+        for index, (name, ann_expr) in enumerate(entries):
             key_name = f"$annotation_key@{token}@{index}"
             key_var = self._make_variable(key_name)
             key_stmt = IRAssign(
@@ -270,20 +324,61 @@ class _DefinitionsTranslationMixin:
             constraints.append(
                 StoreConstraint(base=annotations_var, field=dict_keys(), source=key_var)
             )
-            value_name = f"$annotation_value@{token}@{index}"
-            value_var = self._make_variable(value_name)
-            value_stmt = IRAssign(
+            value_var = self._annotation_value_var(ann_expr, token, index, constraints)
+            constraints.append(
+                StoreConstraint(base=annotations_var, field=key(name), source=value_var)
+            )
+            constraints.append(
+                StoreConstraint(base=annotations_var, field=elem(), source=value_var)
+            )
+        constraints.append(
+            StoreConstraint(base=func_var, field=attr("__annotations__"), source=annotations_var)
+        )
+        return constraints
+
+    def _class_annotations(self, ir_cls: "IRClass", class_var: "Variable") -> List["Constraint"]:
+        """Expose a class's annotated field names and values through ``__annotations__``.
+
+        ``dataclasses``, ``attrs`` and friends read ``cls.__annotations__`` to
+        discover fields; without it the dataclass stub generated an empty
+        ``__init__`` and every user dataclass lost its attributes.
+        """
+        body = getattr(getattr(ir_cls, "stmt", None), "body", ()) or ()
+        entries = [
+            (node.target.id, node.annotation)
+            for node in body
+            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)
+        ]
+        if not entries:
+            return []
+        constraints: List["Constraint"] = []
+        token = stable_token(ir_cls)
+        annotations_var = self._make_variable(f"$class_annotations@{token}")
+        constraints.append(
+            AllocConstraint(
+                target=annotations_var,
+                alloc_site=AllocSite(stmt=ir_cls, kind=AllocKind.DICT),
+            )
+        )
+        for index, (name, ann_expr) in enumerate(entries):
+            key_name = f"$annotation_key@{token}@{index}"
+            key_var = self._make_variable(key_name)
+            key_stmt = IRAssign(
                 ast.Assign(
-                    targets=[ast.Name(id=value_name, ctx=ast.Store())],
-                    value=ast.Constant(value=None),
+                    targets=[ast.Name(id=key_name, ctx=ast.Store())],
+                    value=ast.Constant(value=name),
                 )
             )
             constraints.append(
                 AllocConstraint(
-                    target=value_var,
-                    alloc_site=AllocSite.from_ir_node(value_stmt, AllocKind.UNKNOWN),
+                    target=key_var,
+                    alloc_site=AllocSite.from_ir_node(key_stmt, AllocKind.CONSTANT),
                 )
             )
+            constraints.append(
+                StoreConstraint(base=annotations_var, field=dict_keys(), source=key_var)
+            )
+            value_var = self._annotation_value_var(ann_expr, token, index, constraints)
             constraints.append(
                 StoreConstraint(base=annotations_var, field=key(name), source=value_var)
             )

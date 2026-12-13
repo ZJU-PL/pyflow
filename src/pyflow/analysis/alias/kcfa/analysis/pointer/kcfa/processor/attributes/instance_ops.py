@@ -218,7 +218,35 @@ class _InstanceAttributeOpsMixin:
                     PointsToSet.singleton(class_obj, arena=state.arena),
                 )
             )
+            reassigned_cls_field = state.raw_field(scope, context, base_obj, attr("__class__"))
+            state._add_var_points_flow(reassigned_cls_field, target_ctx)
             return
+        reassigned_cls_field = state.raw_field(scope, context, base_obj, attr("__class__"))
+        seen_reassigned: set = set()
+
+        def sync_reassigned_class() -> None:
+            for cls_cand in state.get_points_to(reassigned_cls_field):
+                if (
+                    isinstance(cls_cand, ClassObject)
+                    and cls_cand != class_obj
+                    and cls_cand not in seen_reassigned
+                ):
+                    seen_reassigned.add(cls_cand)
+                    self._install_class_lookup(
+                        solver,
+                        scope,
+                        cls_cand,
+                        attr_field,
+                        target_ctx,
+                        instance_obj=base_obj,
+                    )
+
+        state.dependencies.subscribe(
+            ("instance-reassigned-class", scope, base_obj, attr_field, target_ctx),
+            (reassigned_cls_field,),
+            sync_reassigned_class,
+            run_initial=True,
+        )
         if attr_name == "__getitem__":
             # ``dict.__getitem__`` raises for a missing key; a dict subclass
             # that defines ``__missing__`` then calls it.  Add it as a second

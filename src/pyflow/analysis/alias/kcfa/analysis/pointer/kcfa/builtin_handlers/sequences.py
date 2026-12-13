@@ -1105,26 +1105,38 @@ class _SequenceBuiltinsMixin:
         call: "CallConstraint",
         method_obj: "BuiltinMethodObject",
     ) -> List["Constraint"]:
-        """Handle set.update(iterable)."""
-        constraints = []
+        """Handle ``set.update(*iterables)``."""
+        constraints: List["Constraint"] = []
 
-        if len(call.args) > 0 and method_obj.receiver_var:
-            iterable_var = call.args[0]
-            elem_var = self._make_temp_var("set_update_elem", call)
-            constraints.append(
-                LoadConstraint(
-                    base=iterable_var,
-                    field=elem(),
-                    target=elem_var,
+        if method_obj.receiver_var:
+            for idx, (iterable_var, is_starred) in enumerate(call.iter_args()):
+                if is_starred:
+                    outer_var = self._make_temp_var(f"set_update_star_{idx}", call)
+                    elem_var = self._make_temp_var(f"set_update_star_elem_{idx}", call)
+                    constraints.extend(
+                        self._emit_iterable_elem_reads(
+                            scope, context, call, iterable_var, outer_var, f"set_upd_star_{idx}"
+                        )
+                    )
+                    constraints.extend(
+                        self._emit_iterable_elem_reads(
+                            scope, context, call, outer_var, elem_var, f"set_upd_elem_{idx}"
+                        )
+                    )
+                else:
+                    elem_var = self._make_temp_var(f"set_update_elem_{idx}", call)
+                    constraints.extend(
+                        self._emit_iterable_elem_reads(
+                            scope, context, call, iterable_var, elem_var, f"set_upd_{idx}"
+                        )
+                    )
+                constraints.append(
+                    StoreConstraint(
+                        base=method_obj.receiver_var,
+                        field=elem(),
+                        source=elem_var,
+                    )
                 )
-            )
-            constraints.append(
-                StoreConstraint(
-                    base=method_obj.receiver_var,
-                    field=elem(),
-                    source=elem_var,
-                )
-            )
 
         return constraints
 

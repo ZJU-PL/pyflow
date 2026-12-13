@@ -198,6 +198,21 @@ class _PrimitiveBuiltinsMixin:
             self._install_user_special_method_call(scope, context, call, call.args[0], "__hash__")
         return self._handle_generic_precise(scope, context, call)
 
+    def _handle_index_to_str(
+        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
+    ) -> List["Constraint"]:
+        """Model ``bin(x)``/``oct(x)``/``hex(x)``/``chr(x)`` triggering user ``__index__``."""
+        if call.args:
+            self._install_user_special_method_call(scope, context, call, call.args[0], "__index__")
+        if not call.target:
+            return []
+        return [
+            AllocConstraint(
+                target=call.target,
+                alloc_site=AllocSite(stmt=call.stmt, kind=AllocKind.STRING),
+            )
+        ]
+
     def _handle_slice(
         self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
     ) -> List["Constraint"]:

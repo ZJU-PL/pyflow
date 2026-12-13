@@ -505,27 +505,47 @@ class _GeneratorAndTupleBuiltinsMixin:
                 exc_args.append(self.state.get_variable(scope, context, call.args[1]))
             wired_gens: Set[Any] = set()
 
+            def route_into_gen(gen_obj: Any) -> None:
+                if (
+                    not isinstance(gen_obj, (GeneratorObject, CoroutineObject))
+                    or gen_obj in wired_gens
+                ):
+                    return
+                gen_scope = self.state.obj_scope.get(gen_obj)
+                if gen_scope is None:
+                    return
+                wired_gens.add(gen_obj)
+                caught_ctx = self.state.get_variable(
+                    gen_scope,
+                    gen_scope.context,
+                    Variable(name="$caught_exception", kind=VariableKind.TEMPORARY),
+                )
+                raised_ctx = self.state.get_variable(
+                    gen_scope,
+                    gen_scope.context,
+                    Variable(name="$raised_exception", kind=VariableKind.TEMPORARY),
+                )
+                for exc_ctx in exc_args:
+                    self.state._add_var_points_flow(exc_ctx, caught_ctx)
+                    self.state._add_var_points_flow(exc_ctx, raised_ctx)
+                delegate_field = self.state.raw_field(
+                    gen_scope, gen_scope.context, gen_obj, attr("$yield_from_delegate")
+                )
+
+                def route_delegates(df=delegate_field) -> None:
+                    for sub_gen in self.state.get_points_to(df):
+                        route_into_gen(sub_gen)
+
+                self.state.dependencies.subscribe(
+                    ("generator-throw-delegate", scope, context, call, gen_obj),
+                    (delegate_field,),
+                    route_delegates,
+                    run_initial=True,
+                )
+
             def route_throw() -> None:
                 for gen_obj in self.state.get_points_to(recv_ctx):
-                    if not isinstance(gen_obj, GeneratorObject) or gen_obj in wired_gens:
-                        continue
-                    gen_scope = self.state.obj_scope.get(gen_obj)
-                    if gen_scope is None:
-                        continue
-                    wired_gens.add(gen_obj)
-                    caught_ctx = self.state.get_variable(
-                        gen_scope,
-                        gen_scope.context,
-                        Variable(name="$caught_exception", kind=VariableKind.TEMPORARY),
-                    )
-                    raised_ctx = self.state.get_variable(
-                        gen_scope,
-                        gen_scope.context,
-                        Variable(name="$raised_exception", kind=VariableKind.TEMPORARY),
-                    )
-                    for exc_ctx in exc_args:
-                        self.state._add_var_points_flow(exc_ctx, caught_ctx)
-                        self.state._add_var_points_flow(exc_ctx, raised_ctx)
+                    route_into_gen(gen_obj)
 
             self.state.dependencies.subscribe(
                 ("generator-throw", scope, context, call, method_obj.receiver_var),

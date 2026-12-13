@@ -708,9 +708,19 @@ class ThreeAddressTransformer(NodeTransformer):
             targets=[ast.Attribute(value=copy.deepcopy(elt), attr="$sent", ctx=Store())],
             value=sent_l,
         )
-        for sent_stmt in (read_sent, write_sent):
+        record_delegate = ast.Assign(
+            targets=[
+                ast.Attribute(
+                    value=ast.Name(id="$generator", ctx=Load()),
+                    attr="$yield_from_delegate",
+                    ctx=Store(),
+                )
+            ],
+            value=copy.deepcopy(elt),
+        )
+        for sent_stmt in (read_sent, write_sent, record_delegate):
             ast.copy_location(sent_stmt, node)
-        blk.extend([read_sent, write_sent])
+        blk.extend([read_sent, write_sent, record_delegate])
         item_l, item_s = self.tmp_gen()
         for_stmt = ast.For(
             target=item_s,

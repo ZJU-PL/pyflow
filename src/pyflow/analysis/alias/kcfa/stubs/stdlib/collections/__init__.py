@@ -320,6 +320,7 @@ def namedtuple(typename, field_names, *, rename=False, defaults=None, module=Non
 
     class _NamedTuple:
         _fields = fields
+        __match_args__ = fields
 
         def __new__(cls, *args, **kwargs):
             obj = object.__new__(cls)
