@@ -350,6 +350,25 @@ class _ClassCallsMixin:
                 class_obj
             ):
                 return
+        if len(call.args) == 3 and not any(call.starred):
+            is_metaclass_subclass = any(
+                ref.kind is TypeRefKind.BUILTIN and ref.name == "type"
+                for variant in solver.state.classes.variants(class_obj)
+                for ref in variant.mro
+            )
+            if is_metaclass_subclass:
+                has_custom_new = any(
+                    ref.kind is TypeRefKind.USER
+                    and isinstance(ref.target, ClassObject)
+                    and "__new__" in ref.target.ir.get_definitely_declared_names()
+                    for variant in solver.state.classes.variants(class_obj)
+                    for ref in variant.mro
+                )
+                if not has_custom_new:
+                    solver._handle_dynamic_type_call(
+                        scope, scope.context, call, metaclass_obj=class_obj
+                    )
+                    return
         solver._handle_class_instantiation(scope, scope.context, call, class_obj)
 
     def _handle_functional_enum_call(

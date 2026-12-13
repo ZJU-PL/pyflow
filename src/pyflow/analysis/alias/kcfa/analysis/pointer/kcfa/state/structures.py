@@ -260,6 +260,7 @@ _BUILTIN_METHODS_BY_TYPE: Dict[str, FrozenSet[str]] = {
             "rpartition",
             "join",
             "replace",
+            "translate",
             "removeprefix",
             "removesuffix",
             "startswith",

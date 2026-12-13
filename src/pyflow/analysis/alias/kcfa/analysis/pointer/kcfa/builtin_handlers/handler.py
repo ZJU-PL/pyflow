@@ -768,6 +768,7 @@ class BuiltinAPIHandler(
             "swapcase": self._handle_string_result,
             "join": self._handle_string_join,
             "replace": self._handle_string_result,
+            "translate": self._handle_string_result,
             "removeprefix": self._handle_string_result,
             "removesuffix": self._handle_string_result,
             "format": self._handle_string_result,

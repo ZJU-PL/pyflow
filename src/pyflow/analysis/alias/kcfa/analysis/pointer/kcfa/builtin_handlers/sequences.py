@@ -748,53 +748,62 @@ class _SequenceBuiltinsMixin:
                         )
                     )
         elif container_type == "dict" and call.args:
-            for argument in call.args:
-                elem_var = self._make_temp_var("inplace_dict_elem", call)
-                keys_var = self._make_temp_var("inplace_dict_keys", call)
-                constraints.append(LoadConstraint(base=argument, field=elem(), target=elem_var))
-                constraints.append(
-                    StoreConstraint(base=method_obj.receiver_var, field=elem(), source=elem_var)
-                )
-                constraints.append(
-                    StoreConstraint(
-                        base=method_obj.receiver_var,
-                        field=elem_only(),
-                        source=elem_var,
+            if method_obj.method_name == "__ior__":
+                constraints.extend(self._handle_dict_update(scope, context, call, method_obj))
+            else:
+                for argument in call.args:
+                    elem_var = self._make_temp_var("inplace_dict_elem", call)
+                    keys_var = self._make_temp_var("inplace_dict_keys", call)
+                    constraints.append(LoadConstraint(base=argument, field=elem(), target=elem_var))
+                    constraints.append(
+                        StoreConstraint(base=method_obj.receiver_var, field=elem(), source=elem_var)
                     )
-                )
-                constraints.append(
-                    LoadConstraint(base=argument, field=dict_keys(), target=keys_var)
-                )
-                constraints.append(
-                    StoreConstraint(
-                        base=method_obj.receiver_var,
-                        field=dict_keys(),
-                        source=keys_var,
+                    constraints.append(
+                        StoreConstraint(
+                            base=method_obj.receiver_var,
+                            field=elem_only(),
+                            source=elem_var,
+                        )
                     )
-                )
+                    constraints.append(
+                        LoadConstraint(base=argument, field=dict_keys(), target=keys_var)
+                    )
+                    constraints.append(
+                        StoreConstraint(
+                            base=method_obj.receiver_var,
+                            field=dict_keys(),
+                            source=keys_var,
+                        )
+                    )
         elif container_type == "set" and call.args:
-            if method_obj.method_name not in {"difference_update", "__isub__"}:
-                for idx, (argument, is_starred) in enumerate(call.iter_args()):
-                    if is_starred:
-                        outer_var = self._make_temp_var(f"inplace_set_star_{idx}", call)
-                        elem_var = self._make_temp_var(f"inplace_set_star_elem_{idx}", call)
-                        constraints.extend(
-                            self._emit_iterable_elem_reads(
-                                scope, context, call, argument, outer_var, f"iset_star_{idx}"
-                            )
+            store_into_recv = method_obj.method_name not in {
+                "difference_update",
+                "__isub__",
+                "intersection_update",
+                "__iand__",
+            }
+            for idx, (argument, is_starred) in enumerate(call.iter_args()):
+                if is_starred:
+                    outer_var = self._make_temp_var(f"inplace_set_star_{idx}", call)
+                    elem_var = self._make_temp_var(f"inplace_set_star_elem_{idx}", call)
+                    constraints.extend(
+                        self._emit_iterable_elem_reads(
+                            scope, context, call, argument, outer_var, f"iset_star_{idx}"
                         )
-                        constraints.extend(
-                            self._emit_iterable_elem_reads(
-                                scope, context, call, outer_var, elem_var, f"iset_elem_{idx}"
-                            )
+                    )
+                    constraints.extend(
+                        self._emit_iterable_elem_reads(
+                            scope, context, call, outer_var, elem_var, f"iset_elem_{idx}"
                         )
-                    else:
-                        elem_var = self._make_temp_var(f"inplace_set_elem_{idx}", call)
-                        constraints.extend(
-                            self._emit_iterable_elem_reads(
-                                scope, context, call, argument, elem_var, f"iset_arg_{idx}"
-                            )
+                    )
+                else:
+                    elem_var = self._make_temp_var(f"inplace_set_elem_{idx}", call)
+                    constraints.extend(
+                        self._emit_iterable_elem_reads(
+                            scope, context, call, argument, elem_var, f"iset_arg_{idx}"
                         )
+                    )
+                if store_into_recv:
                     constraints.append(
                         StoreConstraint(base=method_obj.receiver_var, field=elem(), source=elem_var)
                     )
@@ -940,14 +949,28 @@ class _SequenceBuiltinsMixin:
             AllocConstraint(target=call.target, alloc_site=AllocSite(stmt=call.stmt, kind=kind))
         ]
         sources = [(method_obj.receiver_var, "recv")]
-        if method_obj.method_name not in {"difference", "__sub__", "intersection", "__and__"}:
+        is_set_filter_op = method_obj.method_name in {
+            "difference",
+            "__sub__",
+            "intersection",
+            "__and__",
+        }
+        if not is_set_filter_op:
             sources.extend((argument, f"arg{index}") for index, argument in enumerate(call.args))
+        elif container_type in {"set", "frozenset"}:
+            for index, argument in enumerate(call.args):
+                rhs_elem = self._make_temp_var(f"set_filter_rhs_{index}", call)
+                constraints.extend(
+                    self._emit_iterable_elem_reads(
+                        scope, context, call, argument, rhs_elem, f"cbinop_filter_{index}"
+                    )
+                )
         for source, label in sources:
             elem_var = self._make_temp_var(f"container_binop_elem_{label}", call)
             if (
                 label != "recv"
                 and container_type in {"set", "frozenset"}
-                and method_obj.method_name in {"union", "symmetric_difference"}
+                and method_obj.method_name in {"union", "symmetric_difference", "__or__", "__xor__"}
             ):
                 constraints.extend(
                     self._emit_iterable_elem_reads(

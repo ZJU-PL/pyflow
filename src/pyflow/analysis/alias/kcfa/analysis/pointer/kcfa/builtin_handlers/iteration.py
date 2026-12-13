@@ -555,11 +555,16 @@ class _IterationBuiltinsMixin:
     def _handle_enumerate(
         self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
     ) -> List["Constraint"]:
-        """Handle enumerate(iterable).
+        """Handle enumerate(iterable, start=0).
 
         Creates enumerate iterator that yields (index, item) tuples.
         """
         constraints = []
+        if len(call.args) > 1:
+            self._install_user_special_method_call(scope, context, call, call.args[1], "__index__")
+        start_var = next((v for k, v in call.kwargs if k == "start"), None)
+        if start_var is not None:
+            self._install_user_special_method_call(scope, context, call, start_var, "__index__")
 
         if call.target and len(call.args) >= 1:
             # Create enumerate iterator
@@ -1138,11 +1143,42 @@ class _IterationBuiltinsMixin:
 
         if len(call.args) > 0:
             elem_var = self._make_temp_var("sorted_elem", call)
-            constraints.extend(
-                self._emit_iterable_elem_reads(
-                    scope, context, call, call.args[0], elem_var, "sorted", note_target=call.target
+            if call.starred and call.starred[0]:
+                outer_var = self._make_temp_var("sorted_star_outer", call)
+                constraints.extend(
+                    self._emit_iterable_elem_reads(
+                        scope,
+                        context,
+                        call,
+                        call.args[0],
+                        outer_var,
+                        "sorted_star",
+                        note_target=call.target,
+                    )
                 )
-            )
+                constraints.extend(
+                    self._emit_iterable_elem_reads(
+                        scope,
+                        context,
+                        call,
+                        outer_var,
+                        elem_var,
+                        "sorted",
+                        note_target=call.target,
+                    )
+                )
+            else:
+                constraints.extend(
+                    self._emit_iterable_elem_reads(
+                        scope,
+                        context,
+                        call,
+                        call.args[0],
+                        elem_var,
+                        "sorted",
+                        note_target=call.target,
+                    )
+                )
             self._emit_key_callback_calls(scope, context, call, (elem_var,))
             if call.target:
                 alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.LIST)
@@ -1205,6 +1241,22 @@ class _IterationBuiltinsMixin:
                     key_inputs.append(item_var)
                     if call.target:
                         constraints.append(CopyConstraint(source=item_var, target=call.target))
+                    if len(call.args) == 1:
+                        inner_var = self._make_temp_var(f"minmax_star_inner_{idx}", call)
+                        constraints.extend(
+                            self._emit_iterable_elem_reads(
+                                scope,
+                                context,
+                                call,
+                                item_var,
+                                inner_var,
+                                f"minmax_star_inner_{idx}",
+                                note_target=call.target,
+                            )
+                        )
+                        key_inputs.append(inner_var)
+                        if call.target:
+                            constraints.append(CopyConstraint(source=inner_var, target=call.target))
                 else:
                     key_inputs.append(argument)
                     if call.target:

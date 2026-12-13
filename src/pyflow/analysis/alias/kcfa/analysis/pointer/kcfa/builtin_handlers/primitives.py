@@ -25,8 +25,12 @@ from ..object import (
     AllocSite,
     BuiltinInstanceObject,
     BuiltinMethodObject,
+    ClassObject,
     ConstantObject,
+    FunctionObject,
+    InstanceObject,
     ListObject,
+    MethodObject,
     ObjectFactory,
     SlotDescriptorObject,
     TupleObject,
@@ -130,11 +134,16 @@ class _PrimitiveBuiltinsMixin:
     def _handle_int(
         self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
     ) -> List["Constraint"]:
-        """Handle int(obj)."""
+        """Handle int(obj[, base])."""
         constraints = []
         if call.args:
             self._install_user_special_method_call(scope, context, call, call.args[0], "__int__")
             self._install_user_special_method_call(scope, context, call, call.args[0], "__index__")
+        if len(call.args) > 1:
+            self._install_user_special_method_call(scope, context, call, call.args[1], "__index__")
+        base_var = next((v for k, v in call.kwargs if k == "base"), None)
+        if base_var is not None:
+            self._install_user_special_method_call(scope, context, call, base_var, "__index__")
 
         if call.target:
             alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.INTEGER)
@@ -251,6 +260,11 @@ class _PrimitiveBuiltinsMixin:
                 call_args=call.args[1:],
                 forward_result=True,
             )
+        if len(call.args) > 1:
+            self._install_user_special_method_call(scope, context, call, call.args[1], "__index__")
+        ndigits_var = next((v for k, v in call.kwargs if k == "ndigits"), None)
+        if ndigits_var is not None:
+            self._install_user_special_method_call(scope, context, call, ndigits_var, "__index__")
         return self._handle_generic_precise(scope, context, call)
 
     def _handle_abs(
@@ -272,18 +286,37 @@ class _PrimitiveBuiltinsMixin:
         self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
     ) -> List["Constraint"]:
         """Handle bytes(obj)."""
+        constraints: List["Constraint"] = []
         if call.args:
             self._install_user_special_method_call(scope, context, call, call.args[0], "__bytes__")
-        return self._handle_generic_precise(scope, context, call)
+            self._install_user_special_method_call(scope, context, call, call.args[0], "__index__")
+            elem_var = self._make_temp_var("bytes_elem", call)
+            constraints.extend(
+                self._emit_iterable_elem_reads(
+                    scope, context, call, call.args[0], elem_var, "bytes"
+                )
+            )
+            self._install_user_special_method_call(scope, context, call, elem_var, "__index__")
+        constraints.extend(self._handle_generic_precise(scope, context, call))
+        return constraints
 
     def _handle_bytearray(
         self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
     ) -> List["Constraint"]:
         """Handle mutable bytearray(...) buffers as mutable containers."""
+        constraints: List["Constraint"] = []
         if call.args:
             self._install_user_special_method_call(scope, context, call, call.args[0], "__bytes__")
             self._install_user_special_method_call(scope, context, call, call.args[0], "__index__")
-        return self._handle_list_constructor(scope, context, call)
+            elem_var = self._make_temp_var("bytearray_elem", call)
+            constraints.extend(
+                self._emit_iterable_elem_reads(
+                    scope, context, call, call.args[0], elem_var, "bytearray"
+                )
+            )
+            self._install_user_special_method_call(scope, context, call, elem_var, "__index__")
+        constraints.extend(self._handle_list_constructor(scope, context, call))
+        return constraints
 
     def _handle_memoryview(
         self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
@@ -435,18 +468,24 @@ class _PrimitiveBuiltinsMixin:
     def _handle_complex(
         self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
     ) -> List["Constraint"]:
-        """Handle ``complex(...)`` with user ``__complex__``/``__float__``/``__index__``."""
-        if call.args:
+        """Handle ``complex(real[, imag])`` with user ``__complex__``/``__float__``/``__index__``."""
+        for arg in call.args[:2]:
             self._install_user_special_method_call(
                 scope,
                 context,
                 call,
-                call.args[0],
+                arg,
                 "__complex__",
                 forward_result=True,
             )
-            self._install_user_special_method_call(scope, context, call, call.args[0], "__float__")
-            self._install_user_special_method_call(scope, context, call, call.args[0], "__index__")
+            self._install_user_special_method_call(scope, context, call, arg, "__float__")
+            self._install_user_special_method_call(scope, context, call, arg, "__index__")
+        for kw_name in ("real", "imag"):
+            kw_var = next((v for k, v in call.kwargs if k == kw_name), None)
+            if kw_var is not None:
+                self._install_user_special_method_call(scope, context, call, kw_var, "__complex__")
+                self._install_user_special_method_call(scope, context, call, kw_var, "__float__")
+                self._install_user_special_method_call(scope, context, call, kw_var, "__index__")
         return self._handle_generic_precise(scope, context, call)
 
     def _handle_all_any(
@@ -605,7 +644,10 @@ class _PrimitiveBuiltinsMixin:
         call: "CallConstraint",
         method_obj: "BuiltinMethodObject",
     ) -> List["Constraint"]:
-        """Model dunder methods returning an integer (``__len__``, ...)."""
+        """Model dunder/search methods returning an integer (``__len__``, ``find``, ...)."""
+        if method_obj.method_name in {"find", "rfind", "rindex"} and len(call.args) > 1:
+            for bound_arg in call.args[1:]:
+                self._install_user_special_method_call(scope, context, call, bound_arg, "__index__")
         return self._handle_len(scope, context, call)
 
     def _handle_bool_method(
@@ -615,7 +657,10 @@ class _PrimitiveBuiltinsMixin:
         call: "CallConstraint",
         method_obj: "BuiltinMethodObject",
     ) -> List["Constraint"]:
-        """Model dunder methods returning a boolean (``__bool__``, ...)."""
+        """Model dunder/predicate methods returning a boolean (``__bool__``, ``startswith``, ...)."""
+        if method_obj.method_name in {"startswith", "endswith"} and len(call.args) > 1:
+            for bound_arg in call.args[1:]:
+                self._install_user_special_method_call(scope, context, call, bound_arg, "__index__")
         return self._handle_bool(scope, context, call)
 
     def _handle_float_method(
@@ -821,8 +866,104 @@ class _PrimitiveBuiltinsMixin:
         call: "CallConstraint",
         method_obj: "BuiltinMethodObject",
     ) -> List["Constraint"]:
-        """Model ``Cls.slot.__get__(inst, owner=None)``."""
+        """Model ``__get__(inst, owner=None)`` on slot, function, classmethod, and staticmethod descriptors."""
         recv = method_obj.receiver
+        if isinstance(recv, (FunctionObject, MethodObject)):
+            if not call.target or self._solver is None:
+                return []
+            solver = self._solver
+            state = self.state
+            target_ctx = state.get_variable(scope, context, call.target)
+            raw_fn = FunctionObject(
+                context=recv.context,
+                alloc_site=recv.alloc_site,
+                ir=recv.ir,
+                container_scope=recv.container_scope,
+            )
+            if getattr(recv.ir, "is_static_method", False):
+                solver.handle_new_points_to(
+                    target_ctx, scope, PointsToSet.singleton(raw_fn, arena=state.arena)
+                )
+                return []
+            if not call.args:
+                solver.handle_new_points_to(
+                    target_ctx, scope, PointsToSet.singleton(recv, arena=state.arena)
+                )
+                return []
+            inst_ctx = state.get_variable(scope, context, call.args[0])
+            owner_ctx = (
+                state.get_variable(scope, context, call.args[1]) if len(call.args) > 1 else None
+            )
+            watched = (inst_ctx, owner_ctx) if owner_ctx is not None else (inst_ctx,)
+            is_cm = getattr(recv.ir, "is_class_method", False)
+            emitted: Set["AbstractObject"] = set()
+
+            def sync_bind() -> None:
+                if is_cm:
+                    owners = []
+                    if owner_ctx is not None:
+                        for o in state.get_points_to(owner_ctx):
+                            if isinstance(o, ClassObject):
+                                owners.append(o)
+                    for i_obj in state.get_points_to(inst_ctx):
+                        if isinstance(i_obj, InstanceObject):
+                            owners.append(i_obj.class_obj)
+                        elif isinstance(i_obj, ClassObject):
+                            owners.append(i_obj)
+                    for owner_cls in owners:
+                        bound = MethodObject(
+                            recv.context,
+                            recv.alloc_site,
+                            recv.container_scope,
+                            recv.ir,
+                            owner_cls,
+                            None,
+                        )
+                        if bound not in emitted:
+                            emitted.add(bound)
+                            solver.handle_new_points_to(
+                                target_ctx, scope, PointsToSet.singleton(bound, arena=state.arena)
+                            )
+                    return
+
+                for i_obj in state.get_points_to(inst_ctx):
+                    if isinstance(i_obj, ConstantObject) and i_obj.value is None:
+                        bound_obj: "AbstractObject" = raw_fn
+                    elif isinstance(i_obj, InstanceObject):
+                        bound_obj = MethodObject(
+                            recv.context,
+                            recv.alloc_site,
+                            recv.container_scope,
+                            recv.ir,
+                            i_obj.class_obj,
+                            i_obj,
+                        )
+                    elif isinstance(i_obj, ClassObject):
+                        bound_obj = MethodObject(
+                            recv.context,
+                            recv.alloc_site,
+                            recv.container_scope,
+                            recv.ir,
+                            i_obj,
+                            i_obj,
+                        )
+                    else:
+                        bound_obj = raw_fn
+                    if bound_obj not in emitted:
+                        emitted.add(bound_obj)
+                        solver.handle_new_points_to(
+                            target_ctx,
+                            scope,
+                            PointsToSet.singleton(bound_obj, arena=state.arena),
+                        )
+
+            state.dependencies.subscribe(
+                ("fn-descriptor-get", scope, context, call, recv),
+                watched,
+                sync_bind,
+                run_initial=True,
+            )
+            return []
         if not isinstance(recv, SlotDescriptorObject):
             return self._handle_generic_method(scope, context, call, method_obj)
         if not call.target or not call.args:
@@ -1048,6 +1189,41 @@ class _PrimitiveBuiltinsMixin:
             self._install_str_format_field_accesses(
                 scope, context, call, method_obj, is_format_map=True
             )
+        elif method_obj.method_name == "translate" and call.args:
+            if self._solver is not None:
+                key_var = self._make_temp_var("str_translate_ord", call)
+                key_ctx = self.state.get_variable(scope, context, key_var)
+                key_const = ConstantObject(
+                    context, AllocSite(stmt=call.stmt, kind=AllocKind.CONSTANT), 97
+                )
+                self._solver.handle_new_points_to(
+                    key_ctx, scope, PointsToSet.singleton(key_const, arena=self.state.arena)
+                )
+                gi_var = self._make_temp_var("optional_callee@str_translate_gi", call)
+                constraints.append(
+                    AttrReadConstraint(
+                        base=call.args[0],
+                        attr="__getitem__",
+                        target=gi_var,
+                        call_site=call.call_site,
+                    )
+                )
+                constraints.append(
+                    CallConstraint(
+                        callee=gi_var,
+                        args=(key_var,),
+                        kwargs=(),
+                        target=None,
+                        call_site=call.call_site,
+                    )
+                )
+        elif method_obj.method_name == "replace" and len(call.args) > 2:
+            self._install_user_special_method_call(scope, context, call, call.args[2], "__index__")
+        elif (
+            method_obj.method_name in {"ljust", "rjust", "center", "zfill", "expandtabs"}
+            and call.args
+        ):
+            self._install_user_special_method_call(scope, context, call, call.args[0], "__index__")
         if call.target:
             constraints.append(
                 AllocConstraint(
@@ -1278,6 +1454,14 @@ class _PrimitiveBuiltinsMixin:
             and method_obj.receiver.builtin_type in {"ExceptionGroup", "BaseExceptionGroup"}
         ):
             return self._handle_exception_group_split(scope, context, call, method_obj)
+        if method_obj.method_name in {"split", "rsplit"}:
+            if len(call.args) > 1:
+                self._install_user_special_method_call(
+                    scope, context, call, call.args[1], "__index__"
+                )
+            ms_var = next((v for k, v in call.kwargs if k == "maxsplit"), None)
+            if ms_var is not None:
+                self._install_user_special_method_call(scope, context, call, ms_var, "__index__")
         constraints: List["Constraint"] = []
         if not call.target:
             return constraints

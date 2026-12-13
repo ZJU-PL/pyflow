@@ -205,6 +205,24 @@ class AttributeResolver(
                     PointsToSet.singleton(base_obj, arena=state.arena),
                 )
                 return True
+            if field.name == "__get__":
+                solver.handle_new_points_to(
+                    target_ctx,
+                    scope,
+                    PointsToSet.singleton(
+                        BuiltinMethodObject(
+                            context=base_obj.context,
+                            alloc_site=AllocSite(
+                                stmt=f"<builtin_method:fn_get:{stable_token(base_obj)}>",
+                                kind=AllocKind.BUILTIN,
+                            ),
+                            method_name="__get__",
+                            receiver=base_obj,
+                        ),
+                        arena=state.arena,
+                    ),
+                )
+                return True
             if field.name in {"__defaults__", "__kwdefaults__", "__closure__"}:
                 if self._install_function_introspection_attr(
                     solver, scope, context, base_obj, field.name, target_ctx
@@ -216,6 +234,24 @@ class AttributeResolver(
                     target_ctx,
                     scope,
                     PointsToSet.singleton(base_obj, arena=state.arena),
+                )
+                return True
+            if field.name == "__get__":
+                solver.handle_new_points_to(
+                    target_ctx,
+                    scope,
+                    PointsToSet.singleton(
+                        BuiltinMethodObject(
+                            context=base_obj.context,
+                            alloc_site=AllocSite(
+                                stmt=f"<builtin_method:method_get:{stable_token(base_obj)}>",
+                                kind=AllocKind.BUILTIN,
+                            ),
+                            method_name="__get__",
+                            receiver=base_obj,
+                        ),
+                        arena=state.arena,
+                    ),
                 )
                 return True
             if field.name == "__self__":

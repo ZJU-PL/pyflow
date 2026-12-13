@@ -5737,3 +5737,210 @@ del Target.foo
     assert {ce for _, ce in results["fifo"].call_edges()} == {
         ce for _, ce in results["lifo"].call_edges()
     }
+
+
+def test_wave15_descriptor_get_dict_ior_dict_keys_metaclass_type_and_builtin_hooks() -> None:
+    """Wave-15: function/classmethod/staticmethod __get__, dict |= mapping/pairs, dict_keys set
+    ops, metaclass 3-arg dynamic class, sorted(*args, **kw), set intersection/difference custom
+    iter, str.translate, and remaining builtin __index__/__float__ hooks."""
+    source = """
+class TagFnGet: pass
+class TagCmGet: pass
+class TagSmGet: pass
+class TagDiorMap: pass
+class TagDiorPair: pass
+class TagDictKeys: pass
+class TagMetaDyn: pass
+class TagSortedStar: pass
+
+def mark_map_keys(): pass
+def mark_map_getitem(): pass
+def mark_dk_iter(): pass
+def mark_set_inter_iter(): pass
+def mark_set_diff_iter(): pass
+def mark_translate_gi(): pass
+def mark_enum_idx(): pass
+def mark_int_base_idx(): pass
+def mark_round_idx(): pass
+def mark_complex_float(): pass
+def mark_bytes_idx(): pass
+def mark_str_find_idx(): pass
+def mark_str_sw_idx(): pass
+def mark_str_split_idx(): pass
+def mark_str_rep_idx(): pass
+
+def raw_fn(self):
+    return self.v
+
+class Holder:
+    def __init__(self, v):
+        self.v = v
+
+out_fn_get = raw_fn.__get__(Holder(TagFnGet()), Holder)()
+
+class BaseCM:
+    v = TagFnGet()
+    @classmethod
+    def make(cls):
+        return cls.v
+    @staticmethod
+    def echo(x):
+        return x
+
+class SubCM(BaseCM):
+    v = TagCmGet()
+
+out_cm_get = BaseCM.__dict__["make"].__get__(None, SubCM)()
+out_sm_get = BaseCM.__dict__["echo"].__get__(None, BaseCM)(TagSmGet())
+
+class CMap:
+    def keys(self):
+        mark_map_keys()
+        return ["k"]
+    def __getitem__(self, k):
+        mark_map_getitem()
+        return TagDiorMap()
+
+d_ior_map = {}
+d_ior_map |= CMap()
+out_dior_map = d_ior_map["k"]
+
+d_ior_pair = {}
+d_ior_pair |= [("k", TagDiorPair())]
+out_dior_pair = d_ior_pair["k"]
+
+class DKIter:
+    def __iter__(self):
+        mark_dk_iter()
+        yield TagDictKeys()
+
+out_dk_or = next(iter({}.keys() | DKIter()))
+
+class DynMeta(type):
+    def get_v(cls):
+        return cls.v
+
+DynCls = DynMeta("DynCls", (), {"v": TagMetaDyn()})
+out_meta_dyn = DynCls.get_v()
+
+star_args = ([TagSortedStar()],)
+out_sorted_star = sorted(*star_args, **{"key": lambda x: 0})[0]
+
+class InterIt:
+    def __iter__(self):
+        mark_set_inter_iter()
+        yield 1
+
+class DiffIt:
+    def __iter__(self):
+        mark_set_diff_iter()
+        yield 2
+
+_s_inter = {1, 2}.intersection(InterIt())
+_s_diff = {1, 2}.difference(DiffIt())
+
+class TransTbl:
+    def __getitem__(self, k):
+        mark_translate_gi()
+        return "b"
+
+_tr = "a".translate(TransTbl())
+
+class EnumIdx:
+    def __index__(self):
+        mark_enum_idx()
+        return 1
+
+class BaseIdx:
+    def __index__(self):
+        mark_int_base_idx()
+        return 10
+
+class RoundIdx:
+    def __index__(self):
+        mark_round_idx()
+        return 1
+
+class ImFloat:
+    def __float__(self):
+        mark_complex_float()
+        return 2.0
+
+class ByteIdx:
+    def __index__(self):
+        mark_bytes_idx()
+        return 65
+
+class FindIdx:
+    def __index__(self):
+        mark_str_find_idx()
+        return 0
+
+class SwIdx:
+    def __index__(self):
+        mark_str_sw_idx()
+        return 0
+
+class SplitIdx:
+    def __index__(self):
+        mark_str_split_idx()
+        return 1
+
+class RepIdx:
+    def __index__(self):
+        mark_str_rep_idx()
+        return 1
+
+_en = list(enumerate([1], EnumIdx()))
+_ni = int("42", BaseIdx())
+_rn = round(1.25, RoundIdx())
+_cx = complex(1.0, ImFloat())
+_bs = bytes([ByteIdx()])
+_fi = "abc".find("a", FindIdx())
+_sw = "abc".startswith("a", SwIdx())
+_sp = "a,b,c".split(",", SplitIdx())
+_rp = "aaa".replace("a", "b", RepIdx())
+"""
+    results = {
+        policy: PointerAnalysis(source, k=1, worklist_policy=policy).run()
+        for policy in ("fifo", "lifo")
+    }
+    expected = {
+        "out_fn_get": "TagFnGet()",
+        "out_cm_get": "TagCmGet()",
+        "out_sm_get": "TagSmGet()",
+        "out_dior_map": "TagDiorMap()",
+        "out_dior_pair": "TagDiorPair()",
+        "out_dk_or": "TagDictKeys()",
+        "out_meta_dyn": "TagMetaDyn()",
+        "out_sorted_star": "TagSortedStar()",
+    }
+    for policy, res in results.items():
+        assert not [u for u in res.unknown_details() if u.get("kind") == "invalid_call"]
+        for var, tag in expected.items():
+            assert any(tag in o for o in res.points_to(var)), f"{policy}: {var} missing {tag}"
+        callees = {ce for _, ce in res.call_edges()}
+        for hook in (
+            "fn mark_map_keys(",
+            "fn mark_map_getitem(",
+            "fn mark_dk_iter(",
+            "fn mark_set_inter_iter(",
+            "fn mark_set_diff_iter(",
+            "fn mark_translate_gi(",
+            "fn mark_enum_idx(",
+            "fn mark_int_base_idx(",
+            "fn mark_round_idx(",
+            "fn mark_complex_float(",
+            "fn mark_bytes_idx(",
+            "fn mark_str_find_idx(",
+            "fn mark_str_sw_idx(",
+            "fn mark_str_split_idx(",
+            "fn mark_str_rep_idx(",
+        ):
+            assert any(hook in ce for ce in callees), (policy, hook, sorted(callees))
+    assert results["fifo"].complete == results["lifo"].complete
+    for var in expected:
+        assert _points(results["fifo"], var) == _points(results["lifo"], var)
+    assert {ce for _, ce in results["fifo"].call_edges()} == {
+        ce for _, ce in results["lifo"].call_edges()
+    }

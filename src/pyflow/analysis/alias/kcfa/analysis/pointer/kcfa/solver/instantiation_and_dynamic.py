@@ -528,8 +528,10 @@ class _SolverInstantiationAndDynamicMixin:
         scope: "Scope",
         context: "AbstractContext",
         call: "CallConstraint",
+        *,
+        metaclass_obj: Optional[ClassObject] = None,
     ) -> bool:
-        """Model 3-argument ``type(name, bases, namespace)`` dynamic classes."""
+        """Model 3-argument ``type(name, bases, namespace)`` / ``Meta(name, bases, ns)`` classes."""
         if call.target is None:
             return True
         name_ctx = self.state.get_variable(scope, context, call.args[0])
@@ -573,12 +575,24 @@ class _SolverInstantiationAndDynamicMixin:
                 ir_cls = IRClass(qualname, class_ast)
                 self._dynamic_type_irs[ir_key] = ir_cls
 
-            cls_key = (scope, context, call.call_site, dyn_name)
+            cls_key = (scope, context, call.call_site, dyn_name, metaclass_obj)
             dyn_cls = self._dynamic_type_classes.get(cls_key)
             if dyn_cls is None:
                 dyn_bases_var = self.variable_factory.make_variable(
                     f"$dynamic_bases@{call.call_site.short_id()}@{stable_token(dyn_name)}"
                 )
+                meta_vars: Tuple[Variable, ...] = ()
+                if metaclass_obj is not None:
+                    meta_var = self.variable_factory.make_variable(
+                        f"$dynamic_meta@{call.call_site.short_id()}@{stable_token(dyn_name, metaclass_obj)}"
+                    )
+                    meta_ctx = self.state.get_variable(scope, scope.context, meta_var)
+                    self.handle_new_points_to(
+                        meta_ctx,
+                        scope,
+                        PointsToSet.singleton(metaclass_obj, arena=self.state.arena),
+                    )
+                    meta_vars = (meta_var,)
                 alloc_site = AllocSite(stmt=ir_cls, kind=AllocKind.CLASS)
                 alloc_ctx = self.context_selector.select_alloc_context(context, alloc_site)
                 dyn_cls = ClassObject(
@@ -587,12 +601,16 @@ class _SolverInstantiationAndDynamicMixin:
                     container_scope=scope,
                     ir=ir_cls,
                     base_variables=(dyn_bases_var,),
+                    metaclass_variables=meta_vars,
                 )
                 self._dynamic_type_classes[cls_key] = dyn_cls
                 if self.class_hierarchy is not None:
                     self.class_hierarchy.add_class(dyn_cls)
                 cls_scope = Scope.new(dyn_cls, scope.module, alloc_ctx, ir_cls, scope)
                 self.state.set_internal_scope(dyn_cls, cls_scope)
+                self.state.obj_scope[dyn_cls] = scope
+                if metaclass_obj is not None:
+                    self.state.refresh_class_variants(dyn_cls)
 
             self.handle_new_points_to(
                 target, scope, PointsToSet.singleton(dyn_cls, arena=self.state.arena)
