@@ -29,6 +29,7 @@ from ..object import (
     MethodObject,
     ModuleObject,
     NativeModuleObject,
+    ObjectFactory,
 )
 from ..points_to_set import PointsToSet
 from ..stable_key import stable_token
@@ -81,6 +82,25 @@ class _SolverAllocationsMixin:
                 alloc_site=c.alloc_site,
                 builtin_type="slice",
             )
+
+        elif c.alloc_site.kind == AllocKind.BUILTIN:
+            builtin_name = (
+                c.alloc_site.stmt
+                if isinstance(c.alloc_site.stmt, str)
+                else getattr(
+                    (
+                        c.alloc_site.stmt.get_rval()
+                        if isinstance(c.alloc_site.stmt, IRAssign)
+                        else None
+                    ),
+                    "id",
+                    None,
+                )
+            )
+            if isinstance(builtin_name, str):
+                obj = ObjectFactory.create_builtin_function(builtin_name, context)
+            else:
+                obj = AbstractObject(alloc_site=c.alloc_site, context=context)
 
         elif c.alloc_site.kind == AllocKind.OBJECT and False:
             # logic for instance allocation is located in _apply_call

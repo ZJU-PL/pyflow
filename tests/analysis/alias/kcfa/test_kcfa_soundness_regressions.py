@@ -4964,3 +4964,153 @@ _ok = isinstance(TagComb(), typing.Union[int, UnionTarget])
             assert any(hook in ce for ce in callees), (policy, hook, sorted(callees))
     for var in expected:
         assert _points(results["fifo"], var) == _points(results["lifo"], var)
+
+
+def test_wave10_dunder_call_fromkeys_hash_hooks_and_starred_sequence_protocol() -> None:
+    """Callable __call__, dict-subclass fromkeys, dict/set __hash__ hooks, and [*seq] __getitem__ fallback."""
+    source = """
+import collections
+import operator
+
+class TagFn:
+    pass
+
+class TagMethod:
+    pass
+
+class TagList:
+    pass
+
+class TagCls:
+    pass
+
+class TagMC:
+    pass
+
+class TagOD:
+    pass
+
+class TagSubDict:
+    pass
+
+class TagStar:
+    pass
+
+class TagSubIter:
+    pass
+
+class TagMeta:
+    pass
+
+class NewOnlyMeta(type):
+    def __new__(mcls, name, bases, namespace):
+        return super().__new__(mcls, name, bases, namespace)
+
+class MetaInst(metaclass=NewOnlyMeta):
+    def __init__(self, v):
+        self.v = v
+
+def fn_id(x):
+    return x
+
+class Holder:
+    def __init__(self, v):
+        self.v = v
+
+    def get(self):
+        return self.v
+
+class MyDict(dict):
+    pass
+
+class MyList(list):
+    def __iter__(self):
+        yield TagSubIter()
+
+class BaseSeq:
+    def __getitem__(self, i):
+        if i == 0:
+            return TagStar()
+        raise IndexError
+
+class ChildSeq(BaseSeq):
+    pass
+
+def mark_in():
+    return 1
+
+def mark_discard():
+    return 2
+
+def mark_lookup():
+    return 3
+
+class BaseKey:
+    def __hash__(self):
+        return mark_in()
+
+class ChildKey(BaseKey):
+    pass
+
+class DiscardKey:
+    def __hash__(self):
+        return mark_discard()
+
+class LookupKey:
+    def __hash__(self):
+        return mark_lookup()
+
+out_fn = fn_id.__call__(TagFn())
+out_method = Holder(TagMethod()).get.__call__()
+out_list = list.__call__([TagList()])[0]
+out_cls = Holder.__call__(TagCls()).v
+out_meta = MetaInst(TagMeta()).v
+out_meta_call = MetaInst.__call__(TagMeta()).v
+out_mc = operator.methodcaller("__call__", TagMC())(fn_id)
+
+od = collections.OrderedDict.fromkeys(["k"], TagOD())
+out_od = od["k"]
+
+sd = MyDict.fromkeys(["k"], TagSubDict())
+out_sub_dict = sd["k"]
+
+out_star = [*ChildSeq()][0]
+out_sub_iter = [*MyList()][0]
+
+d_in = {}
+_in_ok = ChildKey() in d_in
+_s_disc = set()
+_s_disc.discard(DiscardKey())
+_lookup_d = {}
+_lookup_d.get(LookupKey())
+"""
+    results = {
+        policy: PointerAnalysis(source, k=1, worklist_policy=policy).run()
+        for policy in ("fifo", "lifo")
+    }
+    expected = {
+        "out_fn": "TagFn()",
+        "out_method": "TagMethod()",
+        "out_list": "TagList()",
+        "out_cls": "TagCls()",
+        "out_meta": "TagMeta()",
+        "out_meta_call": "TagMeta()",
+        "out_mc": "TagMC()",
+        "out_od": "TagOD()",
+        "out_sub_dict": "TagSubDict()",
+        "out_star": "TagStar()",
+        "out_sub_iter": "TagSubIter()",
+    }
+    for policy, res in results.items():
+        assert res.complete, f"{policy}: expected complete analysis"
+        assert not [u for u in res.unknown_details() if u.get("kind") == "invalid_call"]
+        for var, tag in expected.items():
+            assert any(tag in o for o in res.points_to(var)), f"{policy}: {var} missing {tag}"
+        callees = {ce for _, ce in res.call_edges()}
+        for hook in ("fn mark_in(", "fn mark_discard(", "fn mark_lookup("):
+            assert any(hook in ce for ce in callees), (policy, hook, sorted(callees))
+    for var in expected:
+        assert _points(results["fifo"], var) == _points(results["lifo"], var)
+    assert {ce for _, ce in results["fifo"].call_edges()} == {
+        ce for _, ce in results["lifo"].call_edges()
+    }

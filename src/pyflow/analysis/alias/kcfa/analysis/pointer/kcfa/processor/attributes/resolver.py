@@ -193,12 +193,26 @@ class AttributeResolver(
             )
             return True
         if isinstance(base_obj, FunctionObject) and field.kind is FieldKind.ATTRIBUTE:
+            if field.name == "__call__":
+                solver.handle_new_points_to(
+                    target_ctx,
+                    scope,
+                    PointsToSet.singleton(base_obj, arena=state.arena),
+                )
+                return True
             if field.name in {"__defaults__", "__kwdefaults__", "__closure__"}:
                 if self._install_function_introspection_attr(
                     solver, scope, context, base_obj, field.name, target_ctx
                 ):
                     return True
         if isinstance(base_obj, MethodObject) and field.kind is FieldKind.ATTRIBUTE:
+            if field.name == "__call__":
+                solver.handle_new_points_to(
+                    target_ctx,
+                    scope,
+                    PointsToSet.singleton(base_obj, arena=state.arena),
+                )
+                return True
             if field.name == "__self__":
                 holder = (
                     base_obj.class_obj
@@ -384,6 +398,108 @@ class AttributeResolver(
                     ("class-builtin-new", scope, context, base_obj, target_ctx),
                     (("class-variants", base_obj),),
                     sync_builtin_new,
+                    run_initial=True,
+                )
+            if (
+                field.kind is FieldKind.ATTRIBUTE
+                and field.name == "__call__"
+                and not getattr(target_ctx.content, "name", "").startswith("$metaclass_call@")
+            ):
+
+                def sync_builtin_call() -> None:
+                    for variant in state.classes.variants(base_obj):
+                        has_user_call = any(
+                            ref.kind is TypeRefKind.USER
+                            and isinstance(ref.target, ClassObject)
+                            and self._class_declares(ref.target, "__call__")
+                            for ref in variant.mro
+                        )
+                        is_metaclass = any(
+                            ref.kind is TypeRefKind.BUILTIN and ref.name == "type"
+                            for ref in variant.mro
+                        )
+                        if has_user_call or is_metaclass:
+                            continue
+                        solver.handle_new_points_to(
+                            target_ctx,
+                            scope,
+                            PointsToSet.singleton(base_obj, arena=state.arena),
+                        )
+
+                state.dependencies.subscribe(
+                    ("class-builtin-call", scope, context, base_obj, target_ctx),
+                    (("class-variants", base_obj),),
+                    sync_builtin_call,
+                    run_initial=True,
+                )
+            if (
+                field.kind is FieldKind.ATTRIBUTE
+                and field.name
+                and field.name
+                not in (
+                    {
+                        "__new__",
+                        "__init__",
+                        "__call__",
+                        "__getitem__",
+                        "__class_getitem__",
+                        "__or__",
+                        "__ror__",
+                        "__subclasses__",
+                        "__bases__",
+                        "__mro__",
+                        "__dict__",
+                        "__class__",
+                    }
+                    | self._METADATA_NAMES
+                )
+            ):
+
+                def sync_inherited_builtin_method() -> None:
+                    for variant in state.classes.variants(base_obj):
+                        has_user_attr = any(
+                            ref.kind is TypeRefKind.USER
+                            and isinstance(ref.target, ClassObject)
+                            and self._class_declares(ref.target, field.name)
+                            for ref in variant.mro
+                        )
+                        if has_user_attr:
+                            continue
+                        for ref in variant.mro:
+                            if (
+                                ref.kind is TypeRefKind.BUILTIN
+                                and ref.name in state.BUILTIN_METHOD_BASES
+                                and field.name in state._get_builtin_methods_for_type(ref.name)
+                            ):
+                                recv_obj = (
+                                    base_obj
+                                    if field.name == "fromkeys"
+                                    else ObjectFactory.create_builtin_function(
+                                        ref.name, base_obj.context
+                                    )
+                                )
+                                solver.handle_new_points_to(
+                                    target_ctx,
+                                    scope,
+                                    PointsToSet.singleton(
+                                        BuiltinMethodObject(
+                                            context=base_obj.context,
+                                            alloc_site=AllocSite(
+                                                stmt=f"<builtin_method:{ref.name}.{field.name}:{stable_token(base_obj)}>",
+                                                kind=AllocKind.BUILTIN,
+                                            ),
+                                            method_name=field.name,
+                                            receiver=recv_obj,
+                                        ),
+                                        arena=state.arena,
+                                    ),
+                                )
+                                break
+
+                state.dependencies.subscribe(
+                    ("class-builtin-method", scope, context, base_obj, field.name, target_ctx),
+                    (("class-variants", base_obj),),
+                    sync_inherited_builtin_method,
                     run_initial=True,
                 )
             if (

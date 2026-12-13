@@ -340,8 +340,15 @@ class ContainerProcessor(Processor):
             and not (isinstance(obj, BuiltinInstanceObject) and obj.builtin_type == "slice")
             for obj in pts
         )
-        # Dispatch user-defined ``__index__`` when an instance is used as a
-        # sequence subscript index (e.g. ``xs[idx_obj]``).
+        # Dispatch user-defined ``__index__`` (sequence indices) and ``__hash__``
+        # (dict keys) when an instance is used as a subscript index.
+        has_dict_base = any(
+            isinstance(obj, DictObject)
+            or (
+                isinstance(obj, InstanceObject) and state.builtin_base_name(obj.class_obj) == "dict"
+            )
+            for obj in base_objects
+        )
         for idx_obj in pts:
             if not isinstance(idx_obj, InstanceObject):
                 continue
@@ -357,54 +364,61 @@ class ContainerProcessor(Processor):
                 run_initial=False,
             )
             has_index = False
+            has_hash = False
             for type_ref in state.types.mro(state.types.ref(idx_cls)):
                 target = getattr(type_ref, "target", None)
                 if isinstance(target, ClassObject):
                     try:
-                        if "__index__" in target.ir.get_definitely_declared_names():
-                            has_index = True
-                            break
+                        declared = target.ir.get_definitely_declared_names()
                     except Exception:
                         continue
-            if not has_index:
-                continue
-            idx_key = ("subscr-index-dunder", scope, scope.context, c, idx_obj)
-            if idx_key in self._installed_slice_ops:
-                continue
-            self._installed_slice_ops.add(idx_key)
-            tok = stable_token(idx_key)
-            idx_holder = Variable(f"$index_recv@{tok}", VariableKind.TEMPORARY)
-            idx_holder_ctx = state.get_variable(scope, scope.context, idx_holder)
-            solver.handle_new_points_to(
-                idx_holder_ctx,
-                scope,
-                PointsToSet.singleton(idx_obj, arena=state.arena),
-            )
-            idx_fn = Variable(f"$index_fn@{tok}", VariableKind.TEMPORARY)
-            idx_site = CallSite(
-                statement=c.site if c.site is not None else idx_cls.ir,
-                scope_name=scope.stmt.get_qualname(),
-            )
-            solver.add_constraint(
-                scope,
-                scope.context,
-                AttrReadConstraint(
-                    base=idx_holder,
-                    attr="__index__",
-                    target=idx_fn,
-                    call_site=idx_site,
-                ),
-            )
-            solver._schedule_optional_call(
-                scope,
-                scope.context,
-                state.get_variable(scope, scope.context, idx_fn),
-                idx_key,
-                lambda _callee: (),
-                (),
-                None,
-                idx_site,
-            )
+                    if "__index__" in declared:
+                        has_index = True
+                    if "__hash__" in declared:
+                        has_hash = True
+            dunders_to_dispatch = []
+            if has_index:
+                dunders_to_dispatch.append("__index__")
+            if has_hash and has_dict_base:
+                dunders_to_dispatch.append("__hash__")
+            for dunder_name in dunders_to_dispatch:
+                idx_key = (f"subscr-{dunder_name}-dunder", scope, scope.context, c, idx_obj)
+                if idx_key in self._installed_slice_ops:
+                    continue
+                self._installed_slice_ops.add(idx_key)
+                tok = stable_token(idx_key)
+                idx_holder = Variable(f"$index_recv@{tok}", VariableKind.TEMPORARY)
+                idx_holder_ctx = state.get_variable(scope, scope.context, idx_holder)
+                solver.handle_new_points_to(
+                    idx_holder_ctx,
+                    scope,
+                    PointsToSet.singleton(idx_obj, arena=state.arena),
+                )
+                idx_fn = Variable(f"$index_fn@{tok}", VariableKind.TEMPORARY)
+                idx_site = CallSite(
+                    statement=c.site if c.site is not None else idx_cls.ir,
+                    scope_name=scope.stmt.get_qualname(),
+                )
+                solver.add_constraint(
+                    scope,
+                    scope.context,
+                    AttrReadConstraint(
+                        base=idx_holder,
+                        attr=dunder_name,
+                        target=idx_fn,
+                        call_site=idx_site,
+                    ),
+                )
+                solver._schedule_optional_call(
+                    scope,
+                    scope.context,
+                    state.get_variable(scope, scope.context, idx_fn),
+                    idx_key,
+                    lambda _callee: (),
+                    (),
+                    None,
+                    idx_site,
+                )
         if pts:
             has_str_base = any(
                 (isinstance(obj, BuiltinInstanceObject) and obj.builtin_type == "str")

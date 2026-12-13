@@ -226,17 +226,31 @@ class _AssignmentsTranslationMixin:
     def _emit_starred_literal_elements(
         self, stmt: IRAssign, index: int, source_var: Variable, target_var: Variable
     ) -> List[Constraint]:
-        """Unpack ``*source`` inside list/tuple/set literals, including custom iterables."""
+        """Unpack ``*source`` inside list/tuple/set literals via unshadowable ``iter()``."""
         tok = f"{stable_token(stmt)}_{index}"
-        elem_var = self._make_variable(f"$star_elem@{tok}")
-        iter_fn = self._make_variable(f"$optional_callee@star_lit_iter@{tok}")
+        iter_builtin = self._make_variable(f"$star_lit_iter_builtin@{tok}")
         iter_obj = self._make_variable(f"$star_lit_iter_obj@{tok}")
+        elem_var = self._make_variable(f"$star_elem@{tok}")
         next_fn = self._make_variable(f"$optional_callee@star_lit_next@{tok}")
         site = CallSite(statement=stmt, scope_name=self._get_current_scope_label())
+        iter_assign = IRAssign(
+            ast.Assign(
+                targets=[ast.Name(id=iter_builtin.name, ctx=ast.Store())],
+                value=ast.Name(id="iter", ctx=ast.Load()),
+            )
+        )
         return [
-            LoadConstraint(base=source_var, field=elem(), target=elem_var),
-            AttrReadConstraint(base=source_var, attr="__iter__", target=iter_fn, call_site=site),
-            CallConstraint(callee=iter_fn, args=(), kwargs=(), target=iter_obj, call_site=site),
+            AllocConstraint(
+                target=iter_builtin,
+                alloc_site=AllocSite.from_ir_node(iter_assign, AllocKind.BUILTIN),
+            ),
+            CallConstraint(
+                callee=iter_builtin,
+                args=(source_var,),
+                kwargs=(),
+                target=iter_obj,
+                call_site=site,
+            ),
             LoadConstraint(base=iter_obj, field=elem(), target=elem_var),
             AttrReadConstraint(base=iter_obj, attr="__next__", target=next_fn, call_site=site),
             CallConstraint(callee=next_fn, args=(), kwargs=(), target=elem_var, call_site=site),

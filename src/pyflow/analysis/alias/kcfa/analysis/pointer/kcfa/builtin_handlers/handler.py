@@ -748,7 +748,7 @@ class BuiltinAPIHandler(
             "__call__": self._handle_type_call,
             "__len__": self._handle_len_method,
             "__bool__": self._handle_bool_method,
-            "__contains__": self._handle_bool_method,
+            "__contains__": self._handle_container_contains,
             "__index__": self._handle_len_method,
             "__hash__": self._handle_len_method,
             "__int__": self._handle_len_method,

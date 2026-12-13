@@ -211,6 +211,21 @@ class _SequenceBuiltinsMixin:
             for obj in points:
                 if not isinstance(obj, InstanceObject):
                     continue
+                if isinstance(getattr(obj, "class_obj", None), ClassObject):
+                    self.state.dependencies.subscribe(
+                        (
+                            f"{prefix}-iter-elem-cls",
+                            scope,
+                            context,
+                            call,
+                            source_var,
+                            elem_var,
+                            obj.class_obj,
+                        ),
+                        (("class-variants", obj.class_obj),),
+                        emit,
+                        run_initial=False,
+                    )
                 has_iter, has_getitem, is_container = self._instance_iter_capabilities(obj)
                 if has_getitem and not has_iter and not is_container:
                     needs_getitem_iter = True
@@ -617,11 +632,11 @@ class _SequenceBuiltinsMixin:
         call: "CallConstraint",
         method_obj: "BuiltinMethodObject",
     ) -> List["Constraint"]:
-        """Handle ``del container[key]``: shift positional list reads when receiver is a list."""
-        if (
-            self._infer_container_type(method_obj.receiver) == "list"
-            and method_obj.receiver_var is not None
-        ):
+        """Handle ``del container[key]``: shift positional list reads or hash dict keys."""
+        container_type = self._infer_container_type(method_obj.receiver)
+        if container_type == "dict" and call.args:
+            self._install_user_special_method_call(scope, context, call, call.args[0], "__hash__")
+        if container_type == "list" and method_obj.receiver_var is not None:
             self._mark_receiver_list_length_mutated(scope, context, method_obj.receiver_var, call)
             return self._demote_positional_list(scope, context, call, method_obj.receiver_var)
         return []
@@ -992,6 +1007,8 @@ class _SequenceBuiltinsMixin:
             return constraints
 
         container_type = self._infer_container_type(method_obj.receiver)
+        if container_type == "dict" and len(call.args) > 0:
+            self._install_user_special_method_call(scope, context, call, call.args[0], "__hash__")
         if container_type == "list":
             self._mark_receiver_list_length_mutated(scope, context, method_obj.receiver_var, call)
             if len(call.args) > 0:
@@ -1118,9 +1135,39 @@ class _SequenceBuiltinsMixin:
         call: "CallConstraint",
         method_obj: "BuiltinMethodObject",
     ) -> List["Constraint"]:
-        """Handle set.discard(x)."""
-        # No-op for pointer analysis
-        return []
+        """Handle ``set.discard(x)`` including key ``__hash__`` and element ``__eq__`` hooks."""
+        if call.args:
+            self._install_user_special_method_call(scope, context, call, call.args[0], "__hash__")
+        return self._emit_container_eq_hooks(scope, context, call, method_obj)
+
+    def _handle_container_contains(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        method_obj: "BuiltinMethodObject",
+    ) -> List["Constraint"]:
+        """Handle ``x in container`` including ``__hash__`` and ``__eq__`` hooks."""
+        constraints = self._handle_bool_method(scope, context, call, method_obj)
+        if not call.args or method_obj.receiver_var is None:
+            return constraints
+        ctype = self._infer_container_type(method_obj.receiver)
+        if ctype in {"dict", "set", "frozenset"}:
+            self._install_user_special_method_call(scope, context, call, call.args[0], "__hash__")
+            member_field = dict_keys() if ctype == "dict" else elem()
+            member_var = self._make_temp_var("contains_member", call)
+            self._install_user_special_method_call(
+                scope, context, call, member_var, "__eq__", call_args=(call.args[0],)
+            )
+            self._install_user_special_method_call(
+                scope, context, call, call.args[0], "__eq__", call_args=(member_var,)
+            )
+            constraints.append(
+                LoadConstraint(base=method_obj.receiver_var, field=member_field, target=member_var)
+            )
+        elif ctype in {"list", "tuple"}:
+            constraints.extend(self._emit_container_eq_hooks(scope, context, call, method_obj))
+        return constraints
 
     def _emit_container_eq_hooks(
         self,
@@ -1168,6 +1215,8 @@ class _SequenceBuiltinsMixin:
         method_obj: "BuiltinMethodObject",
     ) -> List["Constraint"]:
         """Handle ``set.remove(x)`` and ``list.remove(x)``."""
+        if call.args and self._infer_container_type(method_obj.receiver) == "set":
+            self._install_user_special_method_call(scope, context, call, call.args[0], "__hash__")
         constraints = self._emit_container_eq_hooks(scope, context, call, method_obj)
         if (
             self._infer_container_type(method_obj.receiver) == "list"

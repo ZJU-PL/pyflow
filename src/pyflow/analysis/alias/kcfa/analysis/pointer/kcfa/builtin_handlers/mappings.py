@@ -23,6 +23,7 @@ from ..object import (
     BuiltinFunctionObject,
     BuiltinInstanceObject,
     BuiltinMethodObject,
+    ClassObject,
     ConstantObject,
     DictObject,
     DictViewObject,
@@ -271,6 +272,8 @@ class _MappingBuiltinsMixin:
         """
         constraints = []
 
+        if len(call.args) > 0:
+            self._install_user_special_method_call(scope, context, call, call.args[0], "__hash__")
         if call.target and len(call.args) > 0 and method_obj.receiver_var:
             key_var = call.args[0]
             # Add LoadSubscrConstraint
@@ -814,11 +817,17 @@ class _MappingBuiltinsMixin:
         call: "CallConstraint",
         method_obj: "BuiltinMethodObject",
     ) -> List["Constraint"]:
-        """Handle ``dict.fromkeys(iterable, value=None)``."""
+        """Handle ``dict.fromkeys(iterable, value=None)`` and dict subclasses."""
         recv = method_obj.receiver
+        is_dict_subclass = (
+            isinstance(recv, ClassObject)
+            and self.state is not None
+            and self.state.builtin_base_name(recv) == "dict"
+        )
         is_dict_ctor = (
             (isinstance(recv, BuiltinFunctionObject) and recv.function_name == "dict")
             or (isinstance(recv, BuiltinClassObject) and recv.builtin_name == "dict")
+            or is_dict_subclass
             or self._infer_container_type(recv) == "dict"
         )
         if not is_dict_ctor:
@@ -826,10 +835,25 @@ class _MappingBuiltinsMixin:
         constraints: List["Constraint"] = []
         if not call.target or not call.args:
             return constraints
-        alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.DICT)
-        constraints.append(AllocConstraint(target=call.target, alloc_site=alloc_site))
+        if is_dict_subclass and self._solver is not None:
+            inst = InstanceObject(
+                context=context,
+                alloc_site=AllocSite(stmt=call.stmt, kind=AllocKind.OBJECT),
+                class_obj=recv,
+            )
+            target_ctx = self.state.get_variable(scope, context, call.target)
+            self._solver.handle_new_points_to(
+                target_ctx, scope, PointsToSet.singleton(inst, arena=self.state.arena)
+            )
+        else:
+            alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.DICT)
+            constraints.append(AllocConstraint(target=call.target, alloc_site=alloc_site))
         key_var = self._make_temp_var("fromkeys_key", call)
-        constraints.append(LoadConstraint(base=call.args[0], field=elem(), target=key_var))
+        constraints.extend(
+            self._emit_iterable_elem_reads(
+                scope, context, call, call.args[0], key_var, "fromkeys_key"
+            )
+        )
         constraints.append(StoreConstraint(base=call.target, field=dict_keys(), source=key_var))
         if len(call.args) > 1:
             value_var = call.args[1]

@@ -128,6 +128,13 @@ class _IterationBuiltinsMixin:
                     continue
                 if not isinstance(obj, InstanceObject):
                     continue
+                if isinstance(getattr(obj, "class_obj", None), ClassObject):
+                    self.state.dependencies.subscribe(
+                        ("iter-source-cls", scope, context, call, obj.class_obj),
+                        (("class-variants", obj.class_obj),),
+                        emit,
+                        run_initial=False,
+                    )
                 has_iter, has_getitem, is_container = self._instance_iter_capabilities(obj)
                 if has_iter or (not has_getitem and not is_container):
                     needs_dunder_iter = True
@@ -169,11 +176,10 @@ class _IterationBuiltinsMixin:
 
     def _instance_iter_capabilities(self, obj: "InstanceObject") -> Tuple[bool, bool, bool]:
         """Return ``(has_iter, has_getitem, is_container_subclass)`` for ``obj``."""
-        if self._infer_container_type(obj) is not None:
-            return False, False, True
+        is_container = self._infer_container_type(obj) is not None
         cls = getattr(obj, "class_obj", None)
         if not isinstance(cls, ClassObject):
-            return False, False, False
+            return False, False, is_container
         has_iter = False
         has_getitem = False
         for type_ref in self.state.types.mro(self.state.types.ref(cls)):
@@ -187,7 +193,7 @@ class _IterationBuiltinsMixin:
                     has_iter = True
                 if "__getitem__" in declared:
                     has_getitem = True
-        return has_iter, has_getitem, False
+        return has_iter, has_getitem, is_container
 
     def _install_getitem_iter_call(
         self,

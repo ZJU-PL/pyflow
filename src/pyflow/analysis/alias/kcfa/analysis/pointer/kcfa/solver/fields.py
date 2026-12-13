@@ -371,6 +371,24 @@ class _SolverFieldsMixin:
                     )
                 elif isinstance(base_obj, CoroutineObject):
                     builtin_type = "generator"
+                elif c.field.name == "__call__" and (
+                    isinstance(base_obj, BuiltinMethodObject)
+                    or (
+                        isinstance(base_obj, BuiltinFunctionObject)
+                        and base_obj.function_name != "type"
+                    )
+                    or (
+                        isinstance(base_obj, BuiltinClassObject) and base_obj.builtin_name != "type"
+                    )
+                ):
+                    self.state._worklist.add(
+                        (
+                            scope,
+                            NormalNode(target_var),
+                            PointsToSet.singleton(base_obj, self.state.arena),
+                        )
+                    )
+                    continue
                 elif (
                     isinstance(base_obj, BuiltinFunctionObject)
                     and (
