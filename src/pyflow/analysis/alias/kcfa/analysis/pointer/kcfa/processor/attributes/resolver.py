@@ -35,6 +35,7 @@ from ...object import (
     InstanceObject,
     MethodObject,
     ObjectFactory,
+    SlotDescriptorObject,
     SuperObject,
     TupleObject,
 )
@@ -192,8 +193,12 @@ class AttributeResolver(
                 target_ctx, scope, PointsToSet.singleton(view, arena=state.arena)
             )
             return True
-        if isinstance(base_obj, FunctionObject) and field.kind is FieldKind.ATTRIBUTE:
-            if field.name == "__call__":
+        if (
+            isinstance(base_obj, FunctionObject)
+            and not isinstance(base_obj, MethodObject)
+            and field.kind is FieldKind.ATTRIBUTE
+        ):
+            if field.name in {"__call__", "__func__"}:
                 solver.handle_new_points_to(
                     target_ctx,
                     scope,
@@ -227,15 +232,61 @@ class AttributeResolver(
                     )
                     return True
             if field.name == "__func__":
-                unbound = (
-                    base_obj.inherit_into(base_obj.class_obj)
-                    if base_obj.instance_obj is not None
-                    else base_obj
-                )
+                if getattr(base_obj.ir, "is_class_method", False):
+                    unbound = FunctionObject(
+                        context=base_obj.context,
+                        alloc_site=base_obj.alloc_site,
+                        ir=base_obj.ir,
+                        container_scope=base_obj.container_scope,
+                    )
+                else:
+                    unbound = (
+                        base_obj.inherit_into(base_obj.class_obj)
+                        if base_obj.instance_obj is not None
+                        else base_obj
+                    )
                 solver.handle_new_points_to(
                     target_ctx,
                     scope,
                     PointsToSet.singleton(unbound, arena=state.arena),
+                )
+                return True
+            if field.name in {"fget", "fset", "fdel"}:
+                flag_name = {
+                    "fget": "is_getter",
+                    "fset": "is_setter",
+                    "fdel": "is_deleter",
+                }[field.name]
+                if getattr(base_obj.ir, flag_name, False):
+                    raw_fn = FunctionObject(
+                        context=base_obj.context,
+                        alloc_site=base_obj.alloc_site,
+                        ir=base_obj.ir,
+                        container_scope=base_obj.container_scope,
+                    )
+                    solver.handle_new_points_to(
+                        target_ctx,
+                        scope,
+                        PointsToSet.singleton(raw_fn, arena=state.arena),
+                    )
+                return True
+        if isinstance(base_obj, SlotDescriptorObject) and field.kind is FieldKind.ATTRIBUTE:
+            if field.name in {"__get__", "__set__", "__delete__"}:
+                solver.handle_new_points_to(
+                    target_ctx,
+                    scope,
+                    PointsToSet.singleton(
+                        BuiltinMethodObject(
+                            context=base_obj.context,
+                            alloc_site=AllocSite(
+                                stmt=f"<builtin_method:slot_{field.name}:{stable_token(base_obj)}>",
+                                kind=AllocKind.BUILTIN,
+                            ),
+                            method_name=field.name,
+                            receiver=base_obj,
+                        ),
+                        arena=state.arena,
+                    ),
                 )
                 return True
         if isinstance(base_obj, InstanceObject):

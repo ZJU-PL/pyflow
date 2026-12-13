@@ -22,6 +22,7 @@ from ..object import (
     BuiltinMethodObject,
     ClassObject,
     ConstantObject,
+    CoroutineObject,
     GeneratorObject,
     ListObject,
     TupleObject,
@@ -392,6 +393,11 @@ class _GeneratorAndTupleBuiltinsMixin:
             ),
             LoadConstraint(
                 base=gen_var,
+                field=attr("$await_result"),
+                target=ret_var,
+            ),
+            LoadConstraint(
+                base=gen_var,
                 field=attr("$raised_exception"),
                 target=raised_var,
             ),
@@ -450,8 +456,8 @@ class _GeneratorAndTupleBuiltinsMixin:
         call: "CallConstraint",
         method_obj: "BuiltinMethodObject",
     ) -> List["Constraint"]:
-        """Model ``generator.send(value)`` writing ``$sent`` and returning ``elem()``."""
-        if not isinstance(method_obj.receiver, GeneratorObject):
+        """Model ``generator/coroutine.send(value)`` writing ``$sent`` and returning ``elem()``."""
+        if not isinstance(method_obj.receiver, (GeneratorObject, CoroutineObject)):
             return self._handle_generic_method(scope, context, call, method_obj)
         if method_obj.receiver_var is None:
             return []
@@ -483,8 +489,8 @@ class _GeneratorAndTupleBuiltinsMixin:
         call: "CallConstraint",
         method_obj: "BuiltinMethodObject",
     ) -> List["Constraint"]:
-        """Model ``generator.throw(exc[, val[, tb]])`` injecting exc into the generator."""
-        if not isinstance(method_obj.receiver, GeneratorObject):
+        """Model ``generator/coroutine.throw(exc[, val[, tb]])`` injecting exc into the generator."""
+        if not isinstance(method_obj.receiver, (GeneratorObject, CoroutineObject)):
             return self._handle_generic_method(scope, context, call, method_obj)
         if method_obj.receiver_var is None:
             return []

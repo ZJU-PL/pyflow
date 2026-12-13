@@ -27,6 +27,7 @@ from ..object import (
     ConstantObject,
     ListObject,
     ObjectFactory,
+    SlotDescriptorObject,
     TupleObject,
 )
 from ..pointer_flow_graph import NormalNode
@@ -569,7 +570,19 @@ class _PrimitiveBuiltinsMixin:
     ) -> List["Constraint"]:
         """Model ``ExceptionGroup.exceptions`` as a tuple of its members."""
         constraints = self._handle_exception_constructor(scope, context, call)
-        if not call.target or len(call.args) < 2:
+        if not call.target:
+            return constraints
+        if self._solver is not None:
+            eg_obj = BuiltinInstanceObject(
+                context=context,
+                alloc_site=AllocSite(stmt=call.stmt, kind=AllocKind.OBJECT),
+                builtin_type="ExceptionGroup",
+            )
+            target_ctx = self.state.get_variable(scope, context, call.target)
+            self._solver.handle_new_points_to(
+                target_ctx, scope, PointsToSet.singleton(eg_obj, arena=self.state.arena)
+            )
+        if len(call.args) < 2:
             return constraints
 
         exceptions_var = self._make_temp_var("exception_group_members", call)
@@ -602,6 +615,154 @@ class _PrimitiveBuiltinsMixin:
             ]
         )
         return constraints
+
+    def _emit_exception_group_condition_call(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        method_obj: "BuiltinMethodObject",
+    ) -> List["Constraint"]:
+        """If ``split``/``subgroup`` receives a callable predicate, invoke it on members."""
+        if not call.args or method_obj.receiver_var is None or self._solver is None:
+            return []
+        cond_var = call.args[0]
+        cond_ctx = self.state.get_variable(scope, context, cond_var)
+        excs_var = self._make_temp_var("eg_cond_excs", call)
+        member_var = self._make_temp_var("eg_cond_member", call)
+        installed = False
+
+        def emit_pred() -> None:
+            nonlocal installed
+            if installed:
+                return
+            pts = self.state.get_points_to(cond_ctx)
+            if not any(
+                getattr(obj, "alloc_site", None) is not None
+                and obj.alloc_site.kind in {AllocKind.FUNCTION, AllocKind.METHOD}
+                for obj in pts
+            ):
+                return
+            installed = True
+            self._solver.add_constraint(
+                scope,
+                context,
+                LoadConstraint(
+                    base=method_obj.receiver_var, field=attr("exceptions"), target=excs_var
+                ),
+            )
+            self._solver.add_constraint(
+                scope,
+                context,
+                LoadConstraint(base=excs_var, field=elem(), target=member_var),
+            )
+            self._solver.add_constraint(
+                scope,
+                context,
+                CallConstraint(
+                    callee=cond_var,
+                    args=(member_var,),
+                    kwargs=(),
+                    target=None,
+                    call_site=call.call_site,
+                ),
+            )
+
+        self.state.dependencies.subscribe(
+            ("eg-cond-pred", scope, context, call), (cond_ctx,), emit_pred, run_initial=True
+        )
+        return []
+
+    def _handle_exception_group_split(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        method_obj: "BuiltinMethodObject",
+    ) -> List["Constraint"]:
+        """Model ``ExceptionGroup.split(condition)`` returning ``(matched, rest)``."""
+        constraints = self._emit_exception_group_condition_call(scope, context, call, method_obj)
+        if not call.target or method_obj.receiver_var is None:
+            return constraints
+        constraints.extend(
+            [
+                AllocConstraint(
+                    target=call.target,
+                    alloc_site=AllocSite(stmt=call.stmt, kind=AllocKind.TUPLE),
+                ),
+                StoreConstraint(base=call.target, field=key(0), source=method_obj.receiver_var),
+                StoreConstraint(base=call.target, field=key(1), source=method_obj.receiver_var),
+                StoreConstraint(base=call.target, field=elem(), source=method_obj.receiver_var),
+            ]
+        )
+        return constraints
+
+    def _handle_exception_group_subgroup(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        method_obj: "BuiltinMethodObject",
+    ) -> List["Constraint"]:
+        """Model ``ExceptionGroup.subgroup(condition)`` and ``derive(excs)``."""
+        constraints = self._emit_exception_group_condition_call(scope, context, call, method_obj)
+        if call.target and method_obj.receiver_var is not None:
+            constraints.append(CopyConstraint(source=method_obj.receiver_var, target=call.target))
+        return constraints
+
+    def _handle_slot_descriptor_get(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        method_obj: "BuiltinMethodObject",
+    ) -> List["Constraint"]:
+        """Model ``Cls.slot.__get__(inst, owner=None)``."""
+        recv = method_obj.receiver
+        if not isinstance(recv, SlotDescriptorObject):
+            return self._handle_generic_method(scope, context, call, method_obj)
+        if not call.target or not call.args:
+            return []
+        return [
+            LoadConstraint(
+                base=call.args[0],
+                field=attr(recv.slot_name),
+                target=call.target,
+            )
+        ]
+
+    def _handle_slot_descriptor_set(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        method_obj: "BuiltinMethodObject",
+    ) -> List["Constraint"]:
+        """Model ``Cls.slot.__set__(inst, value)``."""
+        recv = method_obj.receiver
+        if not isinstance(recv, SlotDescriptorObject):
+            return self._handle_generic_method(scope, context, call, method_obj)
+        if len(call.args) < 2:
+            return []
+        return [
+            StoreConstraint(
+                base=call.args[0],
+                field=attr(recv.slot_name),
+                source=call.args[1],
+            )
+        ]
+
+    def _handle_slot_descriptor_delete(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        method_obj: "BuiltinMethodObject",
+    ) -> List["Constraint"]:
+        """Model ``Cls.slot.__delete__(inst)``."""
+        if not isinstance(method_obj.receiver, SlotDescriptorObject):
+            return self._handle_generic_method(scope, context, call, method_obj)
+        return []
 
     def _handle_generic_builtin(
         self, scope: "Scope", context: "AbstractContext", call: "CallConstraint", function_name: str
@@ -827,6 +988,38 @@ class _PrimitiveBuiltinsMixin:
                 solver.add_constraint(
                     scope, context, LoadConstraint(base=call.args[0], field=elem(), target=root_var)
                 )
+                key_var = self._make_temp_var(f"str_fmt_map_key_{tag}", call)
+                key_ctx = state.get_variable(scope, context, key_var)
+                key_const = ConstantObject(
+                    context,
+                    AllocSite(stmt=call.stmt, kind=AllocKind.CONSTANT),
+                    first,
+                )
+                solver.handle_new_points_to(
+                    key_ctx, scope, PointsToSet.singleton(key_const, arena=state.arena)
+                )
+                gi_var = self._make_temp_var(f"optional_callee@str_fmt_map_gi_{tag}", call)
+                solver.add_constraint(
+                    scope,
+                    context,
+                    AttrReadConstraint(
+                        base=call.args[0],
+                        attr="__getitem__",
+                        target=gi_var,
+                        call_site=call.call_site,
+                    ),
+                )
+                solver.add_constraint(
+                    scope,
+                    context,
+                    CallConstraint(
+                        callee=gi_var,
+                        args=(key_var,),
+                        kwargs=(),
+                        target=root_var,
+                        call_site=call.call_site,
+                    ),
+                )
                 return root_var
             if first == "":
                 idx = auto_idx
@@ -898,7 +1091,7 @@ class _PrimitiveBuiltinsMixin:
                 cur_auto = auto_idx
                 if first == "":
                     auto_idx += 1
-                if not rest:
+                if not rest and not is_format_map:
                     continue
                 tag = stable_token((template, f_pos, field_name))
                 cur_var = resolve_root(first, cur_auto, tag)
@@ -967,7 +1160,13 @@ class _PrimitiveBuiltinsMixin:
         call: "CallConstraint",
         method_obj: "BuiltinMethodObject",
     ) -> List["Constraint"]:
-        """Model ``split``/``splitlines``/``partition``: a sequence of strings."""
+        """Model ``split``/``splitlines``/``partition`` (and ``ExceptionGroup.split``)."""
+        if (
+            method_obj.method_name == "split"
+            and isinstance(method_obj.receiver, BuiltinInstanceObject)
+            and method_obj.receiver.builtin_type in {"ExceptionGroup", "BaseExceptionGroup"}
+        ):
+            return self._handle_exception_group_split(scope, context, call, method_obj)
         constraints: List["Constraint"] = []
         if not call.target:
             return constraints

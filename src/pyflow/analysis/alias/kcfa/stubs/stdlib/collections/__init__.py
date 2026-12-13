@@ -182,10 +182,12 @@ class ChainMap(dict):
 
 
 class UserDict:
-    def __init__(self, dict=None):
+    def __init__(self, dict=None, /, **kwargs):
         self.data = {}
         if dict is not None:
             self.data.update(dict)
+        if kwargs:
+            self.data.update(kwargs)
 
     def __getitem__(self, key):
         return self.data[key]
@@ -201,6 +203,53 @@ class UserDict:
 
     def __len__(self):
         return len(self.data)
+
+    def __contains__(self, key):
+        return key in self.data
+
+    def get(self, key, default=None):
+        return self.data.get(key, default)
+
+    def keys(self):
+        return self.data.keys()
+
+    def values(self):
+        return self.data.values()
+
+    def items(self):
+        return self.data.items()
+
+    def pop(self, key, *args):
+        return self.data.pop(key, *args)
+
+    def popitem(self):
+        return self.data.popitem()
+
+    def setdefault(self, key, default=None):
+        return self.data.setdefault(key, default)
+
+    def update(self, *args, **kwargs):
+        self.data.update(*args, **kwargs)
+
+    def clear(self):
+        self.data.clear()
+
+    def copy(self):
+        return UserDict(self.data.copy())
+
+    def __or__(self, other):
+        merged = self.data.copy()
+        merged.update(other)
+        return UserDict(merged)
+
+    def __ror__(self, other):
+        merged = dict(other)
+        merged.update(self.data)
+        return UserDict(merged)
+
+    def __ior__(self, other):
+        self.data.update(other)
+        return self
 
 
 class UserList:
@@ -224,8 +273,29 @@ class UserList:
     def __iter__(self):
         return iter(self.data)
 
+    def __contains__(self, item):
+        return item in self.data
+
     def append(self, item):
         self.data.append(item)
+
+    def extend(self, other):
+        self.data.extend(other)
+
+    def insert(self, i, item):
+        self.data.insert(i, item)
+
+    def pop(self, i=-1):
+        return self.data.pop(i)
+
+    def remove(self, item):
+        self.data.remove(item)
+
+    def clear(self):
+        self.data.clear()
+
+    def copy(self):
+        return UserList(self.data.copy())
 
 
 class UserString:

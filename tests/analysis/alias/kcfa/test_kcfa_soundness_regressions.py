@@ -5114,3 +5114,121 @@ _lookup_d.get(LookupKey())
     assert {ce for _, ce in results["fifo"].call_edges()} == {
         ce for _, ce in results["lifo"].call_edges()
     }
+
+
+def test_wave11_descriptor_dunder_func_property_slots_format_map_eg_split_and_coro_send() -> None:
+    """staticmethod/classmethod __func__, property fget/fset, __slots__ descriptors, str.format_map, ExceptionGroup.split, and coroutine.send."""
+    source = """
+import collections
+
+class TagStatic:
+    pass
+
+class TagClsMethod:
+    pass
+
+class TagProp:
+    pass
+
+class TagSlot:
+    pass
+
+class TagEG:
+    pass
+
+class TagCoro:
+    pass
+
+class TagFmtMap:
+    pass
+
+class TagUD:
+    pass
+
+def mark_fmt_getitem():
+    return "ok"
+
+class DescHost:
+    cls_val = TagClsMethod()
+
+    @staticmethod
+    def sm(x):
+        return x
+
+    @classmethod
+    def cm(cls):
+        return cls.cls_val
+
+    @property
+    def prop(self):
+        return self._prop
+
+    @prop.setter
+    def prop(self, v):
+        self._prop = v
+
+class Slotted:
+    __slots__ = ("val",)
+
+class FmtMap:
+    def __getitem__(self, k):
+        mark_fmt_getitem()
+        return "ok"
+
+out_sm = DescHost.__dict__["sm"].__func__(TagStatic())
+out_cm = DescHost.__dict__["cm"].__func__(DescHost)
+
+dh = DescHost()
+DescHost.prop.fset(dh, TagProp())
+out_prop = DescHost.prop.fget(dh)
+
+sl = Slotted()
+Slotted.val.__set__(sl, TagSlot())
+out_slot = Slotted.val.__get__(sl, Slotted)
+
+_s = "{a}".format_map(FmtMap())
+out_fmt = TagFmtMap()
+
+try:
+    raise ExceptionGroup("eg", [ValueError(TagEG()), TypeError()])
+except ExceptionGroup as eg:
+    matched, rest = eg.split(ValueError)
+    out_eg = matched.exceptions[0].args[0]
+
+async def coro_fn():
+    return TagCoro()
+
+c = coro_fn()
+try:
+    c.send(None)
+except StopIteration as si:
+    out_coro = si.value
+
+out_ud = collections.UserDict({"k": TagUD()}).get("k")
+"""
+    results = {
+        policy: PointerAnalysis(source, k=1, worklist_policy=policy).run()
+        for policy in ("fifo", "lifo")
+    }
+    expected = {
+        "out_sm": "TagStatic()",
+        "out_cm": "TagClsMethod()",
+        "out_prop": "TagProp()",
+        "out_slot": "TagSlot()",
+        "out_fmt": "TagFmtMap()",
+        "out_eg": "TagEG()",
+        "out_coro": "TagCoro()",
+        "out_ud": "TagUD()",
+    }
+    for policy, res in results.items():
+        assert not res.unknown_details(), (policy, res.unknown_details())
+        for var, tag in expected.items():
+            assert any(tag in o for o in res.points_to(var)), f"{policy}: {var} missing {tag}"
+        callees = {ce for _, ce in res.call_edges()}
+        assert any("fn mark_fmt_getitem(" in ce for ce in callees), (policy, sorted(callees))
+    assert results["fifo"].complete == results["lifo"].complete
+    for var in expected:
+        assert _points(results["fifo"], var) == _points(results["lifo"], var)
+    assert {ce for _, ce in results["fifo"].call_edges()} == {
+        ce for _, ce in results["lifo"].call_edges()
+    }

@@ -329,6 +329,8 @@ _BUILTIN_METHODS_BY_TYPE["memoryview"] = frozenset(
     }
 )
 _BUILTIN_METHODS_BY_TYPE["UnionType"] = frozenset({"__or__", "__ror__"})
+_BUILTIN_METHODS_BY_TYPE["ExceptionGroup"] = frozenset({"split", "subgroup", "derive"})
+_BUILTIN_METHODS_BY_TYPE["BaseExceptionGroup"] = _BUILTIN_METHODS_BY_TYPE["ExceptionGroup"]
 _BUILTIN_METHODS_BY_TYPE["frozenset"] = _BUILTIN_METHODS_BY_TYPE["set"] - frozenset(
     {
         "add",
