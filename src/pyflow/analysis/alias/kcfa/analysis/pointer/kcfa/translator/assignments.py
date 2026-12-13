@@ -410,12 +410,21 @@ class _AssignmentsTranslationMixin:
                 )
             if isinstance(rval.ops[0], (ast.In, ast.NotIn)):
                 # When ``__contains__`` is absent, Python falls back to
-                # iterating the container via ``__iter__`` (and ``__next__``).
+                # iterating the container via ``__iter__`` (and ``__next__``),
+                # or via the legacy sequence protocol ``__getitem__(0)``.
                 tok = stable_token(stmt)
                 iter_site = CallSite(statement=stmt, scope_name=self._get_current_scope_label())
                 in_iter_fn = self._make_variable(f"$optional_callee@in_iter@{tok}")
                 in_iter_obj = self._make_variable(f"$in_iter_obj@{tok}")
                 in_next_fn = self._make_variable(f"$optional_callee@in_next@{tok}")
+                in_gi_fn = self._make_variable(f"$optional_callee@in_getitem@{tok}")
+                in_gi_idx = self._make_variable(f"$in_getitem_idx@{tok}")
+                in_gi_idx_assign = IRAssign(
+                    ast.Assign(
+                        targets=[ast.Name(id=in_gi_idx.name, ctx=ast.Store())],
+                        value=ast.Constant(value=0),
+                    )
+                )
                 constraints.append(
                     AttrReadConstraint(
                         base=left, attr="__iter__", target=in_iter_fn, call_site=iter_site
@@ -440,6 +449,26 @@ class _AssignmentsTranslationMixin:
                         callee=in_next_fn, args=(), kwargs=(), target=None, call_site=iter_site
                     )
                 )
+                constraints.append(
+                    AllocConstraint(
+                        target=in_gi_idx,
+                        alloc_site=AllocSite.from_ir_node(in_gi_idx_assign, AllocKind.CONSTANT),
+                    )
+                )
+                constraints.append(
+                    AttrReadConstraint(
+                        base=left, attr="__getitem__", target=in_gi_fn, call_site=iter_site
+                    )
+                )
+                constraints.append(
+                    CallConstraint(
+                        callee=in_gi_fn,
+                        args=(in_gi_idx,),
+                        kwargs=(),
+                        target=None,
+                        call_site=iter_site,
+                    )
+                )
 
         elif isinstance(rval, ast.Dict):
             alloc_site = AllocSite.from_ir_node(stmt, AllocKind.DICT)
@@ -450,26 +479,46 @@ class _AssignmentsTranslationMixin:
                     if key_expr is None:
                         precise_keys = False
                         # ``{**mapping}``: copy the source mapping's values (and
-                        # keys), never the mapping object itself.
+                        # keys), including custom mappings via ``dict.update``.
                         if isinstance(val_expr, ast.Name):
                             source_var = self._make_variable(val_expr.id)
-                            elem_var = self._make_variable(
-                                f"$dict_merge_elem@{stable_token(stmt)}_{i}"
-                            )
+                            tok = f"{stable_token(stmt)}_{i}"
+                            elem_var = self._make_variable(f"$dict_merge_elem@{tok}")
                             constraints.append(
                                 LoadConstraint(base=source_var, field=elem(), target=elem_var)
                             )
                             constraints.append(
                                 StoreConstraint(base=target_var, field=elem(), source=elem_var)
                             )
-                            keys_var = self._make_variable(
-                                f"$dict_merge_keys@{stable_token(stmt)}_{i}"
-                            )
+                            keys_var = self._make_variable(f"$dict_merge_keys@{tok}")
                             constraints.append(
                                 LoadConstraint(base=source_var, field=dict_keys(), target=keys_var)
                             )
                             constraints.append(
                                 StoreConstraint(base=target_var, field=dict_keys(), source=keys_var)
+                            )
+                            upd_fn = self._make_variable(f"$optional_callee@dict_merge_upd@{tok}")
+                            merge_site = CallSite(
+                                statement=stmt,
+                                scope_name=self._get_current_scope_label(),
+                                index=i,
+                            )
+                            constraints.append(
+                                AttrReadConstraint(
+                                    base=target_var,
+                                    attr="update",
+                                    target=upd_fn,
+                                    call_site=merge_site,
+                                )
+                            )
+                            constraints.append(
+                                CallConstraint(
+                                    callee=upd_fn,
+                                    args=(source_var,),
+                                    kwargs=(),
+                                    target=None,
+                                    call_site=merge_site,
+                                )
                             )
                         continue
                     if isinstance(val_expr, ast.Name):

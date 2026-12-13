@@ -1645,14 +1645,25 @@ class IRFunc(IRScope, IRStatement):
         self.is_setter = False
         self.is_deleter = False
         self.is_getter = False
+        has_non_descriptor_decorator = any(
+            not (
+                isinstance(decr, ast.Name)
+                and decr.id in {"staticmethod", "classmethod", "property"}
+            )
+            and not (
+                isinstance(decr, ast.Attribute) and decr.attr in {"getter", "setter", "deleter"}
+            )
+            for decr in fn.decorator_list
+        )
         for decr in fn.decorator_list:
             if isinstance(decr, ast.Name):
-                if decr.id == "staticmethod":
-                    self.is_static_method = True
-                elif decr.id == "classmethod":
-                    self.is_class_method = True
-                elif decr.id == "property":
-                    self.is_getter = True
+                if not has_non_descriptor_decorator:
+                    if decr.id == "staticmethod":
+                        self.is_static_method = True
+                    elif decr.id == "classmethod":
+                        self.is_class_method = True
+                    elif decr.id == "property":
+                        self.is_getter = True
             elif isinstance(decr, ast.Attribute):
                 if decr.attr == "getter":
                     self.is_getter = True
@@ -1660,7 +1671,10 @@ class IRFunc(IRScope, IRStatement):
                     self.is_setter = True
                 elif decr.attr == "deleter":
                     self.is_deleter = True
-        if fn.name in {"__class_getitem__", "__init_subclass__"}:
+        if (
+            fn.name in {"__class_getitem__", "__init_subclass__"}
+            and not has_non_descriptor_decorator
+        ):
             # CPython treats these as implicit classmethods even without the
             # decorator.  Otherwise ``Box[int]`` and subclass registration
             # through ``__init_subclass__`` were bound as instance methods.

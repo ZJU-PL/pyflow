@@ -890,6 +890,13 @@ class _PrimitiveBuiltinsMixin:
     ) -> List["Constraint"]:
         """Model ``sep.join(iterable)`` producing exact constant strings for short positional sequences."""
         constraints: List["Constraint"] = []
+        if call.args:
+            join_elem = self._make_temp_var("str_join_elem", call)
+            constraints.extend(
+                self._emit_iterable_elem_reads(
+                    scope, context, call, call.args[0], join_elem, "str_join"
+                )
+            )
         if not call.target:
             return constraints
         constraints.append(

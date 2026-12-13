@@ -462,6 +462,8 @@ class _SequenceBuiltinsMixin:
         """
         constraints = []
 
+        if len(call.args) > 0:
+            self._install_user_special_method_call(scope, context, call, call.args[0], "__index__")
         if len(call.args) > 1 and method_obj.receiver_var:
             self._mark_receiver_list_length_mutated(scope, context, method_obj.receiver_var, call)
             item_var = call.args[1]  # Second arg is the item
@@ -502,6 +504,9 @@ class _SequenceBuiltinsMixin:
         if method_obj.receiver_var:
             self._mark_receiver_list_length_mutated(scope, context, method_obj.receiver_var, call)
             if len(call.args) > 0:
+                self._install_user_special_method_call(
+                    scope, context, call, call.args[0], "__index__"
+                )
                 constraints.extend(
                     self._demote_positional_list(scope, context, call, method_obj.receiver_var)
                 )
@@ -719,19 +724,29 @@ class _SequenceBuiltinsMixin:
             return []
         constraints: List["Constraint"] = []
         if container_type == "list" and call.args:
-            for argument in call.args:
-                elem_var = self._make_temp_var("inplace_list_elem", call)
-                constraints.append(LoadConstraint(base=argument, field=elem(), target=elem_var))
-                constraints.append(
-                    StoreConstraint(base=method_obj.receiver_var, field=elem(), source=elem_var)
+            self._mark_receiver_list_length_mutated(scope, context, method_obj.receiver_var, call)
+            if method_obj.method_name == "__imul__":
+                self._install_user_special_method_call(
+                    scope, context, call, call.args[0], "__index__"
                 )
-                constraints.append(
-                    StoreConstraint(
-                        base=method_obj.receiver_var,
-                        field=elem_only(),
-                        source=elem_var,
+            else:
+                for idx, argument in enumerate(call.args):
+                    elem_var = self._make_temp_var(f"inplace_list_elem_{idx}", call)
+                    constraints.extend(
+                        self._emit_iterable_elem_reads(
+                            scope, context, call, argument, elem_var, f"list_iadd_{idx}"
+                        )
                     )
-                )
+                    constraints.append(
+                        StoreConstraint(base=method_obj.receiver_var, field=elem(), source=elem_var)
+                    )
+                    constraints.append(
+                        StoreConstraint(
+                            base=method_obj.receiver_var,
+                            field=elem_only(),
+                            source=elem_var,
+                        )
+                    )
         elif container_type == "dict" and call.args:
             for argument in call.args:
                 elem_var = self._make_temp_var("inplace_dict_elem", call)
@@ -1035,6 +1050,9 @@ class _SequenceBuiltinsMixin:
         if container_type == "list":
             self._mark_receiver_list_length_mutated(scope, context, method_obj.receiver_var, call)
             if len(call.args) > 0:
+                self._install_user_special_method_call(
+                    scope, context, call, call.args[0], "__index__"
+                )
                 constraints.extend(
                     self._demote_positional_list(scope, context, call, method_obj.receiver_var)
                 )
@@ -1230,6 +1248,26 @@ class _SequenceBuiltinsMixin:
         )
         return [LoadConstraint(base=method_obj.receiver_var, field=elem(), target=elem_var)]
 
+    def _handle_set_predicate(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        method_obj: "BuiltinMethodObject",
+    ) -> List["Constraint"]:
+        """Handle ``set.issubset`` / ``issuperset`` / ``isdisjoint(iterable)``."""
+        constraints: List["Constraint"] = []
+        if call.args:
+            elem_var = self._make_temp_var(f"set_pred_elem_{method_obj.method_name}", call)
+            constraints.extend(
+                self._emit_iterable_elem_reads(
+                    scope, context, call, call.args[0], elem_var, f"set_{method_obj.method_name}"
+                )
+            )
+            self._install_user_special_method_call(scope, context, call, elem_var, "__hash__")
+        constraints.extend(self._handle_bool_method(scope, context, call, method_obj))
+        return constraints
+
     def _handle_sequence_search(
         self,
         scope: "Scope",
@@ -1237,7 +1275,10 @@ class _SequenceBuiltinsMixin:
         call: "CallConstraint",
         method_obj: "BuiltinMethodObject",
     ) -> List["Constraint"]:
-        """Handle ``seq.index(x)`` and ``seq.count(x)`` including element ``__eq__`` hooks."""
+        """Handle ``seq.index(x[, start[, stop]])`` and ``seq.count(x)``."""
+        if method_obj.method_name == "index" and len(call.args) > 1:
+            for bound_arg in call.args[1:]:
+                self._install_user_special_method_call(scope, context, call, bound_arg, "__index__")
         constraints = self._emit_container_eq_hooks(scope, context, call, method_obj)
         constraints.extend(self._handle_len_method(scope, context, call, method_obj))
         return constraints

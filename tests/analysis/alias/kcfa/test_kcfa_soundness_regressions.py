@@ -5519,3 +5519,221 @@ del _del_xs[DelIdx()]
     assert {ce for _, ce in results["fifo"].call_edges()} == {
         ce for _, ce in results["lifo"].call_edges()
     }
+
+
+def test_wave14_custom_mappings_dstar_builtins_decorators_and_metaclass_hooks() -> None:
+    """Wave-14: custom mapping protocol, decorated classmethods, list += seq, **kwargs builtins,
+    in-op __getitem__ fallback, seq __index__, str.join/set predicates, and metaclass write/delete.
+    """
+    source = """
+class TagMapUpd: pass
+class TagMapCtor: pass
+class TagMapLit: pass
+class TagMapCall: pass
+class TagListIAdd: pass
+class TagMinDef: pass
+class TagSumStart: pass
+class TagClsDec: pass
+class TagMetaProp: pass
+class TagMetaDesc: pass
+
+def mark_map_keys(): pass
+def mark_map_getitem(): pass
+def mark_in_getitem(): pass
+def mark_insert_idx(): pass
+def mark_list_idx(): pass
+def mark_tuple_idx(): pass
+def mark_join_iter(): pass
+def mark_subset_iter(): pass
+def mark_disjoint_iter(): pass
+def mark_sorted_key(): pass
+def mark_meta_prop_get(): pass
+def mark_meta_prop_set(): pass
+def mark_meta_desc_get(): pass
+def mark_meta_desc_set(): pass
+def mark_meta_delattr(): pass
+
+class CustomMap:
+    def __init__(self, v):
+        self._v = v
+    def keys(self):
+        mark_map_keys()
+        return ["k"]
+    def __getitem__(self, k):
+        mark_map_getitem()
+        return self._v
+
+d_upd = {}
+d_upd.update(CustomMap(TagMapUpd()))
+out_map_upd = d_upd["k"]
+
+d_ctor = dict(CustomMap(TagMapCtor()))
+out_map_ctor = d_ctor["k"]
+
+d_lit = {**CustomMap(TagMapLit())}
+out_map_lit = d_lit["k"]
+
+def recv_kw(k=None):
+    return k
+out_map_call = recv_kw(**CustomMap(TagMapCall()))
+
+class LegacySeq:
+    def __getitem__(self, i):
+        if i == 0:
+            return TagListIAdd()
+        raise IndexError
+
+xs_iadd = []
+xs_iadd += LegacySeq()
+out_list_iadd = xs_iadd[0]
+
+class InSeq:
+    def __getitem__(self, i):
+        if i == 0:
+            mark_in_getitem()
+            return 1
+        raise IndexError
+
+_in_ok = 2 in InSeq()
+
+class InsIdx:
+    def __index__(self):
+        mark_insert_idx()
+        return 0
+
+class ListIdx:
+    def __index__(self):
+        mark_list_idx()
+        return 0
+
+class TupIdx:
+    def __index__(self):
+        mark_tuple_idx()
+        return 0
+
+_l1 = [1]
+_l1.insert(InsIdx(), 2)
+_p1 = _l1.index(1, ListIdx())
+_p2 = (1,).index(1, TupIdx())
+
+class JoinIt:
+    def __iter__(self):
+        mark_join_iter()
+        yield "a"
+
+class SubIt:
+    def __iter__(self):
+        mark_subset_iter()
+        yield 1
+
+class DisjIt:
+    def __iter__(self):
+        mark_disjoint_iter()
+        yield 2
+
+_joined = ",".join(JoinIt())
+_sub = {1}.issubset(SubIt())
+_disj = {1}.isdisjoint(DisjIt())
+
+def sort_key_fn(x):
+    mark_sorted_key()
+    return 0
+
+_sorted = sorted([TagMapUpd()], **{"key": sort_key_fn})
+out_min_def = min([], **{"default": TagMinDef()})
+
+class Acc:
+    def __init__(self, v):
+        self.v = v
+    def __add__(self, other):
+        return Acc(other)
+
+out_sum_start = sum([TagSumStart()], **{"start": Acc(None)}).v
+
+def wrap_id(fn):
+    return lambda cls: fn(cls)
+
+class DecoratedCls:
+    v = TagClsDec()
+    @classmethod
+    @wrap_id
+    def make(cls):
+        return cls.v
+
+out_cls_dec = DecoratedCls.make()
+
+class MetaDesc:
+    def __get__(self, inst, owner=None):
+        mark_meta_desc_get()
+        return inst._dv
+    def __set__(self, inst, val):
+        mark_meta_desc_set()
+        inst._dv = val
+
+class Meta(type):
+    d = MetaDesc()
+    @property
+    def p(cls):
+        mark_meta_prop_get()
+        return cls._pv
+    @p.setter
+    def p(cls, val):
+        mark_meta_prop_set()
+        cls._pv = val
+    def __delattr__(cls, name):
+        mark_meta_delattr()
+
+class Target(metaclass=Meta):
+    pass
+
+Target.p = TagMetaProp()
+out_meta_prop = Target.p
+Target.d = TagMetaDesc()
+out_meta_desc = Target.d
+del Target.foo
+"""
+    results = {
+        policy: PointerAnalysis(source, k=1, worklist_policy=policy).run()
+        for policy in ("fifo", "lifo")
+    }
+    expected = {
+        "out_map_upd": "TagMapUpd()",
+        "out_map_ctor": "TagMapCtor()",
+        "out_map_lit": "TagMapLit()",
+        "out_map_call": "TagMapCall()",
+        "out_list_iadd": "TagListIAdd()",
+        "out_min_def": "TagMinDef()",
+        "out_sum_start": "TagSumStart()",
+        "out_cls_dec": "TagClsDec()",
+        "out_meta_prop": "TagMetaProp()",
+        "out_meta_desc": "TagMetaDesc()",
+    }
+    for policy, res in results.items():
+        assert not [u for u in res.unknown_details() if u.get("kind") == "invalid_call"]
+        for var, tag in expected.items():
+            assert any(tag in o for o in res.points_to(var)), f"{policy}: {var} missing {tag}"
+        callees = {ce for _, ce in res.call_edges()}
+        for hook in (
+            "fn mark_map_keys(",
+            "fn mark_map_getitem(",
+            "fn mark_in_getitem(",
+            "fn mark_insert_idx(",
+            "fn mark_list_idx(",
+            "fn mark_tuple_idx(",
+            "fn mark_join_iter(",
+            "fn mark_subset_iter(",
+            "fn mark_disjoint_iter(",
+            "fn mark_sorted_key(",
+            "fn mark_meta_prop_get(",
+            "fn mark_meta_prop_set(",
+            "fn mark_meta_desc_get(",
+            "fn mark_meta_desc_set(",
+            "fn mark_meta_delattr(",
+        ):
+            assert any(hook in ce for ce in callees), (policy, hook, sorted(callees))
+    assert results["fifo"].complete == results["lifo"].complete
+    for var in expected:
+        assert _points(results["fifo"], var) == _points(results["lifo"], var)
+    assert {ce for _, ce in results["fifo"].call_edges()} == {
+        ce for _, ce in results["lifo"].call_edges()
+    }

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ast
 import logging
-from typing import TYPE_CHECKING, List, Tuple
+from typing import TYPE_CHECKING, List, Optional, Set, Tuple
 
 from ..builtin_types import BUILTIN_EXCEPTION_NAMES
 from ..constraints import (
@@ -21,6 +21,7 @@ from ..object import (
     AllocSite,
     ClassObject,
     ConstantObject,
+    DictObject,
     GeneratorObject,
     InstanceObject,
     ListObject,
@@ -974,6 +975,74 @@ class _IterationBuiltinsMixin:
 
         return constraints
 
+    def _extract_keyword_arg(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        kw_name: str,
+        prefix: str,
+    ) -> Tuple[Optional["Variable"], bool, List["Constraint"]]:
+        """Extract a builtin keyword argument from explicit ``name=val`` and ``**mapping``."""
+        explicit_var = next((val for name, val in call.kwargs if name == kw_name), None)
+        dstar_vars = [val for name, val in call.kwargs if name is None]
+        if not dstar_vars:
+            return explicit_var, False, []
+        kw_out = self._make_temp_var(f"{prefix}_kw_{kw_name}", call)
+        constraints: List["Constraint"] = []
+        if explicit_var is not None:
+            constraints.append(CopyConstraint(source=explicit_var, target=kw_out))
+        solver = self._solver
+        kw_out_ctx = self.state.get_variable(scope, context, kw_out) if solver is not None else None
+        for idx, dstar_var in enumerate(dstar_vars):
+            constraints.append(LoadConstraint(base=dstar_var, field=key(kw_name), target=kw_out))
+            constraints.append(LoadConstraint(base=dstar_var, field=elem_only(), target=kw_out))
+            if solver is not None and kw_out_ctx is not None:
+                seen_objs: Set[object] = set()
+
+                def sync_dstar(
+                    d_var: "Variable" = dstar_var,
+                    d_idx: int = idx,
+                    seen: Set[object] = seen_objs,
+                ) -> None:
+                    d_ctx = self.state.get_variable(scope, context, d_var)
+                    for obj in self.state.get_points_to(d_ctx):
+                        if obj in seen:
+                            continue
+                        if (
+                            isinstance(obj, DictObject)
+                            and obj in self.state._precise_container_objects
+                        ):
+                            continue
+                        seen.add(obj)
+                        if isinstance(obj, InstanceObject) and (
+                            self.state.builtin_base_name(obj.class_obj) != "dict"
+                            or self._instance_has_mapping_keys(obj)
+                        ):
+                            _k_var, v_var = self._install_custom_mapping_kv(
+                                scope,
+                                context,
+                                call,
+                                d_var,
+                                tag=f"{prefix}-dstar-{kw_name}-{d_idx}",
+                            )
+                            v_ctx = self.state.get_variable(scope, context, v_var)
+                            self.state._add_var_points_flow(v_ctx, kw_out_ctx)
+                        else:
+                            self.state._add_var_points_flow(
+                                self.state.raw_field(scope, context, obj, elem()),
+                                kw_out_ctx,
+                            )
+
+                self._defer_on_source(
+                    (f"{prefix}-kw-dstar", scope, context, call, kw_name, idx),
+                    scope,
+                    context,
+                    dstar_var,
+                    sync_dstar,
+                )
+        return kw_out, explicit_var is None, constraints
+
     def _emit_key_callback_calls(
         self,
         scope: "Scope",
@@ -985,8 +1054,12 @@ class _IterationBuiltinsMixin:
         solver = self._solver
         if solver is None or not item_vars:
             return
-        key_var = next((val for name, val in call.kwargs if name == "key"), None)
-        if key_var is None:
+        key_var, from_dstar_only, kw_constraints = self._extract_keyword_arg(
+            scope, context, call, "key", "key_cb"
+        )
+        for sub_c in kw_constraints:
+            solver.add_constraint(scope, context, sub_c)
+        if key_var is None or from_dstar_only:
             for idx, item_var in enumerate(item_vars):
                 peer_var = item_vars[(idx + 1) % len(item_vars)]
                 for dunder_name in ("__lt__", "__gt__"):
@@ -998,7 +1071,8 @@ class _IterationBuiltinsMixin:
                         dunder_name,
                         call_args=(peer_var,),
                     )
-            return
+            if key_var is None:
+                return
         key_ctx = self.state.get_variable(scope, context, key_var)
         filtered_key = self._make_temp_var("key_fn", call)
         filtered_ctx = self.state.get_variable(scope, context, filtered_key)
@@ -1035,14 +1109,15 @@ class _IterationBuiltinsMixin:
                         call_site=call.call_site,
                     ),
                 )
-                self._install_user_special_method_call(
-                    scope,
-                    context,
-                    call,
-                    result_var,
-                    "__lt__",
-                    call_args=(result_var,),
-                )
+                for dunder_name in ("__lt__", "__gt__"):
+                    self._install_user_special_method_call(
+                        scope,
+                        context,
+                        call,
+                        result_var,
+                        dunder_name,
+                        call_args=(result_var,),
+                    )
 
         self._defer_on_source(
             ("key-callback", scope, context, call),
@@ -1105,7 +1180,10 @@ class _IterationBuiltinsMixin:
             self._emit_key_callback_calls(scope, context, call, (item_var,))
             if call.target:
                 constraints.append(CopyConstraint(source=item_var, target=call.target))
-                default_var = next((val for name, val in call.kwargs if name == "default"), None)
+                default_var, _from_dstar, def_constraints = self._extract_keyword_arg(
+                    scope, context, call, "default", "minmax"
+                )
+                constraints.extend(def_constraints)
                 if default_var is not None:
                     constraints.append(CopyConstraint(source=default_var, target=call.target))
         else:
@@ -1134,7 +1212,10 @@ class _IterationBuiltinsMixin:
             if key_inputs:
                 self._emit_key_callback_calls(scope, context, call, tuple(key_inputs))
             if call.target:
-                default_var = next((val for name, val in call.kwargs if name == "default"), None)
+                default_var, _from_dstar, def_constraints = self._extract_keyword_arg(
+                    scope, context, call, "default", "minmax_multi"
+                )
+                constraints.extend(def_constraints)
                 if default_var is not None:
                     constraints.append(CopyConstraint(source=default_var, target=call.target))
         return constraints
@@ -1181,14 +1262,17 @@ class _IterationBuiltinsMixin:
         constraints = []
         if not call.target:
             return constraints
-        start_var = (
-            call.args[1]
-            if len(call.args) > 1
-            else next((val for name, val in call.kwargs if name == "start"), None)
-        )
+        if len(call.args) > 1:
+            start_var = call.args[1]
+            start_from_dstar = False
+        else:
+            start_var, start_from_dstar, start_constraints = self._extract_keyword_arg(
+                scope, context, call, "start", "sum"
+            )
+            constraints.extend(start_constraints)
         if start_var is not None:
             constraints.append(CopyConstraint(source=start_var, target=call.target))
-        else:
+        if start_var is None or start_from_dstar:
             constraints.append(
                 AllocConstraint(
                     target=call.target,

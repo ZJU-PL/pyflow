@@ -20,6 +20,7 @@ from ...object import (
     DictObject,
     DictViewObject,
     FunctionObject,
+    InstanceObject,
     NativeObject,
     TupleObject,
 )
@@ -203,12 +204,51 @@ class _ParameterBindingMixin:
                 else:
                     kwarg_vars[name] = source_var
 
+            handler = (
+                solver.builtin_manager.get_handler() if solver.builtin_manager is not None else None
+            )
+            dstar_custom_map_vars = []
+            if dstar_sources and handler is not None:
+                for keyword_index, source, source_var in dstar_sources:
+                    installed_cm = False
+
+                    def ensure_custom_mapping(
+                        src: "Variable" = source,
+                        src_v: "Ctx[Variable]" = source_var,
+                        kw_idx: int = keyword_index,
+                    ) -> None:
+                        nonlocal installed_cm
+                        if installed_cm:
+                            return
+                        for src_obj in state.get_points_to(src_v):
+                            if isinstance(src_obj, InstanceObject) and (
+                                state.builtin_base_name(src_obj.class_obj) != "dict"
+                                or handler._instance_has_mapping_keys(src_obj)
+                            ):
+                                installed_cm = True
+                                handler._install_custom_mapping_kv(
+                                    scope,
+                                    context,
+                                    call,
+                                    src,
+                                    tag=f"call-dstar-{kw_idx}",
+                                )
+                                return
+
+                    state.dependencies.subscribe(
+                        ("dstar-custom-map-trigger", scope, context, call, keyword_index),
+                        (source_var,),
+                        ensure_custom_mapping,
+                        run_initial=True,
+                    )
+                    dstar_custom_map_vars.append((keyword_index, source, source_var))
+
             keyword_parameters = [*positional_params, *func_args.kwonlyargs]
             maybe_dstar_params = set()
             dstar_source_entries = (
                 [
-                    (source, source_var, self._mapping_key_sets(state, source_var))
-                    for _, source, source_var in dstar_sources
+                    (keyword_index, source, source_var, self._mapping_key_sets(state, source_var))
+                    for keyword_index, source, source_var in dstar_sources
                 ]
                 if dstar_sources
                 else ()
@@ -223,7 +263,7 @@ class _ParameterBindingMixin:
                     VariableKind.TEMPORARY,
                 )
                 target_ctx = state.get_variable(scope, context, target)
-                for source, source_var, key_sets in dstar_source_entries:
+                for keyword_index, source, source_var, key_sets in dstar_source_entries:
                     solver.add_constraint(
                         scope,
                         context,
@@ -239,7 +279,9 @@ class _ParameterBindingMixin:
                     seen_non_precise: Set[Any] = set()
 
                     def forward_imprecise_dstar(
+                        src: "Variable" = source,
                         src_var: "Ctx[Variable]" = source_var,
+                        kw_idx: int = keyword_index,
                         tgt_ctx: "Ctx[Variable]" = target_ctx,
                         seen: Set[Any] = seen_non_precise,
                     ) -> None:
@@ -263,6 +305,23 @@ class _ParameterBindingMixin:
                                     state.raw_field(scope, context, src_obj.instance, elem()),
                                     tgt_ctx,
                                 )
+                            elif (
+                                isinstance(src_obj, InstanceObject)
+                                and handler is not None
+                                and (
+                                    state.builtin_base_name(src_obj.class_obj) != "dict"
+                                    or handler._instance_has_mapping_keys(src_obj)
+                                )
+                            ):
+                                _k_var, v_var = handler._install_custom_mapping_kv(
+                                    scope,
+                                    context,
+                                    call,
+                                    src,
+                                    tag=f"call-dstar-{kw_idx}",
+                                )
+                                v_ctx = state.get_variable(scope, context, v_var)
+                                state._add_var_points_flow(v_ctx, tgt_ctx)
                             else:
                                 state._add_var_points_flow(
                                     state.raw_field(scope, context, src_obj, elem()),
@@ -601,6 +660,7 @@ class _ParameterBindingMixin:
                     wired_dstar_keys: Set[Tuple[Any, str]] = set()
 
                     def forward_dstar_to_kwargs(
+                        src: "Variable" = source,
                         src_var: "Ctx[Variable]" = source_var,
                         kw_idx: int = keyword_index,
                         seen: Set[Any] = seen_dstar_objs,
@@ -675,6 +735,65 @@ class _ParameterBindingMixin:
                                 src_elem = state.raw_field(scope, context, src_obj.instance, elem())
                                 state._add_var_points_flow(src_elem, dict_value_var)
                                 state._add_var_points_flow(src_elem, dict_only_var)
+                            elif (
+                                isinstance(src_obj, InstanceObject)
+                                and handler is not None
+                                and (
+                                    state.builtin_base_name(src_obj.class_obj) != "dict"
+                                    or handler._instance_has_mapping_keys(src_obj)
+                                )
+                            ):
+                                k_var, v_var = handler._install_custom_mapping_kv(
+                                    scope,
+                                    context,
+                                    call,
+                                    src,
+                                    tag=f"call-dstar-{kw_idx}",
+                                )
+                                k_ctx = state.get_variable(scope, context, k_var)
+                                v_ctx = state.get_variable(scope, context, v_var)
+                                state._add_var_points_flow(k_ctx, dict_keys_var)
+                                state._add_var_points_flow(v_ctx, dict_value_var)
+                                state._add_var_points_flow(v_ctx, dict_only_var)
+
+                                def copy_cm_keys(
+                                    s_obj: "AbstractObject" = src_obj,
+                                    kc: "Ctx[Variable]" = k_ctx,
+                                    vc: "Ctx[Variable]" = v_ctx,
+                                ) -> None:
+                                    for k_obj in state.get_points_to(kc):
+                                        if not isinstance(k_obj, ConstantObject) or not isinstance(
+                                            k_obj.value, str
+                                        ):
+                                            continue
+                                        k_name = k_obj.value
+                                        if k_name in consumed_kwargs:
+                                            continue
+                                        edge_id = (s_obj, k_name)
+                                        if edge_id in wired_keys:
+                                            continue
+                                        wired_keys.add(edge_id)
+                                        dst_kf = state.get_field(
+                                            callee_scope,
+                                            call_context,
+                                            kwarg_dict_obj,
+                                            key(k_name),
+                                        )
+                                        state._add_var_points_flow(vc, dst_kf)
+
+                                state.dependencies.subscribe(
+                                    (
+                                        "dstar-forward-cm-keys",
+                                        scope,
+                                        context,
+                                        call,
+                                        kw_idx,
+                                        src_obj,
+                                    ),
+                                    (k_ctx,),
+                                    copy_cm_keys,
+                                    run_initial=True,
+                                )
                             else:
                                 for fld in (elem(), value()):
                                     src_fld = state.raw_field(scope, context, src_obj, fld)

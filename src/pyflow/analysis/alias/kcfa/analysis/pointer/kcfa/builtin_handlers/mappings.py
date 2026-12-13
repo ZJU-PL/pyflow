@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple
 from ..builtin_types import BUILTIN_EXCEPTION_NAMES
 from ..constraints import (
     AllocConstraint,
+    AttrReadConstraint,
     CallConstraint,
     CopyConstraint,
     LoadConstraint,
@@ -80,9 +81,9 @@ class _MappingBuiltinsMixin:
                 )
             )
 
-        for kw_name, kw_var in call.kwargs:
+        for kw_idx, (kw_name, kw_var) in enumerate(call.kwargs):
             if kw_name is None:
-                expanded_elem_var = self._make_temp_var("dict_ctor_kwargs_elem", call)
+                expanded_elem_var = self._make_temp_var(f"dict_ctor_kwargs_elem_{kw_idx}", call)
                 constraints.append(
                     LoadConstraint(
                         base=kw_var,
@@ -104,6 +105,15 @@ class _MappingBuiltinsMixin:
                         source=expanded_elem_var,
                     )
                 )
+                if self._solver is not None:
+                    self._install_custom_mapping_watcher(
+                        scope,
+                        context,
+                        call,
+                        kw_var,
+                        target_var=target_var,
+                        tag=f"dict-ctor-dstar-{kw_idx}",
+                    )
                 continue
 
             constraints.append(
@@ -122,6 +132,196 @@ class _MappingBuiltinsMixin:
             )
 
         return constraints
+
+    def _instance_has_mapping_keys(self, obj: "InstanceObject") -> bool:
+        """Return True if ``obj`` is a user class instance whose MRO exposes ``keys``."""
+        cls = getattr(obj, "class_obj", None)
+        if not isinstance(cls, ClassObject):
+            return False
+        for type_ref in self.state.types.mro(self.state.types.ref(cls)):
+            target = getattr(type_ref, "target", None)
+            if isinstance(target, ClassObject):
+                try:
+                    if "keys" in target.ir.get_definitely_declared_names():
+                        return True
+                except Exception:
+                    continue
+                keys_f = self.state.raw_field(
+                    target.container_scope,
+                    target.container_scope.context,
+                    target,
+                    attr("keys"),
+                )
+                if not self.state.get_points_to(keys_f).is_empty():
+                    return True
+        return False
+
+    def _install_custom_mapping_kv(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        source_var: "Variable",
+        *,
+        tag: str,
+    ) -> Tuple["Variable", "Variable"]:
+        """Invoke ``source.keys()`` + ``source.__getitem__(k)`` once per ``(tag, site, source)``."""
+        solver = self._solver
+        assert solver is not None
+        install_key = ("custom-mapping-kv", tag, scope, context, call, source_var)
+        suffix = stable_token(install_key)
+        key_var = self._make_temp_var(f"cmap_key_{suffix}", call)
+        val_var = self._make_temp_var(f"cmap_val_{suffix}", call)
+        if install_key in self._installed_iteration_helpers:
+            return key_var, val_var
+        self._installed_iteration_helpers.add(install_key)
+
+        keys_fn = self._make_temp_var(f"optional_callee@cmap_keys_fn_{suffix}", call)
+        keys_iter = self._make_temp_var(f"cmap_keys_iter_{suffix}", call)
+        getitem_fn = self._make_temp_var(f"optional_callee@cmap_getitem_fn_{suffix}", call)
+        solver.add_constraint(
+            scope,
+            context,
+            AttrReadConstraint(
+                base=source_var,
+                attr="keys",
+                target=keys_fn,
+                call_site=call.call_site,
+            ),
+        )
+        solver.add_constraint(
+            scope,
+            context,
+            CallConstraint(
+                callee=keys_fn,
+                args=(),
+                kwargs=(),
+                target=keys_iter,
+                call_site=call.call_site,
+            ),
+        )
+        for sub_c in self._emit_iterable_elem_reads(
+            scope, context, call, keys_iter, key_var, f"cmap_keys_{suffix}"
+        ):
+            solver.add_constraint(scope, context, sub_c)
+        solver.add_constraint(
+            scope,
+            context,
+            AttrReadConstraint(
+                base=source_var,
+                attr="__getitem__",
+                target=getitem_fn,
+                call_site=call.call_site,
+            ),
+        )
+        solver.add_constraint(
+            scope,
+            context,
+            CallConstraint(
+                callee=getitem_fn,
+                args=(key_var,),
+                kwargs=(),
+                target=val_var,
+                call_site=call.call_site,
+            ),
+        )
+        return key_var, val_var
+
+    def _install_custom_mapping_into_dict(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        source_var: "Variable",
+        *,
+        target_var: "Variable",
+        tag: str,
+    ) -> None:
+        """Populate ``target_var`` from a custom mapping via ``keys()`` + ``__getitem__()``."""
+        solver = self._solver
+        assert solver is not None
+        install_key = ("custom-mapping-dict", tag, scope, context, call, target_var, source_var)
+        if install_key in self._installed_iteration_helpers:
+            return
+        self._installed_iteration_helpers.add(install_key)
+        key_var, val_var = self._install_custom_mapping_kv(
+            scope, context, call, source_var, tag=tag
+        )
+        solver.add_constraint(
+            scope, context, StoreConstraint(base=target_var, field=elem(), source=val_var)
+        )
+        solver.add_constraint(
+            scope, context, StoreConstraint(base=target_var, field=elem_only(), source=val_var)
+        )
+        solver.add_constraint(
+            scope, context, StoreConstraint(base=target_var, field=dict_keys(), source=key_var)
+        )
+        key_ctx = self.state.get_variable(scope, context, key_var)
+        val_ctx = self.state.get_variable(scope, context, val_var)
+        target_ctx = self.state.get_variable(scope, context, target_var)
+        wired_view_keys: Set[Tuple[object, object]] = set()
+
+        def emit_keyed() -> None:
+            for key_obj in self.state.get_points_to(key_ctx):
+                if not isinstance(key_obj, ConstantObject):
+                    continue
+                kv = key_obj.value
+                if isinstance(kv, bool) or not isinstance(kv, (str, int)):
+                    continue
+                solver.add_constraint(
+                    scope,
+                    context,
+                    StoreConstraint(base=target_var, field=key(kv), source=val_var),
+                )
+                if isinstance(kv, str):
+                    for dst_obj in self.state.get_points_to(target_ctx):
+                        if isinstance(dst_obj, DictViewObject):
+                            edge_id = (dst_obj, kv)
+                            if edge_id in wired_view_keys:
+                                continue
+                            wired_view_keys.add(edge_id)
+                            dst_af = self.state.raw_field(
+                                scope, context, dst_obj.instance, attr(kv)
+                            )
+                            self.state._add_var_points_flow(val_ctx, dst_af)
+                            if not is_dunder_name(kv):
+                                self.state.register_named_attr_writer(dst_obj.instance, dst_af)
+
+        self.state.dependencies.subscribe(
+            ("cmap-dict-key", install_key), (key_ctx, target_ctx), emit_keyed, run_initial=True
+        )
+
+    def _install_custom_mapping_watcher(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        source_var: "Variable",
+        *,
+        target_var: "Variable",
+        tag: str,
+    ) -> None:
+        """Watch ``source_var`` and populate ``target_var`` if it holds a custom mapping."""
+
+        def sync() -> None:
+            src_ctx = self.state.get_variable(scope, context, source_var)
+            for obj in self.state.get_points_to(src_ctx):
+                if (
+                    isinstance(obj, InstanceObject)
+                    and self.state.builtin_base_name(obj.class_obj) != "dict"
+                ):
+                    self._install_custom_mapping_into_dict(
+                        scope, context, call, source_var, target_var=target_var, tag=tag
+                    )
+                    return
+
+        self._defer_on_source(
+            ("cmap-watcher", tag, scope, context, call, target_var, source_var),
+            scope,
+            context,
+            source_var,
+            sync,
+        )
 
     def _populate_dict_from_iterable(
         self,
@@ -181,7 +381,33 @@ class _MappingBuiltinsMixin:
                             context,
                             StoreConstraint(base=dst_var, field=elem_only(), source=tmp_var),
                         )
-            if any(not is_dict_like(obj) for obj in points):
+            has_custom_map = False
+            has_pair_source = False
+            for obj in points:
+                if is_dict_like(obj):
+                    continue
+                if isinstance(obj, InstanceObject):
+                    if isinstance(getattr(obj, "class_obj", None), ClassObject):
+                        self.state.dependencies.subscribe(
+                            ("dict-ctor-cls", scope, context, call, dst_var, obj.class_obj),
+                            (("class-variants", obj.class_obj),),
+                            emit,
+                            run_initial=False,
+                        )
+                    if self._instance_has_mapping_keys(obj):
+                        has_custom_map = True
+                        continue
+                has_pair_source = True
+            if has_custom_map:
+                self._install_custom_mapping_into_dict(
+                    scope,
+                    context,
+                    call,
+                    source_var,
+                    target_var=dst_var,
+                    tag="dict-ctor-cmap",
+                )
+            if has_pair_source:
                 self._install_pair_unpacking(
                     scope,
                     context,
@@ -544,7 +770,41 @@ class _MappingBuiltinsMixin:
                         sync_known_keys,
                         run_initial=True,
                     )
-                if any(not isinstance(obj, DictObject) for obj in points):
+                has_custom_map = False
+                has_pair_source = False
+                for obj in points:
+                    if isinstance(obj, DictObject):
+                        continue
+                    if isinstance(obj, InstanceObject):
+                        if isinstance(getattr(obj, "class_obj", None), ClassObject):
+                            self.state.dependencies.subscribe(
+                                (
+                                    "dict-update-cls",
+                                    scope,
+                                    context,
+                                    call,
+                                    recv_var,
+                                    src_idx,
+                                    obj.class_obj,
+                                ),
+                                (("class-variants", obj.class_obj),),
+                                emit,
+                                run_initial=False,
+                            )
+                        if self._instance_has_mapping_keys(obj):
+                            has_custom_map = True
+                            continue
+                    has_pair_source = True
+                if has_custom_map:
+                    self._install_custom_mapping_into_dict(
+                        scope,
+                        context,
+                        call,
+                        src_var,
+                        target_var=recv_var,
+                        tag=f"dict-update-cmap-{src_idx}",
+                    )
+                if has_pair_source:
                     self._install_pair_unpacking(
                         scope,
                         context,

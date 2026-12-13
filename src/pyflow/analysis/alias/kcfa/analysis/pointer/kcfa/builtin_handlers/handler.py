@@ -716,6 +716,9 @@ class BuiltinAPIHandler(
             "intersection_update": self._handle_container_inplace_binop,
             "difference_update": self._handle_container_inplace_binop,
             "symmetric_difference_update": self._handle_container_inplace_binop,
+            "issubset": self._handle_set_predicate,
+            "issuperset": self._handle_set_predicate,
+            "isdisjoint": self._handle_set_predicate,
             # File methods
             "read": self._handle_generic_method,
             "readline": self._handle_generic_method,

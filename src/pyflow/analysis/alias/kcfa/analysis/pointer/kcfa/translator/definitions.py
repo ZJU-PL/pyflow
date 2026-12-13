@@ -50,10 +50,6 @@ class _DefinitionsTranslationMixin:
         ):
             self._register_local_var(stmt.name)
 
-        if isinstance(self._current_scope, IRClass) and (not stmt.is_static_method):
-            func_alloc = AllocSite.from_ir_node(stmt, AllocKind.METHOD)
-        else:
-            func_alloc = AllocSite.from_ir_node(stmt, AllocKind.FUNCTION)
         func_var = self._make_variable(stmt.name, for_store=True)
         non_descriptor_decorators = [
             expr
@@ -63,6 +59,14 @@ class _DefinitionsTranslationMixin:
                 isinstance(expr, ast.Attribute) and expr.attr in {"setter", "getter", "deleter"}
             )
         ]
+        if (
+            isinstance(self._current_scope, IRClass)
+            and (not stmt.is_static_method)
+            and not non_descriptor_decorators
+        ):
+            func_alloc = AllocSite.from_ir_node(stmt, AllocKind.METHOD)
+        else:
+            func_alloc = AllocSite.from_ir_node(stmt, AllocKind.FUNCTION)
         target_alloc_var = (
             self._make_variable(f"$func_raw@{stable_token(stmt)}")
             if non_descriptor_decorators
@@ -216,7 +220,7 @@ class _DefinitionsTranslationMixin:
                 stmt.name,
                 stmt,
                 constraints,
-                skip_descriptors=True,
+                skip_descriptors=not non_descriptor_decorators,
             )
             # Rebind function name to final decorated result
             constraints.append(CopyConstraint(source=current_var, target=func_var))

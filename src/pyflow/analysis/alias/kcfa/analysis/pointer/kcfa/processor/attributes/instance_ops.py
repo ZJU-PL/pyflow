@@ -96,7 +96,9 @@ class _InstanceAttributeOpsMixin:
         attr_field, attr_name = self._resolve_attr(constraint.attr)
         non_instances = []
         target_name = getattr(constraint.target, "name", "")
-        skip_non_instances = target_name.startswith("$optional_callee@fstr_")
+        skip_non_instances = target_name.startswith(
+            ("$optional_callee@fstr_", "$optional_callee@in_getitem@")
+        )
         for base_obj in pts:
             if isinstance(base_obj, InstanceObject):
                 self._apply_instance_attr_read(
@@ -150,6 +152,7 @@ class _InstanceAttributeOpsMixin:
                         solver=solver,
                         scope=scope,
                         class_obj=base_obj,
+                        attr_field=attr_field,
                         attr_name=attr_name,
                         source_var=constraint.source,
                         call_site=constraint.call_site,
@@ -187,6 +190,15 @@ class _InstanceAttributeOpsMixin:
                     attr_field,
                     attr_name,
                     constraint.call_site,
+                )
+            elif isinstance(base_obj, ClassObject):
+                self._apply_class_metaclass_delete(
+                    solver=solver,
+                    scope=scope,
+                    class_obj=base_obj,
+                    attr_field=attr_field,
+                    attr_name=attr_name,
+                    call_site=constraint.call_site,
                 )
 
     def _apply_instance_attr_read(

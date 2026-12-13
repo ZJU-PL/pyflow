@@ -583,7 +583,10 @@ class AttributeResolver(
                     solver, scope, base_obj, attr("__class_getitem__"), target_ctx
                 )
                 if (
-                    not self._class_mro_declares(solver, base_obj, "__class_getitem__")
+                    not getattr(target_ctx.content, "name", "").startswith(
+                        "$optional_callee@in_getitem@"
+                    )
+                    and not self._class_mro_declares(solver, base_obj, "__class_getitem__")
                     and not self._metaclass_declares(solver, base_obj, "__getitem__")
                     and not solver._is_enum_class(base_obj)
                 ):
