@@ -234,10 +234,11 @@ class finalize:
     def _invoke(self, ref):
         if self._alive:
             self._alive = False
-            self._func(*self._args, **self._kwargs)
+            return self._func(*self._args, **self._kwargs)
+        return None
 
     def __call__(self):
-        self._invoke(None)
+        return self._invoke(None)
 
     def detach(self):
         self._alive = False

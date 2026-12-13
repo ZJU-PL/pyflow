@@ -67,9 +67,15 @@ class _IterationBuiltinsMixin:
 
         if len(call.args) >= 2:
             # ``iter(callable, sentinel)`` invokes ``callable()`` repeatedly and
-            # yields its returned values until ``sentinel`` is seen.
+            # compares each yielded value with ``sentinel`` until equal.
             alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.OBJECT)
             elem_var = self._make_temp_var("iter_sentinel_elem", call)
+            self._install_user_special_method_call(
+                scope, context, call, call.args[1], "__eq__", call_args=(elem_var,)
+            )
+            self._install_user_special_method_call(
+                scope, context, call, elem_var, "__eq__", call_args=(call.args[1],)
+            )
             return [
                 AllocConstraint(target=call.target, alloc_site=alloc_site),
                 CallConstraint(

@@ -315,7 +315,16 @@ class _PrimitiveBuiltinsMixin:
                 )
             )
             self._install_user_special_method_call(scope, context, call, elem_var, "__index__")
-        constraints.extend(self._handle_list_constructor(scope, context, call))
+        if call.target and self._solver is not None:
+            ba_obj = ListObject(context, AllocSite(stmt=call.stmt, kind=AllocKind.LIST))
+            self._bytearray_objects.add(ba_obj)
+            constraints.extend(
+                self._populate_sequence_from_iterable(
+                    scope, context, call, ba_obj, "bytearray_ctor"
+                )
+            )
+        else:
+            constraints.extend(self._handle_list_constructor(scope, context, call))
         return constraints
 
     def _handle_memoryview(
@@ -552,10 +561,15 @@ class _PrimitiveBuiltinsMixin:
             if getattr(method_obj, "receiver_var", None) is not None
             else None
         )
-        emitted_keys: Set[str] = set()
+        emitted_keys: Set[Any] = set()
 
-        def emit_for_template(template: str) -> None:
-            for match_key in re.findall(r"%\(([^)]+)\)", template):
+        def emit_for_template(template: Any) -> None:
+            matches = (
+                re.findall(rb"%\(([^)]+)\)", template)
+                if isinstance(template, bytes)
+                else re.findall(r"%\(([^)]+)\)", template)
+            )
+            for match_key in matches:
                 if match_key in emitted_keys:
                     continue
                 emitted_keys.add(match_key)
@@ -595,11 +609,11 @@ class _PrimitiveBuiltinsMixin:
 
         def sync_templates() -> None:
             recv = getattr(method_obj, "receiver", None)
-            if isinstance(recv, ConstantObject) and isinstance(recv.value, str):
+            if isinstance(recv, ConstantObject) and isinstance(recv.value, (str, bytes)):
                 emit_for_template(recv.value)
             if receiver_ctx is not None:
                 for obj in state.get_points_to(receiver_ctx):
-                    if isinstance(obj, ConstantObject) and isinstance(obj.value, str):
+                    if isinstance(obj, ConstantObject) and isinstance(obj.value, (str, bytes)):
                         emit_for_template(obj.value)
 
         if receiver_ctx is not None:

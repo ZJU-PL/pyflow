@@ -311,6 +311,13 @@ _BUILTIN_METHODS_BY_TYPE: Dict[str, FrozenSet[str]] = {
             "__or__",
         }
     ),
+    "dict_values": frozenset(
+        {
+            "__iter__",
+            "__len__",
+            "__contains__",
+        }
+    ),
 }
 _BUILTIN_METHODS_BY_TYPE["bytes"] = _BUILTIN_METHODS_BY_TYPE["str"] | frozenset({"hex", "fromhex"})
 _BUILTIN_METHODS_BY_TYPE["bytearray"] = (

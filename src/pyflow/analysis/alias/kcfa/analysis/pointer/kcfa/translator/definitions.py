@@ -436,14 +436,21 @@ class _DefinitionsTranslationMixin:
             decorator_var = self._decorator_callee(callee_expr, owner_name, index, constraints)
             if call is not None:
                 args = tuple(
-                    self._decorator_argument(value, owner_name, index, position, constraints)
+                    self._decorator_argument(
+                        value, owner_name, index, position, constraints, site_stmt=site_stmt
+                    )
                     for position, value in enumerate(call.args)
                 )
                 kwargs = tuple(
                     (
                         keyword.arg,
                         self._decorator_argument(
-                            keyword.value, owner_name, index, position, constraints
+                            keyword.value,
+                            owner_name,
+                            index,
+                            position,
+                            constraints,
+                            site_stmt=site_stmt,
                         ),
                     )
                     for position, keyword in enumerate(call.keywords)
@@ -509,12 +516,15 @@ class _DefinitionsTranslationMixin:
         position: int,
         constraints: List["Constraint"],
         depth: int = 0,
+        *,
+        site_stmt=None,
     ) -> "Variable":
         """Resolve one decorator-factory argument."""
         if isinstance(expr, ast.Name):
             return self._make_variable(expr.id)
         suffix = f"_{depth}" if depth else ""
-        name = f"$decorator_arg_{owner_name}_{index}_{position}{suffix}"
+        stmt_tok = f"@{stable_token(site_stmt)}" if site_stmt is not None else ""
+        name = f"$decorator_arg_{owner_name}{stmt_tok}_{index}_{position}{suffix}"
         var = self._make_variable(name)
         if isinstance(expr, ast.Constant):
             assignment = ast.Assign(targets=[ast.Name(id=name, ctx=ast.Store())], value=expr)
@@ -522,9 +532,89 @@ class _DefinitionsTranslationMixin:
             constraints.append(AllocConstraint(target=var, alloc_site=const_alloc))
         elif isinstance(expr, ast.Attribute):
             obj_var = self._decorator_argument(
-                expr.value, owner_name, index, position, constraints, depth=depth + 1
+                expr.value,
+                owner_name,
+                index,
+                position,
+                constraints,
+                depth=depth + 1,
+                site_stmt=site_stmt,
             )
             constraints.append(LoadConstraint(base=obj_var, field=attr(expr.attr), target=var))
+        elif isinstance(expr, ast.Call):
+            callee_var = self._decorator_argument(
+                expr.func,
+                owner_name,
+                index,
+                position,
+                constraints,
+                depth=depth + 1,
+                site_stmt=site_stmt,
+            )
+            sub_args = tuple(
+                self._decorator_argument(
+                    arg,
+                    owner_name,
+                    index,
+                    position * 16 + sub_i + 1,
+                    constraints,
+                    depth=depth + 1,
+                    site_stmt=site_stmt,
+                )
+                for sub_i, arg in enumerate(expr.args)
+            )
+            sub_kwargs = tuple(
+                (
+                    kw.arg,
+                    self._decorator_argument(
+                        kw.value,
+                        owner_name,
+                        index,
+                        position * 16 + len(expr.args) + kw_i + 1,
+                        constraints,
+                        depth=depth + 1,
+                        site_stmt=site_stmt,
+                    ),
+                )
+                for kw_i, kw in enumerate(expr.keywords)
+            )
+            call_stmt = site_stmt if site_stmt is not None else self._current_scope
+            constraints.append(
+                CallConstraint(
+                    callee=callee_var,
+                    args=sub_args,
+                    kwargs=sub_kwargs,
+                    target=var,
+                    call_site=CallSite(
+                        statement=call_stmt,
+                        scope_name=self._get_current_scope_label(),
+                        index=100 + index * 32 + position * 4 + depth,
+                    ),
+                )
+            )
+        elif isinstance(expr, (ast.List, ast.Tuple)):
+            alloc_kind = AllocKind.LIST if isinstance(expr, ast.List) else AllocKind.TUPLE
+            assign = IRAssign(
+                ast.Assign(
+                    targets=[ast.Name(id=name, ctx=ast.Store())],
+                    value=ast.Constant(value=None),
+                )
+            )
+            constraints.append(
+                AllocConstraint(target=var, alloc_site=AllocSite.from_ir_node(assign, alloc_kind))
+            )
+            for elt_i, elt in enumerate(expr.elts):
+                elt_var = self._decorator_argument(
+                    elt,
+                    owner_name,
+                    index,
+                    position * 16 + elt_i + 1,
+                    constraints,
+                    depth=depth + 1,
+                    site_stmt=site_stmt,
+                )
+                constraints.append(StoreConstraint(base=var, field=key(elt_i), source=elt_var))
+                constraints.append(StoreConstraint(base=var, field=elem(), source=elt_var))
         return var
 
     def _is_dataclass_decorator(self, expr: ast.expr) -> bool:

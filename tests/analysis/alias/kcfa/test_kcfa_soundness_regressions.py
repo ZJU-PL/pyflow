@@ -5944,3 +5944,133 @@ _rp = "aaa".replace("a", "b", RepIdx())
     assert {ce for _, ce in results["fifo"].call_edges()} == {
         ce for _, ce in results["lifo"].call_edges()
     }
+
+
+def test_wave16_decorator_factory_calls_bytearray_bytes_pct_dict_values_iter_sentinel_and_finalize() -> (
+    None
+):
+    """Wave-16: call/container args in decorator factories, bytearray.append/extend/insert
+    __index__, bytes % mapping __getitem__, dict.values() __contains__ __eq__,
+    iter(callable, sentinel) __eq__, and weakref.finalize return value."""
+    source = """
+import weakref
+
+class TagDecFac: pass
+class TagFinalize: pass
+
+def mark_dec_fn(): pass
+def mark_ba_append_idx(): pass
+def mark_ba_extend_idx(): pass
+def mark_ba_insert_idx(): pass
+def mark_bytes_pct_gi(): pass
+def mark_dv_eq(): pass
+def mark_sentinel_eq(): pass
+def mark_finalize_cb(): pass
+
+def fdec(val=None):
+    def inner(fn):
+        def wrap():
+            fn()
+            return val
+        return wrap
+    return inner
+
+def cdec(tag=None):
+    def inner(cls):
+        cls.tag = tag
+        return cls
+    return inner
+
+@fdec(val=TagDecFac())
+def target_fn():
+    mark_dec_fn()
+
+@cdec(tag=target_fn())
+class DecoratedCls:
+    pass
+
+out_dec_fac = DecoratedCls.tag
+
+class BaAppIdx:
+    def __index__(self):
+        mark_ba_append_idx()
+        return 65
+
+class BaExtIdx:
+    def __index__(self):
+        mark_ba_extend_idx()
+        return 66
+
+class BaInsIdx:
+    def __index__(self):
+        mark_ba_insert_idx()
+        return 67
+
+ba = bytearray(b"x")
+ba.append(BaAppIdx())
+ba.extend([BaExtIdx()])
+ba.insert(0, BaInsIdx())
+
+class BytesMap:
+    def __getitem__(self, k):
+        mark_bytes_pct_gi()
+        return b"ok"
+
+_bpct = b"%(k)s" % BytesMap()
+
+class ValEq:
+    def __eq__(self, other):
+        mark_dv_eq()
+        return True
+
+_dv_in = 1 in {"k": ValEq()}.values()
+
+class Sentinel:
+    def __eq__(self, other):
+        mark_sentinel_eq()
+        return other is None
+
+_seq = [1]
+_it_res = list(iter(lambda: _seq.pop() if _seq else None, Sentinel()))
+
+class WeakTarget:
+    pass
+
+def fin_cb(v):
+    mark_finalize_cb()
+    return v
+
+_wt = WeakTarget()
+_fin = weakref.finalize(_wt, fin_cb, TagFinalize())
+out_finalize = _fin()
+"""
+    results = {
+        policy: PointerAnalysis(source, k=1, worklist_policy=policy).run()
+        for policy in ("fifo", "lifo")
+    }
+    expected = {
+        "out_dec_fac": "TagDecFac()",
+        "out_finalize": "TagFinalize()",
+    }
+    for policy, res in results.items():
+        assert not [u for u in res.unknown_details() if u.get("kind") == "invalid_call"]
+        for var, tag in expected.items():
+            assert any(tag in o for o in res.points_to(var)), f"{policy}: {var} missing {tag}"
+        callees = {ce for _, ce in res.call_edges()}
+        for hook in (
+            "fn mark_dec_fn(",
+            "fn mark_ba_append_idx(",
+            "fn mark_ba_extend_idx(",
+            "fn mark_ba_insert_idx(",
+            "fn mark_bytes_pct_gi(",
+            "fn mark_dv_eq(",
+            "fn mark_sentinel_eq(",
+            "fn mark_finalize_cb(",
+        ):
+            assert any(hook in ce for ce in callees), (policy, hook, sorted(callees))
+    assert results["fifo"].complete == results["lifo"].complete
+    for var in expected:
+        assert _points(results["fifo"], var) == _points(results["lifo"], var)
+    assert {ce for _, ce in results["fifo"].call_edges()} == {
+        ce for _, ce in results["lifo"].call_edges()
+    }

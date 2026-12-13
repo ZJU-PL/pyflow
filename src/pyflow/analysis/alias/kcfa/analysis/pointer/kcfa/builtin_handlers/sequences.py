@@ -384,6 +384,8 @@ class _SequenceBuiltinsMixin:
             self._mark_receiver_list_length_mutated(scope, context, method_obj.receiver_var, call)
             # Get the first argument (the item to append)
             item_var = call.args[0]
+            if method_obj.receiver in self._bytearray_objects:
+                self._install_user_special_method_call(scope, context, call, item_var, "__index__")
 
             # Get contextualized variables
             base_ctx_var = self.state.get_variable(scope, context, method_obj.receiver_var)
@@ -432,6 +434,8 @@ class _SequenceBuiltinsMixin:
                     scope, context, call, iterable_var, elem_var, "list_extend"
                 )
             )
+            if method_obj.receiver in self._bytearray_objects:
+                self._install_user_special_method_call(scope, context, call, elem_var, "__index__")
             constraints.append(
                 StoreConstraint(
                     base=method_obj.receiver_var,
@@ -467,6 +471,8 @@ class _SequenceBuiltinsMixin:
         if len(call.args) > 1 and method_obj.receiver_var:
             self._mark_receiver_list_length_mutated(scope, context, method_obj.receiver_var, call)
             item_var = call.args[1]  # Second arg is the item
+            if method_obj.receiver in self._bytearray_objects:
+                self._install_user_special_method_call(scope, context, call, item_var, "__index__")
             # Add constraint to store item to receiver.elem()
             constraints.append(
                 StoreConstraint(
@@ -1241,7 +1247,7 @@ class _SequenceBuiltinsMixin:
             constraints.append(
                 LoadConstraint(base=method_obj.receiver_var, field=member_field, target=member_var)
             )
-        elif ctype in {"list", "tuple"}:
+        elif ctype in {"list", "tuple", "dict_values"}:
             constraints.extend(self._emit_container_eq_hooks(scope, context, call, method_obj))
         return constraints
 
@@ -1260,6 +1266,7 @@ class _SequenceBuiltinsMixin:
             "tuple",
             "set",
             "frozenset",
+            "dict_values",
         }:
             return []
         elem_var = self._make_temp_var(f"seq_eq_elem_{method_obj.method_name}", call)

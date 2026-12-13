@@ -107,6 +107,7 @@ class BuiltinAPIHandler(
         self.config = config
         self._solver: Optional["PointerSolver"] = None
         self._installed_iteration_helpers: Set = set()
+        self._bytearray_objects: Set = set()
         self._exception_group_alloc_sites: Dict[int, IRCall] = {}
         self._synthetic_alloc_sites: Dict[tuple, IRStatement] = {}
         self._method_handlers: Dict[str, callable] = self._init_method_handlers()
@@ -597,6 +598,8 @@ class BuiltinAPIHandler(
         if isinstance(receiver, BuiltinInstanceObject):
             if receiver.builtin_type in {"dict_keys", "dict_items"}:
                 return "set"
+            if receiver.builtin_type == "dict_values":
+                return "dict_values"
             return receiver.builtin_type
         if isinstance(receiver, InstanceObject) and self.state is not None:
             return self.state.builtin_base_name(receiver.class_obj)

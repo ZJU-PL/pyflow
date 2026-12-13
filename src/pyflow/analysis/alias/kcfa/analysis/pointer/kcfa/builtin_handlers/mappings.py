@@ -917,9 +917,20 @@ class _MappingBuiltinsMixin:
         constraints = []
 
         if call.target and method_obj.receiver_var:
-            # Create dict_values object that yields dict values
-            alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.OBJECT)
-            constraints.append(AllocConstraint(target=call.target, alloc_site=alloc_site))
+            # Create dict_values view object that yields dict values and supports ``in``
+            if self._solver is not None:
+                view_obj = BuiltinInstanceObject(
+                    context,
+                    AllocSite(stmt=call.stmt, kind=AllocKind.OBJECT),
+                    "dict_values",
+                )
+                target_ctx = self.state.get_variable(scope, context, call.target)
+                self._solver.handle_new_points_to(
+                    target_ctx, scope, PointsToSet.singleton(view_obj, arena=self.state.arena)
+                )
+            else:
+                alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.OBJECT)
+                constraints.append(AllocConstraint(target=call.target, alloc_site=alloc_site))
             elem_var = self._make_temp_var("dict_values_elem", call)
             constraints.append(
                 LoadConstraint(
