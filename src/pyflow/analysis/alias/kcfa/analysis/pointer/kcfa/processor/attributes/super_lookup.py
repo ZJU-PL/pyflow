@@ -21,6 +21,7 @@ from ...object import (
     SuperObject,
 )
 from ...pointer_flow_graph import (
+    ClassBindingNode,
     GuardNode,
     InstanceBindingNode,
     NormalNode,
@@ -61,7 +62,21 @@ class _SuperLookupMixin:
         self._installed_field_lookups.add(key)
         state = solver.state
         selector = SelectorNode()
-        if super_obj.instance_obj is not None:
+        is_class_bound_super = False
+        if isinstance(super_obj.instance_obj, ClassObject):
+            start_cls = (
+                super_obj.start_type.target
+                if super_obj.start_type is not None
+                and super_obj.start_type.kind is TypeRefKind.USER
+                and isinstance(super_obj.start_type.target, ClassObject)
+                else None
+            )
+            is_metaclass_start = start_cls is not None and any(
+                ref.kind is TypeRefKind.BUILTIN and ref.name == "type"
+                for ref in state.types.mro(state.types.ref(start_cls))
+            )
+            is_class_bound_super = not is_metaclass_start
+        if super_obj.instance_obj is not None and not is_class_bound_super:
             binding = InstanceBindingNode(super_obj.instance_obj, key)
             state._add_points_flow_edge(PointerFlowEdge(selector, binding, PointerFlowKind.NORMAL))
             ordinary = GuardNode(
@@ -189,6 +204,10 @@ class _SuperLookupMixin:
                 run_initial=True,
             )
             source_node = ordinary
+        elif is_class_bound_super and isinstance(super_obj.instance_obj, ClassObject):
+            binding = ClassBindingNode(super_obj.instance_obj, key)
+            state._add_points_flow_edge(PointerFlowEdge(selector, binding, PointerFlowKind.NORMAL))
+            source_node = binding
         else:
             source_node = selector
         state._add_points_flow_edge(

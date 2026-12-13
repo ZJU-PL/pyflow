@@ -427,11 +427,9 @@ class _SequenceBuiltinsMixin:
             self._mark_receiver_list_length_mutated(scope, context, method_obj.receiver_var, call)
             iterable_var = call.args[0]
             elem_var = self._make_temp_var("list_extend_elem", call)
-            constraints.append(
-                LoadConstraint(
-                    base=iterable_var,
-                    field=elem(),
-                    target=elem_var,
+            constraints.extend(
+                self._emit_iterable_elem_reads(
+                    scope, context, call, iterable_var, elem_var, "list_extend"
                 )
             )
             constraints.append(
@@ -580,6 +578,7 @@ class _SequenceBuiltinsMixin:
                     base=method_obj.receiver_var,
                     index=key_var,
                     source=value_var,
+                    site=call.stmt,
                 )
             )
 
@@ -637,6 +636,10 @@ class _SequenceBuiltinsMixin:
         if container_type == "dict" and call.args:
             self._install_user_special_method_call(scope, context, call, call.args[0], "__hash__")
         if container_type == "list" and method_obj.receiver_var is not None:
+            if call.args:
+                self._install_user_special_method_call(
+                    scope, context, call, call.args[0], "__index__"
+                )
             self._mark_receiver_list_length_mutated(scope, context, method_obj.receiver_var, call)
             return self._demote_positional_list(scope, context, call, method_obj.receiver_var)
         return []
@@ -772,8 +775,10 @@ class _SequenceBuiltinsMixin:
                         )
                     else:
                         elem_var = self._make_temp_var(f"inplace_set_elem_{idx}", call)
-                        constraints.append(
-                            LoadConstraint(base=argument, field=elem(), target=elem_var)
+                        constraints.extend(
+                            self._emit_iterable_elem_reads(
+                                scope, context, call, argument, elem_var, f"iset_arg_{idx}"
+                            )
                         )
                     constraints.append(
                         StoreConstraint(base=method_obj.receiver_var, field=elem(), source=elem_var)
@@ -846,6 +851,10 @@ class _SequenceBuiltinsMixin:
                     ]
                 return []
             if self._is_string_like(method_obj.receiver):
+                if method_obj.method_name in {"__mul__", "__rmul__"} and call.args:
+                    self._install_user_special_method_call(
+                        scope, context, call, call.args[0], "__index__"
+                    )
                 if method_obj.method_name == "__mod__" and call.args:
                     arg_var = call.args[0]
                     self._emit_user_format_hooks(
@@ -854,6 +863,9 @@ class _SequenceBuiltinsMixin:
                     elem_var = self._make_temp_var("str_mod_elem", call)
                     self._emit_user_format_hooks(
                         scope, context, call, elem_var, include_format=False
+                    )
+                    self._install_str_percent_mapping_reads(
+                        scope, context, call, method_obj, arg_var, elem_var
                     )
                     constraints = [LoadConstraint(base=arg_var, field=elem(), target=elem_var)]
                     if call.target:
@@ -917,7 +929,18 @@ class _SequenceBuiltinsMixin:
             sources.extend((argument, f"arg{index}") for index, argument in enumerate(call.args))
         for source, label in sources:
             elem_var = self._make_temp_var(f"container_binop_elem_{label}", call)
-            constraints.append(LoadConstraint(base=source, field=elem(), target=elem_var))
+            if (
+                label != "recv"
+                and container_type in {"set", "frozenset"}
+                and method_obj.method_name in {"union", "symmetric_difference"}
+            ):
+                constraints.extend(
+                    self._emit_iterable_elem_reads(
+                        scope, context, call, source, elem_var, f"cbinop_{label}"
+                    )
+                )
+            else:
+                constraints.append(LoadConstraint(base=source, field=elem(), target=elem_var))
             constraints.append(StoreConstraint(base=call.target, field=elem(), source=elem_var))
             if container_type == "dict":
                 keys_var = self._make_temp_var(f"container_binop_keys_{label}", call)

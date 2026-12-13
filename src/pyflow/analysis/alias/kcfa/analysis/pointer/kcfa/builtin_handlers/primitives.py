@@ -5,6 +5,7 @@ from __future__ import annotations
 import _string
 import ast
 import logging
+import re
 import string
 from typing import TYPE_CHECKING, Any, List, Optional, Set, Tuple
 
@@ -481,8 +482,96 @@ class _PrimitiveBuiltinsMixin:
     def _handle_print(
         self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
     ) -> List["Constraint"]:
-        """Handle print(*args): its result is ``None`` and carries no capability."""
-        return self._handle_generic_builtin(scope, context, call, "print")
+        """Handle ``print(*args, ...)`` invoking ``__str__`` on printed values."""
+        constraints: List["Constraint"] = []
+        for idx, (arg_var, is_starred) in enumerate(call.iter_args()):
+            if is_starred:
+                elem_var = self._make_temp_var(f"print_star_{idx}", call)
+                constraints.append(LoadConstraint(base=arg_var, field=elem(), target=elem_var))
+                self._emit_user_format_hooks(scope, context, call, elem_var, include_format=False)
+            else:
+                self._emit_user_format_hooks(scope, context, call, arg_var, include_format=False)
+        constraints.extend(self._handle_generic_builtin(scope, context, call, "print"))
+        return constraints
+
+    def _install_str_percent_mapping_reads(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        method_obj: "BuiltinMethodObject",
+        arg_var: "Variable",
+        elem_var: "Variable",
+    ) -> None:
+        """Invoke ``mapping.__getitem__(k)`` for ``'%(k)s' % mapping`` format templates."""
+        solver = self._solver
+        if solver is None:
+            return
+        state = self.state
+        receiver_ctx = (
+            state.get_variable(scope, context, method_obj.receiver_var)
+            if getattr(method_obj, "receiver_var", None) is not None
+            else None
+        )
+        emitted_keys: Set[str] = set()
+
+        def emit_for_template(template: str) -> None:
+            for match_key in re.findall(r"%\(([^)]+)\)", template):
+                if match_key in emitted_keys:
+                    continue
+                emitted_keys.add(match_key)
+                tag = stable_token((template, match_key))
+                key_var = self._make_temp_var(f"str_pct_key_{tag}", call)
+                key_ctx = state.get_variable(scope, context, key_var)
+                key_const = ConstantObject(
+                    context,
+                    AllocSite(stmt=call.stmt, kind=AllocKind.CONSTANT),
+                    match_key,
+                )
+                solver.handle_new_points_to(
+                    key_ctx, scope, PointsToSet.singleton(key_const, arena=state.arena)
+                )
+                gi_var = self._make_temp_var(f"optional_callee@str_pct_gi_{tag}", call)
+                solver.add_constraint(
+                    scope,
+                    context,
+                    AttrReadConstraint(
+                        base=arg_var,
+                        attr="__getitem__",
+                        target=gi_var,
+                        call_site=call.call_site,
+                    ),
+                )
+                solver.add_constraint(
+                    scope,
+                    context,
+                    CallConstraint(
+                        callee=gi_var,
+                        args=(key_var,),
+                        kwargs=(),
+                        target=elem_var,
+                        call_site=call.call_site,
+                    ),
+                )
+
+        def sync_templates() -> None:
+            recv = getattr(method_obj, "receiver", None)
+            if isinstance(recv, ConstantObject) and isinstance(recv.value, str):
+                emit_for_template(recv.value)
+            if receiver_ctx is not None:
+                for obj in state.get_points_to(receiver_ctx):
+                    if isinstance(obj, ConstantObject) and isinstance(obj.value, str):
+                        emit_for_template(obj.value)
+
+        if receiver_ctx is not None:
+            state.dependencies.subscribe(
+                ("str-pct-mapping", scope, context, call, method_obj),
+                (receiver_ctx,),
+                sync_templates,
+                run_initial=True,
+            )
+        else:
+            sync_templates()
 
     def _handle_input(
         self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"

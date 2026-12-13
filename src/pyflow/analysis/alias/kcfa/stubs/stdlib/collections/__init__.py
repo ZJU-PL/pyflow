@@ -28,6 +28,35 @@ class Counter(dict):
         for elem, count in kwds.items():
             self[elem] = self.get(elem, 0) - count
 
+    def __add__(self, other):
+        result = Counter()
+        for k, v in self.items():
+            result[k] = v
+        for k, v in other.items():
+            result[k] = result.get(k, 0) + v
+        return result
+
+    def __sub__(self, other):
+        result = Counter()
+        for k, v in self.items():
+            result[k] = v
+        return result
+
+    def __or__(self, other):
+        result = Counter()
+        for k, v in self.items():
+            result[k] = v
+        for k, v in other.items():
+            result[k] = v
+        return result
+
+    def __and__(self, other):
+        result = Counter()
+        for k, v in self.items():
+            if k in other:
+                result[k] = v
+        return result
+
 
 class defaultdict(dict):
     def __init__(self, default_factory=None, *args, **kwargs):

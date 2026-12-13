@@ -831,8 +831,11 @@ class _AssignmentsTranslationMixin:
             constraints.append(
                 AllocConstraint(
                     target=index_var,
-                    alloc_site=AllocSite.from_ir_node(slice_assign, AllocKind.UNKNOWN),
+                    alloc_site=AllocSite.from_ir_node(slice_assign, AllocKind.SLICE),
                 )
+            )
+            constraints.extend(
+                self._emit_starred_literal_elements(stmt, 0, value_var, container_var)
             )
             slice_elem_var = self._make_variable(f"$slice_store_elem@{stable_token(stmt)}")
             existing_elem_var = self._make_variable(f"$slice_existing_elem@{stable_token(stmt)}")
@@ -868,7 +871,9 @@ class _AssignmentsTranslationMixin:
 
             # Generate StoreSubscrConstraint with index variable for dynamic resolution
             constraints.append(
-                StoreSubscrConstraint(base=container_var, index=index_var, source=value_var)
+                StoreSubscrConstraint(
+                    base=container_var, index=index_var, source=value_var, site=stmt
+                )
             )
             if not self.config.index_sensitive:
                 constraints.append(

@@ -987,15 +987,17 @@ class _IterationBuiltinsMixin:
             return
         key_var = next((val for name, val in call.kwargs if name == "key"), None)
         if key_var is None:
-            for item_var in item_vars:
-                self._install_user_special_method_call(
-                    scope,
-                    context,
-                    call,
-                    item_var,
-                    "__lt__",
-                    call_args=(item_var,),
-                )
+            for idx, item_var in enumerate(item_vars):
+                peer_var = item_vars[(idx + 1) % len(item_vars)]
+                for dunder_name in ("__lt__", "__gt__"):
+                    self._install_user_special_method_call(
+                        scope,
+                        context,
+                        call,
+                        item_var,
+                        dunder_name,
+                        call_args=(peer_var,),
+                    )
             return
         key_ctx = self.state.get_variable(scope, context, key_var)
         filtered_key = self._make_temp_var("key_fn", call)

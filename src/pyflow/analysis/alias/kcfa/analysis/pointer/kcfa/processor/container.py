@@ -580,6 +580,22 @@ class ContainerProcessor(Processor):
             c_tok = stable_token((scope, scope.context, c.base, c.index, c.source))
             slice_src = Variable(name=f"$slice_store_elem@{c_tok}", kind=VariableKind.TEMPORARY)
             solver.add_constraint(scope, scope.context, LoadConstraint(c.source, elem(), slice_src))
+            handler = solver.builtin_manager.get_handler() if solver.builtin_manager else None
+            if handler is not None:
+                slice_call = CallConstraint(
+                    callee=Variable(name=f"$slice_store_iter@{c_tok}", kind=VariableKind.TEMPORARY),
+                    args=(c.source,),
+                    kwargs=(),
+                    target=slice_src,
+                    call_site=CallSite(
+                        statement=c.site if c.site is not None else scope.stmt,
+                        scope_name=scope.stmt.get_qualname(),
+                    ),
+                )
+                for sub_c in handler._emit_iterable_elem_reads(
+                    scope, scope.context, slice_call, c.source, slice_src, f"slice_store_{c_tok}"
+                ):
+                    solver.add_constraint(scope, scope.context, sub_c)
             solver.add_constraint(scope, scope.context, StoreConstraint(c.base, elem(), slice_src))
             solver.add_constraint(
                 scope, scope.context, StoreConstraint(c.base, elem_only(), slice_src)

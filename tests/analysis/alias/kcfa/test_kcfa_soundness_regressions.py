@@ -5359,3 +5359,163 @@ out_df = dataclasses.asdict(Rec(TagDF()), dict_factory=mark_dict_factory)["v"]
     assert {ce for _, ce in results["fifo"].call_edges()} == {
         ce for _, ce in results["lifo"].call_edges()
     }
+
+
+def test_wave13_super_classmethod_property_extend_slice_store_counter_and_protocol_hooks() -> None:
+    """super() in @classmethod & class-bound super property, list.extend/slice-assign custom seq, Counter add, max __gt__, % mapping, print __str__, and str*/del __index__."""
+    source = """
+import collections
+import io
+
+class TagSuperCM:
+    pass
+
+class TagSuperProp:
+    pass
+
+class TagExtend:
+    pass
+
+class TagSliceStore:
+    pass
+
+class TagCounter:
+    pass
+
+def mark_gt():
+    return True
+
+def mark_pct_getitem():
+    return "ok"
+
+def mark_print_str():
+    return "ok"
+
+def mark_str_mul_idx():
+    return 2
+
+def mark_del_idx():
+    return 0
+
+class BaseCM:
+    @classmethod
+    def make(cls):
+        return cls.tag
+
+class SubCM(BaseCM):
+    tag = TagSuperCM()
+
+    @classmethod
+    def make(cls):
+        return super().make()
+
+out_super_cm = SubCM.make()
+
+class BaseProp:
+    @property
+    def val(self):
+        return self._val
+
+    @val.setter
+    def val(self, v):
+        self._val = v
+
+class SubProp(BaseProp):
+    @property
+    def val(self):
+        return super().val
+
+    @val.setter
+    def val(self, v):
+        super(SubProp, SubProp).val.fset(self, v)
+
+sp = SubProp()
+sp.val = TagSuperProp()
+out_super_prop = sp.val
+
+class ExtSeq:
+    def __getitem__(self, i):
+        if i == 0:
+            return TagExtend()
+        raise IndexError
+
+ext_xs = []
+ext_xs.extend(ExtSeq())
+out_extend = ext_xs[0]
+out_set_union = next(iter(set().union(ExtSeq())))
+
+class SliceSeq:
+    def __getitem__(self, i):
+        if i == 0:
+            return TagSliceStore()
+        raise IndexError
+
+sl_xs = [None]
+sl_xs[0:1] = SliceSeq()
+out_slice_store = sl_xs[0]
+
+c_sum = collections.Counter([TagCounter()]) + collections.Counter()
+out_counter = next(c_sum.elements())
+
+class GtKey:
+    def __gt__(self, other):
+        return mark_gt()
+
+_mx = max(GtKey(), GtKey())
+
+class PctMap:
+    def __getitem__(self, k):
+        return mark_pct_getitem()
+
+_pct = "%(a)s" % PctMap()
+
+class Printable:
+    def __str__(self):
+        return mark_print_str()
+
+print(Printable(), file=io.StringIO())
+
+class MulIdx:
+    def __index__(self):
+        return mark_str_mul_idx()
+
+_mul_s = "a" * MulIdx()
+
+class DelIdx:
+    def __index__(self):
+        return mark_del_idx()
+
+_del_xs = [None, None]
+del _del_xs[DelIdx()]
+"""
+    results = {
+        policy: PointerAnalysis(source, k=1, worklist_policy=policy).run()
+        for policy in ("fifo", "lifo")
+    }
+    expected = {
+        "out_super_cm": "TagSuperCM()",
+        "out_super_prop": "TagSuperProp()",
+        "out_extend": "TagExtend()",
+        "out_set_union": "TagExtend()",
+        "out_slice_store": "TagSliceStore()",
+        "out_counter": "TagCounter()",
+    }
+    for policy, res in results.items():
+        assert not [u for u in res.unknown_details() if u.get("kind") == "invalid_call"]
+        for var, tag in expected.items():
+            assert any(tag in o for o in res.points_to(var)), f"{policy}: {var} missing {tag}"
+        callees = {ce for _, ce in res.call_edges()}
+        for hook in (
+            "fn mark_gt(",
+            "fn mark_pct_getitem(",
+            "fn mark_print_str(",
+            "fn mark_str_mul_idx(",
+            "fn mark_del_idx(",
+        ):
+            assert any(hook in ce for ce in callees), (policy, hook, sorted(callees))
+    assert results["fifo"].complete == results["lifo"].complete
+    for var in expected:
+        assert _points(results["fifo"], var) == _points(results["lifo"], var)
+    assert {ce for _, ce in results["fifo"].call_edges()} == {
+        ce for _, ce in results["lifo"].call_edges()
+    }
