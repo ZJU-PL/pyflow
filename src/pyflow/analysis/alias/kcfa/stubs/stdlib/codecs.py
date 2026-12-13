@@ -15,6 +15,7 @@ class CodecInfo:
         name="utf-8",
         *,
         _is_text_encoding=None,
+        _expat_decoding_table=None,
     ):
         self.encode = encode
         self.decode = decode

@@ -608,7 +608,7 @@ class _AssignmentsTranslationMixin:
                         )
 
         elif isinstance(rval, ast.JoinedStr):
-            alloc_site = AllocSite.from_ir_node(stmt, AllocKind.UNKNOWN)
+            alloc_site = AllocSite.from_ir_node(stmt, AllocKind.STRING)
             constraints.append(AllocConstraint(target=target_var, alloc_site=alloc_site))
             call_site = CallSite(statement=stmt, scope_name=self._get_current_scope_label())
             empty_spec_var = None

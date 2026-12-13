@@ -320,6 +320,8 @@ class _SolverModulesMixin:
             self._module_objects[module_ir] = mod_obj
         if mod_scope is not None:
             self.state.set_internal_scope(mod_obj, mod_scope)
+            if module_ir is not None and getattr(module_ir, "get_qualname", lambda: "")() == "sys":
+                self._flush_pending_sys_modules()
 
         payload = summary.scc_payload
         if payload is not None:
@@ -475,18 +477,21 @@ class _SolverModulesMixin:
             if track_hydrated:
                 self._hydrated_length_mutated_lists.update(payload.length_mutated_lists)
 
-        for seq_obj, src_entry in payload.sequence_copy_sources.items():
-            state._sequence_copy_sources[seq_obj] = src_entry
-            if track_hydrated:
-                self._hydrated_sequence_copy_sources.add(seq_obj)
-            src_scope, src_context, src_var, _elem_var = src_entry
-            src_ctx = state.get_variable(src_scope, src_context, src_var)
-            state.dependencies.subscribe(
-                ("hydrated-seq-copy", seq_obj),
-                (src_ctx,),
-                lambda s=seq_obj: state.sync_sequence_copy_sources(s),
-                run_initial=False,
-            )
+        for seq_obj, entries in payload.sequence_copy_sources.items():
+            existing = state._sequence_copy_sources[seq_obj]
+            for src_entry in entries:
+                if src_entry not in existing:
+                    existing.append(src_entry)
+                if track_hydrated:
+                    self._hydrated_sequence_copy_sources[seq_obj].add(src_entry)
+                src_scope, src_context, src_var, _elem_var = src_entry
+                src_ctx = state.get_variable(src_scope, src_context, src_var)
+                state.dependencies.subscribe(
+                    ("hydrated-seq-copy", seq_obj, src_entry),
+                    (src_ctx,),
+                    lambda s=seq_obj: state.sync_sequence_copy_sources(s),
+                    run_initial=False,
+                )
 
         for seq_obj, indices in payload.sequence_copy_indices.items():
             state._sequence_copy_indices[seq_obj].update(indices)
@@ -856,6 +861,8 @@ class _SolverModulesMixin:
         ctx_scope = Scope.new(module_obj, None, module_ctx, module_ir, None)
 
         self.state.set_internal_scope(module_obj, ctx_scope)
+        if getattr(module_ir, "get_qualname", lambda: "")() == "sys":
+            self._flush_pending_sys_modules()
         for msg in self._truncated_project_imports.get(module_ir, ()):
             self.mark_semantic_incomplete(
                 scopes=(ctx_scope,),

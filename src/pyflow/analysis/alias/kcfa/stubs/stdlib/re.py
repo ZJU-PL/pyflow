@@ -19,7 +19,7 @@ class Match:
         return tuple([self.string] * len(args))
 
     def groups(self, default=None):
-        return (self.string,)
+        return tuple([self.string, default])
 
     def groupdict(self, default=None):
         return {}

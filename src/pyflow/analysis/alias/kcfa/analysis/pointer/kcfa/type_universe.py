@@ -15,6 +15,7 @@ from .object import (
 )
 from .type_ref import TypeRef, TypeRefKind
 from .builtin_types import BUILTIN_EXCEPTION_NAMES
+from .stable_key import stable_token
 
 if TYPE_CHECKING:
     from .heap_model import Field
@@ -101,9 +102,17 @@ class TypeUniverse:
             variants = self._state.classes.variants(target)
             if variants:
                 # Callers needing alternative-sensitive behavior iterate the
-                # variants directly.  This merged view remains conservative.
+                # variants directly.  This merged view remains conservative and
+                # deterministic across PYTHONHASHSEED values.
+                ordered_variants = sorted(
+                    variants,
+                    key=lambda v: (
+                        tuple(stable_token(r) for r in v.mro),
+                        stable_token(v.metaclass),
+                    ),
+                )
                 refs = []
-                for variant in variants:
+                for variant in ordered_variants:
                     refs.extend(variant.mro)
                 result = tuple(dict.fromkeys(refs))
                 self._user_mro_cache[target] = result
@@ -127,11 +136,19 @@ class TypeUniverse:
             return result
         return (type_ref,)
 
-    def c3_mro_for_bases(self, bases: Tuple[TypeRef, ...]) -> Tuple[TypeRef, ...]:
+    def c3_mro_for_bases(
+        self,
+        bases: Tuple[TypeRef, ...],
+        parent_mros: Optional[Tuple[Tuple[TypeRef, ...], ...]] = None,
+    ) -> Tuple[TypeRef, ...]:
         """Compute the C3 tail for a concrete sequence of type references."""
         from .class_hierarchy import MROError
 
-        sequences = [list(self.mro(base)) for base in bases]
+        sequences = (
+            [list(mro) for mro in parent_mros]
+            if parent_mros is not None
+            else [list(self.mro(base)) for base in bases]
+        )
         sequences.append(list(bases))
         result = []
         while True:
@@ -157,7 +174,14 @@ class TypeUniverse:
         if type_ref.kind is TypeRefKind.USER and isinstance(type_ref.target, ClassObject):
             variants = self._state.classes.variants(type_ref.target)
             if variants:
-                return tuple(dict.fromkeys(v.metaclass for v in variants))
+                ordered_variants = sorted(
+                    variants,
+                    key=lambda v: (
+                        tuple(stable_token(r) for r in v.mro),
+                        stable_token(v.metaclass),
+                    ),
+                )
+                return tuple(dict.fromkeys(v.metaclass for v in ordered_variants))
             return self._state.classes.metaclass_refs_for_class(type_ref.target, seen)
         if type_ref.kind is TypeRefKind.BUILTIN:
             return (TypeRef.builtin("type"),)

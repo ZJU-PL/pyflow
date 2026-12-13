@@ -46,6 +46,34 @@ logger = logging.getLogger(__name__)
 __all__ = ["PythonCallService"]
 
 
+_NON_CALLABLE_BUILTIN_INSTANCE_TYPES = frozenset(
+    {
+        "str",
+        "bytes",
+        "int",
+        "float",
+        "bool",
+        "slice",
+        "range",
+        "frozenset",
+        "file",
+        "memoryview",
+        "dict_keys",
+        "dict_values",
+        "dict_items",
+        "BaseExceptionGroup",
+        "ExceptionGroup",
+        "str_iterator",
+        "list_iterator",
+        "tuple_iterator",
+        "dict_keyiterator",
+        "dict_valueiterator",
+        "dict_itemiterator",
+        "set_iterator",
+    }
+)
+
+
 class PythonCallService(
     _ClassCallsMixin,
     _SpecialCallsMixin,
@@ -72,6 +100,10 @@ class PythonCallService(
             return self._handle_method_call(solver, scope, scope.context, constraint, callee_obj)
         if isinstance(callee_obj, FunctionObject):
             return self._handle_function_call(solver, scope, scope.context, constraint, callee_obj)
+        if isinstance(callee_obj, BuiltinInstanceObject):
+            if callee_obj.builtin_type in _NON_CALLABLE_BUILTIN_INSTANCE_TYPES:
+                return False
+            return self._handle_object_call(solver, scope, scope.context, constraint, callee_obj)
         if (
             isinstance(
                 callee_obj,
@@ -80,7 +112,6 @@ class PythonCallService(
                     BuiltinFunctionObject,
                     BuiltinMethodObject,
                     BuiltinClassObject,
-                    BuiltinInstanceObject,
                 ),
             )
             or callee_obj.kind == AllocKind.BUILTIN

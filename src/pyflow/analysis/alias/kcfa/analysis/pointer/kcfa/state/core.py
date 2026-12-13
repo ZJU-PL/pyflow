@@ -97,12 +97,12 @@ class PointerAnalysisState(
         self._precise_container_targets: Set["Ctx[Variable]"] = set()
         self._length_mutated_lists: Set["AbstractObject"] = set()
         self._sequence_copy_sources: Dict[
-            "AbstractObject", Tuple["Scope", "AbstractContext", "Variable", "Variable"]
-        ] = {}
+            "AbstractObject", List[Tuple["Scope", "AbstractContext", "Variable", "Variable"]]
+        ] = defaultdict(list)
         self._sequence_copy_indices: Dict["AbstractObject", Set[int]] = defaultdict(set)
         self._sequence_copy_wired: Set[Tuple["AbstractObject", "AbstractObject", int]] = set()
         self._sequence_copy_precise_wired: Set[Tuple["AbstractObject", "AbstractObject"]] = set()
-        self._sequence_copy_elem_only_wired: Set["AbstractObject"] = set()
+        self._sequence_copy_elem_only_wired: Set[Tuple["AbstractObject", Any]] = set()
         self._module_globals_dicts: Dict["Scope", "AbstractObject"] = {}
         self._effective_base_sequences = defaultdict(set)
         self._class_variants = defaultdict(set)

@@ -128,10 +128,20 @@ class _IterationBuiltinsMixin:
                 )
             needs_dunder_iter = False
             needs_getitem_iter = False
+            gen_objs = [obj for obj in points if isinstance(obj, GeneratorObject)]
+            if gen_objs:
+                target_ctx = self.state.get_variable(scope, context, call.target)
+                solver.handle_new_points_to(
+                    target_ctx,
+                    scope,
+                    PointsToSet.from_objects(gen_objs, arena=self.state.arena),
+                )
             for obj in points:
                 if isinstance(obj, ClassObject):
                     if self._class_has_metaclass_dunder(obj, "__iter__"):
                         needs_dunder_iter = True
+                    elif self._class_has_metaclass_dunder(obj, "__getitem__"):
+                        needs_getitem_iter = True
                     continue
                 if not isinstance(obj, InstanceObject):
                     continue

@@ -1095,16 +1095,33 @@ class _PrimitiveBuiltinsMixin:
             for seq_obj in state.get_points_to(items_ctx):
                 if not isinstance(seq_obj, (ListObject, TupleObject)):
                     continue
+                seq_elem_ctx = state.raw_field(scope, context, seq_obj, elem())
+                if seq_elem_ctx not in watched:
+                    watched.add(seq_elem_ctx)
+                    new_watchers.append(seq_elem_ctx)
+                rval = getattr(
+                    getattr(seq_obj.alloc_site, "stmt", None), "get_rval", lambda: None
+                )()
+                literal_len = (
+                    len(rval.elts)
+                    if isinstance(rval, (ast.List, ast.Tuple))
+                    and not any(isinstance(elt, ast.Starred) for elt in rval.elts)
+                    else None
+                )
                 pos_choices: List[List[str]] = []
                 valid_seq = True
-                for idx in range(6):
-                    f_ctx = state._field_ctx_cache.get((seq_obj, key(idx)))
-                    if f_ctx is None:
-                        fa = state._field_accesses.get((seq_obj, key(idx)))
-                        if fa is not None:
-                            f_ctx = state.raw_field(scope, context, seq_obj, key(idx))
-                    if f_ctx is None:
-                        break
+                max_idx = min(6, literal_len) if literal_len is not None else 6
+                for idx in range(max_idx):
+                    if literal_len is not None:
+                        f_ctx = state.raw_field(scope, context, seq_obj, key(idx))
+                    else:
+                        f_ctx = state._field_ctx_cache.get((seq_obj, key(idx)))
+                        if f_ctx is None:
+                            fa = state._field_accesses.get((seq_obj, key(idx)))
+                            if fa is not None:
+                                f_ctx = state.raw_field(scope, context, seq_obj, key(idx))
+                        if f_ctx is None:
+                            break
                     if f_ctx not in watched:
                         watched.add(f_ctx)
                         new_watchers.append(f_ctx)
@@ -1117,7 +1134,7 @@ class _PrimitiveBuiltinsMixin:
                     )
                     if not consts:
                         valid_seq = False
-                        break
+                        continue
                     pos_choices.append(consts)
                 if not valid_seq or not pos_choices:
                     continue

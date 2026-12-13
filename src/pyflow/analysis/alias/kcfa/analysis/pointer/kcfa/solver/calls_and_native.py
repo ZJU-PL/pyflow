@@ -42,10 +42,52 @@ class _SolverCallsAndNativeMixin:
     """Call constraint dispatch, native summary return effects, and builtin/object/type calls."""
 
     def _apply_call(
-        self, scope: "Scope", variable: "Ctx", c: "CallConstraint", pts: "PointsToSet"
+        self,
+        scope: "Scope",
+        variable: "Ctx",
+        c: "CallConstraint",
+        pts: "PointsToSet",
+        *,
+        allow_empty_guard_args: bool = False,
     ) -> bool:
         """Apply call constraint: target = callee(args...)."""
         context = scope.context
+        if not allow_empty_guard_args:
+            starred = c.starred
+            plain_guard_args = []
+            for arg_var in c.args:
+                if starred is not None and arg_var == starred:
+                    continue
+                ctx_arg = self.state.get_variable(scope, context, arg_var)
+                if (
+                    arg_var.name.startswith("$guard@") or ctx_arg in self._guard_target_sources
+                ) and self.state.get_points_to(ctx_arg).is_empty():
+                    plain_guard_args.append(ctx_arg)
+            for kw_name, kw_var in c.kwargs:
+                if kw_name is None:
+                    continue
+                ctx_arg = self.state.get_variable(scope, context, kw_var)
+                if (
+                    kw_var.name.startswith("$guard@") or ctx_arg in self._guard_target_sources
+                ) and self.state.get_points_to(ctx_arg).is_empty():
+                    plain_guard_args.append(ctx_arg)
+            if plain_guard_args:
+                guard_arg_key = (scope, variable, c)
+                if guard_arg_key not in self._pending_guard_arg_call_keys:
+                    self._pending_guard_arg_call_keys.add(guard_arg_key)
+                    self._pending_guard_arg_calls.append(guard_arg_key)
+                    uniq_guards = tuple(dict.fromkeys(plain_guard_args))
+                    self.state.dependencies.subscribe(
+                        ("guard-arg-call", scope, variable, c),
+                        uniq_guards,
+                        lambda sc=scope, vr=variable, cc=c, ugs=uniq_guards: (
+                            self._apply_call(sc, vr, cc, self.state.get_points_to(vr))
+                            if all(not self.state.get_points_to(ga).is_empty() for ga in ugs)
+                            else False
+                        ),
+                        run_initial=False,
+                    )
+                return False
         # logger.info(f"Applying call constraint: {c.call_site} -> {pts}")
 
         # Debug monitoring: record call constraint processing
@@ -243,7 +285,7 @@ class _SolverCallsAndNativeMixin:
                         context,
                         owner=obj,
                         field=attr(hook_name),
-                        key_=("copy-protocol", hook_name, obj, call),
+                        key_=("copy-protocol", scope, context, hook_name, obj, call),
                         args_factory=(lambda _callee, mv=memo_var: (mv,) if mv is not None else ()),
                         kwargs=(),
                         target=call.target,
@@ -290,7 +332,7 @@ class _SolverCallsAndNativeMixin:
                             context,
                             owner=obj,
                             field=attr(dunder),
-                            key_=("pickle-protocol", dunder, obj, call),
+                            key_=("pickle-protocol", scope, context, dunder, obj, call),
                             args_factory=args_f,
                             kwargs=(),
                             target=None,

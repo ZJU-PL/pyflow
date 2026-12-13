@@ -114,6 +114,54 @@ def _process_dataclass(
     return cls
 
 
+def _wrap_dataclass(target_cls):
+    target_cls.__dataclass_fields__ = {}
+    annotations = getattr(target_cls, "__annotations__", {})
+    for name, type_ in annotations.items():
+        f = getattr(target_cls, name, MISSING)
+        if isinstance(f, Field):
+            f.name = name
+            f.type = type_
+            target_cls.__dataclass_fields__[name] = f
+        else:
+            new_field = Field(default=f if f is not MISSING else MISSING)
+            new_field.name = name
+            new_field.type = type_
+            target_cls.__dataclass_fields__[name] = new_field
+
+    def __init__(self, *args, **kwargs):
+        for i, (name, f) in enumerate(target_cls.__dataclass_fields__.items()):
+            if i < len(args):
+                setattr(self, name, args[i])
+            elif name in kwargs:
+                setattr(self, name, kwargs[name])
+            elif f.default is not MISSING:
+                setattr(self, name, f.default)
+            elif f.default_factory is not MISSING:
+                setattr(self, name, f.default_factory())
+
+    target_cls.__init__ = __init__
+
+    def __repr__(self):
+        fields_str = ", ".join(
+            f"{name}={getattr(self, name)!r}" for name in target_cls.__dataclass_fields__
+        )
+        return f"{target_cls.__name__}({fields_str})"
+
+    target_cls.__repr__ = __repr__
+
+    def __eq__(self, other):
+        if other.__class__ is not self.__class__:
+            return NotImplemented
+        return all(
+            getattr(self, name) == getattr(other, name) for name in target_cls.__dataclass_fields__
+        )
+
+    target_cls.__eq__ = __eq__
+    target_cls.__match_args__ = tuple(target_cls.__dataclass_fields__.keys())
+    return target_cls
+
+
 def dataclass(
     cls=None,
     *,

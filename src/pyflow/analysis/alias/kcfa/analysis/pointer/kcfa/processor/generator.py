@@ -143,6 +143,16 @@ class GeneratorProcessor(Processor):
         """
         logger.debug(f"Handling generator call: {call.call_site} -> {func_ir.name}")
 
+        if self._call_service._defer_unpack_dependent_call(
+            solver,
+            scope,
+            context,
+            call,
+            func_obj,
+            lambda: self._handle_generator_call(solver, scope, context, call, func_obj, func_ir),
+        ):
+            return True
+
         self_var = None
         leading_positional = 0
         receiver = None
@@ -173,7 +183,9 @@ class GeneratorProcessor(Processor):
                 context,
                 call,
                 ("gen", func_obj),
-                lambda: self._handle_generator_call(solver, scope, context, call, func_obj),
+                lambda: self._handle_generator_call(
+                    solver, scope, context, call, func_obj, func_ir
+                ),
             )
             return True
 
@@ -282,6 +294,16 @@ class GeneratorProcessor(Processor):
         """
         logger.debug(f"Handling coroutine call: {call.call_site} -> {func_ir.name}")
 
+        if self._call_service._defer_unpack_dependent_call(
+            solver,
+            scope,
+            context,
+            call,
+            func_obj,
+            lambda: self._handle_coroutine_call(solver, scope, context, call, func_obj, func_ir),
+        ):
+            return True
+
         self_var = None
         leading_positional = 0
         receiver = None
@@ -312,7 +334,9 @@ class GeneratorProcessor(Processor):
                 context,
                 call,
                 ("coro", func_obj),
-                lambda: self._handle_coroutine_call(solver, scope, context, call, func_obj),
+                lambda: self._handle_coroutine_call(
+                    solver, scope, context, call, func_obj, func_ir
+                ),
             )
             return True
 

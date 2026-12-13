@@ -2,23 +2,23 @@ def copyfileobj(fsrc, fdst, length=None):
     return None
 
 
-def copyfile(src, dst):
+def copyfile(src, dst, *, follow_symlinks=True):
     return dst
 
 
-def copymode(src, dst):
+def copymode(src, dst, *, follow_symlinks=True):
     return None
 
 
-def copystat(src, dst):
+def copystat(src, dst, *, follow_symlinks=True):
     return None
 
 
-def copy(src, dst):
+def copy(src, dst, *, follow_symlinks=True):
     return dst
 
 
-def copy2(src, dst):
+def copy2(src, dst, *, follow_symlinks=True):
     return dst
 
 

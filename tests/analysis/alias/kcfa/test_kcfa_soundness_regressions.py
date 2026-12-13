@@ -6074,3 +6074,563 @@ out_finalize = _fin()
     assert {ce for _, ce in results["fifo"].call_edges()} == {
         ce for _, ce in results["lifo"].call_edges()
     }
+
+
+def test_wave17_copy_dstar_order_invariance_dataclass_multi_dec_stdlib_tuples_fstr_iter_gen() -> (
+    None
+):
+    """Wave-17: copy/pickle context-keyed protocol, **kwargs key order invariance & non-precise dict,
+    @other+@dataclass isolation, variable-length stdlib tuple returns, f-string str methods,
+    iter(gen) identity, and metaclass __getitem__ iteration."""
+    source = """
+import codecs
+import copy
+from dataclasses import dataclass
+from http import HTTPStatus
+import os
+import re
+import sqlite3
+import struct
+
+class TagCopy: pass
+class TagKw: pass
+class TagGenYield: pass
+class TagGenRet: pass
+class TagMetaIter: pass
+class TagRegex: pass
+class TagStruct: pass
+
+def mark_copy(): pass
+def mark_meta_gi(): pass
+def mark_re_cb(): pass
+def mark_struct_cb(): pass
+
+class Box:
+    def __copy__(self):
+        mark_copy()
+        return TagCopy()
+
+def helper_or(x):
+    return copy.copy(x)
+
+def caller1():
+    b = Box()
+    return helper_or(b)
+
+def caller2():
+    b = Box()
+    return helper_or(b)
+
+out_copy1 = caller1()
+out_copy2 = caller2()
+
+def collect_kw(**kwargs):
+    out = []
+    for k in kwargs:
+        out.append(k)
+    return kwargs["x"]
+
+d_lit = {"": 1, "x": TagKw()}
+d_lit[""] = 2
+out_kw_lit = collect_kw(**d_lit)
+
+d_dyn = dict(x=TagKw())
+d_dyn["k2"] = TagKw()
+out_kw_dyn = collect_kw(**d_dyn)
+
+def identity_dec(cls):
+    return cls
+
+@identity_dec
+@dataclass
+class DcA:
+    a: int = 1
+
+@identity_dec
+@dataclass
+class DcB:
+    b: str = "s"
+
+inst_a = DcA(a=1)
+
+def takes_two(a, b):
+    mark_re_cb()
+    return TagRegex()
+
+m = re.search("(.*)", "abc")
+out_re = takes_two(*m.groups())
+
+def takes_three(a, b, c):
+    mark_struct_cb()
+    return TagStruct()
+
+out_struct = takes_three(*struct.unpack("iii", b"123456789012"))
+
+conn = sqlite3.connect(":memory:")
+cur = conn.cursor()
+out_sql = cur.fetchone()
+
+status_obj = HTTPStatus(200)
+_fd = os.open("x", 0, dir_fd=None)
+os.utime("x", ns=(0, 0))
+_ci = codecs.CodecInfo(lambda x: (b"", 0), lambda x: ("", 0), _expat_decoding_table=None)
+
+s_f = f"a/{'b'}"
+out_fstr_parts = s_f.split("/")
+
+def gen_fn():
+    yield TagGenYield()
+    return TagGenRet()
+
+it_gen = iter(gen_fn())
+out_gen_yield = next(it_gen)
+out_gen_send = it_gen.send(None)
+
+class IterMeta(type):
+    def __getitem__(cls, idx):
+        mark_meta_gi()
+        return TagMetaIter()
+
+class MetaSeq(metaclass=IterMeta):
+    pass
+
+out_meta_list = list(MetaSeq)
+out_meta_elem = out_meta_list[0]
+"""
+    results = {
+        policy: PointerAnalysis(source, k=1, worklist_policy=policy).run()
+        for policy in ("fifo", "lifo")
+    }
+    expected = {
+        "out_copy1": "TagCopy()",
+        "out_copy2": "TagCopy()",
+        "out_kw_lit": "TagKw()",
+        "out_kw_dyn": "TagKw()",
+        "out_re": "TagRegex()",
+        "out_struct": "TagStruct()",
+        "out_gen_yield": "TagGenYield()",
+        "out_meta_elem": "TagMetaIter()",
+    }
+    for policy, res in results.items():
+        assert not [u for u in res.unknown_details() if u.get("kind") == "invalid_call"], (
+            policy,
+            res.unknown_details(),
+        )
+        for var, tag in expected.items():
+            assert any(tag in o for o in res.points_to(var)), f"{policy}: {var} missing {tag}"
+        dca_pts = res.points_to("DcA")
+        assert any("class [identity_dec, dataclass] DcA" in o for o in dca_pts), dca_pts
+        assert not any("DcB" in o or "wrap(" in o for o in dca_pts), dca_pts
+        assert any("AllocKind.LIST" in o for o in res.points_to("out_fstr_parts")), res.points_to(
+            "out_fstr_parts"
+        )
+        callees = {ce for _, ce in res.call_edges()}
+        for hook in ("fn mark_copy(", "fn mark_meta_gi(", "fn mark_re_cb(", "fn mark_struct_cb("):
+            assert any(hook in ce for ce in callees), (policy, hook, sorted(callees))
+    assert results["fifo"].complete == results["lifo"].complete
+    for var in expected:
+        assert _points(results["fifo"], var) == _points(results["lifo"], var)
+    assert {ce for _, ce in results["fifo"].call_edges()} == {
+        ce for _, ce in results["lifo"].call_edges()
+    }
+
+
+def test_str_join_delayed_element_order_invariant() -> None:
+    """str.join constant synthesis must stay FIFO/LIFO invariant when elements arrive late."""
+    source = """
+def make_name():
+    return "item"
+
+class TagJoin:
+    pass
+
+def build(flag):
+    parts = [make_name() if flag else "other", "suffix"]
+    return ":".join(parts)
+
+out_join = build(True)
+"""
+    r_fifo = PointerAnalysis(source, k=1, worklist_policy="fifo").run()
+    r_lifo = PointerAnalysis(source, k=1, worklist_policy="lifo").run()
+    assert _points(r_fifo, "out_join") == _points(r_lifo, "out_join")
+    assert any("item:suffix" in o for o in r_fifo.points_to("out_join"))
+
+
+def test_wave18_complete_repo_soundness_and_order_invariance() -> None:
+    """Wave-18 regressions from complete-repository top100 sweeps:
+
+    1. Multiple CallConstraints at the same (call_site, callee.name) (e.g. await +
+       next_dunder inside custom __await__) must not collide on $call_lazy.
+    2. sys.modules[name] = mod subscriptions must remain order-invariant even when
+       the import runs before ``sys`` is allocated in _module_objects.
+    3. Positional sequence copies (list(pair) in tuple unpacking) shared across
+       distinct nested-function Scopes at the same k=1 context must retain every
+       Scope's source elements.
+    4. Coroutine/generator calls with *args must defer until unpack sources are
+       populated, and uncertain *args must not spill onto earlier plain params.
+    5. Multi-variant class bases must compute per-variant C3 MROs cleanly so
+       super() lookup never drops a valid base alternative across PYTHONHASHSEEDs.
+    6. ``from mod import sym`` must use a synthetic module temp rather than
+       polluting/reading a global variable named ``mod`` (e.g. datetime.datetime.date).
+    7. ``@dataclass(frozen=True)`` must not execute ``wrap(None)`` or merge
+       unrelated dataclasses' signatures into ``INVALID_CALL`` diagnostics.
+    8. ``time.strptime(ts)`` (omitted format) and ``shutil.copystat(..., follow_symlinks=...)``
+       must accept valid stdlib optional args without false INVALID_CALLs.
+    """
+    source = """
+import asyncio
+import json
+import shutil
+import sys
+import time
+from dataclasses import dataclass
+from datetime import datetime
+from types import ModuleType
+
+class TagAwaitRes:
+    pass
+
+class TagSeqA:
+    pass
+
+class TagSeqB:
+    pass
+
+class TagBaseA:
+    pass
+
+class TagBaseB:
+    pass
+
+class TagCoro:
+    pass
+
+class TagHook:
+    pass
+
+# 1. Await protocol + Mock-like __getattr__/__call__ chaining at same await site
+class DynAwaitable:
+    def __init__(self, target):
+        self._target = target
+
+    def __getattr__(self, name):
+        return DynAwaitable(self._target)
+
+    def __call__(self, *args, **kwargs):
+        return self._target
+
+async def run_await():
+    a = DynAwaitable(TagAwaitRes())
+    return await a
+
+out_await = asyncio.run(run_await())
+
+# 2. Import before sys allocation / sys.modules override
+try:
+    import nonexistent_alias_pkg
+except ImportError:
+    fake_mod = ModuleType("nonexistent_alias_pkg")
+    fake_mod.hook_tag = TagHook()
+    sys.modules["nonexistent_alias_pkg"] = fake_mod
+    out_sysmod_hook = nonexistent_alias_pkg
+
+# 3. Multiple enclosing Scopes of a nested function unpacking tuples at same k=1 site
+def make_unpacker(tag):
+    items = [(tag, 1)]
+    def unpack(idx):
+        first, _second = items[idx]
+        return first
+    return unpack
+
+def dispatch_unpack(fn):
+    return fn(0)
+
+out_unpack_a = dispatch_unpack(make_unpacker(TagSeqA()))
+out_unpack_b = dispatch_unpack(make_unpacker(TagSeqB()))
+
+# 4. Async coroutine call with *args (no spillover onto earlier plain parameter)
+async def coro_target(cb, /, *args):
+    return cb
+
+def coro_cb():
+    return TagCoro()
+
+def coro_arg():
+    return TagHook()
+
+async def call_coro():
+    bundle = (coro_arg(),)
+    return await coro_target(coro_cb, *bundle)
+
+def coro_worker(arg):
+    return arg
+
+async def call_to_thread():
+    bundle = (coro_arg(),)
+    return await asyncio.to_thread(coro_worker, *bundle)
+
+out_coro_res = asyncio.run(call_coro())
+out_thread_res = asyncio.run(call_to_thread())
+
+# 5. Multi-variant parent class + super() dispatch
+if time.time() > 0:
+    class PolyBase:
+        @classmethod
+        def build(cls):
+            return TagBaseA()
+else:
+    class PolyBase:
+        @classmethod
+        def build(cls):
+            return TagBaseB()
+
+class MidBase(PolyBase):
+    @classmethod
+    def build(cls):
+        if hasattr(super(), "build"):
+            return super().build()
+        return None
+
+class LeafModel(MidBase):
+    pass
+
+out_super_leaf = LeafModel.build()
+
+# 6. `from datetime import date` inside function when global `datetime` is class
+def parse_day():
+    from datetime import date
+    return date(2024, 1, 2)
+
+out_date = parse_day()
+
+# 7. Multiple @dataclass(frozen=True) with distinct constructors (autogen regression)
+@dataclass(frozen=True)
+class DcAlias:
+    name: str
+    alias: str
+
+@dataclass(frozen=True)
+class DcImport:
+    module: str
+    imports: tuple
+
+    def __init__(self, module: str, imports: tuple):
+        self.module = module
+        self.imports = imports
+
+out_dc_alias = DcAlias("n", "a")
+out_dc_import = DcImport("m", ("x",))
+
+# 8. Stdlib time.strptime optional format & shutil.copystat follow_symlinks
+out_time = time.strptime("2024-01-01")
+shutil.copystat("a", "b", follow_symlinks=False)
+"""
+    results = {
+        policy: PointerAnalysis(source, k=1, worklist_policy=policy).run()
+        for policy in ("fifo", "lifo")
+    }
+    for policy, res in results.items():
+        invs = [u for u in res.unknown_details() if u.get("kind") == "invalid_call"]
+        assert not invs, (policy, invs)
+        assert any("TagAwaitRes()" in o for o in res.points_to("out_await")), (
+            policy,
+            res.points_to("out_await"),
+        )
+        unpack_combined = res.points_to("out_unpack_a") | res.points_to("out_unpack_b")
+        assert any("TagSeqA()" in o for o in unpack_combined), (policy, unpack_combined)
+        assert any("TagSeqB()" in o for o in unpack_combined), (policy, unpack_combined)
+        assert any("TagBaseA()" in o for o in res.points_to("out_super_leaf")), (
+            policy,
+            res.points_to("out_super_leaf"),
+        )
+        assert any("TagBaseB()" in o for o in res.points_to("out_super_leaf")), (
+            policy,
+            res.points_to("out_super_leaf"),
+        )
+        assert any("fn coro_cb(" in o for o in res.points_to("out_coro_res")), (
+            policy,
+            res.points_to("out_coro_res"),
+        )
+        assert not any(
+            "fn coro_arg(" in o or "TagHook()" in o for o in res.points_to("out_coro_res")
+        ), (
+            policy,
+            res.points_to("out_coro_res"),
+        )
+        assert any("TagHook()" in o for o in res.points_to("out_thread_res")), (
+            policy,
+            res.points_to("out_thread_res"),
+        )
+        assert not any("fn coro_worker(" in o for o in res.points_to("out_thread_res")), (
+            policy,
+            res.points_to("out_thread_res"),
+        )
+        assert any("class [dataclass(frozen=True)] DcAlias" in o for o in res.points_to("DcAlias"))
+        assert not any("DcImport" in o or "wrap(" in o for o in res.points_to("DcAlias"))
+
+    assert results["fifo"].complete == results["lifo"].complete
+    for var in (
+        "out_await",
+        "out_unpack_a",
+        "out_unpack_b",
+        "out_coro_res",
+        "out_thread_res",
+        "out_super_leaf",
+        "out_date",
+        "out_dc_alias",
+        "out_dc_import",
+    ):
+        assert _points(results["fifo"], var) == _points(results["lifo"], var)
+    assert {ce for _, ce in results["fifo"].call_edges()} == {
+        ce for _, ce in results["lifo"].call_edges()
+    }
+
+
+def test_wave19_guard_pruned_calls_negative_isinstance_and_noncallable_builtin_instance() -> None:
+    """Verify guard-pruned calls, negative isinstance narrowing, and non-callable builtin instances."""
+    source = """
+from abc import ABCMeta
+from functools import partial
+from pathlib import Path
+
+def _do_replace(cls, *, flag=False):
+    cls._flag = flag
+    return cls
+
+def auto(cls=None, *, flag=False):
+    if cls is None:
+        return partial(_do_replace, flag=flag)
+    else:
+        return _do_replace(cls, flag=flag)
+
+def dual_deco(cls=None, *, flag=False):
+    if cls is None:
+        return auto(flag=flag)
+    else:
+        return auto(cls)
+
+@dual_deco
+class Styled:
+    def __init__(self, a, b, c):
+        pass
+
+@dual_deco()
+class Seg:
+    pass
+
+seg_inst = Seg()
+
+def uncalled_sink(arg):
+    return arg
+
+def uncalled_guarded(arg):
+    if arg is not None:
+        return uncalled_sink(arg)
+    return None
+
+def read_prompt(prompt):
+    if isinstance(prompt, Path):
+        text = prompt.read_text()
+    else:
+        text = prompt
+    return text.replace("\\r\\n", "\\n")
+
+out_prompt_str = read_prompt("hello\\r\\nworld")
+out_prompt_path = read_prompt(Path("spec.md"))
+
+class BoxA:
+    pass
+
+class BoxB:
+    pass
+
+class BoxC:
+    pass
+
+def reject_pair(val):
+    if isinstance(val, (BoxA, BoxB)):
+        return None
+    return val
+
+def reject_not(val):
+    if not isinstance(val, BoxA):
+        return val
+    return None
+
+box_mix = BoxA()
+if __name__:
+    box_mix = BoxB()
+if __name__:
+    box_mix = BoxC()
+
+out_pair = reject_pair(box_mix)
+out_not = reject_not(box_mix)
+
+class DynABC(metaclass=ABCMeta):
+    pass
+
+class DynImpl:
+    pass
+
+DynABC.register(DynImpl)
+
+def reject_abc(val):
+    if isinstance(val, DynABC):
+        return None
+    return val
+
+out_abc = reject_abc(DynImpl())
+
+def call_str_instance():
+    xs = list("abc")
+    for ch in xs:
+        return ch()
+
+out_noncall = call_str_instance()
+"""
+
+    results = {
+        policy: PointerAnalysis(source, k=1, analyze_all_scopes=True, worklist_policy=policy).run()
+        for policy in ("fifo", "lifo")
+    }
+    for policy, res in results.items():
+        unknowns = res.unknown_details()
+        assert not [u for u in unknowns if u.get("kind") == "invalid_call"], (policy, unknowns)
+        assert not [u for u in unknowns if u.get("kind") == "unknown_builtin"], (policy, unknowns)
+        assert any(u.get("kind") == "callee_non_callable" for u in unknowns), (policy, unknowns)
+
+        seg_pts = res.points_to("Seg")
+        assert any("class [dual_deco()] Seg" in o for o in seg_pts), (policy, seg_pts)
+        assert not any("class [dual_deco] Styled" in o for o in seg_pts), (policy, seg_pts)
+
+        # Uncalled scope with empty source should still keep the call graph edge under analyze_all_scopes
+        assert any("uncalled_sink" in str(edge[1]) for edge in res.call_edges()), policy
+
+        pair_pts = res.points_to("out_pair")
+        assert any("BoxC()" in o for o in pair_pts), (policy, pair_pts)
+        assert not any("BoxA()" in o or "BoxB()" in o for o in pair_pts), (policy, pair_pts)
+
+        not_pts = res.points_to("out_not")
+        assert any("BoxB()" in o for o in not_pts) and any("BoxC()" in o for o in not_pts), (
+            policy,
+            not_pts,
+        )
+        assert not any("BoxA()" in o for o in not_pts), (policy, not_pts)
+
+        # Dynamic ABC metaclasses stay conservative on the else branch
+        assert any("DynImpl()" in o for o in res.points_to("out_abc")), policy
+
+    assert results["fifo"].complete == results["lifo"].complete
+    for var in (
+        "Seg",
+        "seg_inst",
+        "out_prompt_str",
+        "out_prompt_path",
+        "out_pair",
+        "out_not",
+        "out_abc",
+    ):
+        assert _points(results["fifo"], var) == _points(results["lifo"], var)
+    assert {ce for _, ce in results["fifo"].call_edges()} == {
+        ce for _, ce in results["lifo"].call_edges()
+    }

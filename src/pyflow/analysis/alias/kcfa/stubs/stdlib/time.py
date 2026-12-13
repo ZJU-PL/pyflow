@@ -31,7 +31,7 @@ def strftime(format, t=None):
     return format
 
 
-def strptime(string, format):
+def strptime(string, format="%a %b %d %H:%M:%S %Y"):
     return struct_time([2024, 1, 1, 0, 0, 0, 0, 1, 0])
 
 

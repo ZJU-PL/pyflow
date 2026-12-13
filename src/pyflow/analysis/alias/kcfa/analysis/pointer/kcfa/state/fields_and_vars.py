@@ -282,39 +282,40 @@ class _FieldsAndVarsStateMixin:
 
     def sync_sequence_copy_sources(self, seq_obj: "AbstractObject") -> None:
         """Synchronize positional ``key(i)`` and fallback ``elem_only()`` edges for ``seq_obj``."""
-        entry = self._sequence_copy_sources.get(seq_obj)
-        if entry is None:
+        entries = self._sequence_copy_sources.get(seq_obj)
+        if not entries:
             return
-        src_scope, src_context, src_var, elem_var = entry
-        src_ctx = self.get_variable(src_scope, src_context, src_var)
-        elem_ctx = self.get_variable(src_scope, src_context, elem_var)
-        seq_elem_only = self.get_field(src_scope, src_context, seq_obj, elem_only())
         indices = list(self._sequence_copy_indices.get(seq_obj, ()))
-        for src_obj in self.get_points_to(src_ctx):
-            is_precise_seq = (
-                isinstance(src_obj, (ListObject, TupleObject))
-                and src_obj in self._precise_container_objects
-            )
-            if not is_precise_seq:
-                if seq_obj not in self._sequence_copy_elem_only_wired:
-                    self._sequence_copy_elem_only_wired.add(seq_obj)
-                    self._add_var_points_flow(elem_ctx, seq_elem_only)
-                continue
-            precise_pair = (seq_obj, src_obj)
-            if precise_pair not in self._sequence_copy_precise_wired:
-                self._sequence_copy_precise_wired.add(precise_pair)
-                src_elem_only = self.get_field(src_scope, src_context, src_obj, elem_only())
-                self._add_var_points_flow(src_elem_only, seq_elem_only)
-            for idx in indices:
-                edge_key = (seq_obj, src_obj, idx)
-                if edge_key in self._sequence_copy_wired:
+        for src_scope, src_context, src_var, elem_var in tuple(entries):
+            src_ctx = self.get_variable(src_scope, src_context, src_var)
+            elem_ctx = self.get_variable(src_scope, src_context, elem_var)
+            seq_elem_only = self.get_field(src_scope, src_context, seq_obj, elem_only())
+            for src_obj in self.get_points_to(src_ctx):
+                is_precise_seq = (
+                    isinstance(src_obj, (ListObject, TupleObject))
+                    and src_obj in self._precise_container_objects
+                )
+                if not is_precise_seq:
+                    elem_key = (seq_obj, elem_ctx)
+                    if elem_key not in self._sequence_copy_elem_only_wired:
+                        self._sequence_copy_elem_only_wired.add(elem_key)
+                        self._add_var_points_flow(elem_ctx, seq_elem_only)
                     continue
-                self._sequence_copy_wired.add(edge_key)
-                if src_obj in self._sequence_copy_sources:
-                    self.ensure_sequence_copy_index(src_obj, idx)
-                src_key = self.get_field(src_scope, src_context, src_obj, key(idx))
-                dst_key = self.get_field(src_scope, src_context, seq_obj, key(idx))
-                self._add_var_points_flow(src_key, dst_key)
+                precise_pair = (seq_obj, src_obj)
+                if precise_pair not in self._sequence_copy_precise_wired:
+                    self._sequence_copy_precise_wired.add(precise_pair)
+                    src_elem_only = self.get_field(src_scope, src_context, src_obj, elem_only())
+                    self._add_var_points_flow(src_elem_only, seq_elem_only)
+                for idx in indices:
+                    edge_key = (seq_obj, src_obj, idx)
+                    if edge_key in self._sequence_copy_wired:
+                        continue
+                    self._sequence_copy_wired.add(edge_key)
+                    if src_obj in self._sequence_copy_sources:
+                        self.ensure_sequence_copy_index(src_obj, idx)
+                    src_key = self.get_field(src_scope, src_context, src_obj, key(idx))
+                    dst_key = self.get_field(src_scope, src_context, seq_obj, key(idx))
+                    self._add_var_points_flow(src_key, dst_key)
 
     def ensure_sequence_copy_index(self, seq_obj: "AbstractObject", index: int) -> None:
         """Demand-propagate positional ``key(index)`` across ``list(src)``/``tuple(src)`` copies."""
@@ -325,28 +326,28 @@ class _FieldsAndVarsStateMixin:
             if cur in seen:
                 continue
             seen.add(cur)
-            entry = self._sequence_copy_sources.get(cur)
-            if entry is None:
+            entries = self._sequence_copy_sources.get(cur)
+            if not entries:
                 continue
             self._sequence_copy_indices[cur].add(index)
-            src_scope, src_context, src_var, _elem_var = entry
-            src_ctx = self.get_variable(src_scope, src_context, src_var)
-            dst_key = self.get_field(src_scope, src_context, cur, key(index))
-            for src_obj in self.get_points_to(src_ctx):
-                if (
-                    isinstance(src_obj, (ListObject, TupleObject))
-                    and src_obj in self._precise_container_objects
-                ):
-                    edge_key = (cur, src_obj, index)
-                    if edge_key not in self._sequence_copy_wired:
-                        self._sequence_copy_wired.add(edge_key)
-                        src_key = self.get_field(src_scope, src_context, src_obj, key(index))
-                        self._add_var_points_flow(src_key, dst_key)
+            for src_scope, src_context, src_var, _elem_var in tuple(entries):
+                src_ctx = self.get_variable(src_scope, src_context, src_var)
+                dst_key = self.get_field(src_scope, src_context, cur, key(index))
+                for src_obj in self.get_points_to(src_ctx):
                     if (
-                        src_obj in self._sequence_copy_sources
-                        and index not in self._sequence_copy_indices.get(src_obj, ())
+                        isinstance(src_obj, (ListObject, TupleObject))
+                        and src_obj in self._precise_container_objects
                     ):
-                        pending.append(src_obj)
+                        edge_key = (cur, src_obj, index)
+                        if edge_key not in self._sequence_copy_wired:
+                            self._sequence_copy_wired.add(edge_key)
+                            src_key = self.get_field(src_scope, src_context, src_obj, key(index))
+                            self._add_var_points_flow(src_key, dst_key)
+                        if (
+                            src_obj in self._sequence_copy_sources
+                            and index not in self._sequence_copy_indices.get(src_obj, ())
+                        ):
+                            pending.append(src_obj)
 
     def raw_field(
         self,

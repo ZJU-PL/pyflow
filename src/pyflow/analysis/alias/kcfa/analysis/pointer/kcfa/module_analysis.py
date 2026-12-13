@@ -592,11 +592,12 @@ def extract_scc_summaries(
     length_mutated_lists = frozenset(
         sub_state._length_mutated_lists - sub_solver._hydrated_length_mutated_lists
     )
-    sequence_copy_sources = {
-        seq_obj: src_entry
-        for seq_obj, src_entry in sub_state._sequence_copy_sources.items()
-        if seq_obj not in sub_solver._hydrated_sequence_copy_sources
-    }
+    sequence_copy_sources = {}
+    for seq_obj, entries in sub_state._sequence_copy_sources.items():
+        hydrated_entries = sub_solver._hydrated_sequence_copy_sources.get(seq_obj, ())
+        diff = tuple(entry for entry in entries if entry not in hydrated_entries)
+        if diff:
+            sequence_copy_sources[seq_obj] = diff
     sequence_copy_indices: Dict[Any, FrozenSet[int]] = {}
     for seq_obj, indices in sub_state._sequence_copy_indices.items():
         diff = set(indices) - sub_solver._hydrated_sequence_copy_indices.get(seq_obj, set())

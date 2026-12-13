@@ -817,11 +817,13 @@ class GuardNarrowConstraint(Constraint):
     type_vars: Tuple["Variable", ...] = ()
     require_callable: bool = False
     site: Optional["IRStatement"] = None
+    excluded_type_vars: Tuple["Variable", ...] = ()
 
     def variables(self) -> Set["Variable"]:
         """Get variables involved."""
         vars_ = {self.source, self.target}
         vars_.update(self.type_vars)
+        vars_.update(self.excluded_type_vars)
         return vars_
 
     def __str__(self) -> str:

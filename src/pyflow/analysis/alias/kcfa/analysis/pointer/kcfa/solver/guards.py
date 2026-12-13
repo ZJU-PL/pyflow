@@ -27,6 +27,11 @@ from ..type_ref import TypeRefKind
 logger = logging.getLogger(__name__)
 
 
+_DEFINITE_EXCLUDABLE_BUILTIN_TYPES = frozenset(
+    {"str", "bytes", "int", "float", "bool", "list", "tuple", "dict", "set", "frozenset"}
+)
+
+
 class _SolverGuardsMixin:
     """Type-guard narrowing and callable/isinstance predicate helpers."""
 
@@ -137,6 +142,73 @@ class _SolverGuardsMixin:
             return True
         return False
 
+    def _object_definitely_matches_type(self, obj: AbstractObject, t_obj: AbstractObject) -> bool:
+        """Conservatively test whether ``isinstance(obj, t_obj)`` is definitely True."""
+        if isinstance(t_obj, ClassObject):
+            if self._class_has_dynamic_instancecheck(t_obj):
+                return False
+            if not isinstance(obj, InstanceObject):
+                return False
+            variants = self.state.class_variants(obj.class_obj)
+            if not variants:
+                return False
+            for variant in variants:
+                if variant.widened or variant.metaclass.is_opaque:
+                    return False
+                if not any(ref.target == t_obj for ref in variant.mro):
+                    return False
+            return True
+
+        if isinstance(t_obj, BuiltinClassObject):
+            bname = t_obj.builtin_name
+            if bname not in _DEFINITE_EXCLUDABLE_BUILTIN_TYPES:
+                return False
+            if isinstance(obj, InstanceObject):
+                variants = self.state.class_variants(obj.class_obj)
+                if not variants:
+                    return False
+                for variant in variants:
+                    if variant.widened or variant.metaclass.is_opaque:
+                        return False
+                    if not any(
+                        ref.kind.name == "BUILTIN" and ref.name == bname for ref in variant.mro
+                    ):
+                        return False
+                return True
+
+            obj_builtin: Optional[str] = None
+            if isinstance(obj, ConstantObject):
+                obj_builtin = type(obj.value).__name__
+            elif isinstance(obj, ListObject):
+                obj_builtin = "list"
+            elif isinstance(obj, TupleObject):
+                obj_builtin = "tuple"
+            elif isinstance(obj, DictObject):
+                obj_builtin = "dict"
+            elif isinstance(obj, SetObject):
+                obj_builtin = "set"
+            elif isinstance(obj, BuiltinInstanceObject):
+                if obj.builtin_type in _DEFINITE_EXCLUDABLE_BUILTIN_TYPES:
+                    obj_builtin = obj.builtin_type
+            if obj_builtin is None:
+                return False
+            return obj_builtin == bname or (obj_builtin == "bool" and bname == "int")
+
+        return False
+
+    def _object_excluded_by_guard_types(
+        self, obj: AbstractObject, excl_groups: Tuple[Tuple[AbstractObject, ...], ...]
+    ) -> bool:
+        """Return True when ``obj`` definitely satisfies at least one negated ``isinstance``."""
+        if not excl_groups:
+            return False
+        for t_group in excl_groups:
+            if not t_group:
+                continue
+            if all(self._object_definitely_matches_type(obj, t_obj) for t_obj in t_group):
+                return True
+        return False
+
     def _is_callable_object(self, obj: AbstractObject) -> bool:
         """Conservatively test whether ``obj`` can satisfy ``callable(obj)``."""
         if isinstance(
@@ -211,11 +283,20 @@ class _SolverGuardsMixin:
         """Propagate source objects through a dominated branch guard filter."""
         src = self.state.get_variable(scope, context, c.source)
         tgt = self.state.get_variable(scope, context, c.target)
-        if not c.exclude_none and not c.type_vars and not c.require_callable:
+        self._guard_target_sources[tgt] = src
+        if (
+            not c.exclude_none
+            and not c.type_vars
+            and not c.require_callable
+            and not c.excluded_type_vars
+        ):
             self.state._add_var_points_flow(src, tgt)
             return
 
         type_ctxs = tuple(self.state.get_variable(scope, context, tv) for tv in c.type_vars)
+        excl_type_ctxs = tuple(
+            self.state.get_variable(scope, context, tv) for tv in c.excluded_type_vars
+        )
         seen_forwarded: Set[AbstractObject] = set()
         guard_key = ("guard-narrow", scope, context, c)
         watched_variants: Set[Any] = set()
@@ -248,6 +329,24 @@ class _SolverGuardsMixin:
                 run_initial=False,
             )
 
+        def _watch_class_variants(t_obj: AbstractObject, allow_unready: bool) -> bool:
+            nonlocal pending_registered
+            if not isinstance(t_obj, ClassObject):
+                return True
+            watch_variant(t_obj)
+            t_variants = self.state.class_variants(t_obj)
+            if not t_variants and not allow_unready:
+                if not pending_registered:
+                    pending_registered = True
+                    self._pending_empty_type_guards.append((guard_key, lambda: forward(True)))
+                return False
+            for tv in t_variants:
+                if tv.metaclass.kind is TypeRefKind.USER and isinstance(
+                    tv.metaclass.target, ClassObject
+                ):
+                    watch_variant(tv.metaclass.target)
+            return True
+
         def forward(allow_unready: bool = False) -> bool:
             nonlocal pending_registered
             src_pts = self.state.get_points_to(src)
@@ -261,7 +360,18 @@ class _SolverGuardsMixin:
                     types_ready = False
                     break
                 allowed.extend(t_pts)
-            if type_ctxs and not types_ready and not allow_unready:
+            excl_groups: List[Tuple[AbstractObject, ...]] = []
+            excl_ready = True
+            for t_ctx in excl_type_ctxs:
+                t_pts = self.state.get_points_to(t_ctx)
+                if not t_pts:
+                    excl_ready = False
+                    excl_groups.append(())
+                else:
+                    excl_groups.append(tuple(t_pts))
+            if ((type_ctxs and not types_ready) or (excl_type_ctxs and not excl_ready)) and (
+                not allow_unready
+            ):
                 if not pending_registered:
                     pending_registered = True
                     self._pending_empty_type_guards.append((guard_key, lambda: forward(True)))
@@ -269,21 +379,13 @@ class _SolverGuardsMixin:
             allowed_tuple = tuple(allowed) if types_ready else ()
             if allowed_tuple:
                 for t_obj in allowed_tuple:
-                    if isinstance(t_obj, ClassObject):
-                        watch_variant(t_obj)
-                        t_variants = self.state.class_variants(t_obj)
-                        if not t_variants and not allow_unready:
-                            if not pending_registered:
-                                pending_registered = True
-                                self._pending_empty_type_guards.append(
-                                    (guard_key, lambda: forward(True))
-                                )
-                            return False
-                        for tv in t_variants:
-                            if tv.metaclass.kind is TypeRefKind.USER and isinstance(
-                                tv.metaclass.target, ClassObject
-                            ):
-                                watch_variant(tv.metaclass.target)
+                    if not _watch_class_variants(t_obj, allow_unready):
+                        return False
+            excl_tuple = tuple(excl_groups)
+            for grp in excl_tuple:
+                for t_obj in grp:
+                    if not _watch_class_variants(t_obj, allow_unready):
+                        return False
 
             batch: List[AbstractObject] = []
             for obj in src_pts:
@@ -292,7 +394,7 @@ class _SolverGuardsMixin:
                 if c.exclude_none and isinstance(obj, ConstantObject) and obj.value is None:
                     continue
                 if isinstance(obj, InstanceObject):
-                    if c.require_callable or allowed_tuple:
+                    if c.require_callable or allowed_tuple or excl_tuple:
                         watch_variant(obj.class_obj)
                         obj_variants = self.state.class_variants(obj.class_obj)
                         if not obj_variants and not allow_unready:
@@ -314,6 +416,8 @@ class _SolverGuardsMixin:
                     continue
                 if allowed_tuple and not self._object_matches_guard_types(obj, allowed_tuple):
                     continue
+                if excl_tuple and self._object_excluded_by_guard_types(obj, excl_tuple):
+                    continue
                 seen_forwarded.add(obj)
                 batch.append(obj)
             if batch:
@@ -326,7 +430,8 @@ class _SolverGuardsMixin:
                 self._dead_guarded_vars.add(tgt)
             return False
 
-        deps = (src, *type_ctxs) if type_ctxs else (src,)
+        extra_deps = (*type_ctxs, *excl_type_ctxs)
+        deps = (src, *extra_deps) if extra_deps else (src,)
         self.state.dependencies.subscribe(
             guard_key,
             deps,

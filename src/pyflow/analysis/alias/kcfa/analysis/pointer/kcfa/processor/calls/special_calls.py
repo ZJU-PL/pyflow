@@ -63,6 +63,7 @@ class _SpecialCallsMixin:
     _PKGUTIL_QUALNAMES = frozenset({"pkgutil", "pkgutil.__init__"})
 
     _BARE_DECORATOR_WRAPPERS = {
+        "dataclasses.dataclass": "_wrap_dataclass",
         "functools.lru_cache": "_wrap_lru_cache",
         "click.command": "_wrap_command",
         "click.group": "_wrap_group",
@@ -475,13 +476,28 @@ class _SpecialCallsMixin:
     ) -> bool:
         """Handle bare decorator calls (e.g. ``@functools.lru_cache``, ``@click.command``)."""
         func_ir = func_obj.alloc_site.stmt
-        wrapper_name = self._BARE_DECORATOR_WRAPPERS.get(func_ir.get_qualname())
+        qualname = func_ir.get_qualname()
+        wrapper_name = self._BARE_DECORATOR_WRAPPERS.get(qualname)
         if wrapper_name is None:
-            return False
-        if len(call.args) != 1 or call.kwargs or (call.starred and call.starred[0]):
             return False
         mod_scope = getattr(func_obj.container_scope, "module", None)
         if mod_scope is None:
+            return False
+
+        # ``@dataclass(...)`` in decorator-factory form passes no positional class
+        # argument; return the single-arg wrapper directly instead of running
+        # ``wrap(cls)`` with ``cls=None`` and merging unrelated dataclasses.
+        if qualname == "dataclasses.dataclass" and len(call.args) == 0:
+            if call.target is None:
+                return True
+            wrap_global = solver.state.get_variable(
+                mod_scope, mod_scope.context, Variable(wrapper_name, VariableKind.GLOBAL)
+            )
+            target_var = solver.state.get_variable(scope, context, call.target)
+            solver.state._add_var_points_flow(wrap_global, target_var)
+            return True
+
+        if len(call.args) != 1 or call.kwargs or (call.starred and call.starred[0]):
             return False
 
         state = solver.state

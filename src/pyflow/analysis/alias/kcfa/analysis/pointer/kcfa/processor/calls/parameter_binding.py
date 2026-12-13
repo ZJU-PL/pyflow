@@ -122,6 +122,7 @@ class _ParameterBindingMixin:
             uncertain_star_values = []
             plain_after_uncertain_star = []
             saw_uncertain_star = False
+            first_uncertain_index: Optional[int] = None
             raw_args = tuple(call.iter_args())
             for source_index, (source, is_starred) in enumerate(raw_args):
                 source_var = state.get_variable(scope, context, source)
@@ -140,6 +141,8 @@ class _ParameterBindingMixin:
                     len(positional_params) - len(arg_vars) - future_plain,
                 )
                 if known_lengths is None:
+                    if not saw_uncertain_star:
+                        first_uncertain_index = len(arg_vars)
                     saw_uncertain_star = True
                     expansion_count = positional_room
                 else:
@@ -182,11 +185,14 @@ class _ParameterBindingMixin:
             # alignments.  Join all feasible formal flows instead of selecting
             # one flattened sequence.
             first_user_param = 1 if self_var is not None else 0
+            first_uncertain_param = (
+                first_uncertain_index if first_uncertain_index is not None else first_user_param
+            )
             uncertain_positional_values = [
                 *uncertain_star_values,
                 *plain_after_uncertain_star,
             ]
-            for param in positional_params[first_user_param:]:
+            for param in positional_params[first_uncertain_param:]:
                 param_var = state.get_variable(
                     callee_scope,
                     call_context,
@@ -658,6 +664,7 @@ class _ParameterBindingMixin:
                 for keyword_index, source, source_var in dstar_sources:
                     seen_dstar_objs: Set[Any] = set()
                     wired_dstar_keys: Set[Tuple[Any, str]] = set()
+                    seen_dstar_key_objs: Set[Tuple[Any, Any]] = set()
 
                     def forward_dstar_to_kwargs(
                         src: "Variable" = source,
@@ -665,23 +672,23 @@ class _ParameterBindingMixin:
                         kw_idx: int = keyword_index,
                         seen: Set[Any] = seen_dstar_objs,
                         wired_keys: Set[Tuple[Any, str]] = wired_dstar_keys,
+                        seen_key_objs: Set[Tuple[Any, Any]] = seen_dstar_key_objs,
                     ) -> None:
                         for src_obj in state.get_points_to(src_var):
                             if src_obj in seen:
                                 continue
                             seen.add(src_obj)
-                            if (
-                                isinstance(src_obj, DictObject)
-                                and src_obj in state._precise_container_objects
-                            ):
-                                src_elem_only = state.raw_field(
-                                    scope, context, src_obj, elem_only()
+                            if isinstance(src_obj, DictObject):
+                                is_precise = src_obj in state._precise_container_objects
+                                src_elem_field = elem_only() if is_precise else elem()
+                                src_elem_var = state.raw_field(
+                                    scope, context, src_obj, src_elem_field
                                 )
-                                state._add_var_points_flow(src_elem_only, dict_value_var)
-                                state._add_var_points_flow(src_elem_only, dict_only_var)
+                                state._add_var_points_flow(src_elem_var, dict_value_var)
+                                state._add_var_points_flow(src_elem_var, dict_only_var)
                                 src_keys_ctx = state.raw_field(scope, context, src_obj, dict_keys())
 
-                                def copy_precise_dstar_keys(
+                                def copy_dict_dstar_keys(
                                     s_obj: "AbstractObject" = src_obj,
                                     k_ctx: "Ctx[Variable]" = src_keys_ctx,
                                 ) -> None:
@@ -693,6 +700,14 @@ class _ParameterBindingMixin:
                                         k_name = k_obj.value
                                         if k_name in consumed_kwargs:
                                             continue
+                                        key_obj_id = (s_obj, k_obj)
+                                        if key_obj_id not in seen_key_objs:
+                                            seen_key_objs.add(key_obj_id)
+                                            solver.handle_new_points_to(
+                                                dict_keys_var,
+                                                callee_scope,
+                                                PointsToSet.singleton(k_obj, arena=state.arena),
+                                            )
                                         edge_id = (s_obj, k_name)
                                         if edge_id in wired_keys:
                                             continue
@@ -706,11 +721,6 @@ class _ParameterBindingMixin:
                                         )
                                         state._add_var_points_flow(src_kf, dst_kf)
                                         state._add_var_points_flow(src_kf, dict_value_var)
-                                        solver.handle_new_points_to(
-                                            dict_keys_var,
-                                            callee_scope,
-                                            PointsToSet.singleton(k_obj, arena=state.arena),
-                                        )
 
                                 state.dependencies.subscribe(
                                     (
@@ -722,7 +732,7 @@ class _ParameterBindingMixin:
                                         src_obj,
                                     ),
                                     (src_keys_ctx,),
-                                    copy_precise_dstar_keys,
+                                    copy_dict_dstar_keys,
                                     run_initial=True,
                                 )
                             elif isinstance(src_obj, NativeObject):

@@ -442,12 +442,17 @@ class PointerSolver(
         self._published_type_new = set()
         self._scheduled_optional_calls = set()
         self._dead_guarded_vars = set()
+        self._guard_target_sources: Dict[Ctx[Any], Ctx[Any]] = {}
+        self._pending_guard_arg_calls: list = []
+        self._pending_guard_arg_call_keys: Set[Any] = set()
+        self._flushed_guard_arg_calls: Set[Any] = set()
         self._installed_slot_descriptors = set()
         self._dynamic_type_irs: Dict[Any, IRClass] = {}
         self._dynamic_type_classes: Dict[Tuple[Any, ...], ClassObject] = {}
         self._expanded_dynamic_code = set()
         self._compiled_code_sources: Dict[AbstractObject, Ctx[Any]] = {}
         self._sys_modules_watched: Set[Tuple[Any, ...]] = set()
+        self._pending_sys_modules_subs: List[Tuple[Any, ...]] = []
         self._widened_points_to_nodes = set()
         self._enum_members_installed = set()
         self._enum_bound_classes = set()
@@ -478,7 +483,7 @@ class PointerSolver(
         self._hydrated_populated_protocol_fields: Set[Any] = set()
         self._hydrated_precise_containers: Set[Any] = set()
         self._hydrated_length_mutated_lists: Set[Any] = set()
-        self._hydrated_sequence_copy_sources: Set[Any] = set()
+        self._hydrated_sequence_copy_sources: Dict[Any, Set[Any]] = defaultdict(set)
         self._hydrated_sequence_copy_indices: Dict[Any, Set[int]] = defaultdict(set)
         self._hydrated_internal_scope_keys: Set[Any] = set()
         self._hydrated_obj_scope_keys: Set[Any] = set()
@@ -613,6 +618,43 @@ class PointerSolver(
             self._flushed_dynamic_types.add(dyn_key)
             if flush_cb():
                 added = True
+        return added
+
+    def _flush_pending_guard_arg_calls(self) -> bool:
+        if not self._pending_guard_arg_calls:
+            return False
+        added = False
+        pending = self._pending_guard_arg_calls
+        self._pending_guard_arg_calls = []
+        for scope, variable, c in pending:
+            key = (scope, variable, c)
+            if key in self._flushed_guard_arg_calls or key in self._summarized_constraints:
+                continue
+            self._flushed_guard_arg_calls.add(key)
+            context = scope.context
+            plain_guard_vars = [
+                a for a in c.args if not (c.starred is not None and a == c.starred)
+            ] + [kv for kn, kv in c.kwargs if kn is not None]
+            has_proven_dead_guard_arg = False
+            for av in plain_guard_vars:
+                ctx_av = self.state.get_variable(scope, context, av)
+                if not av.name.startswith("$guard@") and ctx_av not in self._guard_target_sources:
+                    continue
+                if not self.state.get_points_to(ctx_av).is_empty():
+                    continue
+                if ctx_av in self._dead_guarded_vars:
+                    has_proven_dead_guard_arg = True
+                    break
+                src_av = self._guard_target_sources.get(ctx_av)
+                if src_av is not None and not self.state.get_points_to(src_av).is_empty():
+                    has_proven_dead_guard_arg = True
+                    break
+            if has_proven_dead_guard_arg:
+                continue
+            pts = self.state.get_points_to(variable)
+            if not pts.is_empty():
+                if self._apply_call(scope, variable, c, pts, allow_empty_guard_args=True):
+                    added = True
         return added
 
     def _reset_iteration_state(self) -> None:
@@ -844,8 +886,16 @@ class PointerSolver(
                 else:
                     # Lazy call activation: copy callee pts into a fresh temp var
                     # so the call constraint is triggered via normal propagation.
+                    lazy_tok = stable_token(
+                        constraint.callee,
+                        constraint.args,
+                        constraint.kwargs,
+                        constraint.target,
+                        constraint.call_site,
+                        constraint.starred,
+                    )
                     lazy_callee = self.variable_factory.make_variable(
-                        f"$call_lazy@{constraint.call_site.short_id()}@{constraint.callee.name}",
+                        f"$call_lazy@{constraint.call_site.short_id()}@{constraint.callee.name}@{lazy_tok}",
                         VariableKind.TEMPORARY,
                     )
                     lazy_ctx = self.state.get_variable(scope, context, lazy_callee)
@@ -1148,6 +1198,12 @@ class PointerSolver(
             flushed_guards = self._flush_pending_empty_type_guards()
             flushed_dyn = self._flush_pending_dynamic_types()
             if flushed_sub or flushed_attr or flushed_guards or flushed_dyn:
+                has_work = (
+                    not self.state._worklist.empty()
+                    or bool(self.state._static_constraints)
+                    or self.state.dependencies.has_pending()
+                )
+            elif self._flush_pending_guard_arg_calls():
                 has_work = (
                     not self.state._worklist.empty()
                     or bool(self.state._static_constraints)

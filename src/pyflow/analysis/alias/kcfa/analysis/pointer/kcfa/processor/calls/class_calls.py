@@ -529,7 +529,10 @@ class _ClassCallsMixin:
     ) -> bool:
         if call.callee.name.startswith("$call@"):
             return False
-        call_var = solver.variable_factory.make_variable(f"$call@{call.call_site.short_id()}")
+        call_tok = stable_token(call.callee, call.args, call.kwargs, call.target, call.starred)
+        call_var = solver.variable_factory.make_variable(
+            f"$call@{call.call_site.short_id()}@{call_tok}"
+        )
         ctx_call_var = solver.state.get_variable(scope, context, call_var)
         if not solver.processor.handle_field_read(
             solver,

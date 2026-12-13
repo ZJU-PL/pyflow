@@ -403,6 +403,7 @@ class _DefinitionsTranslationMixin:
         constraints: List["Constraint"],
         *,
         skip_descriptors: bool,
+        index_offset: int = 0,
     ) -> "Variable":
         """Bind ``name`` to ``decorator_n(...decorator_0(name))``.
 
@@ -412,7 +413,8 @@ class _DefinitionsTranslationMixin:
         were previously dropped, so ``@dataclass(slots=True)`` called the
         factory with no arguments.
         """
-        for index, decorator_expr in enumerate(reversed(list(decorators))):
+        for raw_index, decorator_expr in enumerate(reversed(list(decorators))):
+            index = raw_index + index_offset
             if isinstance(decorator_expr, ast.Attribute) and decorator_expr.attr in {
                 "setter",
                 "getter",
@@ -708,7 +710,7 @@ class _DefinitionsTranslationMixin:
         other_decorators = [d for d in decorators if d not in dataclass_decorators]
         current_var = raw_class_var
         constraints.extend(self._class_annotations(ir_cls, raw_class_var))
-        for decorator in dataclass_decorators:
+        for dc_idx, decorator in enumerate(dataclass_decorators):
             self._apply_decorators(
                 [decorator],
                 current_var,
@@ -716,6 +718,7 @@ class _DefinitionsTranslationMixin:
                 ir_cls,
                 constraints,
                 skip_descriptors=False,
+                index_offset=len(other_decorators) + dc_idx,
             )
         current_var = self._apply_decorators(
             other_decorators,
@@ -868,31 +871,16 @@ class _DefinitionsTranslationMixin:
             constraints.append(AllocConstraint(target=local_var, alloc_site=alloc_site))
         elif stmt.asname is None:
             module_name = stmt.module or ""
-            # ``from pkg import pkg`` (and relative forms such as
-            # ``from ._impl import _impl``) otherwise bind the module object to
-            # the very variable used as the attribute-load base.  Every load
-            # then feeds its own result back into the base, and unresolved
-            # native access paths grow without bound.  Use a synthetic base so
-            # the imported name cannot alias the module binding.
-            if (
-                not module_name
-                or module_name == stmt.name
-                or module_name in self._active_ssa_eligible
-            ):
-                module_var = self._make_variable(f"$import_module@{stable_token(stmt)}")
-            else:
-                module_var = self._make_variable(module_name)
+            # Always use a synthetic temporary base variable so ``from mod import x``
+            # never reads or mutates a user/global variable named ``mod``.
+            module_var = self._make_variable(f"$import_module@{stable_token(stmt)}")
             constraints.append(AllocConstraint(target=module_var, alloc_site=alloc_site))
             local_var = self._make_variable(stmt.name, for_store=True)
             constraints.append(
                 LoadConstraint(base=module_var, field=attr(stmt.name), target=local_var)
             )
         else:
-            module_name = stmt.module or ""
-            if module_name in self._active_ssa_eligible:
-                module_var = self._make_variable(f"$import_module@{stable_token(stmt)}")
-            else:
-                module_var = self._make_variable(stmt.module)
+            module_var = self._make_variable(f"$import_module@{stable_token(stmt)}")
             constraints.append(AllocConstraint(target=module_var, alloc_site=alloc_site))
             local_var = self._make_variable(stmt.asname, for_store=True)
             constraints.append(

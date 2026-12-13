@@ -399,7 +399,16 @@ class SSAScopePlan:
     module_publish_copies: Tuple[Tuple[Variable, Variable, Optional[IRStatement]], ...]
     live_variables: Dict[str, FrozenSet[Variable]]
     guard_copies: Tuple[
-        Tuple[Variable, Variable, bool, Tuple[Variable, ...], bool, Optional[IRStatement]], ...
+        Tuple[
+            Variable,
+            Variable,
+            bool,
+            Tuple[Variable, ...],
+            bool,
+            Tuple[Variable, ...],
+            Optional[IRStatement],
+        ],
+        ...,
     ] = ()
 
 
@@ -583,23 +592,27 @@ def _build_exception_aware_cfg(
     return rpo_blocks, entry_blk
 
 
-_MODULE_CONST_CACHE: Dict[Tuple[int, int], Tuple[FrozenSet[str], Dict[str, Tuple[str, ...]]]] = {}
-
-
 def _extract_module_const_info(
     mod_scope: IRModule, scope_manager
 ) -> Tuple[FrozenSet[str], Dict[str, Tuple[str, ...]]]:
     mod_stmts = scope_manager.get_ir(mod_scope, "ir") or ()
-    cache_key = (id(mod_scope), len(mod_stmts))
-    cached = _MODULE_CONST_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
+    cache = getattr(scope_manager, "_module_const_cache", None)
+    if cache is None:
+        cache = {}
+        try:
+            scope_manager._module_const_cache = cache
+        except Exception:
+            cache = None
+    cache_key = (mod_scope, len(mod_stmts))
+    if cache is not None:
+        cached = cache.get(cache_key)
+        if cached is not None:
+            return cached
     mutated_globals, _, has_dynamic = _collect_module_subscope_globals(mod_scope, scope_manager)
     if has_dynamic:
         result: Tuple[FrozenSet[str], Dict[str, Tuple[str, ...]]] = (frozenset(), {})
-        if len(_MODULE_CONST_CACHE) > 256:
-            _MODULE_CONST_CACHE.clear()
-        _MODULE_CONST_CACHE[cache_key] = result
+        if cache is not None:
+            cache[cache_key] = result
         return result
     assign_counts: Dict[str, int] = defaultdict(int)
     for st in mod_stmts:
@@ -628,9 +641,8 @@ def _extract_module_const_info(
             if not any(en in mutated_globals or assign_counts.get(en, 0) > 1 for en in elem_names):
                 tuple_consts[lhs] = elem_names
     result = (frozenset(none_consts), tuple_consts)
-    if len(_MODULE_CONST_CACHE) > 256:
-        _MODULE_CONST_CACHE.clear()
-    _MODULE_CONST_CACHE[cache_key] = result
+    if cache is not None:
+        cache[cache_key] = result
     return result
 
 
@@ -984,27 +996,44 @@ def build_ssa_scope_plan(
         )
 
     def _merge_guard_maps(
-        base_map: Dict[Tuple[str, int], Tuple[bool, Tuple[Tuple[str, int], ...], bool]],
-        extra_map: Dict[Tuple[str, int], Tuple[bool, Tuple[Tuple[str, int], ...], bool]],
-    ) -> Dict[Tuple[str, int], Tuple[bool, Tuple[Tuple[str, int], ...], bool]]:
+        base_map: Dict[
+            Tuple[str, int],
+            Tuple[bool, Tuple[Tuple[str, int], ...], bool, Tuple[Tuple[str, int], ...]],
+        ],
+        extra_map: Dict[
+            Tuple[str, int],
+            Tuple[bool, Tuple[Tuple[str, int], ...], bool, Tuple[Tuple[str, int], ...]],
+        ],
+    ) -> Dict[
+        Tuple[str, int],
+        Tuple[bool, Tuple[Tuple[str, int], ...], bool, Tuple[Tuple[str, int], ...]],
+    ]:
         merged = dict(base_map)
-        for gk, (g_excl, g_types, g_call) in extra_map.items():
+        for gk, (g_excl, g_types, g_call, g_neg) in extra_map.items():
             if gk in merged:
-                p_excl, p_types, p_call = merged[gk]
+                p_excl, p_types, p_call, p_neg = merged[gk]
+                merged_neg = p_neg + tuple(tv for tv in g_neg if tv not in p_neg)
                 merged[gk] = (
                     p_excl or g_excl,
                     g_types if g_types else p_types,
                     p_call or g_call,
+                    merged_neg,
                 )
             else:
-                merged[gk] = (g_excl, g_types, g_call)
+                merged[gk] = (g_excl, g_types, g_call, g_neg)
         return merged
 
     def _extract_edge_branch_guards(
         blk: _SSABlock,
     ) -> Tuple[
-        Dict[Tuple[str, int], Tuple[bool, Tuple[Tuple[str, int], ...], bool]],
-        Dict[Tuple[str, int], Tuple[bool, Tuple[Tuple[str, int], ...], bool]],
+        Dict[
+            Tuple[str, int],
+            Tuple[bool, Tuple[Tuple[str, int], ...], bool, Tuple[Tuple[str, int], ...]],
+        ],
+        Dict[
+            Tuple[str, int],
+            Tuple[bool, Tuple[Tuple[str, int], ...], bool, Tuple[Tuple[str, int], ...]],
+        ],
         Optional[str],
     ]:
         if (
@@ -1026,7 +1055,11 @@ def build_ssa_scope_plan(
             cls_names: Tuple[str, ...],
             req_callable: bool = False,
             stmt_idx: Optional[int] = None,
-        ) -> Dict[Tuple[str, int], Tuple[bool, Tuple[Tuple[str, int], ...], bool]]:
+            neg_cls_names: Tuple[str, ...] = (),
+        ) -> Dict[
+            Tuple[str, int],
+            Tuple[bool, Tuple[Tuple[str, int], ...], bool, Tuple[Tuple[str, int], ...]],
+        ]:
             if var_name not in eligible_vars:
                 return {}
             reads_at_stmt = raw_stmt_reads.get(stmt_idx, {}) if stmt_idx is not None else {}
@@ -1038,19 +1071,29 @@ def build_ssa_scope_plan(
             var_ver = resolve_ver(var_name, raw_ver)
             if var_ver == UNDEF:
                 return {}
-            type_vers: List[Tuple[str, int]] = []
-            for cn in cls_names:
-                if cn in eligible_vars:
-                    raw_tv = (
-                        reads_at_stmt[cn] if cn in reads_at_stmt else read_variable(cn, search_blk)
-                    )
-                    tv = resolve_ver(cn, raw_tv)
-                    if tv == UNDEF:
-                        return {}
-                    type_vers.append((cn, tv))
-                else:
-                    type_vers.append((cn, ENTRY_VER))
-            return {(var_name, var_ver): (excl_none, tuple(type_vers), req_callable)}
+
+            def _resolve_cls_vers(names: Tuple[str, ...]) -> Optional[Tuple[Tuple[str, int], ...]]:
+                vers: List[Tuple[str, int]] = []
+                for cn in names:
+                    if cn in eligible_vars:
+                        raw_tv = (
+                            reads_at_stmt[cn]
+                            if cn in reads_at_stmt
+                            else read_variable(cn, search_blk)
+                        )
+                        tv = resolve_ver(cn, raw_tv)
+                        if tv == UNDEF:
+                            return None
+                        vers.append((cn, tv))
+                    else:
+                        vers.append((cn, ENTRY_VER))
+                return tuple(vers)
+
+            type_vers = _resolve_cls_vers(cls_names)
+            neg_type_vers = _resolve_cls_vers(neg_cls_names)
+            if type_vers is None or neg_type_vers is None:
+                return {}
+            return {(var_name, var_ver): (excl_none, type_vers, req_callable, neg_type_vers)}
 
         def _guards_from_var(
             var_sym: str,
@@ -1058,8 +1101,14 @@ def build_ssa_scope_plan(
             depth: int = 0,
             before_pos: Optional[int] = None,
         ) -> Tuple[
-            Dict[Tuple[str, int], Tuple[bool, Tuple[Tuple[str, int], ...], bool]],
-            Dict[Tuple[str, int], Tuple[bool, Tuple[Tuple[str, int], ...], bool]],
+            Dict[
+                Tuple[str, int],
+                Tuple[bool, Tuple[Tuple[str, int], ...], bool, Tuple[Tuple[str, int], ...]],
+            ],
+            Dict[
+                Tuple[str, int],
+                Tuple[bool, Tuple[Tuple[str, int], ...], bool, Tuple[Tuple[str, int], ...]],
+            ],
         ]:
             if depth > 4:
                 return {}, {}
@@ -1154,15 +1203,23 @@ def build_ssa_scope_plan(
                     var_name, cls_arg = call_args[0][0], call_args[1][0]
                     if not (var_name.startswith("<Constant: ") and var_name.endswith(">")):
                         if cls_arg in tuple_class_names:
+                            cls_tuple = tuple_class_names[cls_arg]
                             return (
                                 _guard_entry(
                                     var_name,
                                     search_blk,
                                     False,
-                                    tuple_class_names[cls_arg],
+                                    cls_tuple,
                                     stmt_idx=def_idx,
                                 ),
-                                {},
+                                _guard_entry(
+                                    var_name,
+                                    search_blk,
+                                    False,
+                                    (),
+                                    stmt_idx=def_idx,
+                                    neg_cls_names=cls_tuple,
+                                ),
                             )
                         if cls_arg.isidentifier() and cls_arg not in none_const_names:
                             return (
@@ -1173,7 +1230,14 @@ def build_ssa_scope_plan(
                                     (cls_arg,),
                                     stmt_idx=def_idx,
                                 ),
-                                {},
+                                _guard_entry(
+                                    var_name,
+                                    search_blk,
+                                    False,
+                                    (),
+                                    stmt_idx=def_idx,
+                                    neg_cls_names=(cls_arg,),
+                                ),
                             )
             elif (
                 isinstance(def_stmt, IRCall)
@@ -1205,15 +1269,29 @@ def build_ssa_scope_plan(
     raw_stmt_writes: Dict[int, Dict[str, int]] = {}
     raw_guard_reads: Dict[
         Tuple[int, str],
-        Tuple[int, bool, Tuple[Tuple[str, int], ...], bool, Optional[IRStatement]],
+        Tuple[
+            int,
+            bool,
+            Tuple[Tuple[str, int], ...],
+            bool,
+            Tuple[Tuple[str, int], ...],
+            Optional[IRStatement],
+        ],
     ] = {}
     raw_module_escapes: List[Tuple[str, int, IRStatement]] = []
     block_guards: Dict[
-        _SSABlock, Dict[Tuple[str, int], Tuple[bool, Tuple[Tuple[str, int], ...], bool]]
+        _SSABlock,
+        Dict[
+            Tuple[str, int],
+            Tuple[bool, Tuple[Tuple[str, int], ...], bool, Tuple[Tuple[str, int], ...]],
+        ],
     ] = {}
     edge_guards: Dict[
         Tuple[_SSABlock, _SSABlock],
-        Dict[Tuple[str, int], Tuple[bool, Tuple[Tuple[str, int], ...], bool]],
+        Dict[
+            Tuple[str, int],
+            Tuple[bool, Tuple[Tuple[str, int], ...], bool, Tuple[Tuple[str, int], ...]],
+        ],
     ] = {}
     edge_false_vars: Dict[Tuple[_SSABlock, _SSABlock], Set[str]] = defaultdict(set)
 
@@ -1233,10 +1311,16 @@ def build_ssa_scope_plan(
     for blk in rpo_blocks:
         if all(p in processed_blocks for p in blk.preds):
             seal_block(blk)
-        active_guards: Dict[Tuple[str, int], Tuple[bool, Tuple[Tuple[str, int], ...], bool]] = {}
+        active_guards: Dict[
+            Tuple[str, int],
+            Tuple[bool, Tuple[Tuple[str, int], ...], bool, Tuple[Tuple[str, int], ...]],
+        ] = {}
         if blk.preds and all(p in processed_blocks for p in blk.preds):
             incoming_maps: List[
-                Dict[Tuple[str, int], Tuple[bool, Tuple[Tuple[str, int], ...], bool]]
+                Dict[
+                    Tuple[str, int],
+                    Tuple[bool, Tuple[Tuple[str, int], ...], bool, Tuple[Tuple[str, int], ...]],
+                ]
             ] = []
             for p in blk.preds:
                 merged = _merge_guard_maps(block_guards.get(p, {}), edge_guards.get((p, blk), {}))
@@ -1254,8 +1338,13 @@ def build_ssa_scope_plan(
                         else ()
                     )
                     c_call = all(m[gk][2] for m in incoming_maps)
-                    if c_excl or c_types or c_call:
-                        active_guards[gk] = (c_excl, c_types, c_call)
+                    c_neg = tuple(
+                        tv
+                        for tv in incoming_maps[0][gk][3]
+                        if all(tv in m[gk][3] for m in incoming_maps[1:])
+                    )
+                    if c_excl or c_types or c_call or c_neg:
+                        active_guards[gk] = (c_excl, c_types, c_call, c_neg)
         block_guards[blk] = active_guards
 
         for stmt_idx, stmt in blk.stmts:
@@ -1272,6 +1361,7 @@ def build_ssa_scope_plan(
                             g_fact[0],
                             g_fact[1],
                             g_fact[2],
+                            g_fact[3],
                             stmt,
                         )
             if reads_here:
@@ -1423,35 +1513,55 @@ def build_ssa_scope_plan(
         }
 
     guard_copies_list: List[
-        Tuple[Variable, Variable, bool, Tuple[Variable, ...], bool, Optional[IRStatement]]
+        Tuple[
+            Variable,
+            Variable,
+            bool,
+            Tuple[Variable, ...],
+            bool,
+            Tuple[Variable, ...],
+            Optional[IRStatement],
+        ]
     ] = []
-    guard_var_cache: Dict[Tuple[Variable, bool, Tuple[Variable, ...], bool], Variable] = {}
+    guard_var_cache: Dict[
+        Tuple[Variable, bool, Tuple[Variable, ...], bool, Tuple[Variable, ...]], Variable
+    ] = {}
+
+    def _resolve_guard_type_vars(
+        type_vers: Tuple[Tuple[str, int], ...],
+    ) -> Tuple[Tuple[Variable, ...], bool]:
+        resolved: List[Variable] = []
+        for t_name, t_ver in type_vers:
+            if t_name in eligible_vars:
+                rtv = resolve_ver(t_name, t_ver)
+                if rtv == UNDEF:
+                    return (), False
+                resolved.append(make_ssa_var(t_name, rtv))
+            else:
+                resolved.append(variable_factory.make_variable(t_name, resolve_kind(t_name)))
+        return tuple(resolved), True
+
     for (stmt_idx, name), (
         raw_ver,
         excl_none,
         type_vers,
         req_callable,
+        neg_type_vers,
         site,
     ) in raw_guard_reads.items():
         ver = resolve_ver(name, raw_ver)
         if ver == UNDEF:
             continue
         src_var = make_ssa_var(name, ver)
-        resolved_types: List[Variable] = []
-        valid_types = True
-        for t_name, t_ver in type_vers:
-            if t_name in eligible_vars:
-                rtv = resolve_ver(t_name, t_ver)
-                if rtv == UNDEF:
-                    valid_types = False
-                    break
-                resolved_types.append(make_ssa_var(t_name, rtv))
-            else:
-                resolved_types.append(variable_factory.make_variable(t_name, resolve_kind(t_name)))
-        type_tuple = tuple(resolved_types) if valid_types else ()
-        if not excl_none and not type_tuple and not req_callable:
+        type_tuple, valid_types = _resolve_guard_type_vars(type_vers)
+        if not valid_types:
+            type_tuple = ()
+        excl_type_tuple, valid_excl = _resolve_guard_type_vars(neg_type_vers)
+        if not valid_excl:
+            excl_type_tuple = ()
+        if not excl_none and not type_tuple and not req_callable and not excl_type_tuple:
             continue
-        cache_key = (src_var, excl_none, type_tuple, req_callable)
+        cache_key = (src_var, excl_none, type_tuple, req_callable, excl_type_tuple)
         tgt_var = guard_var_cache.get(cache_key)
         if tgt_var is None:
             tgt_var = variable_factory.make_variable(
@@ -1460,7 +1570,9 @@ def build_ssa_scope_plan(
                 ssa_version=None,
             )
             guard_var_cache[cache_key] = tgt_var
-            guard_copies_list.append((src_var, tgt_var, excl_none, type_tuple, req_callable, site))
+            guard_copies_list.append(
+                (src_var, tgt_var, excl_none, type_tuple, req_callable, excl_type_tuple, site)
+            )
         if stmt_idx in stmt_reads and name in stmt_reads[stmt_idx]:
             stmt_reads[stmt_idx][name] = tgt_var
 

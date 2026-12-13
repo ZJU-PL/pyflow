@@ -75,7 +75,10 @@ class _SequenceBuiltinsMixin:
             scope, context, call, source_var, elem_var, prefix, note_target=call.target
         )
         constraints.append(StoreConstraint(base=call.target, field=elem(), source=elem_var))
-        self.state._sequence_copy_sources[seq_obj] = (scope, context, source_var, elem_var)
+        entry = (scope, context, source_var, elem_var)
+        entries = self.state._sequence_copy_sources[seq_obj]
+        if entry not in entries:
+            entries.append(entry)
 
         self._defer_on_source(
             (f"{prefix}-positional-copy", scope, context, call, seq_obj),
@@ -190,6 +193,9 @@ class _SequenceBuiltinsMixin:
                         iter_points = self.state.get_points_to(iter_ctx)
                         if not iter_points:
                             return
+                        self._emit_string_iteration_values(
+                            scope, context, iter_points, elem_var, call.stmt
+                        )
                         for field in (elem(), dict_keys()):
                             if field not in self._iteration_fields(iter_points):
                                 continue
@@ -209,6 +215,13 @@ class _SequenceBuiltinsMixin:
 
             needs_getitem_iter = False
             for obj in points:
+                if isinstance(obj, ClassObject):
+                    if not self._class_has_metaclass_dunder(
+                        obj, "__iter__"
+                    ) and self._class_has_metaclass_dunder(obj, "__getitem__"):
+                        needs_getitem_iter = True
+                        break
+                    continue
                 if not isinstance(obj, InstanceObject):
                     continue
                 if isinstance(getattr(obj, "class_obj", None), ClassObject):

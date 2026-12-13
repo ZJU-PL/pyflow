@@ -189,7 +189,7 @@ def lockf(fd, cmd, len=0, start=0, whence=0):
     pass
 
 
-def open(file, flags, mode=0o777):
+def open(file, flags, mode=0o777, *, dir_fd=None):
     return 0
 
 
@@ -352,7 +352,7 @@ def readlink(path):
     return str(path)
 
 
-def utime(path, times=None):
+def utime(path, times=None, *, ns=None, dir_fd=None, follow_symlinks=True):
     pass
 
 

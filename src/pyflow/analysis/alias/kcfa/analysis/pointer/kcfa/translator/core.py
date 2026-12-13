@@ -198,7 +198,15 @@ class IRTranslator(
 
         for src_var, tgt_var, site in plan.phi_copies:
             constraints.append(CopyConstraint(source=src_var, target=tgt_var, site=site))
-        for src_var, tgt_var, excl_none, type_vars, req_callable, site in plan.guard_copies:
+        for (
+            src_var,
+            tgt_var,
+            excl_none,
+            type_vars,
+            req_callable,
+            excl_type_vars,
+            site,
+        ) in plan.guard_copies:
             constraints.append(
                 GuardNarrowConstraint(
                     source=src_var,
@@ -207,6 +215,7 @@ class IRTranslator(
                     type_vars=type_vars,
                     require_callable=req_callable,
                     site=site,
+                    excluded_type_vars=excl_type_vars,
                 )
             )
         for src_var, tgt_var, site in plan.module_publish_copies:

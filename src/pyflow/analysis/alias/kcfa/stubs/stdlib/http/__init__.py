@@ -2,7 +2,7 @@
 
 
 class HTTPStatus:
-    def __init__(self, value, phrase, description=""):
+    def __init__(self, value, phrase="", description=""):
         self.value = value
         self.phrase = phrase
         self.description = description

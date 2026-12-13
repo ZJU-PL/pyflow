@@ -313,7 +313,7 @@ class Match:
         return ""
 
     def groups(self, default=None):
-        return ()
+        return tuple(["", default])
 
     @classmethod
     def __class_getitem__(cls, item):

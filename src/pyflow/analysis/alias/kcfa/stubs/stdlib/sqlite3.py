@@ -47,19 +47,19 @@ class Cursor:
         return self
 
     def fetchone(self):
-        return ("",)
+        return tuple(["", 0, 0.0, b"", None])
 
     def fetchmany(self, size=1):
-        return [("",)]
+        return [tuple(["", 0, 0.0, b"", None])]
 
     def fetchall(self):
-        return [("",)]
+        return [tuple(["", 0, 0.0, b"", None])]
 
     def close(self):
         return None
 
     def __iter__(self):
-        return iter([("",)])
+        return iter([tuple(["", 0, 0.0, b"", None])])
 
 
 class Connection:

@@ -195,6 +195,9 @@ class _SolverAllocationsMixin:
                     mod_scope = self.state.get_internal_scope(candidate_obj)
                     break
         if mod_scope is None:
+            pending = (scope, context, target, module_name)
+            if pending not in self._pending_sys_modules_subs:
+                self._pending_sys_modules_subs.append(pending)
             return
         modules_var = self.state.get_variable(
             mod_scope, mod_scope.context, Variable("modules", VariableKind.GLOBAL)
@@ -221,6 +224,15 @@ class _SolverAllocationsMixin:
             wire_sys_modules,
             run_initial=True,
         )
+
+    def _flush_pending_sys_modules(self) -> None:
+        """Install any sys.modules import subscriptions queued before ``sys`` was initialized."""
+        if not self._pending_sys_modules_subs:
+            return
+        pending = list(self._pending_sys_modules_subs)
+        self._pending_sys_modules_subs.clear()
+        for scope, context, target, module_name in pending:
+            self._subscribe_sys_modules(scope, context, target, module_name)
 
     @staticmethod
     def _native_import_path(stmt) -> str:
