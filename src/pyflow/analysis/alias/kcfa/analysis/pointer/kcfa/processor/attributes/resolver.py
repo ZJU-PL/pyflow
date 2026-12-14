@@ -42,6 +42,7 @@ from ...object import (
 )
 from ...points_to_set import PointsToSet
 from ...stable_key import stable_token
+from ...state.relations import FactStore
 from ...type_ref import TypeRef, TypeRefKind
 from ...variable import Variable, VariableKind
 
@@ -117,22 +118,79 @@ class AttributeResolver(
     _METADATA_NAMES = {"__name__", "__qualname__", "__module__", "__doc__"}
 
     def __init__(self) -> None:
-        self._const_alloc_sites: Dict[str, AllocSite] = {}
-        self._installed_field_lookups = set()
-        self._installed_builtin_super = set()
-        self._class_lookup_sources = {}
-        self._instance_lookup_sources = {}
-        self._plain_instance_sources = {}
-        self._active_class_bindings = set()
+        self.facts = FactStore()
+        self._const_alloc_sites: Dict[str, AllocSite] = self.facts.get_or_create_map(
+            "resolver.const_alloc_sites",
+            export_in_summary=False,
+            hydrate_in_summary=False,
+        )
+        self._installed_field_lookups = self.facts.get_or_create_set(
+            "resolver.installed_field_lookups",
+            export_in_summary=False,
+            hydrate_in_summary=False,
+        )
+        self._installed_builtin_super = self.facts.get_or_create_set(
+            "resolver.installed_builtin_super",
+            export_in_summary=False,
+            hydrate_in_summary=False,
+        )
+        self._class_lookup_sources = self.facts.get_or_create_map(
+            "resolver.class_lookup_sources",
+            export_in_summary=False,
+            hydrate_in_summary=False,
+        )
+        self._instance_lookup_sources = self.facts.get_or_create_map(
+            "resolver.instance_lookup_sources",
+            export_in_summary=False,
+            hydrate_in_summary=False,
+        )
+        self._plain_instance_sources = self.facts.get_or_create_map(
+            "resolver.plain_instance_sources",
+            export_in_summary=False,
+            hydrate_in_summary=False,
+        )
+        self._active_class_bindings = self.facts.get_or_create_set(
+            "resolver.active_class_bindings",
+            export_in_summary=False,
+            hydrate_in_summary=False,
+        )
         self._pending_class_binding_consumers = {}
-        self._active_class_hooks = set()
-        self._class_hook_bindings = {}
+        self._active_class_hooks = self.facts.get_or_create_set(
+            "resolver.active_class_hooks",
+            export_in_summary=False,
+            hydrate_in_summary=False,
+        )
+        self._class_hook_bindings = self.facts.get_or_create_map(
+            "resolver.class_hook_bindings",
+            export_in_summary=False,
+            hydrate_in_summary=False,
+        )
         self._pending_class_hook_callbacks = {}
-        self._active_getters = set()
+        self._active_getters = self.facts.get_or_create_set(
+            "resolver.active_getters",
+            export_in_summary=False,
+            hydrate_in_summary=False,
+        )
         self._pending_getter_callbacks = {}
-        self._descriptor_magic_watchers = {}
-        self._class_hierarchy_tuples: Dict[Tuple[ClassObject, str], TupleObject] = {}
-        self._class_hierarchy_tuple_subscriptions: Set[Tuple[ClassObject, str]] = set()
+        self._descriptor_magic_watchers = self.facts.get_or_create_map(
+            "resolver.descriptor_magic_watchers",
+            export_in_summary=False,
+            hydrate_in_summary=False,
+        )
+        self._class_hierarchy_tuples: Dict[Tuple[ClassObject, str], TupleObject] = (
+            self.facts.get_or_create_map(
+                "resolver.class_hierarchy_tuples",
+                export_in_summary=False,
+                hydrate_in_summary=False,
+            )
+        )
+        self._class_hierarchy_tuple_subscriptions: Set[Tuple[ClassObject, str]] = (
+            self.facts.get_or_create_set(
+                "resolver.class_hierarchy_tuple_subscriptions",
+                export_in_summary=False,
+                hydrate_in_summary=False,
+            )
+        )
 
     def handle_dunder_read(
         self,

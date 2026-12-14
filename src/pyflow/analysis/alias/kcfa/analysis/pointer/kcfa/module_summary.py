@@ -3,6 +3,8 @@
 from dataclasses import dataclass, field
 from typing import Any, Dict, FrozenSet, Optional, Set, Tuple, TYPE_CHECKING
 
+from .state.relations import FactDelta
+
 if TYPE_CHECKING:
     from .object import AllocSite
     from .state import PointsToSet
@@ -109,43 +111,17 @@ class SCCSummaryPayload:
 
     scc_uid: Any
     imported_modules: Tuple[Any, ...] = field(default_factory=tuple)
+    fact_delta: FactDelta = field(default_factory=FactDelta)
     scope_vars: Dict[Any, "PointsToSet"] = field(default_factory=dict)
     query_scope_vars: Dict[Any, "PointsToSet"] = field(default_factory=dict)
     heap_fields: Dict[Any, "PointsToSet"] = field(default_factory=dict)
-    heap_objects: Dict[Tuple[Any, Any, Any], Any] = field(default_factory=dict)
-    field_accesses: Dict[Tuple[Any, Any], Any] = field(default_factory=dict)
-    field_presence: Dict[Tuple[Any, Any], Tuple[bool, bool]] = field(default_factory=dict)
-    dynamic_attr_written: FrozenSet[Any] = field(default_factory=frozenset)
-    populated_protocol_fields: FrozenSet[Tuple[Any, Any]] = field(default_factory=frozenset)
-    precise_container_objects: FrozenSet[Any] = field(default_factory=frozenset)
-    length_mutated_lists: FrozenSet[Any] = field(default_factory=frozenset)
-    internal_scopes: Dict[Any, Any] = field(default_factory=dict)
-    obj_scopes: Dict[Any, Any] = field(default_factory=dict)
-    cell_vars: Dict[Any, Dict[str, Any]] = field(default_factory=dict)
-    global_vars: Dict[Any, Dict[str, Any]] = field(default_factory=dict)
-    nonlocal_vars: Dict[Any, Dict[str, Any]] = field(default_factory=dict)
-    class_variants: Dict[Any, FrozenSet[Any]] = field(default_factory=dict)
-    invalid_class_variants: Dict[Any, FrozenSet[Any]] = field(default_factory=dict)
-    effective_base_sequences: Dict[Tuple[Any, int], FrozenSet[Any]] = field(default_factory=dict)
-    class_slots: Dict[Any, FrozenSet[str]] = field(default_factory=dict)
-    class_hierarchy_bases: Tuple[Tuple[Any, Tuple[Any, ...]], ...] = field(default_factory=tuple)
-    class_inheritance_lookups: Dict[Any, FrozenSet[Tuple[Any, Any]]] = field(default_factory=dict)
+    pfg_node_pts: Dict[Any, "PointsToSet"] = field(default_factory=dict)
     dynamic_attr_readers: Tuple[Tuple[Any, Any, Any, Any], ...] = field(default_factory=tuple)
-    enum_member_names: Dict[Any, FrozenSet[str]] = field(default_factory=dict)
-    enum_members_installed: FrozenSet[Any] = field(default_factory=frozenset)
-    enum_bound_classes: FrozenSet[Any] = field(default_factory=frozenset)
-    installed_slot_descriptors: FrozenSet[Tuple[Any, str]] = field(default_factory=frozenset)
-    dataclass_field_names: Dict[Any, FrozenSet[str]] = field(default_factory=dict)
-    ssa_live_bindings: Dict[Tuple[Any, str], FrozenSet[Any]] = field(default_factory=dict)
     closed_functions: Dict[Any, FunctionSummary] = field(default_factory=dict)
     call_edges: Tuple[Any, ...] = field(default_factory=tuple)
     pfg_edges: Tuple[Any, ...] = field(default_factory=tuple)
-    pfg_node_pts: Dict[Any, "PointsToSet"] = field(default_factory=dict)
-    semantic_events: Tuple[Any, ...] = field(default_factory=tuple)
-    constraint_definitions: Tuple[Tuple[Any, Any, Any], ...] = field(default_factory=tuple)
     guard_constraints: Tuple[Tuple[Any, Any, Any], ...] = field(default_factory=tuple)
     constraints: Tuple[Tuple[Any, Any, Any], ...] = field(default_factory=tuple)
-    escaped_objects: FrozenSet[Any] = field(default_factory=frozenset)
     unknown_records: Tuple[Tuple[Any, str, str, Optional[str]], ...] = field(default_factory=tuple)
     incomplete_scopes: Dict[Any, Tuple[Dict[str, str], ...]] = field(default_factory=dict)
     incomplete_variables: Dict[Any, Tuple[Dict[str, str], ...]] = field(default_factory=dict)
@@ -159,9 +135,6 @@ class SCCSummaryPayload:
     var_reg_buckets: Tuple[Tuple[Any, Dict[Any, Any]], ...] = field(default_factory=tuple)
     query_var_reg_buckets: Tuple[Tuple[Any, Dict[Any, Any]], ...] = field(default_factory=tuple)
     field_ctx_cache_entries: Dict[Any, Any] = field(default_factory=dict)
-    super_vars: FrozenSet[Any] = field(default_factory=frozenset)
-    sequence_copy_sources: Dict[Any, Tuple[Any, Any, Any, Any]] = field(default_factory=dict)
-    sequence_copy_indices: Dict[Any, FrozenSet[int]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

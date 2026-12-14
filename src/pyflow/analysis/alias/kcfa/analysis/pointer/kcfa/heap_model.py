@@ -6,7 +6,7 @@ for attribute access, container elements, and dictionary values.
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Optional, Dict, Tuple, Set, TYPE_CHECKING
+from typing import Any, Optional, Dict, Tuple, Set, TYPE_CHECKING
 
 from .variable import VariableKind
 
@@ -253,14 +253,20 @@ class HeapModel:
     global_vars: "Dict[FunctionObject, Dict[str, Set[Ctx[Variable]]]]"
     nonlocal_vars: "Dict[FunctionObject, Dict[str, Set[Ctx[Variable]]]]"
 
-    def __init__(self):
+    def __init__(
+        self,
+        *,
+        objects: Optional[Dict[Any, "AbstractObject"]] = None,
+        cell_vars: Optional[Dict[Any, Any]] = None,
+        global_vars: Optional[Dict[Any, Any]] = None,
+        nonlocal_vars: Optional[Dict[Any, Any]] = None,
+    ):
         self.heap = {}
         self.field_accesses = {}
-        self.objects = {}
-        self._dirty_obj_keys: Optional[Set[Any]] = None
-        self.cell_vars = {}
-        self.global_vars = {}
-        self.nonlocal_vars = {}
+        self.objects = objects if objects is not None else {}
+        self.cell_vars = cell_vars if cell_vars is not None else {}
+        self.global_vars = global_vars if global_vars is not None else {}
+        self.nonlocal_vars = nonlocal_vars if nonlocal_vars is not None else {}
 
     @staticmethod
     def _reg_key(var_name: str, ssa_version: Optional[int] = None):
@@ -323,8 +329,6 @@ class HeapModel:
         # print(f"New object: {o}")
         key = (scope, context, c.stmt, c.kind)
         self.objects[key] = o
-        if self._dirty_obj_keys is not None:
-            self._dirty_obj_keys.add(key)
 
     def get_obj(
         self, scope: "Scope", context: "AbstractContext", c: "AllocSite"

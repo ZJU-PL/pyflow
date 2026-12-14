@@ -458,6 +458,7 @@ class PointerSolver(
         return names
 
     def _reset(self) -> None:
+        facts = self.state.facts
         self._iteration = 0
         self._fixpoint_complete = False
         self._complete = False
@@ -465,30 +466,99 @@ class PointerSolver(
         self._stats: Dict[str, int] = {"iterations": 0, "constraints_applied": 0}
         self._modules = set()
         self._module_objects = {}
-        self._dispatched_class_factories = set()
-        self._class_original_bases = {}
-        self._class_namespaces = {}
-        self._class_name_variables = {}
-        self._class_object_variables = {}
-        self._installed_class_variant_hooks = set()
-        self._installed_class_owner_hooks = set()
-        self._published_type_new = set()
-        self._scheduled_optional_calls = set()
+        self._dispatched_class_factories = facts.get_or_create_set(
+            "solver.dispatched_class_factories",
+            export_in_summary=False,
+            hydrate_in_summary=False,
+        )
+        self._class_original_bases = facts.get_or_create_map(
+            "solver.class_original_bases",
+            export_in_summary=False,
+            hydrate_in_summary=False,
+        )
+        self._class_namespaces = facts.get_or_create_map(
+            "solver.class_namespaces",
+            export_in_summary=False,
+            hydrate_in_summary=False,
+        )
+        self._class_name_variables = facts.get_or_create_map(
+            "solver.class_name_variables",
+            export_in_summary=False,
+            hydrate_in_summary=False,
+        )
+        self._class_object_variables = facts.get_or_create_map(
+            "solver.class_object_variables",
+            export_in_summary=False,
+            hydrate_in_summary=False,
+        )
+        self._installed_class_variant_hooks = facts.get_or_create_set(
+            "solver.installed_class_variant_hooks",
+            export_in_summary=False,
+            hydrate_in_summary=False,
+        )
+        self._installed_class_owner_hooks = facts.get_or_create_set(
+            "solver.installed_class_owner_hooks",
+            export_in_summary=False,
+            hydrate_in_summary=False,
+        )
+        self._published_type_new = facts.get_or_create_set(
+            "solver.published_type_new",
+            export_in_summary=False,
+            hydrate_in_summary=False,
+        )
+        self._scheduled_optional_calls = facts.get_or_create_set(
+            "solver.scheduled_optional_calls",
+            export_in_summary=False,
+            hydrate_in_summary=False,
+        )
         self._dead_guarded_vars = set()
-        self._guard_target_sources: Dict[Ctx[Any], Ctx[Any]] = {}
-        self._installed_slot_descriptors = set()
-        self._dynamic_type_irs: Dict[Any, IRClass] = {}
-        self._dynamic_type_classes: Dict[Tuple[Any, ...], ClassObject] = {}
-        self._expanded_dynamic_code = set()
-        self._compiled_code_sources: Dict[AbstractObject, Ctx[Any]] = {}
-        self._sys_modules_watched: Set[Tuple[Any, ...]] = set()
+        self._guard_target_sources: Dict[Ctx[Any], Ctx[Any]] = facts.get_or_create_map(
+            "solver.guard_target_sources",
+            export_in_summary=False,
+            hydrate_in_summary=False,
+        )
+        self._installed_slot_descriptors = facts.get_or_create_set("installed_slot_descriptors")
+        self._dynamic_type_irs: Dict[Any, IRClass] = facts.get_or_create_map(
+            "solver.dynamic_type_irs",
+            export_in_summary=False,
+            hydrate_in_summary=False,
+        )
+        self._dynamic_type_classes: Dict[Tuple[Any, ...], ClassObject] = facts.get_or_create_map(
+            "solver.dynamic_type_classes",
+            export_in_summary=False,
+            hydrate_in_summary=False,
+        )
+        self._expanded_dynamic_code = facts.get_or_create_set(
+            "solver.expanded_dynamic_code",
+            export_in_summary=False,
+            hydrate_in_summary=False,
+        )
+        self._compiled_code_sources: Dict[AbstractObject, Ctx[Any]] = facts.get_or_create_map(
+            "solver.compiled_code_sources",
+            export_in_summary=False,
+            hydrate_in_summary=False,
+        )
+        self._sys_modules_watched: Set[Tuple[Any, ...]] = facts.get_or_create_set(
+            "solver.sys_modules_watched",
+            export_in_summary=False,
+            hydrate_in_summary=False,
+        )
         self._pending_sys_modules_subs: List[Tuple[Any, ...]] = []
-        self._widened_points_to_nodes = set()
-        self._enum_members_installed = set()
-        self._enum_bound_classes = set()
-        self._opaque_isinstance_classes = set()
-        self._enum_member_names = defaultdict(set)
-        self._dataclass_field_names = defaultdict(set)
+        self._widened_points_to_nodes = facts.get_or_create_set(
+            "solver.widened_points_to_nodes",
+            export_in_summary=False,
+            hydrate_in_summary=False,
+        )
+        self._enum_members_installed = facts.get_or_create_set("enum_members_installed")
+        self._enum_bound_classes = facts.get_or_create_set("enum_bound_classes")
+        self._opaque_isinstance_classes = facts.get_or_create_set(
+            "solver.opaque_isinstance_classes",
+            export_in_summary=False,
+            hydrate_in_summary=False,
+        )
+        self._enum_member_names = facts.get_or_create_multimap("enum_member_names")
+        self._dataclass_field_names = facts.get_or_create_multimap("dataclass_field_names")
+        facts.get_or_create_map("class_hierarchy_bases")
         self._native_effects_ref = None
         self._native_effect_match_cache = {}
         self._native_exhaustive_cache = {}
@@ -504,46 +574,6 @@ class PointerSolver(
         self._summarized_constraints: Set[Tuple[Any, Any]] = set()
         self._closed_function_summaries: Dict[Any, Any] = {}
         self._non_closable_modules: Set[Any] = set()
-        self._hydrated_var_pts: Dict[Any, PointsToSet] = {}
-        self._hydrated_field_pts: Dict[Any, PointsToSet] = {}
-        self._hydrated_heap_keys: Set[Any] = set()
-        self._hydrated_field_access_keys: Set[Any] = set()
-        self._hydrated_field_presence_keys: Set[Any] = set()
-        self._hydrated_dynamic_attr_written: Set[Any] = set()
-        self._hydrated_populated_protocol_fields: Set[Any] = set()
-        self._hydrated_precise_containers: Set[Any] = set()
-        self._hydrated_length_mutated_lists: Set[Any] = set()
-        self._hydrated_sequence_copy_sources: Dict[Any, Set[Any]] = defaultdict(set)
-        self._hydrated_sequence_copy_indices: Dict[Any, Set[int]] = defaultdict(set)
-        self._hydrated_internal_scope_keys: Set[Any] = set()
-        self._hydrated_obj_scope_keys: Set[Any] = set()
-        self._hydrated_cell_var_keys: Set[Any] = set()
-        self._hydrated_global_var_keys: Set[Any] = set()
-        self._hydrated_nonlocal_var_keys: Set[Any] = set()
-        self._hydrated_class_variants: Dict[Any, Set[Any]] = defaultdict(set)
-        self._hydrated_invalid_class_variants: Dict[Any, Set[Any]] = defaultdict(set)
-        self._hydrated_effective_bases: Dict[Any, Set[Any]] = defaultdict(set)
-        self._hydrated_class_slots_keys: Set[Any] = set()
-        self._hydrated_class_hierarchy_edges: Set[Any] = set()
-        self._hydrated_enum_names: Dict[Any, Set[Any]] = defaultdict(set)
-        self._hydrated_enum_installed: Set[Any] = set()
-        self._hydrated_enum_bound: Set[Any] = set()
-        self._hydrated_slot_descriptors: Set[Any] = set()
-        self._hydrated_dataclass_names: Dict[Any, Set[Any]] = defaultdict(set)
-        self._hydrated_ssa_live_keys: Set[Any] = set()
-        self._hydrated_escaped: Set[Any] = set()
-        self._hydrated_call_edges: Set[Any] = set()
-        self._hydrated_pfg_edges: Set[Any] = set()
-        self._hydrated_pfg_node_pts: Dict[Any, PointsToSet] = {}
-        self._hydrated_class_inheritance_lookups: Dict[Any, Set[Any]] = defaultdict(set)
-        self._hydrated_dynamic_attr_readers: Set[Tuple[Any, Any, Any, Any]] = set()
-        self._hydrated_event_indices: Set[int] = set()
-        self._hydrated_def_indices: Set[int] = set()
-        self._hydrated_constraint_pairs: Set[Tuple[Any, Any]] = set()
-        self._hydrated_unknown_indices: Set[int] = set()
-        self._hydrated_incomplete_var_keys: Set[Tuple[Any, str, str]] = set()
-        self._hydrated_incomplete_scope_keys: Set[Tuple[Any, str, str]] = set()
-        self._hydrated_global_incomplete_keys: Set[Tuple[str, str]] = set()
         self._post_fixpoint_checks: list = []
         self._fallback_rules: Dict[int, list] = defaultdict(list)
         self._scheduled_fallbacks: Set[Tuple[int, Any]] = set()

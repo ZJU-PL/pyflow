@@ -178,8 +178,8 @@ class _FieldsAndVarsStateMixin:
             self._env[var] = new_pts
 
         raw_var = var.var if type(var) is NormalNode else var
-        if self._dirty_env_keys is not None:
-            self._dirty_env_keys.add(raw_var)
+        if self._points_to_rel.needs_write_tracking:
+            self._points_to_rel.record_write(raw_var, new_pts, old_pts)
         super_mask = self.arena.super_mask
         if super_mask and (new_pts.objs_mask & super_mask):
             self._super_vars.add(raw_var)
@@ -231,8 +231,8 @@ class _FieldsAndVarsStateMixin:
             return False
         self._env[var] = pts
         raw_var = var.var if type(var) is NormalNode else var
-        if self._dirty_env_keys is not None:
-            self._dirty_env_keys.add(raw_var)
+        if self._points_to_rel.needs_write_tracking:
+            self._points_to_rel.record_write(raw_var, pts, old_pts, replace=True)
         super_mask = self.arena.super_mask
         if super_mask and (pts.objs_mask & super_mask):
             self._super_vars.add(raw_var)
@@ -269,10 +269,7 @@ class _FieldsAndVarsStateMixin:
     ) -> None:
         """Record a monotone may/must-exist fact for ``obj.field``."""
         key_pair = (obj, field)
-        _, old_must = self._field_presence.get(key_pair, (False, False))
-        self._field_presence[key_pair] = (True, old_must or must_exist)
-        if self._dirty_field_presence_keys is not None:
-            self._dirty_field_presence_keys.add(key_pair)
+        self._field_presence.put(key_pair, (True, bool(must_exist)))
 
     def get_attribute_presence(
         self,
@@ -455,8 +452,6 @@ class _FieldsAndVarsStateMixin:
         key_pair = (obj, field)
         self._field_accesses[key_pair] = field_access
         self._field_ctx_cache[key_pair] = Ctx(obj.context, None, field_access)
-        if self._dirty_field_access_keys is not None:
-            self._dirty_field_access_keys.add(key_pair)
         self.record_object_attr_field(obj, field)
 
     def record_object_attr_field(self, obj: "AbstractObject", field: "Field") -> None:

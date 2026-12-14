@@ -36,8 +36,23 @@ if TYPE_CHECKING:
 from .structures import PointerCallGraph, Worklist
 from .class_state import _ClassStateMixin
 from .fields_and_vars import _FieldsAndVarsStateMixin
+from .relations import FactStore
 
 __all__ = ["PointerAnalysisState"]
+
+
+def _merge_field_presence(
+    old_val: Tuple[bool, bool], new_val: Tuple[bool, bool]
+) -> Tuple[Tuple[bool, bool], bool]:
+    merged = (bool(old_val[0] or new_val[0]), bool(old_val[1] or new_val[1]))
+    return merged, merged != old_val
+
+
+def _merge_frozenset(
+    old_val: FrozenSet[Any], new_val: FrozenSet[Any]
+) -> Tuple[FrozenSet[Any], bool]:
+    merged = old_val | new_val
+    return merged, merged != old_val
 
 
 class PointerAnalysisState(
@@ -53,11 +68,13 @@ class PointerAnalysisState(
         worklist_policy: str = "fifo",
         worklist_seed: int = 0,
         arena: Optional[AnalysisArena] = None,
+        track_local_deltas: bool = False,
     ):
         """Initialize empty analysis state.
 
         Args:
             debug_monitor: Optional DebugMonitor instance for tracking
+            track_local_deltas: Whether ``facts`` records local vs hydrated deltas
         """
         self.arena = arena if arena is not None else AnalysisArena()
         self._empty_pts = PointsToSet.empty(self.arena)
@@ -65,19 +82,34 @@ class PointerAnalysisState(
 
         self._builtin_base_name_cache: Dict[Any, Optional[str]] = {}
         self.types = TypeUniverse(self)
-        self._env: Dict["Variable", PointsToSet] = {}
-        self._heap = HeapModel()
+        self.facts = FactStore(track_local=track_local_deltas)
+        self._points_to_rel = self.facts.points_to_relation(
+            "points_to",
+            empty_pts=self._empty_pts,
+            export_in_summary=False,
+            hydrate_in_summary=True,
+        )
+        self._env: Dict["Variable", PointsToSet] = self._points_to_rel.data
+        self._heap = HeapModel(
+            objects=self.facts.get_or_create_map("heap_objects"),
+            cell_vars=self.facts.get_or_create_map("cell_vars", value_filter=bool),
+            global_vars=self.facts.get_or_create_map("global_vars", value_filter=bool),
+            nonlocal_vars=self.facts.get_or_create_map("nonlocal_vars", value_filter=bool),
+        )
         self._call_graph: "PointerCallGraph" = PointerCallGraph()
         self._constraints: ConstraintManager = ConstraintManager()
         self.dependencies = DependencyManager()
         self._call_edges = []  # List of CallEdge objects tracked during analysis
         self._pointer_flow_graph: PointerFlowGraph = PointerFlowGraph()
-        self._field_accesses: Dict[Tuple["AbstractObject", "Field"], FieldAccess] = {}
+        self._field_accesses = self.facts.get_or_create_map("field_accesses")
         self._field_ctx_cache: Dict[Tuple["AbstractObject", "Field"], Ctx[FieldAccess]] = {}
         self._object_attr_fields: Dict["AbstractObject", Set[str]] = defaultdict(set)
         self._normal_nodes: Dict[Ctx[Any], NormalNode] = {}
-        self._field_presence: Dict[Tuple["AbstractObject", "Field"], Tuple[bool, bool]] = {}
-        self._dynamic_attr_written: Set["AbstractObject"] = set()
+        self._field_presence = self.facts.get_or_create_map(
+            "field_presence",
+            merge_fn=_merge_field_presence,
+        )
+        self._dynamic_attr_written = self.facts.get_or_create_set("dynamic_attr_written")
         self._pending_dynamic_attr_readers: Dict[
             "AbstractObject", List[Tuple["Scope", "AbstractContext", Ctx[Any]]]
         ] = defaultdict(list)
@@ -85,31 +117,57 @@ class PointerAnalysisState(
             list
         )
         self._named_attr_writers: Dict["AbstractObject", List[Ctx[FieldAccess]]] = defaultdict(list)
-        self._named_attr_writer_seen: Set[Tuple["AbstractObject", Ctx[FieldAccess]]] = set()
-        self._populated_protocol_fields: Set[Tuple["AbstractObject", "Field"]] = set()
+        self._named_attr_writer_seen = self.facts.get_or_create_set(
+            "named_attr_writer_seen",
+            export_in_summary=False,
+            hydrate_in_summary=False,
+        )
+        self._populated_protocol_fields = self.facts.get_or_create_set("populated_protocol_fields")
         self._protocol_field_listeners: Dict[Tuple["AbstractObject", "Field"], List[Any]] = (
             defaultdict(list)
         )
         #: Literal containers whose key(i) cells mirror their generic elem()
         #: cells.  Constant-index loads can then skip the imprecise elem()
         #: fallback until a mutation introduces an elem-only value.
-        self._precise_container_objects: Set["AbstractObject"] = set()
-        self._precise_container_targets: Set["Ctx[Variable]"] = set()
-        self._length_mutated_lists: Set["AbstractObject"] = set()
-        self._sequence_copy_sources: Dict[
-            "AbstractObject", List[Tuple["Scope", "AbstractContext", "Variable", "Variable"]]
-        ] = defaultdict(list)
-        self._sequence_copy_indices: Dict["AbstractObject", Set[int]] = defaultdict(set)
-        self._sequence_copy_wired: Set[Tuple["AbstractObject", "AbstractObject", int]] = set()
-        self._sequence_copy_precise_wired: Set[Tuple["AbstractObject", "AbstractObject"]] = set()
-        self._sequence_copy_elem_only_wired: Set[Tuple["AbstractObject", Any]] = set()
+        self._precise_container_objects = self.facts.get_or_create_set("precise_container_objects")
+        self._precise_container_targets = self.facts.get_or_create_set(
+            "precise_container_targets",
+            export_in_summary=False,
+            hydrate_in_summary=False,
+        )
+        self._length_mutated_lists = self.facts.get_or_create_set("length_mutated_lists")
+        self._sequence_copy_sources = self.facts.get_or_create_multimap(
+            "sequence_copy_sources",
+            ordered=True,
+        )
+        self._sequence_copy_indices = self.facts.get_or_create_multimap("sequence_copy_indices")
+        self._sequence_copy_wired = self.facts.get_or_create_set(
+            "sequence_copy_wired",
+            export_in_summary=False,
+            hydrate_in_summary=False,
+        )
+        self._sequence_copy_precise_wired = self.facts.get_or_create_set(
+            "sequence_copy_precise_wired",
+            export_in_summary=False,
+            hydrate_in_summary=False,
+        )
+        self._sequence_copy_elem_only_wired = self.facts.get_or_create_set(
+            "sequence_copy_elem_only_wired",
+            export_in_summary=False,
+            hydrate_in_summary=False,
+        )
         self._module_globals_dicts: Dict["Scope", "AbstractObject"] = {}
-        self._effective_base_sequences = defaultdict(set)
-        self._class_variants = defaultdict(set)
-        self._invalid_class_variants = defaultdict(set)
-        self._class_inheritance_lookups = defaultdict(set)
+        self._effective_base_sequences = self.facts.get_or_create_multimap(
+            "effective_base_sequences"
+        )
+        self._class_variants = self.facts.get_or_create_multimap("class_variants")
+        self._invalid_class_variants = self.facts.get_or_create_multimap("invalid_class_variants")
+        self._class_inheritance_lookups = self.facts.get_or_create_multimap(
+            "class_inheritance_lookups",
+            hydrate_in_summary=False,
+        )
         self._pending_class_bindings = defaultdict(list)
-        self._class_slots = {}
+        self._class_slots = self.facts.get_or_create_map("class_slots")
         self._variable_factory: VariableFactory = VariableFactory()
         self._worklist: Worklist = Worklist(
             worklist_policy,
@@ -120,23 +178,32 @@ class PointerAnalysisState(
         self._static_policy = worklist_policy
         self._static_random = random.Random(worklist_seed + 1)
         self._static_constraints: Deque[Tuple["Scope", "AbstractContext", "Constraint"]] = deque()
-        self._constraint_definitions = []
-        self._constraint_definition_set = set()
-        self._constant_alloc_definitions: Dict[Tuple[Any, Any, str], Any] = {}
+        self._constraint_definitions = self.facts.get_or_create_seq(
+            "constraint_definitions",
+            dedup=True,
+            hydrate_in_summary=False,
+        )
+        self._constraint_definition_set = self._constraint_definitions._seen
+        self._constant_alloc_definitions = self.facts.get_or_create_map(
+            "constant_alloc_definitions",
+            export_in_summary=False,
+            hydrate_in_summary=False,
+        )
         self._ast_constant_assigns: Dict[Any, Dict[str, Any]] = {}
-        self._internal_scope = {}
-        self.obj_scope = {}
+        self._internal_scope = self.facts.get_or_create_map("internal_scopes")
+        self.obj_scope = self.facts.get_or_create_map("obj_scopes")
         self.class_hierarchy = None
-        self._semantic_events = []
-        self._escaped_objects = set()
+        self._semantic_events = self.facts.get_or_create_seq(
+            "semantic_events",
+            hydrate_in_summary=False,
+        )
+        self._escaped_objects = self.facts.get_or_create_set("escaped_objects")
         self._construction_inputs_sealed = False
-        self._ssa_live_bindings: Dict[Tuple[Any, str], FrozenSet[Variable]] = {}
-        self._dirty_env_keys: Optional[Set[Any]] = None
-        self._dirty_field_access_keys: Optional[Set[Any]] = None
-        self._dirty_field_presence_keys: Optional[Set[Any]] = None
-        self._dirty_internal_scope_keys: Optional[Set[Any]] = None
-        self._dirty_ssa_live_keys: Optional[Set[Any]] = None
-        self._super_vars: Set[Any] = set()
+        self._ssa_live_bindings = self.facts.get_or_create_map(
+            "ssa_live_bindings",
+            merge_fn=_merge_frozenset,
+        )
+        self._super_vars = self.facts.get_or_create_set("super_vars")
         from ..class_semantics import ClassSemantics
 
         self.classes = ClassSemantics(self)
@@ -167,8 +234,6 @@ class PointerAnalysisState(
         """Record final/live SSA variable versions for source-level queries."""
         key = (ir_scope, name)
         self._ssa_live_bindings[key] = frozenset(live_vars)
-        if self._dirty_ssa_live_keys is not None:
-            self._dirty_ssa_live_keys.add(key)
 
     def is_superseded_ssa_variable(self, ir_scope: Any, var: Any) -> bool:
         """Return True when ``var`` is a strongly-updated intermediate SSA version."""
@@ -220,17 +285,13 @@ class PointerAnalysisState(
 
     def record_constraint_definition(self, scope, context, constraint) -> bool:
         key = (scope, context, constraint)
-        if key in self._constraint_definition_set:
+        if not self._constraint_definitions.append_item(key):
             return False
-        self._constraint_definition_set.add(key)
-        self._constraint_definitions.append(key)
         self._index_constraint_definition(scope, context, constraint)
         return True
 
     def set_internal_scope(self, obj, scope):
         self._internal_scope[obj] = scope
-        if self._dirty_internal_scope_keys is not None:
-            self._dirty_internal_scope_keys.add(obj)
 
     def get_internal_scope(self, obj) -> Scope:
         return self._internal_scope.get(obj, None)

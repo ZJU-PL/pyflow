@@ -374,210 +374,82 @@ class _SolverModulesMixin:
         pfg_succs = state.pointer_flow_graph.succs
         constraints_by_var = state.constraints._by_variable
         deps_by_source = state.dependencies._by_source
-        heap_objs = state._heap.objects
         heap_regs = state._heap.heap
-        field_accesses_map = state._field_accesses
         field_ctx_cache = state._field_ctx_cache
-        internal_scopes_map = state._internal_scope
-        obj_scope_map = state.obj_scope
-        ssa_live_map = state._ssa_live_bindings
+        points_to_rel = state._points_to_rel
 
-        if payload.heap_objects:
-            if heap_objs.keys().isdisjoint(payload.heap_objects):
-                heap_objs.update(payload.heap_objects)
-            else:
-                for k, obj in payload.heap_objects.items():
-                    if k not in heap_objs:
-                        heap_objs[k] = obj
-            if track_hydrated and state._heap._dirty_obj_keys is None:
-                self._hydrated_heap_keys.update(payload.heap_objects)
-
-        if payload.internal_scopes:
-            if internal_scopes_map.keys().isdisjoint(payload.internal_scopes):
-                internal_scopes_map.update(payload.internal_scopes)
-            else:
-                for k, sc in payload.internal_scopes.items():
-                    if k not in internal_scopes_map:
-                        internal_scopes_map[k] = sc
-            if track_hydrated:
-                self._hydrated_internal_scope_keys.update(payload.internal_scopes)
-
-        if payload.obj_scopes:
-            if obj_scope_map.keys().isdisjoint(payload.obj_scopes):
-                obj_scope_map.update(payload.obj_scopes)
-            else:
-                for obj, sc in payload.obj_scopes.items():
-                    if obj not in obj_scope_map:
-                        obj_scope_map[obj] = sc
-            if track_hydrated:
-                self._hydrated_obj_scope_keys.update(payload.obj_scopes)
-
-        if payload.ssa_live_bindings:
-            ssa_live_map.update(payload.ssa_live_bindings)
-            if track_hydrated and state._dirty_ssa_live_keys is None:
-                self._hydrated_ssa_live_keys.update(payload.ssa_live_bindings)
-
-        for fn_obj, vars_map in payload.cell_vars.items():
-            if fn_obj not in state._heap.cell_vars:
-                state._heap.cell_vars[fn_obj] = dict(vars_map)
-            if track_hydrated:
-                self._hydrated_cell_var_keys.add(fn_obj)
-
-        for fn_obj, vars_map in payload.global_vars.items():
-            if fn_obj not in state._heap.global_vars:
-                state._heap.global_vars[fn_obj] = dict(vars_map)
-            if track_hydrated:
-                self._hydrated_global_var_keys.add(fn_obj)
-
-        for fn_obj, vars_map in payload.nonlocal_vars.items():
-            if fn_obj not in state._heap.nonlocal_vars:
-                state._heap.nonlocal_vars[fn_obj] = dict(vars_map)
-            if track_hydrated:
-                self._hydrated_nonlocal_var_keys.add(fn_obj)
-
-        if payload.field_accesses:
-            if field_accesses_map.keys().isdisjoint(payload.field_accesses):
-                field_accesses_map.update(payload.field_accesses)
-                if payload.field_ctx_cache_entries:
-                    field_ctx_cache.update(payload.field_ctx_cache_entries)
-                else:
-                    for pair, fa in payload.field_accesses.items():
-                        field_ctx_cache[pair] = Ctx(pair[0].context, None, fa)
-                for obj_key, fld_key in payload.field_accesses:
-                    state.record_object_attr_field(obj_key, fld_key)
-            else:
-                for pair, fa in payload.field_accesses.items():
-                    if pair not in field_accesses_map:
-                        field_accesses_map[pair] = fa
-                        field_ctx_cache[pair] = payload.field_ctx_cache_entries.get(pair) or Ctx(
-                            pair[0].context, None, fa
-                        )
-                        state.record_object_attr_field(pair[0], pair[1])
-            if track_hydrated and state._dirty_field_access_keys is None:
-                self._hydrated_field_access_keys.update(payload.field_accesses)
-
-        if payload.field_presence:
-            if state._field_presence.keys().isdisjoint(payload.field_presence):
-                state._field_presence.update(payload.field_presence)
-            else:
-                for (obj, fld), (may_exist, must_exist) in payload.field_presence.items():
-                    if may_exist:
-                        state.mark_field_presence(obj, fld, must_exist=must_exist)
-            if track_hydrated:
-                self._hydrated_field_presence_keys.update(payload.field_presence)
-
-        if payload.precise_container_objects:
-            state._precise_container_objects.update(payload.precise_container_objects)
-            if track_hydrated:
-                self._hydrated_precise_containers.update(payload.precise_container_objects)
-
-        if payload.length_mutated_lists:
-            for list_obj in payload.length_mutated_lists:
-                state.mark_list_length_mutated(list_obj)
-            if track_hydrated:
-                self._hydrated_length_mutated_lists.update(payload.length_mutated_lists)
-
-        for seq_obj, entries in payload.sequence_copy_sources.items():
-            existing = state._sequence_copy_sources[seq_obj]
-            for src_entry in entries:
-                if src_entry not in existing:
-                    existing.append(src_entry)
-                if track_hydrated:
-                    self._hydrated_sequence_copy_sources[seq_obj].add(src_entry)
-                src_scope, src_context, src_var, _elem_var = src_entry
-                src_ctx = state.get_variable(src_scope, src_context, src_var)
-                state.dependencies.subscribe(
-                    ("hydrated-seq-copy", seq_obj, src_entry),
-                    (src_ctx,),
-                    lambda s=seq_obj: state.sync_sequence_copy_sources(s),
-                    run_initial=False,
+        def _on_field_accesses(added):
+            for pair, fa in added.items():
+                field_ctx_cache[pair] = payload.field_ctx_cache_entries.get(pair) or Ctx(
+                    pair[0].context, None, fa
                 )
+                state.record_object_attr_field(pair[0], pair[1])
 
-        for seq_obj, indices in payload.sequence_copy_indices.items():
-            state._sequence_copy_indices[seq_obj].update(indices)
-            if track_hydrated:
-                self._hydrated_sequence_copy_indices[seq_obj].update(indices)
+        def _on_dynamic_attr_written(added):
+            for obj in added:
+                state._activate_dynamic_attr_obj(obj)
 
-        for seq_obj in payload.sequence_copy_sources.keys() | payload.sequence_copy_indices.keys():
-            state.sync_sequence_copy_sources(seq_obj)
+        def _on_protocol_fields(added):
+            for key_pf in added:
+                for callback in state._protocol_field_listeners.pop(key_pf, ()):
+                    callback()
 
-        for obj in payload.dynamic_attr_written:
-            state._activate_dynamic_attr_obj(obj)
-            if track_hydrated:
-                self._hydrated_dynamic_attr_written.add(obj)
+        def _on_length_mutated_lists(added):
+            for list_obj in added:
+                state.dependencies.notify_growth(("list-length-mutated", list_obj))
 
-        for obj, fld in payload.populated_protocol_fields:
-            key_pf = (obj, fld)
-            state._populated_protocol_fields.add(key_pf)
-            if track_hydrated:
-                self._hydrated_populated_protocol_fields.add(key_pf)
-            listeners = state._protocol_field_listeners.pop(key_pf, ())
-            for callback in listeners:
-                callback()
+        def _on_sequence_copy_sources(added):
+            for seq_obj, entries in added.items():
+                for src_entry in entries:
+                    src_scope, src_context, src_var, _elem_var = src_entry
+                    src_ctx = state.get_variable(src_scope, src_context, src_var)
+                    state.dependencies.subscribe(
+                        ("hydrated-seq-copy", seq_obj, src_entry),
+                        (src_ctx,),
+                        lambda s=seq_obj: state.sync_sequence_copy_sources(s),
+                        run_initial=False,
+                    )
+                state.sync_sequence_copy_sources(seq_obj)
 
-        for cls_obj, variants in payload.class_variants.items():
-            before = set(state._class_variants.get(cls_obj, ()))
-            state._class_variants[cls_obj].update(variants)
-            if track_hydrated:
-                self._hydrated_class_variants[cls_obj].update(variants)
-            if state._class_variants[cls_obj] != before:
+        def _on_class_variants(added):
+            for cls_obj in added:
                 state.notify_class_variants_growth(cls_obj)
 
-        for cls_obj, variants in payload.invalid_class_variants.items():
-            state._invalid_class_variants[cls_obj].update(variants)
-            if track_hydrated:
-                self._hydrated_invalid_class_variants[cls_obj].update(variants)
-
-        for key_pair, seqs in payload.effective_base_sequences.items():
-            state._effective_base_sequences[key_pair].update(seqs)
-            if track_hydrated:
-                self._hydrated_effective_bases[key_pair].update(seqs)
-        if payload.effective_base_sequences:
-            state._builtin_base_name_cache.clear()
-
-        for cls_obj, slots in payload.class_slots.items():
-            state._class_slots[cls_obj] = slots
-            if track_hydrated:
-                self._hydrated_class_slots_keys.add(cls_obj)
-
-        if self.class_hierarchy is not None:
-            for cls_obj, bases in payload.class_hierarchy_bases:
+        def _on_class_hierarchy_bases(added):
+            if self.class_hierarchy is None:
+                return
+            for cls_obj, bases in added.items():
                 if self.class_hierarchy.has_class(cls_obj):
                     self.class_hierarchy.update_bases(cls_obj, list(bases))
                 else:
                     self.class_hierarchy.add_class(cls_obj, list(bases))
-                if track_hydrated:
-                    self._hydrated_class_hierarchy_edges.add((cls_obj, bases))
 
-        for cls_obj, names in payload.enum_member_names.items():
-            self._enum_member_names[cls_obj].update(names)
-            if track_hydrated:
-                self._hydrated_enum_names[cls_obj].update(names)
+        def _on_constraint_definitions(added):
+            for c_scope, c_context, constraint in added:
+                state._index_constraint_definition(c_scope, c_context, constraint)
 
-        if payload.enum_members_installed:
-            self._enum_members_installed.update(payload.enum_members_installed)
-            if track_hydrated:
-                self._hydrated_enum_installed.update(payload.enum_members_installed)
-        if payload.enum_bound_classes:
-            self._enum_bound_classes.update(payload.enum_bound_classes)
-            if track_hydrated:
-                self._hydrated_enum_bound.update(payload.enum_bound_classes)
-        if payload.installed_slot_descriptors:
-            self._installed_slot_descriptors.update(payload.installed_slot_descriptors)
-            if track_hydrated:
-                self._hydrated_slot_descriptors.update(payload.installed_slot_descriptors)
-        for cls_obj, names in payload.dataclass_field_names.items():
-            self._dataclass_field_names[cls_obj].update(names)
-            if track_hydrated:
-                self._hydrated_dataclass_names[cls_obj].update(names)
-
-        if payload.escaped_objects:
-            state._escaped_objects.update(payload.escaped_objects)
-            if track_hydrated:
-                self._hydrated_escaped.update(payload.escaped_objects)
-
-        if payload.super_vars:
-            state._super_vars.update(payload.super_vars)
+        applied_facts = state.facts.hydrate(
+            payload.fact_delta,
+            mark_hydrated=track_hydrated,
+            summary_mode=is_summary_solver,
+            on_hydrate={
+                "field_accesses": _on_field_accesses,
+                "dynamic_attr_written": _on_dynamic_attr_written,
+                "populated_protocol_fields": _on_protocol_fields,
+                "length_mutated_lists": _on_length_mutated_lists,
+                "sequence_copy_sources": _on_sequence_copy_sources,
+                "class_variants": _on_class_variants,
+                "effective_base_sequences": lambda _added: state._builtin_base_name_cache.clear(),
+                "class_hierarchy_bases": _on_class_hierarchy_bases,
+                "constraint_definitions": _on_constraint_definitions,
+            },
+        )
+        added_seq_indices = applied_facts.get("sequence_copy_indices")
+        if added_seq_indices:
+            added_seq_sources = applied_facts.get("sequence_copy_sources") or {}
+            for seq_obj in added_seq_indices:
+                if seq_obj not in added_seq_sources:
+                    state.sync_sequence_copy_sources(seq_obj)
 
         bucket_groups = (payload.var_reg_buckets,)
         if not is_summary_solver and payload.query_var_reg_buckets:
@@ -595,18 +467,19 @@ class _SolverModulesMixin:
 
         arena_matches = payload.arena is arena
         item_groups = (
-            (payload.scope_vars, self._hydrated_var_pts, False),
-            (payload.heap_fields, self._hydrated_field_pts, True),
+            (payload.scope_vars, False),
+            (payload.heap_fields, True),
         )
         if not is_summary_solver and payload.query_scope_vars:
             item_groups = (
                 *item_groups,
-                (payload.query_scope_vars, self._hydrated_var_pts, False),
+                (payload.query_scope_vars, False),
             )
 
         super_mask = arena.super_mask
+        has_super_vars = bool(payload.fact_delta.get("super_vars"))
         has_proto_listeners = bool(state._protocol_field_listeners)
-        for items, baseline_pts_map, is_heap_fields in item_groups:
+        for items, is_heap_fields in item_groups:
             if not items:
                 continue
             if not has_prebuilt_buckets and not is_heap_fields:
@@ -640,30 +513,26 @@ class _SolverModulesMixin:
             if can_bulk:
                 env.update(items)
                 if track_hydrated:
-                    baseline_pts_map.update(items)
+                    points_to_rel.record_hydrated_batch(items)
                 continue
 
             for cvar, pts in items.items():
                 if not arena_matches and pts.arena is not arena:
                     pts = pts.rebase(arena)
-                if super_mask and not payload.super_vars and (pts.objs_mask & super_mask):
+                if super_mask and not has_super_vars and (pts.objs_mask & super_mask):
                     state._super_vars.add(cvar)
 
                 old_pts = env.get(cvar, empty_pts)
                 if old_pts is pts:
                     if track_hydrated:
-                        prev_h = baseline_pts_map.get(cvar)
-                        baseline_pts_map[cvar] = pts if prev_h is None else prev_h.union(pts)
+                        points_to_rel.record_hydrated_baseline(cvar, pts)
                     continue
                 if old_pts is empty_pts:
                     diff = pts
                 else:
                     diff = pts - old_pts
                 if track_hydrated:
-                    prev_hydrated = baseline_pts_map.get(cvar)
-                    baseline_pts_map[cvar] = (
-                        pts if prev_hydrated is None else prev_hydrated.union(pts)
-                    )
+                    points_to_rel.record_hydrated_baseline(cvar, pts)
                 if diff.is_empty():
                     continue
 
@@ -717,27 +586,11 @@ class _SolverModulesMixin:
                     else:
                         state._worklist.add((None, node, diff))
 
-            for cls_obj, entries in payload.class_inheritance_lookups.items():
-                state._class_inheritance_lookups[cls_obj].update(entries)
-
             for base_obj, r_scope, r_ctx, target_ctx in payload.dynamic_attr_readers:
                 state.register_dynamic_attr_reader(r_scope, r_ctx, base_obj, target_ctx)
 
             for edge in payload.call_edges:
                 state.call_graph.add_edge(edge)
-                self._hydrated_call_edges.add(edge)
-
-            if payload.semantic_events:
-                state._semantic_events.extend(payload.semantic_events)
-
-            def_set = state._constraint_definition_set
-            def_list = state._constraint_definitions
-            index_def = state._index_constraint_definition
-            for item in payload.constraint_definitions:
-                if item not in def_set:
-                    def_set.add(item)
-                    def_list.append(item)
-                    index_def(item[0], item[1], item[2])
 
             for c_scope, trigger_var, constraint in payload.constraints:
                 state.constraints.add(c_scope, trigger_var, constraint)
@@ -745,7 +598,6 @@ class _SolverModulesMixin:
                 self._reregister_hydrated_dependencies(c_scope, trigger_var, constraint)
 
             for edge in payload.pfg_edges:
-                self._hydrated_pfg_edges.add(edge)
                 if payload.fixpoint_complete or (
                     isinstance(edge.source, NormalNode) and isinstance(edge.target, NormalNode)
                 ):
@@ -799,7 +651,7 @@ class _SolverModulesMixin:
                     )
                 if module_ir is not None:
                     self._non_closable_modules.add(module_ir)
-                for scc_mod_obj in payload.internal_scopes:
+                for scc_mod_obj in payload.fact_delta.get("internal_scopes", {}):
                     if isinstance(scc_mod_obj, ModuleObject):
                         self._non_closable_modules.add(scc_mod_obj.ir)
             else:
