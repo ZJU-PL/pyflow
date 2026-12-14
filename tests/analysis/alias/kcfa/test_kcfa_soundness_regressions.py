@@ -7225,3 +7225,51 @@ except ValueError as direct_err:
     assert {ce for _, ce in results["fifo"].call_edges()} == {
         ce for _, ce in results["lifo"].call_edges()
     }
+
+
+def test_frame_channels_asyncio_gather_and_wait_for_exception_propagation():
+    """Unified frame channels forward exceptions from asyncio.gather / wait_for coroutines."""
+    source = """
+import asyncio
+
+class TagGatherExc:
+    pass
+
+class TagWaitExc:
+    pass
+
+async def _fail(v):
+    raise ValueError(v)
+
+async def _gather_catch():
+    try:
+        return await asyncio.gather(_fail(TagGatherExc()))
+    except ValueError as err:
+        return err.args[0]
+
+async def _wait_for_catch():
+    try:
+        return await asyncio.wait_for(_fail(TagWaitExc()), 1.0)
+    except ValueError as err:
+        return err.args[0]
+
+out_gather_exc = asyncio.run(_gather_catch())
+out_wait_for_exc = asyncio.run(_wait_for_catch())
+"""
+    results = {
+        policy: PointerAnalysis(source, k=1, worklist_policy=policy).run()
+        for policy in ("fifo", "lifo")
+    }
+    for policy, res in results.items():
+        assert any("TagGatherExc()" in o for o in res.points_to("out_gather_exc")), (
+            policy,
+            res.points_to("out_gather_exc"),
+        )
+        assert any("TagWaitExc()" in o for o in res.points_to("out_wait_for_exc")), (
+            policy,
+            res.points_to("out_wait_for_exc"),
+        )
+    assert _points(results["fifo"], "out_gather_exc") == _points(results["lifo"], "out_gather_exc")
+    assert _points(results["fifo"], "out_wait_for_exc") == _points(
+        results["lifo"], "out_wait_for_exc"
+    )

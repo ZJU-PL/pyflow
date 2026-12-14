@@ -988,35 +988,30 @@ class _SolverClassConstructionMixin:
         *,
         callee_filter=None,
     ) -> None:
-        def schedule() -> None:
-            for callee in self.state.get_points_to(callee_ctx):
-                if callee_filter is not None and not callee_filter(callee):
-                    continue
-                fact = (key_, callee)
-                if fact in self._scheduled_optional_calls:
-                    continue
-                self._scheduled_optional_calls.add(fact)
-                isolated = Variable(
-                    name=(f"$optional_callee@{stable_token(key_)}@" f"{stable_token(callee)}"),
-                    kind=VariableKind.TEMPORARY,
-                )
-                isolated_ctx = self.state.get_variable(scope, context, isolated)
-                self.handle_new_points_to(
-                    isolated_ctx, scope, PointsToSet.singleton(callee, arena=self.state.arena)
-                )
-                self.add_constraint(
-                    scope,
-                    context,
-                    CallConstraint(
-                        callee=isolated,
-                        args=tuple(args_factory(callee)),
-                        kwargs=tuple(kwargs),
-                        target=target,
-                        call_site=call_site,
-                    ),
-                )
+        def dispatch_callee(callee) -> None:
+            if callee_filter is not None and not callee_filter(callee):
+                return
+            isolated = Variable(
+                name=f"$optional_callee@{stable_token(key_)}@{stable_token(callee)}",
+                kind=VariableKind.TEMPORARY,
+            )
+            isolated_ctx = self.state.get_variable(scope, context, isolated)
+            self.handle_new_points_to(
+                isolated_ctx, scope, PointsToSet.singleton(callee, arena=self.state.arena)
+            )
+            self.add_constraint(
+                scope,
+                context,
+                CallConstraint(
+                    callee=isolated,
+                    args=tuple(args_factory(callee)),
+                    kwargs=tuple(kwargs),
+                    target=target,
+                    call_site=call_site,
+                ),
+            )
 
-        self.state.dependencies.subscribe(("optional-call", key_), (callee_ctx,), schedule)
+        self.state.on_each_object(("optional-call", key_), callee_ctx, dispatch_callee)
 
     def _class_object_variable(self, scope, context, class_obj, prefix) -> "Variable":
         key_ = (scope, context, class_obj, prefix)

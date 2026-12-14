@@ -41,9 +41,7 @@ from ..object import (
     AllocKind,
     AllocSite,
     ClassObject,
-    CoroutineObject,
     DictObject,
-    GeneratorObject,
     InstanceObject,
     ListObject,
     ModuleObject,
@@ -53,6 +51,7 @@ from ..object import (
 from ..pointer_flow_graph import NormalNode, PointerFlowNode
 from ..points_to_set import PointsToSet
 from ..processor import Processor
+from ..processor.calls.frame_channels import connect_awaitable_variable
 from ..solver_interface import ISolverQuery
 from ..stable_key import stable_token
 from ..state import PointerAnalysisState
@@ -693,163 +692,15 @@ class PointerSolver(
         elif isinstance(constraint, AllocConstraint):
             self.state._static_constraints.append((scope, context, constraint))
         elif isinstance(constraint, AwaitConstraint):
-            awaitable = self.state.get_variable(scope, context, constraint.awaitable)
-            target = constraint.target
-            if target is not None:
-                self.add_constraint(
-                    scope,
-                    context,
-                    LoadConstraint(
-                        base=constraint.awaitable,
-                        field=attr("$await_result"),
-                        target=target,
-                        site=constraint.site,
-                    ),
-                )
-                self.add_constraint(
-                    scope,
-                    context,
-                    LoadConstraint(
-                        base=constraint.awaitable,
-                        field=elem(),
-                        target=target,
-                        site=constraint.site,
-                    ),
-                )
-
-            site_statement = constraint.site or scope.stmt
-            call_site = CallSite(
-                statement=site_statement,
-                scope_name=(
-                    scope.stmt.get_qualname()
-                    if hasattr(scope.stmt, "get_qualname")
-                    else str(scope.stmt)
-                ),
-            )
-
-            target_ctx = (
-                self.state.get_variable(scope, context, target) if target is not None else None
-            )
-            caught_ctx = self.state.get_variable(
+            connect_awaitable_variable(
+                self,
                 scope,
                 context,
-                self.variable_factory.make_variable("$caught_exception", VariableKind.TEMPORARY),
-            )
-            raised_ctx = self.state.get_variable(
-                scope,
-                context,
-                self.variable_factory.make_variable("$raised_exception", VariableKind.TEMPORARY),
-            )
-
-            def handle_awaitable(awaitable_obj: "AbstractObject") -> None:
-                if isinstance(awaitable_obj, (CoroutineObject, GeneratorObject)) or (
-                    getattr(getattr(awaitable_obj, "alloc_site", None), "kind", None)
-                    is AllocKind.COROUTINE
-                ):
-                    coro_raised = self.state.raw_field(
-                        scope, context, awaitable_obj, attr("$raised_exception")
-                    )
-                    self.state._add_var_points_flow(coro_raised, caught_ctx)
-                    self.state._add_var_points_flow(coro_raised, raised_ctx)
-                    if target_ctx is not None and isinstance(awaitable_obj, GeneratorObject):
-                        yf_return = self.state.raw_field(
-                            scope, context, awaitable_obj, attr("$yield_from_return")
-                        )
-                        self.state._add_var_points_flow(yf_return, target_ctx)
-                    return
-                if not isinstance(awaitable_obj, InstanceObject):
-                    affected = (target_ctx,) if target_ctx is not None else ()
-                    self.mark_semantic_incomplete(
-                        variables=affected,
-                        scopes=() if affected else (scope,),
-                        kind="await_protocol_unmodeled",
-                        message="await result came from an unmodeled awaitable object",
-                    )
-                    if target is not None:
-                        self.add_constraint(
-                            scope,
-                            context,
-                            AllocConstraint(
-                                target=target,
-                                alloc_site=AllocSite(site_statement, AllocKind.UNKNOWN),
-                            ),
-                        )
-                    return
-
-                protocol_key = ("await-protocol", scope, context, constraint, awaitable_obj)
-                if target_ctx is not None:
-                    self.mark_semantic_incomplete(
-                        variables=(target_ctx,),
-                        kind="await_protocol_incomplete",
-                        message="user-defined __await__ execution may raise or suspend dynamically",
-                    )
-
-                method = self.variable_factory.make_variable(
-                    f"$await_method@{stable_token(protocol_key)}", VariableKind.TEMPORARY
-                )
-                iterator = self.variable_factory.make_variable(
-                    f"$await_iterator@{stable_token(protocol_key)}", VariableKind.TEMPORARY
-                )
-                self.add_constraint(
-                    scope,
-                    context,
-                    AttrReadConstraint(
-                        base=constraint.awaitable,
-                        attr="__await__",
-                        target=method,
-                        call_site=call_site,
-                    ),
-                )
-                self.add_constraint(
-                    scope,
-                    context,
-                    CallConstraint(
-                        callee=method,
-                        args=(),
-                        kwargs=(),
-                        target=iterator,
-                        call_site=call_site,
-                    ),
-                )
-                next_function = self.variable_factory.make_variable(
-                    f"$await_next@{stable_token(protocol_key)}", VariableKind.TEMPORARY
-                )
-                next_function_ctx = self.state.get_variable(scope, context, next_function)
-                self.handle_new_points_to(
-                    next_function_ctx,
-                    scope,
-                    PointsToSet.singleton(
-                        ObjectFactory.create_builtin_function("next", context),
-                        arena=self.state.arena,
-                    ),
-                )
-                self.add_constraint(
-                    scope,
-                    context,
-                    CallConstraint(
-                        callee=next_function,
-                        args=(iterator,),
-                        kwargs=(),
-                        target=target,
-                        call_site=call_site,
-                    ),
-                )
-                if target is not None:
-                    for await_field in (attr("$yield_from_return"), attr("$await_result")):
-                        self.add_constraint(
-                            scope,
-                            context,
-                            LoadConstraint(
-                                base=iterator,
-                                field=await_field,
-                                target=target,
-                            ),
-                        )
-
-            self.state.on_each_object(
-                ("await-protocol", scope, context, constraint),
-                awaitable,
-                handle_awaitable,
+                constraint.awaitable,
+                target=constraint.target,
+                site=constraint.site,
+                key_prefix="await-protocol",
+                allow_user_protocol=True,
             )
         else:
             if isinstance(constraint, LoadConstraint):

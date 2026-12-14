@@ -8,6 +8,7 @@ from typing import Dict, List, Optional, Tuple, TYPE_CHECKING
 
 from pyflow.analysis.alias.kcfa.ir.ir_statements import IRFunc
 
+from .frame_channels import AWAIT_RESULT_FIELD, is_suspendable_object
 from ...constraints import AwaitConstraint, CallConstraint, LoadConstraint
 from ...context import AbstractContext, Scope
 from ...heap_model import attr, elem, key
@@ -705,27 +706,19 @@ class _SpecialCallsMixin:
                         ),
                     )
 
-        seen_raw: set = set()
-
-        def forward_resolved_result() -> None:
+        def forward_resolved_result(obj: AbstractObject) -> None:
             if target_ctx is None:
                 return
-            for obj in state.get_points_to(raw_res_ctx):
-                if obj in seen_raw:
-                    continue
-                seen_raw.add(obj)
-                if isinstance(obj, GeneratorObject):
-                    yield_field = state.raw_field(scope, context, obj, elem())
-                    state._add_var_points_flow(yield_field, target_ctx)
-                elif isinstance(obj, CoroutineObject) or (
-                    getattr(getattr(obj, "alloc_site", None), "kind", None) is AllocKind.COROUTINE
-                ):
-                    await_field = state.raw_field(scope, context, obj, attr("$await_result"))
-                    state._add_var_points_flow(await_field, target_ctx)
-                else:
-                    solver.handle_new_points_to(
-                        target_ctx, scope, PointsToSet.singleton(obj, arena=state.arena)
-                    )
+            if isinstance(obj, GeneratorObject):
+                yield_field = state.raw_field(scope, context, obj, elem())
+                state._add_var_points_flow(yield_field, target_ctx)
+            elif is_suspendable_object(obj):
+                await_field = state.raw_field(scope, context, obj, attr(AWAIT_RESULT_FIELD))
+                state._add_var_points_flow(await_field, target_ctx)
+            else:
+                solver.handle_new_points_to(
+                    target_ctx, scope, PointsToSet.singleton(obj, arena=state.arena)
+                )
 
         state.dependencies.subscribe(
             ("fastapi-depends-arg", scope, context, call),
@@ -734,11 +727,10 @@ class _SpecialCallsMixin:
             run_initial=True,
         )
         if target_ctx is not None:
-            state.dependencies.subscribe(
+            state.on_each_object(
                 ("fastapi-depends-result", scope, context, call),
-                (raw_res_ctx,),
+                raw_res_ctx,
                 forward_resolved_result,
-                run_initial=True,
             )
         return True
 

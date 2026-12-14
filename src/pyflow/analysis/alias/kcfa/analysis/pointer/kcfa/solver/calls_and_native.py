@@ -34,6 +34,7 @@ from ..object import (
     canonicalize_native_access_path,
 )
 from ..points_to_set import PointsToSet
+from ..processor.calls.frame_channels import AWAIT_RESULT_FIELD, connect_awaitable_variable
 from ..stable_key import stable_token
 from ..unknown_tracker import UnknownKind
 from ..variable import Variable, VariableKind
@@ -675,29 +676,28 @@ class _SolverCallsAndNativeMixin:
                             context,
                             LoadConstraint(base=argument, field=elem(), target=star_item_var),
                         )
-                        self.add_constraint(
+                        connect_awaitable_variable(
+                            self,
                             scope,
                             context,
-                            LoadConstraint(
-                                base=star_item_var,
-                                field=attr("$await_result"),
-                                target=elem_var,
-                            ),
+                            star_item_var,
+                            target=elem_var,
+                            site=call.call_site.statement,
+                            key_prefix=f"await-seq-star-{index}",
+                            allow_user_protocol=False,
+                            exc_target_var=call.target,
                         )
                     else:
-                        self.add_constraint(
+                        connect_awaitable_variable(
+                            self,
                             scope,
                             context,
-                            LoadConstraint(
-                                base=argument,
-                                field=attr("$await_result"),
-                                target=elem_var,
-                            ),
-                        )
-                        self.add_constraint(
-                            scope,
-                            context,
-                            LoadConstraint(base=argument, field=elem(), target=elem_var),
+                            argument,
+                            target=elem_var,
+                            site=call.call_site.statement,
+                            key_prefix=f"await-seq-item-{index}",
+                            allow_user_protocol=False,
+                            exc_target_var=call.target,
                         )
                     self.add_constraint(
                         scope,
@@ -709,7 +709,7 @@ class _SolverCallsAndNativeMixin:
                     context,
                     StoreConstraint(
                         base=call.target,
-                        field=attr("$await_result"),
+                        field=attr(AWAIT_RESULT_FIELD),
                         source=results_var,
                     ),
                 )
@@ -727,21 +727,23 @@ class _SolverCallsAndNativeMixin:
                         f"$wrap_await@{call.call_site.short_id()}@{index}",
                         VariableKind.TEMPORARY,
                     )
-                    self.add_constraint(
+                    connect_awaitable_variable(
+                        self,
                         scope,
                         context,
-                        LoadConstraint(
-                            base=argument,
-                            field=attr("$await_result"),
-                            target=wrapped_var,
-                        ),
+                        argument,
+                        target=wrapped_var,
+                        site=call.call_site.statement,
+                        key_prefix=f"wrap-await-{index}",
+                        allow_user_protocol=False,
+                        exc_target_var=call.target,
                     )
                     self.add_constraint(
                         scope,
                         context,
                         StoreConstraint(
                             base=call.target,
-                            field=attr("$await_result"),
+                            field=attr(AWAIT_RESULT_FIELD),
                             source=wrapped_var,
                         ),
                     )

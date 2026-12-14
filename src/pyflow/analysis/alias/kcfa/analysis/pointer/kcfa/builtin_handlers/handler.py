@@ -267,113 +267,107 @@ class BuiltinAPIHandler(
         method_var = self._make_temp_var(
             f"optional_callee@protocol_{method_name}_{stable_token(receiver)}", call
         )
-        seen_instances: Set[InstanceObject] = set()
-        seen_meta_classes: Set[ClassObject] = set()
+        receiver_ctx = self.state.get_variable(scope, context, receiver)
+        method_ctx = self.state.get_variable(scope, context, method_var)
         dispatched_meta: Set[Tuple[ClassObject, ClassObject]] = set()
         installed_call = False
 
-        def emit() -> None:
-            nonlocal installed_call
-            receiver_ctx = self.state.get_variable(scope, context, receiver)
-            for obj in self.state.get_points_to(receiver_ctx):
-                if isinstance(obj, InstanceObject):
-                    if obj in seen_instances:
-                        continue
-                    seen_instances.add(obj)
-                    if not solver.processor.handle_dunder_read(
-                        solver, scope, context, obj, attr(method_name), method_var
-                    ):
-                        raw_field = self.state.raw_field(scope, context, obj, attr(method_name))
-                        method_ctx = self.state.get_variable(scope, context, method_var)
-                        self.state._add_var_points_flow(raw_field, method_ctx)
-                elif isinstance(obj, ClassObject):
-                    if obj not in seen_meta_classes:
-                        seen_meta_classes.add(obj)
-                        self.state.dependencies.subscribe(
-                            (
-                                "builtin-user-meta-protocol",
-                                scope,
-                                context,
-                                call,
-                                receiver,
-                                method_name,
-                                obj,
-                            ),
-                            (("class-variants", obj),),
-                            emit,
-                            run_initial=False,
-                        )
-                    for variant in self.state.class_variants(obj):
-                        meta_ref = variant.metaclass
-                        if meta_ref.kind is not TypeRefKind.USER or not isinstance(
-                            meta_ref.target, ClassObject
-                        ):
-                            continue
-                        meta_cls = meta_ref.target
-                        pair = (obj, meta_cls)
-                        if pair in dispatched_meta:
-                            continue
-                        if not any(
-                            ref.kind is TypeRefKind.USER
-                            and isinstance(ref.target, ClassObject)
-                            and method_name in ref.target.ir.get_definitely_declared_names()
-                            for ref in self.state.types.mro(self.state.types.ref(meta_cls))
-                        ):
-                            continue
-                        dispatched_meta.add(pair)
-                        tok = stable_token((scope, context, call, obj, meta_cls, method_name))
-                        cls_holder = self._make_temp_var(f"meta_proto_cls_{tok}", call)
-                        cls_holder_ctx = self.state.get_variable(scope, context, cls_holder)
-                        solver.handle_new_points_to(
-                            cls_holder_ctx,
-                            scope,
-                            PointsToSet.singleton(obj, arena=self.state.arena),
-                        )
-                        meta_fn = self._make_temp_var(
-                            f"optional_callee@meta_proto_{method_name}_{tok}", call
-                        )
-                        meta_fn_ctx = self.state.get_variable(scope, context, meta_fn)
-                        if not solver.processor.handle_field_read(
-                            solver, scope, context, meta_cls, attr(method_name), meta_fn
-                        ):
-                            meta_field = self.state.raw_field(
-                                meta_cls.container_scope,
-                                meta_cls.container_scope.context,
-                                meta_cls,
-                                attr(method_name),
-                            )
-                            self.state._add_var_points_flow(meta_field, meta_fn_ctx)
-                        solver.add_constraint(
-                            scope,
-                            context,
-                            CallConstraint(
-                                callee=meta_fn,
-                                args=(cls_holder, *call_args),
-                                kwargs=(),
-                                target=call.target if forward_result else None,
-                                call_site=call.call_site,
-                            ),
-                        )
-            if seen_instances and not installed_call:
-                installed_call = True
+        def dispatch_meta_variants(cls_obj: ClassObject) -> None:
+            for variant in self.state.class_variants(cls_obj):
+                meta_ref = variant.metaclass
+                if meta_ref.kind is not TypeRefKind.USER or not isinstance(
+                    meta_ref.target, ClassObject
+                ):
+                    continue
+                meta_cls = meta_ref.target
+                pair = (cls_obj, meta_cls)
+                if pair in dispatched_meta:
+                    continue
+                if not any(
+                    ref.kind is TypeRefKind.USER
+                    and isinstance(ref.target, ClassObject)
+                    and method_name in ref.target.ir.get_definitely_declared_names()
+                    for ref in self.state.types.mro(self.state.types.ref(meta_cls))
+                ):
+                    continue
+                dispatched_meta.add(pair)
+                tok = stable_token((scope, context, call, cls_obj, meta_cls, method_name))
+                cls_holder = self._make_temp_var(f"meta_proto_cls_{tok}", call)
+                cls_holder_ctx = self.state.get_variable(scope, context, cls_holder)
+                solver.handle_new_points_to(
+                    cls_holder_ctx,
+                    scope,
+                    PointsToSet.singleton(cls_obj, arena=self.state.arena),
+                )
+                meta_fn = self._make_temp_var(
+                    f"optional_callee@meta_proto_{method_name}_{tok}", call
+                )
+                meta_fn_ctx = self.state.get_variable(scope, context, meta_fn)
+                if not solver.processor.handle_field_read(
+                    solver, scope, context, meta_cls, attr(method_name), meta_fn
+                ):
+                    meta_field = self.state.raw_field(
+                        meta_cls.container_scope,
+                        meta_cls.container_scope.context,
+                        meta_cls,
+                        attr(method_name),
+                    )
+                    self.state._add_var_points_flow(meta_field, meta_fn_ctx)
                 solver.add_constraint(
                     scope,
                     context,
                     CallConstraint(
-                        callee=method_var,
-                        args=call_args,
+                        callee=meta_fn,
+                        args=(cls_holder, *call_args),
                         kwargs=(),
                         target=call.target if forward_result else None,
                         call_site=call.call_site,
                     ),
                 )
 
-        self._defer_on_source(
+        def on_receiver_obj(obj: "AbstractObject") -> None:
+            nonlocal installed_call
+            if isinstance(obj, InstanceObject):
+                if not solver.processor.handle_dunder_read(
+                    solver, scope, context, obj, attr(method_name), method_var
+                ):
+                    raw_field = self.state.raw_field(scope, context, obj, attr(method_name))
+                    self.state._add_var_points_flow(raw_field, method_ctx)
+                if not installed_call:
+                    installed_call = True
+                    solver.add_constraint(
+                        scope,
+                        context,
+                        CallConstraint(
+                            callee=method_var,
+                            args=call_args,
+                            kwargs=(),
+                            target=call.target if forward_result else None,
+                            call_site=call.call_site,
+                        ),
+                    )
+            elif isinstance(obj, ClassObject):
+                dispatch_meta_variants(obj)
+                self.state.dependencies.subscribe(
+                    (
+                        "builtin-user-meta-protocol",
+                        scope,
+                        context,
+                        call,
+                        receiver,
+                        method_name,
+                        obj,
+                    ),
+                    (("class-variants", obj),),
+                    lambda c=obj: dispatch_meta_variants(c),
+                    run_initial=False,
+                )
+
+        self.state.on_each_object(
             ("builtin-user-protocol", scope, context, call, receiver, method_name),
-            scope,
-            context,
-            receiver,
-            emit,
+            receiver_ctx,
+            on_receiver_obj,
+            immediate=True,
         )
 
     def _emit_user_format_hooks(

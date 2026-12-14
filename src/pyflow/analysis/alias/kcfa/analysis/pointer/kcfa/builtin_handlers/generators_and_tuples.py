@@ -28,6 +28,16 @@ from ..object import (
     TupleObject,
 )
 from ..points_to_set import PointsToSet
+from ..processor.calls.frame_channels import (
+    AWAIT_RESULT_FIELD,
+    CAUGHT_EXC_VAR,
+    RAISED_EXC_FIELD,
+    RAISED_EXC_VAR,
+    SENT_FIELD,
+    YIELD_FROM_DELEGATE_FIELD,
+    YIELD_FROM_RETURN_FIELD,
+    is_suspendable_object,
+)
 from ..stable_key import stable_token
 from ..variable import Variable, VariableKind
 from pyflow.analysis.alias.kcfa.ir.ir_statements import IRCall
@@ -388,17 +398,17 @@ class _GeneratorAndTupleBuiltinsMixin:
             ),
             LoadConstraint(
                 base=gen_var,
-                field=attr("$yield_from_return"),
+                field=attr(YIELD_FROM_RETURN_FIELD),
                 target=ret_var,
             ),
             LoadConstraint(
                 base=gen_var,
-                field=attr("$await_result"),
+                field=attr(AWAIT_RESULT_FIELD),
                 target=ret_var,
             ),
             LoadConstraint(
                 base=gen_var,
-                field=attr("$raised_exception"),
+                field=attr(RAISED_EXC_FIELD),
                 target=raised_var,
             ),
             StoreConstraint(
@@ -408,19 +418,19 @@ class _GeneratorAndTupleBuiltinsMixin:
             ),
             CopyConstraint(
                 source=stop_var,
-                target=Variable(name="$raised_exception", kind=VariableKind.TEMPORARY),
+                target=Variable(name=RAISED_EXC_VAR, kind=VariableKind.TEMPORARY),
             ),
             CopyConstraint(
                 source=stop_var,
-                target=Variable(name="$caught_exception", kind=VariableKind.TEMPORARY),
+                target=Variable(name=CAUGHT_EXC_VAR, kind=VariableKind.TEMPORARY),
             ),
             CopyConstraint(
                 source=raised_var,
-                target=Variable(name="$raised_exception", kind=VariableKind.TEMPORARY),
+                target=Variable(name=RAISED_EXC_VAR, kind=VariableKind.TEMPORARY),
             ),
             CopyConstraint(
                 source=raised_var,
-                target=Variable(name="$caught_exception", kind=VariableKind.TEMPORARY),
+                target=Variable(name=CAUGHT_EXC_VAR, kind=VariableKind.TEMPORARY),
             ),
         ]
 
@@ -451,9 +461,7 @@ class _GeneratorAndTupleBuiltinsMixin:
 
     @staticmethod
     def _is_gen_or_coro(obj: Any) -> bool:
-        return isinstance(obj, (GeneratorObject, CoroutineObject)) or (
-            getattr(getattr(obj, "alloc_site", None), "kind", None) is AllocKind.COROUTINE
-        )
+        return is_suspendable_object(obj)
 
     def _handle_generator_send(
         self,
@@ -474,7 +482,7 @@ class _GeneratorAndTupleBuiltinsMixin:
             constraints.append(
                 StoreConstraint(
                     base=method_obj.receiver_var,
-                    field=attr("$sent"),
+                    field=attr(SENT_FIELD),
                     source=call.args[0],
                 )
             )
@@ -521,18 +529,18 @@ class _GeneratorAndTupleBuiltinsMixin:
                 caught_ctx = self.state.get_variable(
                     gen_scope,
                     gen_scope.context,
-                    Variable(name="$caught_exception", kind=VariableKind.TEMPORARY),
+                    Variable(name=CAUGHT_EXC_VAR, kind=VariableKind.TEMPORARY),
                 )
                 raised_ctx = self.state.get_variable(
                     gen_scope,
                     gen_scope.context,
-                    Variable(name="$raised_exception", kind=VariableKind.TEMPORARY),
+                    Variable(name=RAISED_EXC_VAR, kind=VariableKind.TEMPORARY),
                 )
                 for exc_ctx in exc_args:
                     self.state._add_var_points_flow(exc_ctx, caught_ctx)
                     self.state._add_var_points_flow(exc_ctx, raised_ctx)
                 delegate_field = self.state.raw_field(
-                    gen_scope, gen_scope.context, gen_obj, attr("$yield_from_delegate")
+                    gen_scope, gen_scope.context, gen_obj, attr(YIELD_FROM_DELEGATE_FIELD)
                 )
 
                 def route_delegates(df=delegate_field) -> None:
@@ -626,7 +634,7 @@ class _GeneratorAndTupleBuiltinsMixin:
             constraints.append(
                 StoreConstraint(
                     base=method_obj.receiver_var,
-                    field=attr("$sent"),
+                    field=attr(SENT_FIELD),
                     source=call.args[0],
                 )
             )

@@ -9,6 +9,7 @@ from pyflow.analysis.alias.kcfa.graph.call_graph import CallEdge, CallKind
 from pyflow.analysis.alias.kcfa.ir.ir_statements import IRCatchException, IRClass, IRFunc, IRRaise
 
 from ..processor import Processor
+from .frame_channels import ACTIVE_EXC_VAR, CAUGHT_EXC_VAR, RAISED_EXC_VAR, RETURN_VAR
 from ...call_binding import bind_arguments
 from ...constraints import CallConstraint, argument_source_signature
 from ...context import AbstractContext, CallStringContext, Ctx, Scope
@@ -411,11 +412,11 @@ class PythonCallService(
     ):
         """Flow explicit exceptions from an analyzed callee into its caller."""
         callee_raised = solver.variable_factory.make_variable(
-            "$raised_exception", VariableKind.TEMPORARY
+            RAISED_EXC_VAR, VariableKind.TEMPORARY
         )
         callee_raised_var = solver.state.get_variable(callee_scope, callee_context, callee_raised)
         caller_caught = solver.variable_factory.make_variable(
-            "$caught_exception", VariableKind.TEMPORARY
+            CAUGHT_EXC_VAR, VariableKind.TEMPORARY
         )
         caller_caught_var = solver.state.get_variable(caller_scope, caller_context, caller_caught)
         solver.state._add_var_points_flow(callee_raised_var, caller_caught_var)
@@ -429,7 +430,7 @@ class PythonCallService(
             )
             if not caller_has_catch:
                 caller_raised = solver.variable_factory.make_variable(
-                    "$raised_exception", VariableKind.TEMPORARY
+                    RAISED_EXC_VAR, VariableKind.TEMPORARY
                 )
                 caller_raised_var = solver.state.get_variable(
                     caller_scope, caller_context, caller_raised
@@ -437,7 +438,7 @@ class PythonCallService(
                 solver.state._add_var_points_flow(callee_raised_var, caller_raised_var)
 
         callee_caught = solver.variable_factory.make_variable(
-            "$caught_exception", VariableKind.TEMPORARY
+            CAUGHT_EXC_VAR, VariableKind.TEMPORARY
         )
         has_bare_raise = False
         if callee_ir is not None and scope_mgr is not None:
@@ -454,12 +455,12 @@ class PythonCallService(
         caller_active_var = solver.state.get_variable(
             caller_scope,
             caller_context,
-            solver.variable_factory.make_variable("$active_exception", VariableKind.TEMPORARY),
+            solver.variable_factory.make_variable(ACTIVE_EXC_VAR, VariableKind.TEMPORARY),
         )
         callee_active_var = solver.state.get_variable(
             callee_scope,
             callee_context,
-            solver.variable_factory.make_variable("$active_exception", VariableKind.TEMPORARY),
+            solver.variable_factory.make_variable(ACTIVE_EXC_VAR, VariableKind.TEMPORARY),
         )
         solver.state._add_var_points_flow(caller_caught_var, callee_active_var)
         solver.state._add_var_points_flow(caller_active_var, callee_active_var)
@@ -637,7 +638,7 @@ class PythonCallService(
         self._analyze_function_body(solver, body_obj, func_ir, callee_scope, call_context, call)
 
         if call.target:
-            ret = solver.variable_factory.make_variable("$return", VariableKind.TEMPORARY)
+            ret = solver.variable_factory.make_variable(RETURN_VAR, VariableKind.TEMPORARY)
             ret_var = solver.state.get_variable(callee_scope, call_context, ret)
             self._connect_call_return_target(solver, scope, context, call, ret_var)
 
@@ -808,7 +809,7 @@ class PythonCallService(
         self._analyze_function_body(solver, func_obj, func_ir, callee_scope, call_context, call)
 
         if call.target:
-            ret = solver.variable_factory.make_variable("$return", VariableKind.TEMPORARY)
+            ret = solver.variable_factory.make_variable(RETURN_VAR, VariableKind.TEMPORARY)
             ret_var = solver.state.get_variable(callee_scope, call_context, ret)
             target_var = solver.state.get_variable(scope, context, call.target)
             if solver.config.verbose:
