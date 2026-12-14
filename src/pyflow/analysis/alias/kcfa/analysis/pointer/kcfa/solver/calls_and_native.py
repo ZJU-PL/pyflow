@@ -28,6 +28,7 @@ from ..object import (
     MethodObject,
     NativeObject,
     SuperObject,
+    TupleObject,
     TypeNewObject,
     canonicalize_native_access_path,
 )
@@ -119,6 +120,13 @@ class _SolverCallsAndNativeMixin:
             ):
                 changed = True
                 continue
+            if (
+                isinstance(callee_obj, FunctionObject)
+                and callee_obj.ir.get_qualname() in {"sys.exc_info", "sys.exception"}
+                and self._handle_sys_exc_query(scope, context, c, callee_obj)
+            ):
+                changed = True
+                continue
             # logger.info(f"Handling function call: {c.call_site} -> {callee_obj.alloc_site.stmt}\n    {type(callee_obj)} {type(callee_obj.alloc_site.stmt)}")
             if isinstance(callee_obj, NativeObject):
                 changed = self._handle_native_call(scope, context, c, callee_obj)
@@ -161,6 +169,69 @@ class _SolverCallsAndNativeMixin:
                 """
 
         return changed
+
+    def _handle_sys_exc_query(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        callee: "FunctionObject",
+    ) -> bool:
+        """Model ``sys.exc_info()`` and ``sys.exception()`` from active caught exceptions."""
+        if not call.target:
+            return True
+        qualname = callee.ir.get_qualname()
+        target_ctx = self.state.get_variable(scope, context, call.target)
+        caught_ctx = self.state.get_variable(
+            scope, context, Variable("$caught_exception", VariableKind.TEMPORARY)
+        )
+        active_ctx = self.state.get_variable(
+            scope, context, Variable("$active_exception", VariableKind.TEMPORARY)
+        )
+        none_obj = ConstantObject(
+            context, AllocSite(call.call_site.statement, AllocKind.CONSTANT), None
+        )
+        none_pts = PointsToSet.singleton(none_obj, arena=self.state.arena)
+        if qualname == "sys.exception":
+            self.state._add_var_points_flow(caught_ctx, target_ctx)
+            self.state._add_var_points_flow(active_ctx, target_ctx)
+            self.handle_new_points_to(target_ctx, scope, none_pts)
+            return True
+
+        tup_obj = TupleObject(context, AllocSite(call.call_site.statement, AllocKind.TUPLE))
+        self.state._precise_container_objects.add(tup_obj)
+        self.handle_new_points_to(
+            target_ctx, scope, PointsToSet.singleton(tup_obj, arena=self.state.arena)
+        )
+        k0 = self.state.raw_field(scope, context, tup_obj, key(0))
+        k1 = self.state.raw_field(scope, context, tup_obj, key(1))
+        k2 = self.state.raw_field(scope, context, tup_obj, key(2))
+        all_elem = self.state.raw_field(scope, context, tup_obj, elem())
+        for slot in (k0, k1, k2, all_elem):
+            self.handle_new_points_to(slot, scope, none_pts)
+        for exc_ctx in (caught_ctx, active_ctx):
+            self.state._add_var_points_flow(exc_ctx, k1)
+            self.state._add_var_points_flow(exc_ctx, all_elem)
+
+        def sync_exc_types() -> None:
+            types = [
+                obj.class_obj
+                for exc_src in (caught_ctx, active_ctx)
+                for obj in self.state.get_points_to(exc_src)
+                if isinstance(obj, InstanceObject) and getattr(obj, "class_obj", None) is not None
+            ]
+            if types:
+                pts = PointsToSet.from_objects(types, arena=self.state.arena)
+                self.handle_new_points_to(k0, scope, pts)
+                self.handle_new_points_to(all_elem, scope, pts)
+
+        self.state.dependencies.subscribe(
+            ("sys-exc-info-types", scope, context, call, tup_obj),
+            (caught_ctx, active_ctx),
+            sync_exc_types,
+            run_initial=True,
+        )
+        return True
 
     def _handle_native_call(
         self,

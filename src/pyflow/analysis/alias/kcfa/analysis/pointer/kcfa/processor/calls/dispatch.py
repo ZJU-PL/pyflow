@@ -451,6 +451,19 @@ class PythonCallService(
             )
             solver.state._add_var_points_flow(caller_caught_var, callee_caught_var)
 
+        caller_active_var = solver.state.get_variable(
+            caller_scope,
+            caller_context,
+            solver.variable_factory.make_variable("$active_exception", VariableKind.TEMPORARY),
+        )
+        callee_active_var = solver.state.get_variable(
+            callee_scope,
+            callee_context,
+            solver.variable_factory.make_variable("$active_exception", VariableKind.TEMPORARY),
+        )
+        solver.state._add_var_points_flow(caller_caught_var, callee_active_var)
+        solver.state._add_var_points_flow(caller_active_var, callee_active_var)
+
     def _handle_method_call(
         self,
         solver: "PointerSolver",

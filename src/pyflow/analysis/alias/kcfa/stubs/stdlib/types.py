@@ -256,8 +256,24 @@ def coroutine(func):
     return func
 
 
+class GenericAlias:
+    """Minimal ``types.GenericAlias`` proxy forwarding instantiation and attributes."""
+
+    def __init__(self, origin, args):
+        self.__origin__ = origin
+        self.__args__ = args if isinstance(args, tuple) else (args,)
+
+    def __call__(self, *args, **kwargs):
+        return self.__origin__(*args, **kwargs)
+
+    def __mro_entries__(self, bases):
+        return (self.__origin__,)
+
+    def __getattr__(self, name):
+        return getattr(self.__origin__, name)
+
+
 NoneType = type(None)
 EllipsisType = type(...)
 NotImplementedType = type(NotImplemented)
 UnionType = type
-GenericAlias = type

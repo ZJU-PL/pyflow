@@ -52,3 +52,13 @@ def test_kcfa_fuzzer_cli_entrypoint_smoke() -> None:
         ]
     )
     assert rc == 0
+
+
+def test_kcfa_fuzzer_extract_pts_tags_recognizes_indirect_instances() -> None:
+    tags = fuzzer._extract_pts_tags(
+        [
+            "$tmp_1 = $tmp_0()@AllocKind.INSTANCE <__main__.TagA>@Ctx[]",
+            "TagB@AllocKind.CLASS <__main__.TagB>@Ctx[]",
+        ]
+    )
+    assert tags == {"TagA"}

@@ -449,6 +449,12 @@ class _GeneratorAndTupleBuiltinsMixin:
             )
         return constraints
 
+    @staticmethod
+    def _is_gen_or_coro(obj: Any) -> bool:
+        return isinstance(obj, (GeneratorObject, CoroutineObject)) or (
+            getattr(getattr(obj, "alloc_site", None), "kind", None) is AllocKind.COROUTINE
+        )
+
     def _handle_generator_send(
         self,
         scope: "Scope",
@@ -457,7 +463,7 @@ class _GeneratorAndTupleBuiltinsMixin:
         method_obj: "BuiltinMethodObject",
     ) -> List["Constraint"]:
         """Model ``generator/coroutine.send(value)`` writing ``$sent`` and returning ``elem()``."""
-        if not isinstance(method_obj.receiver, (GeneratorObject, CoroutineObject)):
+        if not self._is_gen_or_coro(method_obj.receiver):
             return self._handle_generic_method(scope, context, call, method_obj)
         if method_obj.receiver_var is None:
             return []
@@ -490,7 +496,7 @@ class _GeneratorAndTupleBuiltinsMixin:
         method_obj: "BuiltinMethodObject",
     ) -> List["Constraint"]:
         """Model ``generator/coroutine.throw(exc[, val[, tb]])`` injecting exc into the generator."""
-        if not isinstance(method_obj.receiver, (GeneratorObject, CoroutineObject)):
+        if not self._is_gen_or_coro(method_obj.receiver):
             return self._handle_generic_method(scope, context, call, method_obj)
         if method_obj.receiver_var is None:
             return []
@@ -506,10 +512,7 @@ class _GeneratorAndTupleBuiltinsMixin:
             wired_gens: Set[Any] = set()
 
             def route_into_gen(gen_obj: Any) -> None:
-                if (
-                    not isinstance(gen_obj, (GeneratorObject, CoroutineObject))
-                    or gen_obj in wired_gens
-                ):
+                if not self._is_gen_or_coro(gen_obj) or gen_obj in wired_gens:
                     return
                 gen_scope = self.state.obj_scope.get(gen_obj)
                 if gen_scope is None:

@@ -6925,3 +6925,64 @@ out_class_closure = run_closure(TagA())
     assert {ce for _, ce in results["fifo"].call_edges()} == {
         ce for _, ce in results["lifo"].call_edges()
     }
+
+
+def test_wave23_generic_alias_async_gen_anext_and_sys_exc_info():
+    """Wave-23 soundness: types.GenericAlias instantiation, async gen __anext__().send(), and sys.exc_info()/exception()."""
+    source = """
+import sys
+import types
+
+class TagA: pass
+class TagB: pass
+
+class Box:
+    class_attr = TagA()
+    def __init__(self, v):
+        self.v = v
+
+Alias = types.GenericAlias(Box, (int,))
+out_alias_call = Alias(TagA()).v
+out_alias_attr = Alias(TagB()).class_attr
+
+async def agen(x):
+    yield x
+
+ag = agen(TagA())
+c = ag.__anext__()
+try:
+    c.send(None)
+except StopIteration as si:
+    out_anext = si.value
+
+def read_exc_pair():
+    tp, val, _tb = sys.exc_info()
+    exc = sys.exception()
+    return val.args[0], exc.args[0]
+
+try:
+    raise LookupError(TagA())
+except LookupError:
+    out_exc_info, out_exc_obj = read_exc_pair()
+"""
+    results = {
+        policy: PointerAnalysis(source, k=1, worklist_policy=policy).run()
+        for policy in ("fifo", "lifo")
+    }
+    expected_vars = (
+        "out_alias_call",
+        "out_alias_attr",
+        "out_anext",
+        "out_exc_info",
+        "out_exc_obj",
+    )
+    for policy, res in results.items():
+        for var in expected_vars:
+            assert any("TagA" in o for o in res.points_to(var)), (policy, var, res.points_to(var))
+
+    assert results["fifo"].complete == results["lifo"].complete
+    for var in expected_vars:
+        assert _points(results["fifo"], var) == _points(results["lifo"], var)
+    assert {ce for _, ce in results["fifo"].call_edges()} == {
+        ce for _, ce in results["lifo"].call_edges()
+    }

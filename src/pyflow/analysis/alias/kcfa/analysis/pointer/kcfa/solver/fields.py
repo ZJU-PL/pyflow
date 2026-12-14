@@ -391,7 +391,11 @@ class _SolverFieldsMixin:
                     builtin_type = (
                         "async_generator" if base_obj.func_obj.ir.is_async else "generator"
                     )
-                elif isinstance(base_obj, CoroutineObject):
+                elif isinstance(base_obj, CoroutineObject) or (
+                    isinstance(base_obj, AbstractObject)
+                    and getattr(getattr(base_obj, "alloc_site", None), "kind", None)
+                    is AllocKind.COROUTINE
+                ):
                     builtin_type = "generator"
                 elif c.field.name == "__call__" and (
                     isinstance(base_obj, BuiltinMethodObject)

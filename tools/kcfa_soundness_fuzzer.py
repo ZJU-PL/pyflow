@@ -2119,8 +2119,13 @@ def _init_worker(k: int = 1) -> None:
 def _extract_pts_tags(pts: Sequence[str]) -> set:
     found = set()
     for entry in pts:
+        is_inst = "AllocKind.INSTANCE" in entry
         for t in TAG_NAMES:
-            if f"{t}()" in entry or f"Instance({t}" in entry:
+            if (
+                f"{t}()" in entry
+                or f"Instance({t}" in entry
+                or (is_inst and (f"<{t}>" in entry or f".{t}>" in entry))
+            ):
                 found.add(t)
     return found
 
