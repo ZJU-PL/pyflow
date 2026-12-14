@@ -1,11 +1,62 @@
-from typing import Generic, TypeVar, Tuple, Dict, Type
+from dataclasses import dataclass
+from typing import Any, Dict, Generic, Tuple, Type, TypeVar
 from abc import ABC, abstractmethod
 from collections import deque
 
 from .analysis import DataflowAnalysis
 from pyflow.analysis.alias.kcfa.graph.cfg import BaseBlock
+from pyflow.analysis.alias.kcfa.ir.canonical import BasicBlock, Exit, IRScopeGraph, Raise, Return
 
 Fact = TypeVar("Fact")
+
+
+@dataclass(frozen=True)
+class _CanonicalEdge:
+    src: BasicBlock
+    tgt: BasicBlock
+
+
+class _CanonicalCFGAdapter:
+    """Adapt an ``IRScopeGraph`` to the node/edge layout used by dataflow solvers."""
+
+    is_canonical = True
+
+    def __init__(self, graph: IRScopeGraph) -> None:
+        bmap = graph.block_map()
+        self.blks = list(graph.blocks)
+        self.entry_blk = bmap[graph.entry_block]
+        self.in_edges: Dict[Any, list] = {blk: [] for blk in self.blks}
+        self.out_edges: Dict[Any, list] = {blk: [] for blk in self.blks}
+        for blk in self.blks:
+            seen_succs = set()
+            for s_id in (
+                *graph.normal_successors(blk.block_id),
+                *graph.exception_successors(blk.block_id),
+            ):
+                if s_id in seen_succs or s_id not in bmap:
+                    continue
+                seen_succs.add(s_id)
+                tgt = bmap[s_id]
+                edge = _CanonicalEdge(blk, tgt)
+                self.out_edges[blk].append(edge)
+                self.in_edges[tgt].append(edge)
+        self.super_exit_blk = BasicBlock(
+            block_id=-1, instrs=(), terminator=Exit(), label="<super_exit>"
+        )
+        self.blks.append(self.super_exit_blk)
+        self.in_edges[self.super_exit_blk] = []
+        self.out_edges[self.super_exit_blk] = []
+        for blk in list(graph.blocks):
+            if isinstance(blk.terminator, (Return, Raise, Exit)) or not self.out_edges[blk]:
+                edge = _CanonicalEdge(blk, self.super_exit_blk)
+                self.out_edges[blk].append(edge)
+                self.in_edges[self.super_exit_blk].append(edge)
+
+
+def _unwrap_cfg(cfg):
+    if isinstance(cfg, IRScopeGraph):
+        return _CanonicalCFGAdapter(cfg)
+    return cfg
 
 
 class Solver(Generic[Fact], ABC):
@@ -33,7 +84,7 @@ class Solver(Generic[Fact], ABC):
         cls, analysis: DataflowAnalysis[Fact]
     ) -> Tuple[Dict[BaseBlock, Fact], Dict[BaseBlock, Fact]]:
         in_facts, out_facts = {}, {}
-        cfg = analysis.get_cfg()
+        cfg = _unwrap_cfg(analysis.get_cfg())
         for node in cfg.blks:
             if node == cfg.entry_blk:
                 in_facts[node] = analysis.new_boundary_fact()
@@ -48,7 +99,7 @@ class Solver(Generic[Fact], ABC):
         cls, analysis: DataflowAnalysis[Fact]
     ) -> Tuple[Dict[BaseBlock, Fact], Dict[BaseBlock, Fact]]:
         in_facts, out_facts = {}, {}
-        cfg = analysis.cfg
+        cfg = _unwrap_cfg(analysis.get_cfg())
         for node in cfg.blks:
             if node == cfg.super_exit_blk:
                 in_facts[node] = analysis.new_boundary_fact()
@@ -123,7 +174,7 @@ class WorklistSolver(Generic[Fact], Solver[Fact]):
         cls, analysis: DataflowAnalysis[Fact]
     ) -> Tuple[Dict[BaseBlock, Fact], Dict[BaseBlock, Fact]]:
         in_facts, out_facts = {}, {}
-        cfg = analysis.get_cfg()
+        cfg = _unwrap_cfg(analysis.get_cfg())
         entry_blk = cfg.entry_blk
         in_edges_map = cfg.in_edges
         need_transfer_edge = analysis.need_transfer_edge
@@ -131,7 +182,11 @@ class WorklistSolver(Generic[Fact], Solver[Fact]):
         for node in cfg.blks:
             if node == entry_blk:
                 in_facts[node] = analysis.new_boundary_fact()
-                out_facts[node] = analysis.new_boundary_fact()
+                out_facts[node] = (
+                    new_init_fact()
+                    if getattr(cfg, "is_canonical", False)
+                    else analysis.new_boundary_fact()
+                )
             else:
                 in_edges = in_edges_map[node]
                 if len(in_edges) == 1:
@@ -154,20 +209,27 @@ class WorklistSolver(Generic[Fact], Solver[Fact]):
         in_facts: Dict[BaseBlock, Fact],
         out_facts: Dict[BaseBlock, Fact],
     ):
-        cfg = analysis.get_cfg()
+        cfg = _unwrap_cfg(analysis.get_cfg())
         postorder = cls._cfg_postorder(cfg)
-        work_list = deque(blk for blk in reversed(postorder) if blk != cfg.entry_blk)
+        is_canon = getattr(cfg, "is_canonical", False)
+        work_list = deque(
+            blk
+            for blk in reversed(postorder)
+            if (is_canon and blk != cfg.super_exit_blk) or (not is_canon and blk != cfg.entry_blk)
+        )
         queued = set(work_list)
         in_edges_map = cfg.in_edges
         need_transfer_edge = analysis.need_transfer_edge
         meet = analysis.meet
         transfer_node = analysis.transfer_node
-        in_edges_map = cfg.in_edges
+        out_edges_map = cfg.out_edges
         while work_list:
             cur = work_list.popleft()
             queued.remove(cur)
             in_edges = in_edges_map[cur]
-            if len(in_edges) == 1 and not need_transfer_edge(in_edges[0]):
+            if cur == cfg.entry_blk and not in_edges:
+                fact_in = in_facts[cur]
+            elif len(in_edges) == 1 and not need_transfer_edge(in_edges[0]):
                 fact_in = out_facts[in_edges[0].src]
             else:
                 fact_in = in_facts[cur]
@@ -192,7 +254,7 @@ class WorklistSolver(Generic[Fact], Solver[Fact]):
         cls, analysis: DataflowAnalysis[Fact]
     ) -> Tuple[Dict[BaseBlock, Fact], Dict[BaseBlock, Fact]]:
         in_facts, out_facts = {}, {}
-        cfg = analysis.get_cfg()
+        cfg = _unwrap_cfg(analysis.get_cfg())
         super_exit_blk = cfg.super_exit_blk
         out_edges_map = cfg.out_edges
         need_transfer_edge = analysis.need_transfer_edge
@@ -223,7 +285,7 @@ class WorklistSolver(Generic[Fact], Solver[Fact]):
         in_facts: Dict[BaseBlock, Fact],
         out_facts: Dict[BaseBlock, Fact],
     ):
-        cfg = analysis.get_cfg()
+        cfg = _unwrap_cfg(analysis.get_cfg())
         postorder = cls._cfg_postorder(cfg)
         work_list = deque(blk for blk in postorder if blk != cfg.super_exit_blk)
         queued = set(work_list)

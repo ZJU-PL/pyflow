@@ -6,6 +6,7 @@ import ast
 import sys
 from dataclasses import dataclass, field
 
+from pyflow.analysis.alias.kcfa.ir.canonical import IRScopeGraph
 from pyflow.analysis.alias.kcfa.ir.ir_statements import (
     IRStatement,
     IRScope,
@@ -707,10 +708,17 @@ class AbstractState:
         # Set up parameters
         # Get parameter names from function
         param_names = []
-        if hasattr(ir_func, "get_arg_names"):
+        if isinstance(ir_func, IRScopeGraph):
+            if ir_func.func_meta is not None:
+                param_names = [p.name for p in ir_func.func_meta.params]
+            else:
+                param_names = sorted(ir_func.get_arg_names())
+        elif hasattr(ir_func, "get_arg_names"):
             arg_names = ir_func.get_arg_names()
             if hasattr(arg_names, "args"):
                 param_names = [arg.arg for arg in arg_names.args]
+            elif isinstance(arg_names, (set, frozenset, list, tuple)):
+                param_names = list(arg_names)
         elif hasattr(ir_func, "args"):
             if isinstance(ir_func.args, list):
                 param_names = ir_func.args

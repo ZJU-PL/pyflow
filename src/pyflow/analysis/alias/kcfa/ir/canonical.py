@@ -22,6 +22,7 @@ __all__ = [
     "BlockId",
     "Branch",
     "Call",
+    "ClassFieldSpec",
     "ClassMetadata",
     "CompareOp",
     "CompareOpKind",
@@ -239,12 +240,36 @@ class FuncMetadata:
 
 
 @dataclass(frozen=True)
+class ClassFieldSpec:
+    """AST-free class field/enum declaration summary computed at lowering time."""
+
+    name: str
+    has_annotation: bool = False
+    is_classvar: bool = False
+    is_initvar: bool = False
+    has_default: bool = False
+    has_factory_call: bool = False
+    init: bool = True
+    kw_only: bool = False
+    factory_name: Optional[str] = None
+    default_name: Optional[str] = None
+    has_default_const: bool = False
+    default_const_value: Any = None
+    alias_of: Optional[str] = None
+
+
+@dataclass(frozen=True)
 class ClassMetadata:
     bases: Tuple[Tuple[Operand, bool], ...] = ()
     keywords: Tuple[Tuple[Optional[str], Operand], ...] = ()
     decorators: Tuple[Operand, ...] = ()
     type_params: Tuple[TypeParamSpec, ...] = ()
     is_dataclass: bool = False
+    is_namedtuple: bool = False
+    is_protocol: bool = False
+    defines_init: bool = False
+    fields: Tuple[ClassFieldSpec, ...] = ()
+    match_args: Optional[Tuple[str, ...]] = None
 
 
 class IRInstr:
@@ -427,6 +452,7 @@ class Call(IRInstr):
     pos_args: Tuple[Tuple[Operand, bool], ...] = ()
     kw_args: Tuple[Tuple[Optional[str], Operand], ...] = ()
     target: Optional[Reg] = None
+    is_optional: bool = False
     span: SourceSpan = _EMPTY_SPAN
 
 
@@ -465,6 +491,7 @@ class Annotate(IRInstr):
 @dataclass(frozen=True)
 class DeleteVar(IRInstr):
     name: str
+    storage: StorageKind = StorageKind.LOCAL_SSA
     span: SourceSpan = _EMPTY_SPAN
 
 
@@ -487,6 +514,7 @@ class Branch(Terminator):
     false_target: BlockId
     true_guards: Tuple[GuardFact, ...] = ()
     false_guards: Tuple[GuardFact, ...] = ()
+    is_nondet: bool = False
     span: SourceSpan = _EMPTY_SPAN
 
 
@@ -569,6 +597,37 @@ class IRScopeGraph:
 
     def get_filename(self) -> str:
         return self.lexical.span.filename
+
+    def get_arg_names(self) -> Set[str]:
+        return set(self.lexical.arg_names)
+
+    def get_locals(self) -> Set[str]:
+        return set(self.lexical.locals)
+
+    def get_global_vars(self) -> Set[str]:
+        return set(self.lexical.globals)
+
+    def get_nonlocal_vars(self) -> Set[str]:
+        return set(self.lexical.nonlocals)
+
+    def get_cell_vars(self) -> Set[str]:
+        return set(self.lexical.cell_vars)
+
+    def get_free_vars(self) -> Set[str]:
+        return set(self.lexical.free_vars)
+
+    def get_definitely_declared_names(self) -> Set[str]:
+        return set(self.lexical.definitely_declared_names)
+
+    def iter_all_scopes(self) -> Iterable["IRScopeGraph"]:
+        yield self
+        for sub in self.subscopes:
+            yield from sub.iter_all_scopes()
+
+    def exit_blocks(self) -> Tuple[BlockId, ...]:
+        return tuple(
+            blk.block_id for blk in self.blocks if isinstance(blk.terminator, (Return, Raise, Exit))
+        )
 
     def block_map(self) -> Dict[BlockId, BasicBlock]:
         return {blk.block_id: blk for blk in self.blocks}
@@ -671,7 +730,7 @@ def verify_scope_graph(graph: IRScopeGraph, *, recursive: bool = True) -> Tuple[
             else:
                 saw_non_phi = True
 
-            target = getattr(ins, "target", None)
+            target = None if isinstance(ins, Annotate) else getattr(ins, "target", None)
             if (
                 isinstance(target, Reg)
                 and target.storage is StorageKind.LOCAL_SSA

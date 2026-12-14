@@ -8,6 +8,7 @@ import math
 from dataclasses import dataclass, field
 
 from pyflow.analysis.alias.kcfa.utils.common import Singleton
+from pyflow.analysis.alias.kcfa.ir.canonical import IRScopeGraph, Reg
 from pyflow.analysis.alias.kcfa.ir.ir_statements import IRFunc, IRClass, IRModule
 
 
@@ -466,17 +467,28 @@ class BuiltinObject(Object):
 class FunctionObject(Object):
     """Represents a user-defined function"""
 
-    def __init__(self, ir_func: IRFunc):
+    def __init__(self, ir_func: Union[IRFunc, IRScopeGraph]):
         super().__init__(ObjectType.FUNCTION)
         self.ir_func = ir_func
         self.name = ir_func.name
         self.qualname = ir_func.get_qualname()
-        self.is_async = ir_func.is_async
-        self.is_static_method = ir_func.is_static_method
-        self.is_class_method = ir_func.is_class_method
-        self.is_getter = ir_func.is_getter
-        self.is_setter = ir_func.is_setter
-        self.is_instance_method = ir_func.is_instance_method
+        if isinstance(ir_func, IRScopeGraph):
+            meta = ir_func.func_meta
+            self.is_async = bool(meta and meta.is_async)
+            self.is_static_method = bool(meta and meta.is_staticmethod)
+            self.is_class_method = bool(meta and meta.is_classmethod)
+            self.is_getter = bool(meta and meta.is_property_getter)
+            self.is_setter = bool(meta and meta.is_property_setter)
+            self.is_instance_method = bool(
+                meta and meta.is_method and not meta.is_staticmethod and not meta.is_classmethod
+            )
+        else:
+            self.is_async = ir_func.is_async
+            self.is_static_method = ir_func.is_static_method
+            self.is_class_method = ir_func.is_class_method
+            self.is_getter = ir_func.is_getter
+            self.is_setter = ir_func.is_setter
+            self.is_instance_method = ir_func.is_instance_method
 
     def __str__(self) -> str:
         method_type = ""
@@ -503,12 +515,21 @@ class FunctionObject(Object):
 class ClassObject(Object):
     """Represents a user-defined class"""
 
-    def __init__(self, ir_class: IRClass):
+    def __init__(self, ir_class: Union[IRClass, IRScopeGraph]):
         super().__init__(ObjectType.CLASS)
         self.ir_class = ir_class
         self.name = ir_class.name
         self.qualname = ir_class.get_qualname()
-        self.bases = ir_class.get_bases()
+        if isinstance(ir_class, IRScopeGraph):
+            meta = ir_class.class_meta
+            bases = []
+            if meta is not None:
+                for op, _ in meta.bases:
+                    if isinstance(op, Reg):
+                        bases.append(op.name)
+            self.bases = bases
+        else:
+            self.bases = ir_class.get_bases()
         # Dict of method_name -> FunctionObject
         self.methods: Dict[str, FunctionObject] = {}
 

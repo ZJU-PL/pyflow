@@ -27,6 +27,8 @@ class DataflowAnalysisDriver(Generic[Fact], AnalysisDriver):
 
         ir_name = self.config.options.get("ir", "cfg")
         cfg = World().scope_manager.get_ir(scope, ir_name)
+        if cfg is None and ir_name == "cfg":
+            cfg = World().scope_manager.get_ir(scope, "canonical_ir")
 
         analyzer = self.analysis(scope, cfg, self.config)
         for prev in self.config.prev_analysis:

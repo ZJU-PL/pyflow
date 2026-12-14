@@ -2,6 +2,13 @@ from typing import Dict, Set, List, Optional, Tuple, Any, Union, DefaultDict
 import ast
 from collections import deque, defaultdict
 
+from pyflow.analysis.alias.kcfa.ir.canonical import (
+    Branch as CanonicalBranch,
+    IRScopeGraph,
+    Jump as CanonicalJump,
+    Raise as CanonicalRaise,
+    Return as CanonicalReturn,
+)
 from pyflow.analysis.alias.kcfa.ir.ir_statements import (
     IRStatement,
     IRScope,
@@ -113,17 +120,17 @@ class AbstractInterpretationSolver:
         self._total_iterations = 0
         self._max_state_size = 0
 
-    def analyze_module(self, module: IRModule, statements: List[IRStatement]) -> AbstractState:
-        """
-        Perform abstract interpretation on a module.
-
-        Args:
-            module: IR module to analyze
-            statements: List of IR statements in the module
-
-        Returns:
-            The final abstract state after analysis
-        """
+    def analyze_module(
+        self,
+        module: Union[IRModule, IRScopeGraph],
+        statements: Optional[Union[List[IRStatement], IRScopeGraph]] = None,
+    ) -> AbstractState:
+        """Perform abstract interpretation on a legacy IRModule or canonical IRScopeGraph."""
+        if isinstance(statements, IRScopeGraph):
+            return self.analyze_scope_graph(statements)
+        if isinstance(module, IRScopeGraph):
+            return self.analyze_scope_graph(module)
+        statements = list(statements or ())
         print(f"Starting analysis of module: {module.get_qualname()}")
 
         # Initialize state for module
@@ -570,6 +577,90 @@ class AbstractInterpretationSolver:
         self.state.set_current_context(old_context)
 
         return args
+
+    def analyze_scope_graph(self, graph: IRScopeGraph) -> AbstractState:
+        """Analyze an AST-free canonical ``IRScopeGraph`` module or function."""
+        self.scope_graphs: Dict[str, IRScopeGraph] = {
+            sub.qualname: sub for sub in graph.iter_all_scopes()
+        }
+        self.state.initialize_for_module(graph)
+        self._analyze_cfg_graph(graph)
+        return self.state
+
+    def _invoke_scope_graph(self, fn_graph: IRScopeGraph, args: List[Value]) -> Value:
+        qual = fn_graph.qualname
+        if self._check_recursion_limit(qual):
+            return create_unknown_value()
+        old_ctx = self.state.current_context
+        old_ret = self.interpreter.current_return_value
+        old_fn = self.state.control_flow.current_function
+        self.callstack.append(qual)
+        try:
+            self.state.enter_function(fn_graph, args, 0, None)
+            if fn_graph.func_meta is not None:
+                for pspec, val in zip(fn_graph.func_meta.params, args):
+                    self.state.set_variable(pspec.name, val)
+                    self.state.set_variable(f"{pspec.name}@0", val)
+            self.interpreter.current_return_value = None
+            self._analyze_cfg_graph(fn_graph)
+            return (
+                self.interpreter.current_return_value
+                if self.interpreter.current_return_value is not None
+                else create_none_value()
+            )
+        finally:
+            self.callstack.pop()
+            self.state.set_current_context(old_ctx)
+            self.interpreter.current_return_value = old_ret
+            self.state.control_flow.set_current_function(old_fn)
+
+    def _analyze_cfg_graph(self, graph: IRScopeGraph) -> None:
+        self.state.control_flow.set_current_function(graph.qualname)
+        bmap = graph.block_map()
+        queue = deque([graph.entry_block])
+        visits: Dict[int, int] = defaultdict(int)
+        scope_graphs = getattr(self, "scope_graphs", {graph.qualname: graph})
+        iters = 0
+        while queue and iters < self.max_iterations:
+            bid = queue.popleft()
+            blk = bmap.get(bid)
+            if blk is None:
+                continue
+            visits[bid] += 1
+            if visits[bid] > max(4, self.max_iterations // 4):
+                continue
+            iters += 1
+            for ins in blk.instrs:
+                self.interpreter.visit_canonical_instr(ins, scope_graphs)
+            term = blk.terminator
+            if isinstance(term, CanonicalJump):
+                queue.append(term.target)
+            elif isinstance(term, CanonicalBranch):
+                cond_val = self.interpreter._eval_canonical_operand(term.cond)
+                b_res = (
+                    None if term.is_nondet else self.interpreter._evaluate_boolean_value(cond_val)
+                )
+                if b_res is True:
+                    queue.append(term.true_target)
+                elif b_res is False:
+                    queue.append(term.false_target)
+                else:
+                    queue.append(term.true_target)
+                    queue.append(term.false_target)
+            elif isinstance(term, CanonicalReturn):
+                ret_val = (
+                    self.interpreter._eval_canonical_operand(term.value)
+                    if term.value is not None
+                    else create_none_value()
+                )
+                self.interpreter.current_return_value = (
+                    ret_val
+                    if self.interpreter.current_return_value is None
+                    else self.interpreter.current_return_value.merge(ret_val)
+                )
+            elif isinstance(term, CanonicalRaise):
+                for h_id in graph.exception_successors(bid):
+                    queue.append(h_id)
 
 
 # Helper function to create a solver with specified parameters

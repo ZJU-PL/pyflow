@@ -14,6 +14,7 @@ from pyflow.analysis.alias.kcfa.analysis.pointer import PointerAnalysisDriver
 from pyflow.analysis.alias.kcfa.analysis.closure import ClosureAnalysis
 
 DEFAULT_ANALYSIS = [
+    AnalysisConfig(name="lower", id="Lower", options={"type": "transform"}),
     AnalysisConfig(name="three address", id="ThreeAddress", options={"type": "transform"}),
     AnalysisConfig(
         name="ir", id="IR", prev_analysis=["three address"], options={"type": "transform"}

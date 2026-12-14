@@ -1,6 +1,42 @@
 from typing import Dict, Set, List, Optional, Tuple, Any, Union, DefaultDict
 import ast
 
+from pyflow.analysis.alias.kcfa.ir.canonical import (
+    AllocDict,
+    AllocSequence,
+    AllocSlice,
+    Annotate,
+    AssignConst,
+    Await,
+    BinaryOp,
+    Call as CanonicalCall,
+    CompareOp,
+    ConstOperand,
+    ContainerKind,
+    Copy,
+    DeleteAttr,
+    DeleteSubscr,
+    DeleteVar,
+    FormatString,
+    GuardNarrow,
+    IRInstr,
+    IRScopeGraph,
+    ImportModule,
+    LoadAttr,
+    LoadSubscr,
+    MakeClass,
+    MakeFunc,
+    Operand,
+    Phi,
+    Reg,
+    StoreAttr,
+    StoreSubscr,
+    TruthCheck,
+    UnaryOp,
+    UnaryOpKind,
+    WrapExceptionGroup,
+    Yield,
+)
 from pyflow.analysis.alias.kcfa.ir.ir_statements import (
     IRStatement,
     IRScope,
@@ -1716,3 +1752,162 @@ class AbstractInterpreter(IRVisitor):
             dfs(succ)
 
         return merge_points
+
+    # ------------------------------------------------------------------
+    # Canonical BasicBlock SSA instruction interpretation (Phase C)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _constant_to_ai_value(const_val: Any) -> Value:
+        if isinstance(const_val, bool):
+            return create_bool_value(const_val)
+        if isinstance(const_val, int):
+            return create_int_value(const_val)
+        if isinstance(const_val, float):
+            return create_float_value(const_val)
+        if isinstance(const_val, str):
+            return create_str_value(const_val)
+        if const_val is None:
+            return create_none_value()
+        return create_unknown_value()
+
+    def _eval_canonical_operand(self, op: Optional[Operand]) -> Value:
+        if op is None:
+            return create_unknown_value()
+        if isinstance(op, ConstOperand):
+            return self._constant_to_ai_value(op.value)
+        if isinstance(op, Reg):
+            val = self.state.get_variable(str(op))
+            if val is None:
+                val = self.state.get_variable(op.name)
+            return val if val is not None else create_unknown_value()
+        return create_unknown_value()
+
+    def _set_canonical_reg(self, reg: Optional[Reg], val: Value) -> None:
+        if reg is None:
+            return
+        self.state.set_variable(str(reg), val)
+        if reg.name != str(reg):
+            self.state.set_variable(reg.name, val)
+
+    def visit_canonical_instr(
+        self,
+        instr: IRInstr,
+        scope_graphs: Optional[Dict[str, IRScopeGraph]] = None,
+    ) -> Optional[Value]:
+        """Execute one AST-free canonical instruction on ``AbstractState``."""
+        if isinstance(instr, AssignConst):
+            val = self._constant_to_ai_value(instr.value.value)
+            self._set_canonical_reg(instr.target, val)
+            return val
+        if isinstance(instr, Copy):
+            val = self._eval_canonical_operand(instr.src)
+            self._set_canonical_reg(instr.target, val)
+            return val
+        if isinstance(instr, GuardNarrow):
+            val = self._eval_canonical_operand(instr.src)
+            self._set_canonical_reg(instr.target, val)
+            return val
+        if isinstance(instr, Phi):
+            merged: Optional[Value] = None
+            for _, op in instr.incoming:
+                op_val = self._eval_canonical_operand(op)
+                merged = op_val if merged is None else merged.merge(op_val)
+            res = merged if merged is not None else create_unknown_value()
+            self._set_canonical_reg(instr.target, res)
+            return res
+        if isinstance(instr, AllocSequence):
+            elem_vals = [self._eval_canonical_operand(op) for op, _ in instr.elements]
+            if instr.kind is ContainerKind.LIST:
+                val = create_list_value(elem_vals or None)
+            elif instr.kind is ContainerKind.SET:
+                val = create_set_value(elem_vals or None)
+            else:
+                val = create_tuple_value(elem_vals or None)
+            self._set_canonical_reg(instr.target, val)
+            return val
+        if isinstance(instr, AllocDict):
+            keys = [self._eval_canonical_operand(k) for k, _ in instr.entries if k is not None]
+            vals = [self._eval_canonical_operand(v) for _, v in instr.entries]
+            val = create_dict_value(keys or None, vals or None)
+            self._set_canonical_reg(instr.target, val)
+            return val
+        if isinstance(
+            instr, (AllocSlice, FormatString, TruthCheck, WrapExceptionGroup, BinaryOp, CompareOp)
+        ):
+            val = (
+                create_bool_value(None)
+                if isinstance(instr, (CompareOp, TruthCheck))
+                else create_unknown_value()
+            )
+            tgt = getattr(instr, "target", None)
+            if isinstance(tgt, Reg):
+                self._set_canonical_reg(tgt, val)
+            return val
+        if isinstance(instr, UnaryOp):
+            if instr.op is UnaryOpKind.NOT:
+                sub = self._evaluate_boolean_value(self._eval_canonical_operand(instr.operand))
+                val = create_bool_value(not sub) if sub is not None else create_bool_value(None)
+            else:
+                val = create_unknown_value()
+            self._set_canonical_reg(instr.target, val)
+            return val
+        if isinstance(instr, LoadAttr):
+            base_val = self._eval_canonical_operand(instr.base)
+            res = self._resolve_attribute_with_pointer(base_val, instr.attr)
+            if not res or not res.objects:
+                res = create_unknown_value()
+            self._set_canonical_reg(instr.target, res)
+            return res
+        if isinstance(instr, StoreAttr):
+            base_val = self._eval_canonical_operand(instr.base)
+            rval = self._eval_canonical_operand(instr.value)
+            for obj in base_val.objects:
+                obj.set_attr(instr.attr, rval)
+            return None
+        if isinstance(instr, LoadSubscr):
+            val = create_unknown_value()
+            self._set_canonical_reg(instr.target, val)
+            return val
+        if isinstance(instr, MakeFunc):
+            sub = scope_graphs.get(instr.scope_qualname) if scope_graphs else None
+            val = create_function_value(sub) if sub is not None else create_unknown_value()
+            self._set_canonical_reg(instr.target, val)
+            return val
+        if isinstance(instr, MakeClass):
+            sub = scope_graphs.get(instr.scope_qualname) if scope_graphs else None
+            if sub is not None:
+                self.state.register_class(sub)
+                val = create_class_value(sub)
+            else:
+                val = create_unknown_value()
+            self._set_canonical_reg(instr.target, val)
+            return val
+        if isinstance(instr, CanonicalCall):
+            callee_val = self._eval_canonical_operand(instr.callee)
+            res = create_unknown_value()
+            for obj in callee_val.objects:
+                if isinstance(obj, ClassObject):
+                    res = res.merge(create_instance_value(obj))
+                elif (
+                    isinstance(obj, FunctionObject)
+                    and scope_graphs is not None
+                    and obj.qualname in scope_graphs
+                    and self.solver is not None
+                    and hasattr(self.solver, "analyze_scope_graph")
+                ):
+                    arg_vals = [self._eval_canonical_operand(op) for op, _ in instr.pos_args]
+                    fn_ret = self.solver._invoke_scope_graph(scope_graphs[obj.qualname], arg_vals)
+                    res = res.merge(fn_ret)
+            self._set_canonical_reg(instr.target, res)
+            return res
+        if isinstance(instr, (Await, Yield, ImportModule)):
+            tgt = getattr(instr, "target", None)
+            if isinstance(tgt, Reg):
+                val = create_unknown_value()
+                self._set_canonical_reg(tgt, val)
+                return val
+            return None
+        if isinstance(instr, (Annotate, DeleteVar, DeleteAttr, DeleteSubscr)):
+            return None
+        return None

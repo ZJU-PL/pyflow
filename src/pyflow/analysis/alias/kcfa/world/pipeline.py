@@ -54,6 +54,7 @@ class Pipeline:
 
     def _lower_module(self, module: IRModule) -> None:
         """Run the prerequisite lowering pipeline once for ``module``."""
+        self.analysis_manager.analysis("lower", module)
         self.analysis_manager.analysis("three address", module)
         self.analysis_manager.analysis("ir", module)
         self.analysis_manager.analysis("block cfg", module)
