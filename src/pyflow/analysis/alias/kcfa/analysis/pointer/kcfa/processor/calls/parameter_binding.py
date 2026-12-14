@@ -25,6 +25,7 @@ from ...object import (
     TupleObject,
 )
 from ...points_to_set import PointsToSet
+from ...stable_key import stable_token
 from ...unknown_tracker import UnknownKind
 from ...variable import Variable, VariableKind
 
@@ -451,7 +452,10 @@ class _ParameterBindingMixin:
                 )
 
                 # Create a tuple object to hold the varargs
-                vararg_alloc = AllocSite(f"{call.call_site}:*args", AllocKind.TUPLE)
+                vararg_alloc = AllocSite(
+                    f"{call.call_site}:*args@{stable_token(callee_scope.obj)}",
+                    AllocKind.TUPLE,
+                )
                 vararg_tuple_obj = TupleObject(call_context, vararg_alloc)
 
                 # Add the tuple to the vararg parameter
@@ -591,7 +595,10 @@ class _ParameterBindingMixin:
                 )
 
                 # Create a dict object to hold the kwargs
-                kwarg_alloc = AllocSite(f"{call.call_site}:**kwargs", AllocKind.DICT)
+                kwarg_alloc = AllocSite(
+                    f"{call.call_site}:**kwargs@{stable_token(callee_scope.obj)}",
+                    AllocKind.DICT,
+                )
                 kwarg_dict_obj = DictObject(call_context, kwarg_alloc)
                 state._precise_container_objects.add(kwarg_dict_obj)
 

@@ -6634,3 +6634,125 @@ out_noncall = call_str_instance()
     assert {ce for _, ce in results["fifo"].call_edges()} == {
         ce for _, ce in results["lifo"].call_edges()
     }
+
+
+def test_wave20_decorator_chains_and_vararg_callee_isolation() -> None:
+    """Verify multi-hop decorator context isolation and per-callee vararg/kwarg allocation."""
+    source = """
+from functools import lru_cache, partial
+
+def _do_replace(cls, *, angular=None):
+    cls._angular = angular
+    return cls
+
+def auto(cls=None, *, angular=None):
+    if cls is None:
+        return partial(_do_replace, angular=angular)
+    return _do_replace(cls, angular=angular)
+
+def rich_repr(cls=None, *, angular=False):
+    if cls is None:
+        return auto(angular=angular)
+    return auto(cls)
+
+@rich_repr
+class Color:
+    def __init__(self, name, type=1):
+        self.name = name
+        self.type = type
+
+    @classmethod
+    @lru_cache(maxsize=1024)
+    def parse(cls, color):
+        return cls(color, type=2)
+
+@rich_repr
+class Style:
+    def __init__(self, defn):
+        self.defn = defn
+
+    @classmethod
+    @lru_cache(maxsize=4096)
+    def parse(cls, defn):
+        return cls(defn)
+
+@rich_repr()
+class SegmentA:
+    def __init__(self, text):
+        self.text = text
+
+@rich_repr()
+class SegmentB:
+    def __init__(self, a, b):
+        self.a = a
+        self.b = b
+
+class AlphaArgTag:
+    pass
+
+class AlphaKwTag:
+    pass
+
+class BetaArgTag:
+    pass
+
+class BetaKwTag:
+    pass
+
+def recv_a(*args, **kwargs):
+    return args[0], kwargs["tag"]
+
+def recv_b(*args, **kwargs):
+    return args[0], kwargs["tag"]
+
+def poly_forward(fn, x, *, tag=None):
+    return fn(x, tag=tag)
+
+out_color = Color.parse("red")
+out_style = Style.parse("bold")
+out_seg_a = SegmentA("x")
+out_seg_b = SegmentB("x", "y")
+out_fwd_arg_a, out_fwd_kw_a = poly_forward(recv_a, AlphaArgTag(), tag=AlphaKwTag())
+out_fwd_arg_b, out_fwd_kw_b = poly_forward(recv_b, BetaArgTag(), tag=BetaKwTag())
+"""
+    results = {
+        policy: PointerAnalysis(source, k=1, worklist_policy=policy).run()
+        for policy in ("fifo", "lifo")
+    }
+    for policy, res in results.items():
+        unknowns = res.unknown_details()
+        assert not [u for u in unknowns if u.get("kind") == "invalid_call"], (policy, unknowns)
+        assert any("class [rich_repr] Color" in o for o in res.points_to("Color"))
+        assert not any("Style" in o for o in res.points_to("Color"))
+        assert any("class [rich_repr] Style" in o for o in res.points_to("Style"))
+        assert not any("Color" in o for o in res.points_to("Style"))
+        assert any("class [rich_repr()] SegmentA" in o for o in res.points_to("SegmentA"))
+        assert not any("SegmentB" in o for o in res.points_to("SegmentA"))
+        assert any("AlphaArgTag()" in o for o in res.points_to("out_fwd_arg_a"))
+        assert any("AlphaKwTag()" in o for o in res.points_to("out_fwd_kw_a"))
+        assert not any("Beta" in o for o in res.points_to("out_fwd_arg_a"))
+        assert not any("Beta" in o for o in res.points_to("out_fwd_kw_a"))
+        assert any("BetaArgTag()" in o for o in res.points_to("out_fwd_arg_b"))
+        assert any("BetaKwTag()" in o for o in res.points_to("out_fwd_kw_b"))
+        assert not any("Alpha" in o for o in res.points_to("out_fwd_arg_b"))
+        assert not any("Alpha" in o for o in res.points_to("out_fwd_kw_b"))
+
+    assert results["fifo"].complete == results["lifo"].complete
+    for var in (
+        "Color",
+        "Style",
+        "SegmentA",
+        "SegmentB",
+        "out_color",
+        "out_style",
+        "out_seg_a",
+        "out_seg_b",
+        "out_fwd_arg_a",
+        "out_fwd_kw_a",
+        "out_fwd_arg_b",
+        "out_fwd_kw_b",
+    ):
+        assert _points(results["fifo"], var) == _points(results["lifo"], var)
+    assert {ce for _, ce in results["fifo"].call_edges()} == {
+        ce for _, ce in results["lifo"].call_edges()
+    }

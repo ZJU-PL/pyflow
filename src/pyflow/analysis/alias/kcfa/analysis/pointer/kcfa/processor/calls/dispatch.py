@@ -6,12 +6,12 @@ import logging
 from typing import Any, Dict, Optional, Tuple, TYPE_CHECKING
 
 from pyflow.analysis.alias.kcfa.graph.call_graph import CallEdge, CallKind
-from pyflow.analysis.alias.kcfa.ir.ir_statements import IRCatchException, IRFunc, IRRaise
+from pyflow.analysis.alias.kcfa.ir.ir_statements import IRCatchException, IRClass, IRFunc, IRRaise
 
 from ..processor import Processor
 from ...call_binding import bind_arguments
 from ...constraints import CallConstraint, argument_source_signature
-from ...context import AbstractContext, Ctx, Scope
+from ...context import AbstractContext, CallStringContext, Ctx, Scope
 from ...heap_model import key, value
 from ...object import (
     AbstractObject,
@@ -122,6 +122,31 @@ class PythonCallService(
         if isinstance(callee_obj, InstanceObject):
             return self._handle_object_call(solver, scope, scope.context, constraint, callee_obj)
         return self._handle_object_call(solver, scope, scope.context, constraint, callee_obj)
+
+    @staticmethod
+    def _select_call_context(
+        solver: "PointerSolver",
+        call_site,
+        caller_ctx: "AbstractContext",
+        callee_obj: Optional["AbstractObject"] = None,
+        params: Optional[Tuple[Any, ...]] = None,
+    ) -> "AbstractContext":
+        """Select callee context while preserving multi-hop decorator call origins."""
+        if (
+            isinstance(caller_ctx, CallStringContext)
+            and 1 <= caller_ctx.k < 3
+            and caller_ctx.call_sites
+            and isinstance(getattr(caller_ctx.call_sites[0], "statement", None), (IRClass, IRFunc))
+            and len(caller_ctx.call_sites) < 3
+            and call_site not in caller_ctx.call_sites
+        ):
+            return CallStringContext((*caller_ctx.call_sites, call_site), caller_ctx.k)
+        return solver.context_selector.select_call_context(
+            call_site,
+            caller_ctx,
+            callee_obj,
+            params=params,
+        )
 
     def _handle_builtin_call(
         self,
@@ -536,7 +561,8 @@ class PythonCallService(
             (name, solver.state.get_variable(scope, context, arg)) for name, arg in call.kwargs
         )
 
-        call_context = solver.context_selector.select_call_context(
+        call_context = self._select_call_context(
+            solver,
             call.call_site,
             context,
             holder_obj,
@@ -717,7 +743,8 @@ class PythonCallService(
             (name, solver.state.get_variable(scope, context, arg)) for name, arg in call.kwargs
         )
 
-        call_context = solver.context_selector.select_call_context(
+        call_context = self._select_call_context(
+            solver,
             call.call_site,
             context,
             None,  # No receiver ffor regular functions
