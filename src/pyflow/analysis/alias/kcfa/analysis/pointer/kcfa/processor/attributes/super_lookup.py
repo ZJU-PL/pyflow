@@ -335,11 +335,16 @@ class _SuperLookupMixin:
                     self_ctx, scope, PointsToSet.singleton(receiver, arena=state.arena)
                 )
         elif (
-            type_ref.name == "object"
+            type_ref.name in {"object", "type"}
             and field.name in {"__init__", "__getattribute__", "__setattr__", "__delattr__"}
-            and isinstance(receiver, InstanceObject)
+            and isinstance(receiver, (InstanceObject, ClassObject))
         ):
-            method_receiver = receiver
+            if field.name == "__init__" and isinstance(receiver, ClassObject):
+                method_receiver = ObjectFactory.create_builtin_function(
+                    type_ref.name, super_obj.context
+                )
+            else:
+                method_receiver = receiver
         elif (
             type_ref.name in BUILTIN_EXCEPTION_NAMES
             and field.name in {"__init__", "__new__"}

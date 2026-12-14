@@ -910,7 +910,23 @@ class _PrimitiveBuiltinsMixin:
             )
             watched = (inst_ctx, owner_ctx) if owner_ctx is not None else (inst_ctx,)
             is_cm = getattr(recv.ir, "is_class_method", False)
+            is_prop = getattr(recv.ir, "is_getter", False)
             emitted: Set["AbstractObject"] = set()
+            prop_getter_ctx = None
+            if is_prop:
+                getter_var = self._make_temp_var("prop_dunder_getter", call)
+                prop_getter_ctx = state.get_variable(scope, context, getter_var)
+                solver.add_constraint(
+                    scope,
+                    context,
+                    CallConstraint(
+                        callee=getter_var,
+                        args=(),
+                        kwargs=(),
+                        target=call.target,
+                        call_site=call.call_site,
+                    ),
+                )
 
             def sync_bind() -> None:
                 if is_cm:
@@ -942,7 +958,7 @@ class _PrimitiveBuiltinsMixin:
 
                 for i_obj in state.get_points_to(inst_ctx):
                     if isinstance(i_obj, ConstantObject) and i_obj.value is None:
-                        bound_obj: "AbstractObject" = raw_fn
+                        bound_obj: "AbstractObject" = recv if is_prop else raw_fn
                     elif isinstance(i_obj, InstanceObject):
                         bound_obj = MethodObject(
                             recv.context,
@@ -952,6 +968,15 @@ class _PrimitiveBuiltinsMixin:
                             i_obj.class_obj,
                             i_obj,
                         )
+                        if is_prop and prop_getter_ctx is not None:
+                            if bound_obj not in emitted:
+                                emitted.add(bound_obj)
+                                solver.handle_new_points_to(
+                                    prop_getter_ctx,
+                                    scope,
+                                    PointsToSet.singleton(bound_obj, arena=state.arena),
+                                )
+                            continue
                     elif isinstance(i_obj, ClassObject):
                         bound_obj = MethodObject(
                             recv.context,

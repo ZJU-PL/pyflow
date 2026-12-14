@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, TYPE_CHECKING
+from typing import Any, Set, Tuple, TYPE_CHECKING
 
 
 from ...constraints import (
@@ -14,12 +14,14 @@ from ...constraints import (
     StoreConstraint,
 )
 from ...context import CallSite, Ctx
-from ...heap_model import Field, attr, is_dunder_name
+from ...heap_model import Field, attr, dict_keys, elem, elem_only, is_dunder_name, key
 from ...object import (
     AllocKind,
     AllocSite,
     BuiltinMethodObject,
     ClassObject,
+    ConstantObject,
+    DictObject,
     DictViewObject,
     InstanceObject,
     MethodObject,
@@ -533,6 +535,87 @@ class _InstanceAttributeOpsMixin:
                 "attr_self",
                 call_site,
                 f"{get_attr_token()}@{stable_token(base_obj)}",
+            )
+
+        if attr_name == "__dict__":
+            seen_dicts: Set[DictObject] = set()
+            wired_dict_keys: Set[Tuple[DictObject, str]] = set()
+            wired_views: Set[Any] = set()
+
+            def sync_dunder_dict() -> None:
+                for src_obj in state.get_points_to(source_ctx):
+                    if isinstance(src_obj, DictViewObject):
+                        if src_obj in wired_views:
+                            continue
+                        wired_views.add(src_obj)
+                        dyn_writer = state.activate_dynamic_attr_writer(scope, context, base_obj)
+                        state._add_var_points_flow(
+                            state.raw_field(scope, context, src_obj.instance, elem()),
+                            dyn_writer,
+                        )
+                        state._add_var_points_flow(
+                            state.raw_field(
+                                scope, context, src_obj.instance, self._DYNAMIC_ATTR_FIELD
+                            ),
+                            dyn_writer,
+                        )
+                        state.register_dynamic_attr_wildcard_reader(src_obj.instance, dyn_writer)
+                        continue
+                    if not isinstance(src_obj, DictObject):
+                        continue
+                    if src_obj not in seen_dicts:
+                        seen_dicts.add(src_obj)
+                        keys_ctx = state.raw_field(scope, context, src_obj, dict_keys())
+
+                        def copy_dict_keys(
+                            d_obj: DictObject = src_obj, kc: "Ctx[Any]" = keys_ctx
+                        ) -> None:
+                            for k_obj in state.get_points_to(kc):
+                                if not isinstance(k_obj, ConstantObject) or not isinstance(
+                                    k_obj.value, str
+                                ):
+                                    continue
+                                edge_id = (d_obj, k_obj.value)
+                                if edge_id in wired_dict_keys:
+                                    continue
+                                wired_dict_keys.add(edge_id)
+                                src_kf = state.raw_field(scope, context, d_obj, key(k_obj.value))
+                                dst_af = state.raw_field(
+                                    scope, context, base_obj, attr(k_obj.value)
+                                )
+                                state._add_var_points_flow(src_kf, dst_af)
+                                if not is_dunder_name(k_obj.value):
+                                    state.register_named_attr_writer(base_obj, dst_af)
+
+                        state.dependencies.subscribe(
+                            ("instance-dict-keys", scope, context, base_obj, src_obj, call_site),
+                            (keys_ctx,),
+                            copy_dict_keys,
+                            run_initial=True,
+                        )
+                    unk_field = (
+                        elem_only() if src_obj in state._precise_container_objects else elem()
+                    )
+                    unk_ctx = state.raw_field(scope, context, src_obj, unk_field)
+
+                    def sync_unknown(uc: "Ctx[Any]" = unk_ctx) -> None:
+                        if not state.get_points_to(uc):
+                            return
+                        dyn_writer = state.activate_dynamic_attr_writer(scope, context, base_obj)
+                        state._add_var_points_flow(uc, dyn_writer)
+
+                    state.dependencies.subscribe(
+                        ("instance-dict-unk", scope, context, base_obj, src_obj, call_site),
+                        (unk_ctx,),
+                        sync_unknown,
+                        run_initial=True,
+                    )
+
+            state.dependencies.subscribe(
+                ("instance-dict-assign", scope, context, base_obj, source_ctx, call_site),
+                (source_ctx,),
+                sync_dunder_dict,
+                run_initial=True,
             )
 
         # Keep the ordinary instance write unless a data descriptor is known on

@@ -147,6 +147,30 @@ class BaseResolutionProcessor(Processor):
                 solver.state.record_effective_base_sequence(owner, constraint.position, ())
                 continue
 
+            origin_ctx = solver.state.raw_field(scope, scope.context, base_obj, attr("__origin__"))
+
+            def apply_origin(oc=origin_ctx) -> None:
+                for origin_obj in solver.state.get_points_to(oc):
+                    if isinstance(origin_obj, ClassObject):
+                        solver.state.record_effective_base_sequence(
+                            owner,
+                            constraint.position,
+                            (TypeRef.user(origin_obj),),
+                        )
+                    elif self._is_builtin_type(origin_obj):
+                        solver.state.record_effective_base_sequence(
+                            owner,
+                            constraint.position,
+                            (solver.state.types.ref(origin_obj),),
+                        )
+
+            solver.state.dependencies.subscribe(
+                ("base-origin", owner, constraint.position, origin_ctx),
+                (origin_ctx,),
+                apply_origin,
+                run_initial=True,
+            )
+
             call_key = (owner, constraint.position, base_obj)
             if call_key in self._scheduled_calls:
                 continue

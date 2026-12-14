@@ -7025,3 +7025,77 @@ out_list_second = list(seq)[1]
     assert {ce for _, ce in results["fifo"].call_edges()} == {
         ce for _, ce in results["lifo"].call_edges()
     }
+
+
+def test_wave25_dunder_dict_assign_property_get_metaclass_super_and_pep695_base():
+    """Wave-25 soundness: __dict__ reassignment, property.__get__, metaclass super setattr/delattr, and PEP 695 base aliases."""
+    source = """
+class TagA: pass
+class TagB: pass
+
+class DictAssignBox:
+    def __init__(self):
+        self.x = TagB()
+
+dab = DictAssignBox()
+dab.__dict__ = {"x": TagA()}
+out_dict_assign = dab.x
+
+class PropHolder:
+    def __init__(self, v):
+        self._v = v
+
+    @property
+    def val(self):
+        return self._v
+
+out_prop_get = PropHolder.val.__get__(PropHolder(TagA()), PropHolder)
+
+class Meta(type):
+    def __setattr__(cls, name, val):
+        super().__setattr__("stored", val)
+
+    def __delattr__(cls, name):
+        super().__setattr__("cleared", TagA())
+
+class Target(metaclass=Meta):
+    cleared = TagB()
+
+Target.dyn = TagA()
+out_meta_setattr = Target.stored
+del Target.cleared
+out_meta_delattr = Target.cleared
+
+class GenericBox[T]:
+    def __init__(self, v: T):
+        self.v = v
+
+type IntBox = GenericBox[int]
+AliasBase = IntBox.__value__
+
+class SubBox(AliasBase):
+    pass
+
+out_pep695_sub = SubBox(TagA()).v
+"""
+    results = {
+        policy: PointerAnalysis(source, k=1, worklist_policy=policy).run()
+        for policy in ("fifo", "lifo")
+    }
+    expected_vars = (
+        "out_dict_assign",
+        "out_prop_get",
+        "out_meta_setattr",
+        "out_meta_delattr",
+        "out_pep695_sub",
+    )
+    for policy, res in results.items():
+        for var in expected_vars:
+            assert any("TagA()" in o for o in res.points_to(var)), (policy, var, res.points_to(var))
+
+    assert results["fifo"].complete == results["lifo"].complete
+    for var in expected_vars:
+        assert _points(results["fifo"], var) == _points(results["lifo"], var)
+    assert {ce for _, ce in results["fifo"].call_edges()} == {
+        ce for _, ce in results["lifo"].call_edges()
+    }
