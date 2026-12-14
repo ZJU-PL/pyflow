@@ -42,7 +42,7 @@ from ..variable import Variable, VariableKind
 logger = logging.getLogger(__name__)
 
 
-class _SolverCallsAndNativeMixin:
+class _CallEffectsMixin:
     """Call constraint dispatch, native return effects, and special-call hooks."""
 
     _SOLVER_SPECIAL_FUNCTION_HANDLERS = {
@@ -144,6 +144,7 @@ class _SolverCallsAndNativeMixin:
                 )
             return False
 
+        self.solver._mark_call_resolved(scope, c, pts)
         changed = False
         for callee_obj in pts:
             self.state.record_semantic_event(
@@ -162,7 +163,11 @@ class _SolverCallsAndNativeMixin:
             # logger.info(f"Handling function call: {c.call_site} -> {callee_obj.alloc_site.stmt}\n    {type(callee_obj)} {type(callee_obj.alloc_site.stmt)}")
             if isinstance(callee_obj, NativeObject):
                 changed = self._handle_native_call(scope, context, c, callee_obj)
-            elif self.processor.handle_call(self, variable, scope, c, callee_obj):
+            elif self.processor.handle_call(self.solver, variable, scope, c, callee_obj):
+                changed = True
+            elif self.solver._custom_processor and self.handle_call(
+                self.solver, variable, scope, c, callee_obj
+            ):
                 changed = True
             else:
                 self._unknown_tracker.record(
@@ -227,12 +232,12 @@ class _SolverCallsAndNativeMixin:
         if qualname == "sys.exception":
             self.state._add_var_points_flow(caught_ctx, target_ctx)
             self.state._add_var_points_flow(active_ctx, target_ctx)
-            self.handle_new_points_to(target_ctx, scope, none_pts)
+            self.solver.handle_new_points_to(target_ctx, scope, none_pts)
             return True
 
         tup_obj = TupleObject(context, AllocSite(call.call_site.statement, AllocKind.TUPLE))
         self.state._precise_container_objects.add(tup_obj)
-        self.handle_new_points_to(
+        self.solver.handle_new_points_to(
             target_ctx, scope, PointsToSet.singleton(tup_obj, arena=self.state.arena)
         )
         k0 = self.state.raw_field(scope, context, tup_obj, key(0))
@@ -240,7 +245,7 @@ class _SolverCallsAndNativeMixin:
         k2 = self.state.raw_field(scope, context, tup_obj, key(2))
         all_elem = self.state.raw_field(scope, context, tup_obj, elem())
         for slot in (k0, k1, k2, all_elem):
-            self.handle_new_points_to(slot, scope, none_pts)
+            self.solver.handle_new_points_to(slot, scope, none_pts)
         for exc_ctx in (caught_ctx, active_ctx):
             self.state._add_var_points_flow(exc_ctx, k1)
             self.state._add_var_points_flow(exc_ctx, all_elem)
@@ -254,8 +259,8 @@ class _SolverCallsAndNativeMixin:
             ]
             if types:
                 pts = PointsToSet.from_objects(types, arena=self.state.arena)
-                self.handle_new_points_to(k0, scope, pts)
-                self.handle_new_points_to(all_elem, scope, pts)
+                self.solver.handle_new_points_to(k0, scope, pts)
+                self.solver.handle_new_points_to(all_elem, scope, pts)
 
         self.state.dependencies.subscribe(
             ("sys-exc-info-types", scope, context, call, tup_obj),
@@ -294,11 +299,12 @@ class _SolverCallsAndNativeMixin:
         if sig_cls is None or param_cls is None:
             return False
 
-        call_service = next(
+        call_service = getattr(self, "call_service", None) or next(
             (
-                p
+                getattr(p, "call_service", p)
                 for p in getattr(self.processor, "processors", ())
                 if hasattr(p, "_materialize_default")
+                or hasattr(getattr(p, "call_service", None), "_materialize_default")
             ),
             None,
         )
@@ -308,10 +314,10 @@ class _SolverCallsAndNativeMixin:
         )
         params_dict = DictObject(context, AllocSite(call.call_site.statement, AllocKind.DICT))
         self.state._precise_container_objects.add(params_dict)
-        self.handle_new_points_to(
+        self.solver.handle_new_points_to(
             target_ctx, scope, PointsToSet.singleton(sig_obj, arena=self.state.arena)
         )
-        self.handle_new_points_to(
+        self.solver.handle_new_points_to(
             self.state.raw_field(scope, context, sig_obj, attr("parameters")),
             scope,
             PointsToSet.singleton(params_dict, arena=self.state.arena),
@@ -368,19 +374,19 @@ class _SolverCallsAndNativeMixin:
                         param_name,
                     )
                     name_pts = PointsToSet.singleton(name_const, arena=self.state.arena)
-                    self.handle_new_points_to(
+                    self.solver.handle_new_points_to(
                         self.state.raw_field(scope, context, p_obj, attr("name")),
                         scope,
                         name_pts,
                     )
-                    self.handle_new_points_to(dict_keys_field, scope, name_pts)
+                    self.solver.handle_new_points_to(dict_keys_field, scope, name_pts)
                     p_pts = PointsToSet.singleton(p_obj, arena=self.state.arena)
-                    self.handle_new_points_to(
+                    self.solver.handle_new_points_to(
                         self.state.raw_field(scope, context, params_dict, key(param_name)),
                         scope,
                         p_pts,
                     )
-                    self.handle_new_points_to(dict_elem, scope, p_pts)
+                    self.solver.handle_new_points_to(dict_elem, scope, p_pts)
 
                 p_default = self.state.raw_field(scope, context, p_obj, attr("default"))
                 if (
@@ -544,7 +550,7 @@ class _SolverCallsAndNativeMixin:
                 )
 
             def install_copy_hook(obj: "InstanceObject") -> None:
-                self._install_optional_object_method_call(
+                self.classes._install_optional_object_method_call(
                     scope,
                     context,
                     owner=obj,
@@ -569,7 +575,7 @@ class _SolverCallsAndNativeMixin:
                 f"$pickle_proto@{call.call_site.short_id()}", VariableKind.TEMPORARY
             )
             proto_ctx = self.state.get_variable(scope, context, proto_var)
-            self.handle_new_points_to(
+            self.solver.handle_new_points_to(
                 proto_ctx,
                 scope,
                 PointsToSet.singleton(
@@ -588,7 +594,7 @@ class _SolverCallsAndNativeMixin:
                     ("__reduce__", lambda _c: ()),
                     ("__reduce_ex__", lambda _c, pv=proto_var: (pv,)),
                 ):
-                    self._install_optional_object_method_call(
+                    self.classes._install_optional_object_method_call(
                         scope,
                         context,
                         owner=obj,
@@ -1035,7 +1041,7 @@ class _SolverCallsAndNativeMixin:
                     for recv_obj in cand_objs
                 ]
                 if bound_super_objects:
-                    self.handle_new_points_to(
+                    self.solver.handle_new_points_to(
                         target,
                         scope,
                         PointsToSet.from_objects(bound_super_objects, self.state.arena),
@@ -1059,7 +1065,7 @@ class _SolverCallsAndNativeMixin:
                 and call.target is not None
             ):
                 target = self.state.get_variable(scope, context, call.target)
-                self.handle_new_points_to(
+                self.solver.handle_new_points_to(
                     target, scope, PointsToSet.singleton(receiver, arena=self.state.arena)
                 )
                 return True
@@ -1147,9 +1153,9 @@ class _SolverCallsAndNativeMixin:
             builtin_obj, "builtin_name", None
         )
         if builtin_name in {"exec", "eval", "compile"}:
-            return self._handle_dynamic_code_builtin(scope, context, call, builtin_name)
+            return self.dynamic._handle_dynamic_code_builtin(scope, context, call, builtin_name)
         if builtin_name == "type" and len(call.args) >= 3:
-            return self._handle_dynamic_type_call(scope, context, call)
+            return self.dynamic._handle_dynamic_type_call(scope, context, call)
         if builtin_name in {"getattr", "setattr", "delattr", "hasattr"} and len(call.args) >= 2:
             name_ctx = self.state.get_variable(scope, context, call.args[1])
             self.state.dependencies.subscribe(
@@ -1243,7 +1249,7 @@ class _SolverCallsAndNativeMixin:
             if self.context_selector:
                 alloc_context = self.context_selector.select_alloc_context(context, alloc_site, obj)
             instance = InstanceObject(alloc_context, alloc_site, obj)
-            self.handle_new_points_to(
+            self.solver.handle_new_points_to(
                 target, scope, PointsToSet.singleton(instance, arena=self.state.arena)
             )
 
@@ -1295,7 +1301,7 @@ class _SolverCallsAndNativeMixin:
                 ) or (isinstance(obj, BuiltinClassObject) and obj.builtin_name == "type")
                 if is_type_builtin and not in_dunder_new and not dispatched_dynamic:
                     dispatched_dynamic = True
-                    self._handle_dynamic_type_call(scope, context, shifted_call)
+                    self.dynamic._handle_dynamic_type_call(scope, context, shifted_call)
                 if (isinstance(obj, ClassObject) or in_dunder_new) and not emitted_marker:
                     emitted_marker = True
                     marker = TypeNewObject(
@@ -1303,7 +1309,7 @@ class _SolverCallsAndNativeMixin:
                         alloc_site=AllocSite(call.call_site.statement, AllocKind.CLASS),
                         namespace_ctx=self.state.get_variable(scope, context, call.args[3]),
                     )
-                    self.handle_new_points_to(
+                    self.solver.handle_new_points_to(
                         target, scope, PointsToSet.singleton(marker, arena=self.state.arena)
                     )
 
@@ -1317,7 +1323,7 @@ class _SolverCallsAndNativeMixin:
             context=context,
             alloc_site=AllocSite(call.call_site.statement, AllocKind.CLASS),
         )
-        self.handle_new_points_to(
+        self.solver.handle_new_points_to(
             target, scope, PointsToSet.singleton(marker, arena=self.state.arena)
         )
         return True

@@ -58,15 +58,9 @@ from ..state import PointerAnalysisState
 from ..unknown_tracker import UnknownKind, UnknownTracker
 from ..variable import Variable, VariableFactory, VariableKind
 
-from .guards import _SolverGuardsMixin
-from .allocations import _SolverAllocationsMixin
-from .class_construction import _SolverClassConstructionMixin
 from .modules import _SolverModulesMixin
-from .fields import _SolverFieldsMixin
-from .calls_and_native import _SolverCallsAndNativeMixin
-from .dataclasses import _SolverDataclassesMixin
-from .instantiation_and_dynamic import _SolverInstantiationAndDynamicMixin
 from .query import SolverQuery
+from ..propagators.base import PropagatorChain, build_default_propagators
 
 logger = logging.getLogger(__name__)
 
@@ -107,17 +101,8 @@ _INTERNAL_CALL_PREFIXES = (
 )
 
 
-class PointerSolver(
-    _SolverGuardsMixin,
-    _SolverAllocationsMixin,
-    _SolverClassConstructionMixin,
-    _SolverModulesMixin,
-    _SolverFieldsMixin,
-    _SolverCallsAndNativeMixin,
-    _SolverDataclassesMixin,
-    _SolverInstantiationAndDynamicMixin,
-):
-    """Compute a fixed point over constraints and pointer-flow edges."""
+class PointerSolver(_SolverModulesMixin):
+    """Minimal k-CFA fixpoint kernel coordinating constraints, PFG, and semantic propagators."""
 
     BUILTIN_FUNCTIONS = [
         "iter",
@@ -578,6 +563,109 @@ class PointerSolver(
         self._fallback_rules: Dict[int, list] = defaultdict(list)
         self._scheduled_fallbacks: Set[Tuple[int, Any]] = set()
         self._flushed_fallbacks: Set[Tuple[int, Any]] = set()
+        self._attr_base_names_cache: Dict[str, Set[str]] = {}
+        self._attr_base_cursors: Dict[Any, int] = {LoadConstraint: 0, AttrReadConstraint: 0}
+        self._unresolved_calls: Set[Tuple[Any, Any]] = set()
+        self._call_index_cursor: int = 0
+        self._resolved_callable_sites: Set[str] = set()
+        self._unresolved_subscripts: Set[Tuple[Any, Any]] = set()
+        self._subscript_index_cursor: int = 0
+        self._dead_derived_by_source: Dict[Any, Set[Tuple[Any, Any]]] = defaultdict(set)
+        self._dead_derived_attr_cursor: int = 0
+        self._dead_derived_copy_cursor: int = 0
+        self._dead_derived_def_cursor: int = 0
+        self._init_propagators()
+
+    def _init_propagators(self) -> None:
+        if isinstance(self.processor, PropagatorChain):
+            self._custom_processor = False
+            self._kernel_chain = self.processor
+        else:
+            self._custom_processor = True
+            self._kernel_chain = build_default_propagators(
+                index_sensitive=self.config.index_sensitive
+            )
+        self._kernel_chain.attach(self)
+        self.attributes = self._kernel_chain.attributes
+        self.classes = self._kernel_chain.classes
+        self.containers = self._kernel_chain.containers
+        self.calls = self._kernel_chain.calls
+        self.dynamic = self._kernel_chain.dynamic
+
+    # Thin compatibility delegates for tests/internal cross-calls.
+    def _apply_alloc(self, scope: "Scope", context: "AbstractContext", c: "AllocConstraint"):
+        return self.dynamic._apply_alloc(scope, context, c)
+
+    def _apply_load(self, scope: "Scope", variable: "Ctx", c: "LoadConstraint", pts: "PointsToSet"):
+        return self.attributes._apply_load(scope, variable, c, pts)
+
+    def _apply_store(
+        self, scope: "Scope", variable: "Ctx", c: "StoreConstraint", pts: "PointsToSet"
+    ):
+        return self.attributes._apply_store(scope, variable, c, pts)
+
+    def _apply_call(
+        self,
+        scope: "Scope",
+        variable: "Ctx",
+        c: "CallConstraint",
+        pts: "PointsToSet",
+        *,
+        allow_empty_guard_args: bool = False,
+    ) -> bool:
+        return self.calls._apply_call(
+            scope, variable, c, pts, allow_empty_guard_args=allow_empty_guard_args
+        )
+
+    def _apply_guard_narrow(self, scope, context, c):
+        return self.dynamic._apply_guard_narrow(scope, context, c)
+
+    def _apply_inheritance(self, scope, variable, c, pts):
+        return self.classes._apply_inheritance(scope, variable, c, pts)
+
+    def _handle_builtin_call(self, scope, context, call, callee_obj):
+        return self.calls._handle_builtin_call(scope, context, call, callee_obj)
+
+    def _handle_native_call(self, scope, context, call, native_obj):
+        return self.calls._handle_native_call(scope, context, call, native_obj)
+
+    def _handle_class_instantiation(self, scope, context, call, class_obj):
+        return self.classes._handle_class_instantiation(scope, context, call, class_obj)
+
+    def _handle_dynamic_type_call(self, scope, context, call, *, metaclass_obj=None):
+        return self.dynamic._handle_dynamic_type_call(
+            scope, context, call, metaclass_obj=metaclass_obj
+        )
+
+    def _install_optional_object_method_call(self, *args, **kwargs):
+        return self.classes._install_optional_object_method_call(*args, **kwargs)
+
+    def _schedule_optional_call(self, *args, **kwargs):
+        return self.classes._schedule_optional_call(*args, **kwargs)
+
+    def _is_enum_class(self, *args, **kwargs):
+        return self.classes._is_enum_class(*args, **kwargs)
+
+    def _is_dataclass_class(self, *args, **kwargs):
+        return self.classes._is_dataclass_class(*args, **kwargs)
+
+    def _is_namedtuple_class(self, *args, **kwargs):
+        return self.classes._is_namedtuple_class(*args, **kwargs)
+
+    def _dataclass_field_specs(self, *args, **kwargs):
+        return self.classes._dataclass_field_specs(*args, **kwargs)
+
+    def _enum_class_defines_new(self, *args, **kwargs):
+        return self.classes._enum_class_defines_new(*args, **kwargs)
+
+    def _install_enum_members(self, *args, **kwargs):
+        return self.classes._install_enum_members(*args, **kwargs)
+
+    def _subscribe_sys_modules(self, *args, **kwargs):
+        return self.dynamic._subscribe_sys_modules(*args, **kwargs)
+
+    def _flush_pending_sys_modules(self, *args, **kwargs):
+        return self.dynamic._flush_pending_sys_modules(*args, **kwargs)
 
     def register_post_fixpoint_check(self, check) -> None:
         self._post_fixpoint_checks.append(check)
@@ -615,6 +703,7 @@ class PointerSolver(
                 progressed
                 or not self.state._worklist.empty()
                 or self.state._static_constraints
+                or self.state._pending_call_activations
                 or self.state.dependencies.has_pending()
             ):
                 return True
@@ -713,104 +802,30 @@ class PointerSolver(
             self._synced_ssa_scopes.add(ir_stmt)
             for name, live_vars in self.ir_translator.get_ssa_live_variables(ir_stmt).items():
                 self.state.record_ssa_live_variables(ir_stmt, name, live_vars)
-        self.processor.handle_new_constraint(self, scope, constraint)
-
-        if isinstance(constraint, CopyConstraint):
-            self.state._static_constraints.append((scope, context, constraint))
-        elif isinstance(constraint, GuardNarrowConstraint):
-            self.state._static_constraints.append((scope, context, constraint))
-        elif isinstance(constraint, AllocConstraint):
-            self.state._static_constraints.append((scope, context, constraint))
-        elif isinstance(constraint, AwaitConstraint):
-            connect_awaitable_variable(
-                self,
-                scope,
-                context,
-                constraint.awaitable,
-                target=constraint.target,
-                site=constraint.site,
-                key_prefix="await-protocol",
-                allow_user_protocol=True,
-            )
+        if self._custom_processor:
+            handled = bool(self.processor.handle_new_constraint(self, scope, constraint))
         else:
-            if isinstance(constraint, LoadConstraint):
-                base = self.state.get_variable(scope, context, constraint.base)
-                self.state.constraints.add(scope, base, constraint)
-                # CRITICAL: If base already has objects, apply the constraint immediately
-                base_pts = self.state.get_points_to(base)
-                if len(base_pts) > 0:
-                    self._apply_load(scope, base, constraint, base_pts)
-            elif isinstance(constraint, StoreConstraint):
-                base = self.state.get_variable(scope, context, constraint.base)
-                self.state.constraints.add(scope, base, constraint)
-                # CRITICAL: If base already has objects, apply the constraint immediately
-                base_pts = self.state.get_points_to(base)
-                if len(base_pts) > 0:
-                    self._apply_store(scope, base, constraint, base_pts)
-            elif isinstance(constraint, CallConstraint):
-                callee = self.state.get_variable(scope, context, constraint.callee)
-                callee_pts = self.state.get_points_to(callee)
-                if callee_pts.is_empty():
-                    self.state.constraints.add(scope, callee, constraint)
-                else:
-                    # Lazy call activation: copy callee pts into a fresh temp var
-                    # so the call constraint is triggered via normal propagation.
-                    lazy_tok = stable_token(
-                        constraint.callee,
-                        constraint.args,
-                        constraint.kwargs,
-                        constraint.target,
-                        constraint.call_site,
-                        constraint.starred,
-                    )
-                    lazy_callee = self.variable_factory.make_variable(
-                        f"$call_lazy@{constraint.call_site.short_id()}@{constraint.callee.name}@{lazy_tok}",
-                        VariableKind.TEMPORARY,
-                    )
-                    lazy_ctx = self.state.get_variable(scope, context, lazy_callee)
-                    lazy_constraint = CallConstraint(
-                        callee=lazy_callee,
-                        args=constraint.args,
-                        kwargs=constraint.kwargs,
-                        target=constraint.target,
-                        call_site=constraint.call_site,
-                        starred=constraint.starred,
-                    )
-                    self.state.constraints.add(scope, lazy_ctx, lazy_constraint)
-                    self.state._static_constraints.append(
-                        (
-                            scope,
-                            context,
-                            CopyConstraint(source=constraint.callee, target=lazy_callee),
-                        )
-                    )
-            elif isinstance(constraint, InheritanceConstraint):
-                base = self.state.get_variable(scope, context, constraint.base)
-                self.state.constraints.add(scope, base, constraint)
-            elif isinstance(constraint, SemanticGapConstraint):
-                if constraint.target is not None:
-                    target = self.state.get_variable(scope, context, constraint.target)
-                    self.mark_semantic_incomplete(
-                        variables=(target,),
-                        kind=constraint.kind,
-                        message=constraint.message,
-                    )
-                else:
-                    self.mark_semantic_incomplete(
-                        scopes=(scope,),
-                        kind=constraint.kind,
-                        message=constraint.message,
-                    )
-            elif isinstance(constraint, ContainerPreciseConstraint):
+            handled = self.processor.dispatch_new_constraint(self, scope, context, constraint)
+        if handled:
+            return
+        if isinstance(constraint, (CopyConstraint, GuardNarrowConstraint, AllocConstraint)):
+            self.state._static_constraints.append((scope, context, constraint))
+        elif isinstance(constraint, SemanticGapConstraint):
+            if constraint.target is not None:
                 target = self.state.get_variable(scope, context, constraint.target)
-                self.state._precise_container_targets.add(target)
-                self.state.on_each_object(
-                    ("precise-container", scope, context, constraint),
-                    target,
-                    self.state._precise_container_objects.add,
-                    obj_types=(ListObject, TupleObject, DictObject),
-                    immediate=True,
+                self.mark_semantic_incomplete(
+                    variables=(target,),
+                    kind=constraint.kind,
+                    message=constraint.message,
                 )
+            else:
+                self.mark_semantic_incomplete(
+                    scopes=(scope,),
+                    kind=constraint.kind,
+                    message=constraint.message,
+                )
+        elif self._custom_processor:
+            self._kernel_chain.dispatch_new_constraint(self, scope, context, constraint)
 
     def solve_to_fixpoint(self) -> None:
         logger.info("Starting constraint solving")
@@ -838,6 +853,7 @@ class PointerSolver(
         self._fixpoint_complete = (
             self.state._worklist.empty()
             and not self.state._static_constraints
+            and not self.state._pending_call_activations
             and not self.state.dependencies.has_pending()
         )
         self.state._construction_inputs_sealed = self._fixpoint_complete
@@ -849,6 +865,9 @@ class PointerSolver(
             )
         self._record_empty_callees()
         self._record_unresolved_subscripts()
+        on_done = getattr(self.processor, "on_fixpoint_complete", None)
+        if callable(on_done):
+            on_done(self)
         for check in self._post_fixpoint_checks:
             check()
         self._complete = (
@@ -871,35 +890,72 @@ class PointerSolver(
         else:
             logger.warning(f"Stopped after solver budget at {self._iteration} iterations")
 
-    def _sites_with_callable_targets(self, constraints) -> Set[str]:
-        """Index call sites with a resolved callable in one constraint pass.
-
-        ``obj(...)`` on a non-callable value is re-dispatched through
-        ``$call@<site>``.  When the same call also has a real target (a
-        may-call of ``None`` and a decorator), the empty re-dispatch is not an
-        analysis gap.
-        """
-        sites = set()
+    def _record_callable_site_if_resolved(
+        self, scope: "Scope", constraint: "CallConstraint", pts: "PointsToSet"
+    ) -> None:
+        if pts.is_empty() or constraint.callee.name.startswith(("$call@", "$metaclass_call@")):
+            return
         arena = self.state.arena
         target_mask = arena.callable_target_mask
         if not target_mask:
-            return sites
-        for scope, constraint in constraints:
-            if (scope, constraint) in self._summarized_constraints:
+            return
+        pts_arena = pts.arena
+        mask = target_mask if pts_arena is arena else pts_arena.callable_target_mask
+        if (pts.objs_mask | pts.classmethods_mask | pts.instancemethods_mask) & mask:
+            self._resolved_callable_sites.add(str(constraint.call_site))
+
+    def _track_unresolved_call(self, scope: "Scope", constraint: "CallConstraint") -> None:
+        if (scope, constraint) in self._summarized_constraints:
+            return
+        if constraint.callee.name.startswith(_INTERNAL_CALL_PREFIXES):
+            return
+        self._unresolved_calls.add((scope, constraint))
+
+    def _mark_call_resolved(
+        self, scope: "Scope", constraint: "CallConstraint", pts: "PointsToSet"
+    ) -> None:
+        self._unresolved_calls.discard((scope, constraint))
+        self._record_callable_site_if_resolved(scope, constraint, pts)
+
+    def _sync_call_index(self) -> None:
+        items = self.state.constraints._by_type.get(CallConstraint, ())
+        total = len(items)
+        if self._call_index_cursor >= total:
+            return
+        for sc, c in items[self._call_index_cursor :]:
+            if (sc, c) in self._summarized_constraints:
                 continue
-            if not isinstance(constraint, CallConstraint):
-                continue
-            if constraint.callee.name.startswith(("$call@", "$metaclass_call@")):
-                continue
-            callee = self.state.get_variable(scope, scope.context, constraint.callee)
+            callee = self.state.get_variable(sc, sc.context, c.callee)
             pts = self.state.get_points_to(callee)
-            if pts.is_empty():
+            if not pts.is_empty():
+                self._mark_call_resolved(sc, c, pts)
+            else:
+                self._track_unresolved_call(sc, c)
+        self._call_index_cursor = total
+
+    def _track_unresolved_subscript(
+        self, scope: "Scope", constraint: "LoadSubscrConstraint"
+    ) -> None:
+        if (scope, constraint) not in self._summarized_constraints:
+            self._unresolved_subscripts.add((scope, constraint))
+
+    def _mark_subscript_resolved(self, scope: "Scope", constraint: "LoadSubscrConstraint") -> None:
+        self._unresolved_subscripts.discard((scope, constraint))
+
+    def _sync_subscript_index(self) -> None:
+        items = self.state.constraints._by_type.get(LoadSubscrConstraint, ())
+        total = len(items)
+        if self._subscript_index_cursor >= total:
+            return
+        for sc, c in items[self._subscript_index_cursor :]:
+            if (sc, c) in self._summarized_constraints:
                 continue
-            pts_arena = pts.arena
-            mask = target_mask if pts_arena is arena else pts_arena.callable_target_mask
-            if (pts.objs_mask | pts.classmethods_mask | pts.instancemethods_mask) & mask:
-                sites.add(str(constraint.call_site))
-        return sites
+            index_ctx = self.state.get_variable(sc, sc.context, c.index)
+            if self.state.get_points_to(index_ctx).is_empty():
+                self._unresolved_subscripts.add((sc, c))
+            else:
+                self._unresolved_subscripts.discard((sc, c))
+        self._subscript_index_cursor = total
 
     def _super_bound_variable_names(self) -> Set[str]:
         """Names of variables that hold objects produced by ``super()``."""
@@ -913,17 +969,21 @@ class PointerSolver(
         return names
 
     def _attribute_base_names(self) -> Dict[str, Set[str]]:
-        """Map each attribute-load target name to the names it is loaded from."""
-        bases: Dict[str, Set[str]] = {}
-        for _scope, constraint in self.state.constraints.all():
-            if not isinstance(constraint, (LoadConstraint, AttrReadConstraint)):
-                continue
-            target = getattr(constraint, "target", None)
-            base = getattr(constraint, "base", None)
-            if target is None or base is None:
-                continue
-            bases.setdefault(target.name, set()).add(base.name)
-        return bases
+        """Incrementally map each attribute-load target name to loaded base names."""
+        by_type = self.state.constraints._by_type
+        for cls in (LoadConstraint, AttrReadConstraint):
+            items = by_type.get(cls, ())
+            start = self._attr_base_cursors[cls]
+            if start < len(items):
+                cache = self._attr_base_names_cache
+                for _scope, constraint in items[start:]:
+                    target = getattr(constraint, "target", None)
+                    base = getattr(constraint, "base", None)
+                    if target is None or base is None:
+                        continue
+                    cache.setdefault(target.name, set()).add(base.name)
+                self._attr_base_cursors[cls] = len(items)
+        return self._attr_base_names_cache
 
     @staticmethod
     def _is_super_attribute_probe(
@@ -936,21 +996,40 @@ class PointerSolver(
         return bool(bases) and bool(bases & super_names)
 
     def _dead_guarded_derived_targets(
-        self, constraints: List[Tuple["Scope", "Constraint"]]
+        self, constraints: Optional[Any] = None
     ) -> Set[Tuple["Scope", "Variable"]]:
-        """Index variables populated by one-step attribute/copy from dead vars."""
+        """Incrementally index variables populated by one-step attribute/copy from dead vars."""
         dead_vars = self._dead_guarded_vars
         if not dead_vars:
             return set()
-        derived: Set[Tuple[Scope, Variable]] = set()
         get_var = self.state.get_variable
-        for sc, c in constraints:
-            if isinstance(c, AttrReadConstraint):
-                if get_var(sc, sc.context, c.base) in dead_vars:
-                    derived.add((sc, c.target))
-            elif isinstance(c, CopyConstraint):
-                if get_var(sc, sc.context, c.source) in dead_vars:
-                    derived.add((sc, c.target))
+        by_type = self.state.constraints._by_type
+        derived_by_source = self._dead_derived_by_source
+
+        attr_reads = by_type.get(AttrReadConstraint, ())
+        if self._dead_derived_attr_cursor < len(attr_reads):
+            for sc, c in attr_reads[self._dead_derived_attr_cursor :]:
+                derived_by_source[get_var(sc, sc.context, c.base)].add((sc, c.target))
+            self._dead_derived_attr_cursor = len(attr_reads)
+
+        copy_constraints = by_type.get(CopyConstraint, ())
+        if self._dead_derived_copy_cursor < len(copy_constraints):
+            for sc, c in copy_constraints[self._dead_derived_copy_cursor :]:
+                derived_by_source[get_var(sc, sc.context, c.source)].add((sc, c.target))
+            self._dead_derived_copy_cursor = len(copy_constraints)
+
+        defs = self.state._constraint_definitions
+        if self._dead_derived_def_cursor < len(defs):
+            for sc, _ctx, c in defs[self._dead_derived_def_cursor :]:
+                if isinstance(c, CopyConstraint):
+                    derived_by_source[get_var(sc, sc.context, c.source)].add((sc, c.target))
+            self._dead_derived_def_cursor = len(defs)
+
+        derived: Set[Tuple[Scope, Variable]] = set()
+        for dead_v in dead_vars:
+            targets = derived_by_source.get(dead_v)
+            if targets:
+                derived.update(targets)
         return derived
 
     def _is_guard_pruned_callee(
@@ -961,39 +1040,40 @@ class PointerSolver(
             return False
         if callee in self._dead_guarded_vars:
             return True
-        return (scope, constraint.callee) in self._dead_guarded_derived_targets(
-            self.state.constraints.all()
-        )
+        return (scope, constraint.callee) in self._dead_guarded_derived_targets()
 
     def _record_empty_callees(self) -> None:
         """Make unresolved calls fail-visible after the points-to fixpoint."""
-        seen = set()
-        super_names = self._super_bound_variable_names()
-        attribute_bases = self._attribute_base_names()
-        constraints = self.state.constraints.all()
-        dead_derived_targets = self._dead_guarded_derived_targets(constraints)
-        dead_guarded_vars = self._dead_guarded_vars
-        callable_sites = self._sites_with_callable_targets(constraints)
-        for scope, constraint in constraints:
+        self._sync_call_index()
+        if not self._unresolved_calls:
+            return
+        still_empty = []
+        for scope, constraint in tuple(self._unresolved_calls):
             if (scope, constraint) in self._summarized_constraints:
+                self._unresolved_calls.discard((scope, constraint))
                 continue
-            if not isinstance(constraint, CallConstraint):
-                continue
-            if constraint.callee.name.startswith(_INTERNAL_CALL_PREFIXES):
-                # These constraints probe optional protocol hooks.  An empty
-                # callee means the hook is absent, not that analysis failed.
-                continue
+            callee = self.state.get_variable(scope, scope.context, constraint.callee)
+            pts = self.state.get_points_to(callee)
+            if not pts.is_empty():
+                self._mark_call_resolved(scope, constraint, pts)
+            else:
+                still_empty.append((scope, constraint, callee))
+        if not still_empty:
+            return
+        super_names = self._super_bound_variable_names()
+        attribute_bases = self._attribute_base_names() if super_names else {}
+        dead_guarded_vars = self._dead_guarded_vars
+        dead_derived_targets = self._dead_guarded_derived_targets() if dead_guarded_vars else set()
+        callable_sites = self._resolved_callable_sites
+        seen = set()
+        for scope, constraint, callee in still_empty:
             if constraint.callee.name.startswith(("$call@", "$metaclass_call@")) and (
                 str(constraint.call_site) in callable_sites
             ):
                 continue
-            if self._is_super_attribute_probe(constraint, super_names, attribute_bases):
-                # ``super().attr`` walks the MRO; a builtin base (``dict``,
-                # ``type``, ``Exception``) has no Python-level attribute to
-                # find, which is not an analysis gap.
-                continue
-            callee = self.state.get_variable(scope, scope.context, constraint.callee)
-            if not self.state.get_points_to(callee).is_empty():
+            if super_names and self._is_super_attribute_probe(
+                constraint, super_names, attribute_bases
+            ):
                 continue
             if dead_guarded_vars and (
                 callee in dead_guarded_vars or (scope, constraint.callee) in dead_derived_targets
@@ -1020,20 +1100,17 @@ class PointerSolver(
             )
 
     def _record_unresolved_subscripts(self) -> None:
-        """Make subscripts with no resolvable index fail-visible.
-
-        ``LoadSubscrConstraint`` is only applied once the index has a
-        points-to set.  When the index stays empty (typically because an
-        unmodelled operation produced it) the read silently returned nothing;
-        report the affected target as incomplete instead.
-        """
-        for scope, constraint in self.state.constraints.all():
+        """Make subscripts with no resolvable index fail-visible incrementally."""
+        self._sync_subscript_index()
+        if not self._unresolved_subscripts:
+            return
+        for scope, constraint in tuple(self._unresolved_subscripts):
             if (scope, constraint) in self._summarized_constraints:
-                continue
-            if not isinstance(constraint, LoadSubscrConstraint):
+                self._unresolved_subscripts.discard((scope, constraint))
                 continue
             index = self.state.get_variable(scope, scope.context, constraint.index)
             if not self.state.get_points_to(index).is_empty():
+                self._unresolved_subscripts.discard((scope, constraint))
                 continue
             affected = ()
             if constraint.target is not None:
@@ -1053,6 +1130,7 @@ class PointerSolver(
         has_work = (
             not self.state._worklist.empty()
             or self.state._static_constraints
+            or self.state._pending_call_activations
             or self.state.dependencies.has_pending()
         )
         if not has_work and self._iteration < self.config.max_iterations:
@@ -1060,6 +1138,7 @@ class PointerSolver(
                 has_work = (
                     not self.state._worklist.empty()
                     or bool(self.state._static_constraints)
+                    or bool(self.state._pending_call_activations)
                     or self.state.dependencies.has_pending()
                 )
         if has_work and self._iteration < self.config.max_iterations:
@@ -1067,7 +1146,7 @@ class PointerSolver(
             if (
                 self.config.enable_cycle_elimination
                 and not self.state._static_constraints
-                and not self.state.dependencies.has_pending()
+                and not self.state._pending_call_activations
                 and pfg.should_eliminate_cycles(
                     min_edges=self.config.cycle_elimination_min_edges,
                     factor=self.config.cycle_elimination_factor,
@@ -1078,6 +1157,8 @@ class PointerSolver(
             available = []
             if self.state._static_constraints:
                 available.append("static")
+            if self.state._pending_call_activations:
+                available.append("activation")
             if self.state.dependencies.has_pending():
                 available.append("dependency")
             if not self.state._worklist.empty():
@@ -1090,6 +1171,10 @@ class PointerSolver(
             if selected == "static":
                 scope, ctx, constraint = self.state.pop_static_constraint()
                 return self._apply_static(scope, ctx, constraint)
+            if selected == "activation":
+                scope, callee_ctx, call_c, init_pts = self.state.pop_pending_call_activation()
+                self._apply_call(scope, callee_ctx, call_c, init_pts)
+                return self.state
             if selected == "dependency":
                 self.state.dependencies.run_next()
                 return self.state
@@ -1328,17 +1413,11 @@ class PointerSolver(
         self, scope: "Scope", variable: Ctx[Any], constraint: "Constraint", diff: "PointsToSet"
     ) -> bool:
         self._stats["constraints_applied"] += 1
-        self.processor.handle_constraint(self, variable, scope, constraint, diff)
-
-        # Here shoud add supports for Imports
-        if isinstance(constraint, LoadConstraint):
-            return self._apply_load(scope, variable, constraint, diff)
-        elif isinstance(constraint, StoreConstraint):
-            return self._apply_store(scope, variable, constraint, diff)
-        elif isinstance(constraint, CallConstraint):
-            return self._apply_call(scope, variable, constraint, diff)
-        elif isinstance(constraint, InheritanceConstraint):
-            return self._apply_inheritance(scope, variable, constraint, diff)
+        if self.processor.handle_constraint(self, variable, scope, constraint, diff):
+            return True
+        if self._custom_processor:
+            return self._kernel_chain.handle_constraint(self, variable, scope, constraint, diff)
+        return False
 
     def _apply_copy(self, scope: "Scope", context: "AbstractContext", c: "CopyConstraint"):
         """Apply copy constraint: target = source."""

@@ -32,7 +32,7 @@ _DEFINITE_EXCLUDABLE_BUILTIN_TYPES = frozenset(
 )
 
 
-class _SolverGuardsMixin:
+class _GuardsMixin:
     """Type-guard narrowing and callable/isinstance predicate helpers."""
 
     @staticmethod
@@ -436,7 +436,7 @@ class _SolverGuardsMixin:
                 batch.append(obj)
             if batch:
                 self._dead_guarded_vars.discard(tgt)
-                self.handle_new_points_to(
+                self.solver.handle_new_points_to(
                     tgt, scope, PointsToSet.from_objects(batch, arena=self.state.arena)
                 )
                 return True

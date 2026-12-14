@@ -44,7 +44,7 @@ from ..variable import Variable, VariableKind
 logger = logging.getLogger(__name__)
 
 
-class _SolverDataclassesMixin:
+class _DataclassesMixin:
     """Dataclass and typing.NamedTuple field synthesis, defaults, __post_init__, and conversions."""
 
     def _handle_dataclass_conversion(
@@ -72,7 +72,9 @@ class _SolverDataclassesMixin:
         obj = (DictObject if as_dict else TupleObject)(
             context, AllocSite(call.call_site.statement, alloc_kind)
         )
-        self.handle_new_points_to(target, scope, PointsToSet.singleton(obj, arena=self.state.arena))
+        self.solver.handle_new_points_to(
+            target, scope, PointsToSet.singleton(obj, arena=self.state.arena)
+        )
         self.state._precise_container_objects.add(obj)
 
         factory_list_var = None
@@ -154,8 +156,8 @@ class _SolverDataclassesMixin:
                             converted_nested[n_key] = nested_container
                             self.state._precise_container_objects.add(nested_container)
                         pts_nested = PointsToSet.singleton(nested_container, arena=self.state.arena)
-                        self.handle_new_points_to(tf, scope, pts_nested)
-                        self.handle_new_points_to(ef, scope, pts_nested)
+                        self.solver.handle_new_points_to(tf, scope, pts_nested)
+                        self.solver.handle_new_points_to(ef, scope, pts_nested)
                         populate_instance(nested_container, sub_obj)
 
                 self.state.dependencies.subscribe(
@@ -793,7 +795,7 @@ class _SolverDataclassesMixin:
                             kind=VariableKind.TEMPORARY,
                         )
                         callee_ctx = state.get_variable(target_scope, call_ctx, callee_var)
-                        self.handle_new_points_to(
+                        self.solver.handle_new_points_to(
                             callee_ctx,
                             target_scope,
                             PointsToSet.singleton(factory, arena=state.arena),
@@ -1004,7 +1006,7 @@ class _SolverDataclassesMixin:
                         kind=VariableKind.TEMPORARY,
                     )
                     callee_ctx = self.state.get_variable(instance_scope, instance_ctx, callee)
-                    self.handle_new_points_to(
+                    self.solver.handle_new_points_to(
                         callee_ctx,
                         instance_scope,
                         PointsToSet.singleton(bound, arena=self.state.arena),
@@ -1102,7 +1104,7 @@ class _SolverDataclassesMixin:
                         target_scope=instance_scope,
                     )
                     if defaults is not None:
-                        self.handle_new_points_to(temp_ctx, instance_scope, defaults)
+                        self.solver.handle_new_points_to(temp_ctx, instance_scope, defaults)
                     else:
                         default_owner = spec.get("owner", class_obj)
                         class_scope = self.state.get_internal_scope(default_owner)
@@ -1147,7 +1149,9 @@ class _SolverDataclassesMixin:
                                     on_field_change=_fill_initvar,
                                 )
                                 if values is not None:
-                                    self.handle_new_points_to(target_ctx, instance_scope, values)
+                                    self.solver.handle_new_points_to(
+                                        target_ctx, instance_scope, values
+                                    )
 
                             return _fill_initvar
 
@@ -1261,7 +1265,7 @@ class _SolverDataclassesMixin:
                         kind=VariableKind.TEMPORARY,
                     )
                     temp_ctx = self.state.get_variable(instance_scope, instance_ctx, temp)
-                    self.handle_new_points_to(temp_ctx, instance_scope, defaults)
+                    self.solver.handle_new_points_to(temp_ctx, instance_scope, defaults)
                     self.state._add_var_points_flow(temp_ctx, target_field_ctx)
 
                 return _fill_default

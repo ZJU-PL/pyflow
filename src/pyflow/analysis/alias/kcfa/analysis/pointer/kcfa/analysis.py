@@ -84,7 +84,8 @@ class PointerAnalysis(AnalysisDriver):
         self.class_hierarchy = ClassHierarchyManager()
         self.builtin_manager = BuiltinSummaryManager(self.kcfa_config)
 
-        normal_call_service = PythonCallService()
+        from .propagators import build_default_propagators
+
         self.solver = PointerSolver(
             state=self.state,
             config=self.kcfa_config,
@@ -93,16 +94,7 @@ class PointerAnalysis(AnalysisDriver):
             class_hierarchy=self.class_hierarchy,
             builtin_manager=self.builtin_manager,
             debug_monitor=self.debug_monitor,
-            processor=ComposeProcessor(
-                [
-                    GeneratorProcessor(normal_call_service),
-                    AttributeResolver(),
-                    BaseResolutionProcessor(),
-                    normal_call_service,
-                    ContainerProcessor(index_sensitive=self.kcfa_config.index_sensitive),
-                    SuperResolveProcessor(),
-                ]
-            ),
+            processor=build_default_propagators(index_sensitive=self.kcfa_config.index_sensitive),
         )
 
     def analyze(self, entry_scope: IRScope, prev_results: Dict[str, Any]) -> "AnalysisResult":

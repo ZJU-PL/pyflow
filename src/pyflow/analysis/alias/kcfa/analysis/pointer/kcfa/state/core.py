@@ -178,6 +178,7 @@ class PointerAnalysisState(
         self._static_policy = worklist_policy
         self._static_random = random.Random(worklist_seed + 1)
         self._static_constraints: Deque[Tuple["Scope", "AbstractContext", "Constraint"]] = deque()
+        self._pending_call_activations: Deque[Tuple["Scope", Ctx[Any], Any, PointsToSet]] = deque()
         self._constraint_definitions = self.facts.get_or_create_seq(
             "constraint_definitions",
             dedup=True,
@@ -217,16 +218,23 @@ class PointerAnalysisState(
     def _resolve_pfg_node(self, node: PointerFlowNode) -> PointerFlowNode:
         return self._pointer_flow_graph.get_representative(node)
 
+    def _pop_deque(self, queue: Deque[Any]):
+        if self._static_policy == "fifo":
+            return queue.popleft()
+        if self._static_policy == "lifo":
+            return queue.pop()
+        index = self._static_random.randrange(len(queue))
+        item = queue[index]
+        del queue[index]
+        return item
+
     def pop_static_constraint(self):
         """Pop a pending static constraint using the configured schedule."""
-        if self._static_policy == "fifo":
-            return self._static_constraints.popleft()
-        if self._static_policy == "lifo":
-            return self._static_constraints.pop()
-        index = self._static_random.randrange(len(self._static_constraints))
-        item = self._static_constraints[index]
-        del self._static_constraints[index]
-        return item
+        return self._pop_deque(self._static_constraints)
+
+    def pop_pending_call_activation(self):
+        """Pop a direct call-constraint activation using the configured schedule."""
+        return self._pop_deque(self._pending_call_activations)
 
     def record_ssa_live_variables(
         self, ir_scope: Any, name: str, live_vars: Iterable[Variable]

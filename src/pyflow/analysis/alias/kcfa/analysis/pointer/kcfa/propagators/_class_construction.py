@@ -56,7 +56,7 @@ from ..variable import Variable, VariableKind
 logger = logging.getLogger(__name__)
 
 
-class _SolverClassConstructionMixin:
+class _ClassConstructionMixin:
     """Class allocation, enum members, slots, metaclass/owner hooks, and class namespaces."""
 
     def _alloc_class(
@@ -231,7 +231,7 @@ class _SolverClassConstructionMixin:
             class_scope = self.state.get_internal_scope(class_obj)
             if class_scope is not None:
                 self._install_enum_members(class_obj, class_scope, class_scope.context)
-        self.handle_new_points_to(target, scope, pts)
+        self.solver.handle_new_points_to(target, scope, pts)
 
     def _watch_enum_bases(
         self,
@@ -417,7 +417,7 @@ class _SolverClassConstructionMixin:
             value_field = state.get_field(class_scope, class_context, member, attr("_value_"))
             member_fields.append(class_field)
             if values:
-                self.handle_new_points_to(
+                self.solver.handle_new_points_to(
                     value_field,
                     class_scope,
                     PointsToSet.from_objects(values, arena=state.arena),
@@ -440,7 +440,7 @@ class _SolverClassConstructionMixin:
                     if obj != member
                 ]
                 if objs:
-                    self.handle_new_points_to(
+                    self.solver.handle_new_points_to(
                         value_field,
                         class_scope,
                         PointsToSet.from_objects(objs, arena=state.arena),
@@ -469,24 +469,24 @@ class _SolverClassConstructionMixin:
                 ),
                 name,
             )
-            self.handle_new_points_to(
+            self.solver.handle_new_points_to(
                 name_field,
                 class_scope,
                 PointsToSet.singleton(name_obj, state.arena),
             )
             self._enum_member_names[class_obj].add(name)
             member_pts = PointsToSet.singleton(member, state.arena)
-            self.handle_new_points_to(
+            self.solver.handle_new_points_to(
                 class_field,
                 class_scope,
                 member_pts,
             )
-            self.handle_new_points_to(
+            self.solver.handle_new_points_to(
                 state.raw_field(class_scope, class_context, class_obj, key(name)),
                 class_scope,
                 member_pts,
             )
-            self.handle_new_points_to(
+            self.solver.handle_new_points_to(
                 state.raw_field(class_scope, class_context, class_obj, elem()),
                 class_scope,
                 member_pts,
@@ -566,7 +566,7 @@ class _SolverClassConstructionMixin:
         )
         callee_var = Variable(name=f"$enum_init@{token}", kind=VariableKind.TEMPORARY)
         callee_ctx = self.state.get_variable(class_scope, class_context, callee_var)
-        self.handle_new_points_to(
+        self.solver.handle_new_points_to(
             callee_ctx, class_scope, PointsToSet.singleton(method_obj, arena=self.state.arena)
         )
         value_var = Variable(name=f"$enum_value@{token}", kind=VariableKind.TEMPORARY)
@@ -715,7 +715,7 @@ class _SolverClassConstructionMixin:
             field_ctx = self.state.raw_field(scope, context, class_obj, field)
             self.state.mark_field_presence(class_obj, field, must_exist=True)
             self.state.obj_scope[descriptor] = scope
-            self.handle_new_points_to(
+            self.solver.handle_new_points_to(
                 field_ctx, scope, PointsToSet.singleton(descriptor, arena=self.state.arena)
             )
 
@@ -911,7 +911,7 @@ class _SolverClassConstructionMixin:
                 if any(isinstance(obj, TypeNewObject) for obj in points):
                     if class_obj not in self._published_type_new:
                         self._published_type_new.add(class_obj)
-                        self.handle_new_points_to(
+                        self.solver.handle_new_points_to(
                             result_ctx,
                             scope,
                             PointsToSet.singleton(class_obj, arena=self.state.arena),
@@ -1076,7 +1076,15 @@ class _SolverClassConstructionMixin:
             kind=VariableKind.TEMPORARY,
         )
         method_ctx = self.state.get_variable(scope, context, method_var)
-        if not self.processor.handle_field_read(self, scope, context, owner, field, method_var):
+        if not (
+            self.processor.handle_field_read(self.solver, scope, context, owner, field, method_var)
+            or (
+                self.solver._custom_processor
+                and self.attributes.handle_field_read(
+                    self.solver, scope, context, owner, field, method_var
+                )
+            )
+        ):
             owner_scope = self.state.get_internal_scope(owner) or scope
             raw = self.state.raw_field(owner_scope, owner.context, owner, field)
             self.state._add_var_points_flow(raw, method_ctx)
@@ -1112,7 +1120,7 @@ class _SolverClassConstructionMixin:
                 kind=VariableKind.TEMPORARY,
             )
             isolated_ctx = self.state.get_variable(scope, context, isolated)
-            self.handle_new_points_to(
+            self.solver.handle_new_points_to(
                 isolated_ctx, scope, PointsToSet.singleton(callee, arena=self.state.arena)
             )
             self.add_constraint(
@@ -1139,7 +1147,7 @@ class _SolverClassConstructionMixin:
             kind=VariableKind.TEMPORARY,
         )
         ctx_var = self.state.get_variable(scope, context, variable)
-        self.handle_new_points_to(
+        self.solver.handle_new_points_to(
             ctx_var, scope, PointsToSet.singleton(class_obj, arena=self.state.arena)
         )
         self._class_object_variables[key_] = variable
@@ -1238,7 +1246,7 @@ class _SolverClassConstructionMixin:
             kind=VariableKind.TEMPORARY,
         )
         callee_ctx = self.state.get_variable(scope, context, callee_var)
-        self.handle_new_points_to(
+        self.solver.handle_new_points_to(
             callee_ctx, scope, PointsToSet.singleton(metaclass_obj, arena=self.state.arena)
         )
         self.add_constraint(

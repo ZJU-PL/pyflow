@@ -316,15 +316,7 @@ def solve_dependency_scc(
     empty_context: "AbstractContext",
 ) -> Dict[IRModule, ModuleSummary]:
     """Solve one non-entry dependency SCC in isolation and return its summaries."""
-    from .processor import (
-        AttributeResolver,
-        BaseResolutionProcessor,
-        ComposeProcessor,
-        ContainerProcessor,
-        GeneratorProcessor,
-        PythonCallService,
-        SuperResolveProcessor,
-    )
+    from .propagators import build_default_propagators
     from .solver import PointerSolver
 
     parent_config = parent_solver.config
@@ -348,17 +340,7 @@ def solve_dependency_scc(
     sub_state._pointer_flow_graph = PointerFlowGraph()
     sub_class_hierarchy = ClassHierarchyManager()
     sub_builtin_manager = BuiltinSummaryManager(sub_config)
-    sub_call_service = PythonCallService()
-    sub_processor = ComposeProcessor(
-        [
-            GeneratorProcessor(sub_call_service),
-            AttributeResolver(),
-            BaseResolutionProcessor(),
-            sub_call_service,
-            ContainerProcessor(index_sensitive=sub_config.index_sensitive),
-            SuperResolveProcessor(),
-        ]
-    )
+    sub_processor = build_default_propagators(index_sensitive=sub_config.index_sensitive)
     sub_solver = PointerSolver(
         state=sub_state,
         config=sub_config,

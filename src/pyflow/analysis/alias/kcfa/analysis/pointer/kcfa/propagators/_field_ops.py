@@ -57,45 +57,8 @@ from ..variable import Variable, VariableKind
 logger = logging.getLogger(__name__)
 
 
-class _SolverFieldsMixin:
+class _FieldOperationsMixin:
     """Inheritance edges, field loads/stores, module __getattr__, and hashable-store hooks."""
-
-    def _apply_inheritance(
-        self, scope: "Scope", variable: "Ctx", c: "InheritanceConstraint", pts: "PointsToSet"
-    ):
-        """Apply inheritance constraint: resolve field from base class.
-
-        For each base class object in pts, get the field and create PFG edge
-        to the selector node. This allows parent class fields to flow to
-        the inheritance target (used by ClassObject and SuperObject).
-        """
-        from ..object import ClassObject
-
-        if isinstance(c.owner, ClassObject) and c.field is not None:
-            self.state.refresh_class_inheritance(c.owner, c.field, c.target)
-            return True
-        for base_obj in pts:
-            # For class inheritance, use the base class's internal scope
-            if isinstance(base_obj, ClassObject):
-                base_internal_scope = self.state.get_internal_scope(base_obj)
-                field_access = self.state.get_field(
-                    base_internal_scope, base_obj.context, base_obj, c.field
-                )
-                if self.config.debug_inheritance:
-                    logger.info(
-                        f"[INHERIT] Applying inheritance: {base_obj.alloc_site.stmt.name if hasattr(base_obj.alloc_site.stmt, 'name') else base_obj}.{c.field} -> selector"
-                    )
-                    logger.info(
-                        f"  Base internal scope: {base_internal_scope.stmt.get_qualname() if hasattr(base_internal_scope.stmt, 'get_qualname') else base_internal_scope.stmt}"
-                    )
-                    logger.info(f"  Field access: {field_access}")
-                    logger.info(f"  Field pts: {self.state.get_points_to(field_access)}")
-            else:
-                field_access = self.state.get_field(scope, scope.context, base_obj, c.field)
-            edge = PointerFlowEdge(NormalNode(field_access), c.target, PointerFlowKind.NORMAL)
-            # Register the edge with the selector node with its inheritance index
-            c.target.add_edge(edge, c.index)
-            self.state._add_points_flow_edge(edge)
 
     @staticmethod
     def _dict_view_field(field: Optional["Field"]) -> "Field":
@@ -147,7 +110,7 @@ class _SolverFieldsMixin:
                 AllocSite(f"<module-getattr-name:{token}:{attr_name}>", AllocKind.CONSTANT),
                 attr_name,
             )
-            self.handle_new_points_to(
+            self.solver.handle_new_points_to(
                 name_ctx, scope, PointsToSet.singleton(const, arena=self.state.arena)
             )
             callee_var = Variable(
@@ -306,11 +269,11 @@ class _SolverFieldsMixin:
                                 path_elem = self.state.get_field(
                                     module_scope, module_scope.context, path_list, elem()
                                 )
-                                self.handle_new_points_to(path_k0, module_scope, pkg_pts)
-                                self.handle_new_points_to(path_elem, module_scope, pkg_pts)
+                                self.solver.handle_new_points_to(path_k0, module_scope, pkg_pts)
+                                self.solver.handle_new_points_to(path_elem, module_scope, pkg_pts)
                                 self._module_path_lists[base_obj] = path_list
                                 self._module_for_path_list[path_list] = base_obj
-                            self.handle_new_points_to(
+                            self.solver.handle_new_points_to(
                                 target_var,
                                 scope,
                                 PointsToSet.singleton(path_list, arena=self.state.arena),
@@ -321,7 +284,7 @@ class _SolverFieldsMixin:
                         # from the module's exported globals/subscopes instead
                         # of failing on the literal synthetic name ``"*"``.
                         mod_ir = getattr(module_scope, "stmt", None)
-                        bound_names = set(self._module_bound_names(module_scope))
+                        bound_names = set(self.solver._module_bound_names(module_scope))
                         if mod_ir is not None and self.state.scope_manager is not None:
                             for sub in self.state.scope_manager.get_subscopes(mod_ir):
                                 sub_name = getattr(sub, "name", None)
@@ -591,7 +554,16 @@ class _SolverFieldsMixin:
                             continue
 
                 if self.processor.handle_field_read(
-                    self,
+                    self.solver,
+                    scope,
+                    context,
+                    base_obj,
+                    c.field,
+                    target_var,
+                ):
+                    continue
+                if self.solver._custom_processor and self.handle_field_read(
+                    self.solver,
                     scope,
                     context,
                     base_obj,
@@ -710,7 +682,7 @@ class _SolverFieldsMixin:
                 tok = stable_token((watch_key, val))
                 recv_var = Variable(f"$hash_recv@{tok}", VariableKind.TEMPORARY)
                 recv_ctx = state.get_variable(scope, context, recv_var)
-                self.handle_new_points_to(
+                self.solver.handle_new_points_to(
                     recv_ctx, scope, PointsToSet.singleton(val, arena=state.arena)
                 )
                 fn_var = Variable(f"$hash_fn@{tok}", VariableKind.TEMPORARY)
@@ -728,7 +700,7 @@ class _SolverFieldsMixin:
                         call_site=call_site,
                     ),
                 )
-                self._schedule_optional_call(
+                self.classes._schedule_optional_call(
                     scope,
                     context,
                     state.get_variable(scope, context, fn_var),

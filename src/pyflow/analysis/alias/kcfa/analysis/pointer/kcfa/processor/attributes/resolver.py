@@ -882,13 +882,18 @@ class AttributeResolver(
         func_ir = getattr(func_obj, "ir", None)
         if func_ir is None:
             return False
-        call_service = next(
-            (
-                p
-                for p in getattr(solver.processor, "processors", ())
-                if hasattr(p, "_materialize_default")
-            ),
-            None,
+        call_service = (
+            solver.calls.call_service
+            if getattr(getattr(solver, "calls", None), "call_service", None) is not None
+            else next(
+                (
+                    getattr(p, "call_service", p)
+                    for p in getattr(solver.processor, "processors", ())
+                    if hasattr(p, "_materialize_default")
+                    or hasattr(getattr(p, "call_service", None), "_materialize_default")
+                ),
+                None,
+            )
         )
         def_scope = func_obj.container_scope
         def_context = def_scope.context

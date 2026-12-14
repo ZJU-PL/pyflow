@@ -355,3 +355,39 @@ def test_stratum_fallback_orders_strata_and_reenters_fixpoint_on_new_work(
 
     solver.solve_to_fixpoint()
     assert events == ["stratum1", "stratum0_delta", ("stratum2", 1)]
+
+
+def test_prepopulated_call_activates_directly_without_lazy_copy_temp(
+    module_scope, simple_context, call_site_factory
+):
+    state = PointerAnalysisState()
+    solver = PointerSolver(state, Config(max_iterations=20), Processor())
+    callee = Variable("builtin_len")
+    arg = Variable("items")
+    target = Variable("result")
+    callee_ctx = state.get_variable(module_scope, simple_context, callee)
+    state.set_points_to(
+        callee_ctx,
+        PointsToSet.singleton(
+            ObjectFactory.create_builtin_function("len", simple_context),
+            state.arena,
+        ),
+    )
+
+    call = CallConstraint(
+        callee=callee,
+        args=(arg,),
+        kwargs=(),
+        target=target,
+        call_site=call_site_factory(),
+    )
+    solver.add_constraint(module_scope, simple_context, call)
+
+    assert not state._static_constraints
+    assert len(state._pending_call_activations) == 1
+    assert not any("$call_lazy@" in str(getattr(k, "content", k)) for k in state._env)
+
+    solver.solve_to_fixpoint()
+    target_ctx = state.get_variable(module_scope, simple_context, target)
+    assert not state.get_points_to(target_ctx).is_empty()
+    assert not any("$call_lazy@" in str(getattr(k, "content", k)) for k in state._env)
