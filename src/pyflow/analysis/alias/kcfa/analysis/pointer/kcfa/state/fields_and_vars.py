@@ -745,22 +745,41 @@ class _FieldsAndVarsStateMixin:
         assert isinstance(src, Ctx), f"src must be a Ctx, but got {type(src)}"
         assert isinstance(tgt, Ctx), f"tgt must be a Ctx, but got {type(tgt)}"
         if src != tgt:
-            self._add_points_flow_edge(
-                PointerFlowEdge(
-                    self.normal_node(src),
-                    self.normal_node(tgt),
-                    PointerFlowKind.NORMAL,
+            pfg = self.pointer_flow_graph
+            src_node = pfg.get_representative(self.normal_node(src))
+            tgt_node = pfg.get_representative(self.normal_node(tgt))
+            if src_node != tgt_node:
+                self._add_points_flow_edge(
+                    PointerFlowEdge(
+                        src_node,
+                        tgt_node,
+                        PointerFlowKind.NORMAL,
+                    )
                 )
-            )
 
     def _add_points_flow_edge(self, edge: PointerFlowEdge):
-        if self.pointer_flow_graph.add_edge(edge):
-            src = edge.source
-            src_pts = self.get_points_to(src)
+        pfg = self.pointer_flow_graph
+        orig_edge = edge
+        src = pfg.get_representative(edge.source)
+        tgt = pfg.get_representative(edge.target)
+        if src is not edge.source or tgt is not edge.target:
+            if src == tgt and edge.kind is PointerFlowKind.NORMAL:
+                return
+            if edge.kind is PointerFlowKind.NORMAL:
+                edge = PointerFlowEdge(src, tgt, PointerFlowKind.NORMAL)
+            elif src is not edge.source:
+                edge = PointerFlowEdge(src, edge.target, edge.kind)
+            if edge is not orig_edge and getattr(edge.target, "edges", None) is not None:
+                idx = edge.target.edges.get(orig_edge)
+                if idx is not None and edge not in edge.target.edges:
+                    edge.target.add_edge(edge, idx)
+
+        if pfg.add_edge(edge):
+            src_pts = self.get_points_to(edge.source)
             if src_pts.is_empty():
                 return
-            tgt = edge.target
-            pts = self.pointer_flow_graph.flow_through_edge(edge, src_pts) - self.get_points_to(tgt)
+            work_tgt = pfg.get_representative(edge.target)
+            pts = pfg.flow_through_edge(edge, src_pts) - self.get_points_to(work_tgt)
             if not pts.is_empty():
-                scope = tgt.var.scope if isinstance(tgt, NormalNode) else None
-                self._worklist.add((scope, tgt, pts))
+                scope = work_tgt.var.scope if isinstance(work_tgt, NormalNode) else None
+                self._worklist.add((scope, work_tgt, pts))

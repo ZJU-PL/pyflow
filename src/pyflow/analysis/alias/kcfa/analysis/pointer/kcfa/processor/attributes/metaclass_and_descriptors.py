@@ -730,7 +730,7 @@ class _MetaclassAndDescriptorsMixin:
                 for cb in callbacks:
                     cb(class_binding)
 
-            solver.state.dependencies.subscribe(
+            solver.state.dependencies.subscribe_once_nonempty(
                 ("class-binding-consumers", class_binding),
                 (class_binding,),
                 flush,
@@ -787,7 +787,7 @@ class _MetaclassAndDescriptorsMixin:
                 for cb in callbacks:
                     cb()
 
-            state.dependencies.subscribe(
+            state.dependencies.subscribe_once_nonempty(
                 ("deferred-class-hook", class_hook_key),
                 (class_binding,),
                 flush_hook,
@@ -830,7 +830,7 @@ class _MetaclassAndDescriptorsMixin:
                         run_initial=True,
                     )
 
-            state.dependencies.subscribe(
+            state.dependencies.subscribe_once_nonempty(
                 ("getters-active", getters),
                 (getters,),
                 flush_getters,

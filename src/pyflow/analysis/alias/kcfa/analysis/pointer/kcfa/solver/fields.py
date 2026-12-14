@@ -172,12 +172,15 @@ class _SolverFieldsMixin:
                 ),
             )
 
-        self.state.dependencies.subscribe(
+        if not self.state.get_points_to(getattr_ctx).is_empty():
+            emit()
+            return
+
+        self.state.dependencies.subscribe_once_nonempty(
             ("module-getattr", scope, context, module_obj, attr_name, target),
             (getattr_ctx,),
             emit,
         )
-        emit()
 
     def _apply_load(self, scope: "Scope", variable: "Ctx", c: "LoadConstraint", pts: "PointsToSet"):
         """Apply load constraint: target = base.field or target = base[index]."""

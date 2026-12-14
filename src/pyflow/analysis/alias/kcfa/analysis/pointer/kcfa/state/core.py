@@ -111,7 +111,12 @@ class PointerAnalysisState(
         self._pending_class_bindings = defaultdict(list)
         self._class_slots = {}
         self._variable_factory: VariableFactory = VariableFactory()
-        self._worklist: Worklist = Worklist(worklist_policy, worklist_seed, arena=self.arena)
+        self._worklist: Worklist = Worklist(
+            worklist_policy,
+            worklist_seed,
+            arena=self.arena,
+            resolve_node=self._resolve_pfg_node,
+        )
         self._static_policy = worklist_policy
         self._static_random = random.Random(worklist_seed + 1)
         self._static_constraints: Deque[Tuple["Scope", "AbstractContext", "Constraint"]] = deque()
@@ -141,6 +146,9 @@ class PointerAnalysisState(
 
         # Note: scope_manager is set lazily when needed
         self._scope_manager = None
+
+    def _resolve_pfg_node(self, node: PointerFlowNode) -> PointerFlowNode:
+        return self._pointer_flow_graph.get_representative(node)
 
     def pop_static_constraint(self):
         """Pop a pending static constraint using the configured schedule."""

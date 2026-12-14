@@ -25,6 +25,10 @@ class DependencyManager:
     def __init__(self) -> None:
         self._dependencies: Dict[Hashable, Dependency] = {}
         self._by_source = defaultdict(set)
+        self._once_callbacks: Dict[Hashable, Callable[[], None]] = {}
+        self._once_by_source: Dict[Hashable, set[Hashable]] = defaultdict(set)
+        self._once_sources: Dict[Hashable, FrozenSet[Hashable]] = {}
+        self._fired_once_keys: set[Hashable] = set()
         self._pending = deque()
         self._pending_keys = set()
 
@@ -47,9 +51,53 @@ class DependencyManager:
             self._schedule(key)
         return True
 
+    def subscribe_once_nonempty(
+        self,
+        key: Hashable,
+        sources: Iterable[Hashable],
+        callback: Callable[[], None],
+        *,
+        already_nonempty: bool = False,
+    ) -> bool:
+        """Register a one-shot callback fired once any source becomes non-empty.
+
+        Unlike :meth:`subscribe`, the source registration is removed as soon as
+        the trigger fires so subsequent growth on the same source incurs zero
+        subscription or callback overhead.
+        """
+        if key in self._once_callbacks or key in self._fired_once_keys or key in self._dependencies:
+            return False
+        if already_nonempty:
+            self._fired_once_keys.add(key)
+            self._once_callbacks[key] = callback
+            self._schedule(key)
+            return True
+        src_set = frozenset(sources)
+        if not src_set:
+            return False
+        self._once_callbacks[key] = callback
+        self._once_sources[key] = src_set
+        for source in src_set:
+            self._once_by_source[source].add(key)
+        return True
+
     def notify_growth(self, source: Hashable) -> None:
         for key in self._by_source.get(source, ()):
             self._schedule(key)
+        once_keys = self._once_by_source.pop(source, None)
+        if once_keys:
+            for key in once_keys:
+                src_set = self._once_sources.pop(key, ())
+                for other_src in src_set:
+                    if other_src == source:
+                        continue
+                    bucket = self._once_by_source.get(other_src)
+                    if bucket is not None:
+                        bucket.discard(key)
+                        if not bucket:
+                            del self._once_by_source[other_src]
+                self._fired_once_keys.add(key)
+                self._schedule(key)
 
     def _schedule(self, key: Hashable) -> None:
         if key in self._pending_keys:
@@ -63,7 +111,11 @@ class DependencyManager:
     def run_next(self) -> None:
         key = self._pending.popleft()
         self._pending_keys.remove(key)
+        once_cb = self._once_callbacks.pop(key, None)
+        if once_cb is not None:
+            once_cb()
+            return
         self._dependencies[key].callback()
 
     def __len__(self) -> int:
-        return len(self._dependencies)
+        return len(self._dependencies) + len(self._once_callbacks)

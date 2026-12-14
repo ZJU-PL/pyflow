@@ -275,6 +275,12 @@ class PointerFlowGraph:
         self.nodes = set()
         self.edges = set()
         self._edge_ids: Dict[PointerFlowEdge, str] = {}
+        self._redirections: Dict[NormalNode, NormalNode] = {}
+        self._scc_members: Dict[NormalNode, List[NormalNode]] = {}
+        self._nodes_with_new_edges: Set[NormalNode] = set()
+        self._prev_num_edges: int = 0
+        self.cycle_elimination_runs: int = 0
+        self.cycle_nodes_collapsed: int = 0
 
         # Debug monitoring
         self._debug_monitor = debug_monitor
@@ -327,6 +333,55 @@ class PointerFlowGraph:
                     result.append((target, succ_pts))
         return result
 
+    def get_representative(self, node: PointerFlowNode) -> PointerFlowNode:
+        """Return the current cycle-collapsed representative for ``node``."""
+        if type(node) is not NormalNode:
+            return node
+        redirections = self._redirections
+        parent = redirections.get(node)
+        if parent is None:
+            return node
+        root = parent
+        while True:
+            nxt = redirections.get(root)
+            if nxt is None:
+                break
+            root = nxt
+        cur = node
+        while cur is not root:
+            nxt = redirections[cur]
+            redirections[cur] = root
+            cur = nxt
+        return root
+
+    def equivalence_members(self, node: PointerFlowNode) -> Tuple[PointerFlowNode, ...]:
+        """Return all nodes sharing ``node``'s collapsed equivalence class."""
+        rep = self.get_representative(node)
+        if type(rep) is not NormalNode:
+            return (rep,)
+        extra = self._scc_members.get(rep)
+        if not extra:
+            return (rep,)
+        return (rep, *extra)
+
+    def normal_succs(self, node: PointerFlowNode) -> List[NormalNode]:
+        """Return successors connected via ``NORMAL`` edges to ``NormalNode``s."""
+        edges = self.succs.get(node)
+        if not edges:
+            return []
+        return [
+            edge.target
+            for edge in edges
+            if edge.kind is PointerFlowKind.NORMAL and type(edge.target) is NormalNode
+        ]
+
+    def should_eliminate_cycles(self, *, min_edges: int = 100, factor: float = 1.2) -> bool:
+        """Return True when new edges warrant an SCC cycle-elimination pass."""
+        if not self._nodes_with_new_edges:
+            return False
+        num_edges = len(self.edges)
+        return num_edges >= min_edges and num_edges >= self._prev_num_edges * factor
+
     def add_edge(self, edge: PointerFlowEdge) -> bool:
         """Add ``edge`` and return whether it was new to the graph."""
         if edge in self.edges:
@@ -346,9 +401,86 @@ class PointerFlowGraph:
             pred_set.add(edge)
         self.nodes.add(src)
         self.nodes.add(tgt)
+        if (
+            edge.kind is PointerFlowKind.NORMAL
+            and type(src) is NormalNode
+            and type(tgt) is NormalNode
+        ):
+            self._nodes_with_new_edges.add(src)
         if self._debug_monitor is not None:
             self._edge_ids[edge] = f"pfg-edge-{len(self._edge_ids)}"
         return True
+
+    def remove_edge(self, edge: PointerFlowEdge) -> None:
+        """Remove ``edge`` from adjacency indices and the edge set."""
+        if edge not in self.edges:
+            return
+        self.edges.remove(edge)
+        src = edge.source
+        tgt = edge.target
+        succ_set = self.succs.get(src)
+        if succ_set is not None:
+            succ_set.discard(edge)
+            if not succ_set:
+                del self.succs[src]
+        pred_set = self.preds.get(tgt)
+        if pred_set is not None:
+            pred_set.discard(edge)
+            if not pred_set:
+                del self.preds[tgt]
+
+    def redirect_node(self, node: NormalNode, rep: NormalNode) -> None:
+        """Collapse ``node`` into ``rep``, rewiring edges and preserving invariants."""
+        if node == rep:
+            return
+        self._nodes_with_new_edges.discard(node)
+
+        for edge in list(self.succs.get(node, ())):
+            self.remove_edge(edge)
+            tgt = edge.target
+            if edge.kind is PointerFlowKind.NORMAL and type(tgt) is NormalNode:
+                tgt_rep = self.get_representative(tgt)
+                if tgt_rep != rep:
+                    self.add_edge(PointerFlowEdge(rep, tgt_rep, PointerFlowKind.NORMAL))
+            elif tgt != rep:
+                new_edge = PointerFlowEdge(rep, tgt, edge.kind)
+                if isinstance(tgt, SelectorNode):
+                    idx = tgt.edges.get(edge)
+                    if idx is not None:
+                        tgt.add_edge(new_edge, idx)
+                self.add_edge(new_edge)
+
+        for edge in list(self.preds.get(node, ())):
+            if edge.kind is not PointerFlowKind.NORMAL:
+                # INHERIT/INSTANCE targets carry ClassObject/InstanceObject
+                # invariants; keep those edges and resolve target on flow.
+                continue
+            self.remove_edge(edge)
+            src = edge.source
+            src_rep = self.get_representative(src) if type(src) is NormalNode else src
+            if src_rep != rep:
+                self.add_edge(PointerFlowEdge(src_rep, rep, PointerFlowKind.NORMAL))
+
+        self._redirections[node] = rep
+        members = self._scc_members.setdefault(rep, [])
+        members.append(node)
+        absorbed = self._scc_members.pop(node, None)
+        if absorbed:
+            for sub in absorbed:
+                self._redirections[sub] = rep
+                members.append(sub)
+        self.cycle_nodes_collapsed += 1
+        if node not in self.succs and node not in self.preds:
+            self.nodes.discard(node)
+
+    def collapsed_equivalence_edges(self) -> List[PointerFlowEdge]:
+        """Return bidirectional ``NORMAL`` edges representing collapsed SCCs."""
+        edges: List[PointerFlowEdge] = []
+        for rep, members in self._scc_members.items():
+            for member in members:
+                edges.append(PointerFlowEdge(rep, member, PointerFlowKind.NORMAL))
+                edges.append(PointerFlowEdge(member, rep, PointerFlowKind.NORMAL))
+        return edges
 
     def flow_through_edge(self, edge: PointerFlowEdge, pts: "PointsToSet") -> "PointsToSet":
         """Apply both edge-level and target-node flow transformations."""

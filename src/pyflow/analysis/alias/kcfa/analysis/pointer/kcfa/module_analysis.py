@@ -699,12 +699,20 @@ def extract_scc_summaries(
         if len(raw_call_edges) > len(sub_solver._hydrated_call_edges)
         else ()
     )
-    raw_pfg_edges = sub_state.pointer_flow_graph.get_edges()
-    pfg_edges = (
-        tuple(edge for edge in raw_pfg_edges if edge not in sub_solver._hydrated_pfg_edges)
-        if len(raw_pfg_edges) > len(sub_solver._hydrated_pfg_edges)
-        else ()
-    )
+    sub_pfg = sub_state.pointer_flow_graph
+    raw_pfg_edges = sub_pfg.get_edges()
+    if sub_pfg._scc_members:
+        all_pfg_edges = set(raw_pfg_edges)
+        all_pfg_edges.update(sub_pfg.collapsed_equivalence_edges())
+        pfg_edges = tuple(
+            edge for edge in all_pfg_edges if edge not in sub_solver._hydrated_pfg_edges
+        )
+    else:
+        pfg_edges = (
+            tuple(edge for edge in raw_pfg_edges if edge not in sub_solver._hydrated_pfg_edges)
+            if len(raw_pfg_edges) > len(sub_solver._hydrated_pfg_edges)
+            else ()
+        )
     class_inheritance_lookups: Dict[Any, FrozenSet[Tuple[Any, Any]]] = {}
     for cls_obj, entries in sub_state._class_inheritance_lookups.items():
         diff = set(entries) - sub_solver._hydrated_class_inheritance_lookups.get(cls_obj, set())

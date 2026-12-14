@@ -67,6 +67,9 @@ class Config:
     modular_summaries: bool = True
     summary_max_iterations: int = DEFAULT_SUMMARY_MAX_ITERATIONS
     lazy_builtins: bool = True
+    enable_cycle_elimination: bool = True
+    cycle_elimination_min_edges: int = 100
+    cycle_elimination_factor: float = 1.2
 
     # Debug monitoring options
     enable_debug_monitor: bool = False
@@ -126,6 +129,9 @@ class Config:
             "modular_summaries": self.modular_summaries,
             "summary_max_iterations": self.summary_max_iterations,
             "lazy_builtins": self.lazy_builtins,
+            "enable_cycle_elimination": self.enable_cycle_elimination,
+            "cycle_elimination_min_edges": self.cycle_elimination_min_edges,
+            "cycle_elimination_factor": self.cycle_elimination_factor,
             "enable_debug_monitor": self.enable_debug_monitor,
             "debug_log_interval": self.debug_log_interval,
             "track_object_flow": self.track_object_flow,
@@ -155,6 +161,12 @@ class Config:
 
         if self.worklist_policy not in ("fifo", "lifo", "random"):
             raise ValueError("worklist_policy must be one of: fifo, lifo, random")
+
+        if self.cycle_elimination_min_edges < 0:
+            raise ValueError("cycle_elimination_min_edges must be non-negative")
+
+        if self.cycle_elimination_factor < 1.0:
+            raise ValueError("cycle_elimination_factor must be >= 1.0")
 
     def __str__(self):
         return f"""Pointer Analysis Config: {json.dumps(self.to_dict(), indent=4)}"""

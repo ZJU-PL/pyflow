@@ -9,6 +9,7 @@ from collections import defaultdict, deque
 from typing import Any, Dict, List, Optional, Set, Tuple, TYPE_CHECKING
 
 from pyflow.analysis.alias.kcfa.ir.ir_statements import IRClass
+from pyflow.analysis.alias.kcfa.utils.scc import extract_nontrivial_sccs, nuutila_sccs
 
 from ..builtin_handlers import BuiltinSummaryManager
 from ..builtin_types import BUILTIN_EXCEPTION_NAMES
@@ -694,7 +695,12 @@ class PointerSolver(
         self._iteration = 0
         self._fixpoint_complete = False
         self._complete = False
-        self._stats = {"iterations": 0, "constraints_applied": 0}
+        self._stats = {
+            "iterations": 0,
+            "constraints_applied": 0,
+            "cycle_elimination_runs": 0,
+            "cycle_nodes_collapsed": 0,
+        }
 
     def mark_frontend_incomplete(self) -> None:
         self._frontend_complete = False
@@ -1243,6 +1249,17 @@ class PointerSolver(
                     or self.state.dependencies.has_pending()
                 )
         if has_work and self._iteration < self.config.max_iterations:
+            pfg = self.state.pointer_flow_graph
+            if (
+                self.config.enable_cycle_elimination
+                and not self.state._static_constraints
+                and not self.state.dependencies.has_pending()
+                and pfg.should_eliminate_cycles(
+                    min_edges=self.config.cycle_elimination_min_edges,
+                    factor=self.config.cycle_elimination_factor,
+                )
+            ):
+                self._eliminate_pfg_cycles()
             self._iteration += 1
             available = []
             if self.state._static_constraints:
@@ -1267,37 +1284,126 @@ class PointerSolver(
 
         raise StopIteration
 
+    def _sync_normal_member(
+        self,
+        member_node: NormalNode,
+        fallback_scope: Optional["Scope"],
+        pts: "PointsToSet",
+        diff: "PointsToSet",
+        *,
+        widened: bool,
+    ) -> None:
+        """Apply a new points-to delta to one member of a collapsed SCC."""
+        if diff.is_empty():
+            return
+        member_scope = member_node.var.scope or fallback_scope
+        if widened:
+            self.state.replace_points_to(member_node, pts)
+        else:
+            self.state.set_points_to(member_node, diff)
+        self.processor.handle_pts(self, member_node.var, member_scope, diff)
+        if widened:
+            self.state.replace_points_to(member_node.var, pts)
+        else:
+            self.state.set_points_to(member_node.var, diff)
+        for constraint_scope, constraint in self.state.constraints.iter_scoped_by_variable(
+            member_node.var
+        ):
+            self._apply_constraint(constraint_scope, member_node.var, constraint, diff)
+
+    def _eliminate_pfg_cycles(self) -> None:
+        """Collapse strongly connected components of NORMAL edges in the PFG."""
+        pfg = self.state.pointer_flow_graph
+        roots = list(dict.fromkeys(pfg.get_representative(n) for n in pfg._nodes_with_new_edges))
+        pfg._nodes_with_new_edges.clear()
+        pfg.cycle_elimination_runs += 1
+        self._stats["cycle_elimination_runs"] = pfg.cycle_elimination_runs
+        if not roots:
+            pfg._prev_num_edges = len(pfg.edges)
+            return
+
+        reps_rev_topo, node_to_rep = nuutila_sccs(roots, pfg.normal_succs)
+        sccs = extract_nontrivial_sccs(reps_rev_topo, node_to_rep)
+        if not sccs:
+            pfg._prev_num_edges = len(pfg.edges)
+            return
+
+        collapsed_reps: List[NormalNode] = []
+        for comp_rep, members in sccs:
+            rep = pfg.get_representative(comp_rep)
+            for member in members:
+                m_rep = pfg.get_representative(member)
+                if m_rep == rep:
+                    continue
+                if m_rep in self._widened_points_to_nodes:
+                    self._widened_points_to_nodes.add(rep)
+                pfg.redirect_node(m_rep, rep)
+            collapsed_reps.append(rep)
+
+        pfg._nodes_with_new_edges.clear()
+        pfg._prev_num_edges = len(pfg.edges)
+        self._stats["cycle_nodes_collapsed"] = pfg.cycle_nodes_collapsed
+        self.state._worklist.retarget_nodes(pfg.get_representative)
+
+        for rep in collapsed_reps:
+            rep = pfg.get_representative(rep)
+            eq_members = pfg.equivalence_members(rep)
+            union_pts = self.state._empty_pts
+            for member in eq_members:
+                union_pts = union_pts.union(self.state.get_points_to(member))
+            if union_pts.is_empty():
+                continue
+            union_pts, _ = self._widen_points_to_if_needed(rep, union_pts)
+            widened = rep in self._widened_points_to_nodes
+            for member in eq_members:
+                member_diff = union_pts - self.state.get_points_to(member.var)
+                if member_diff.is_empty() and widened:
+                    member_diff = union_pts - self.state.get_points_to(member)
+                self._sync_normal_member(
+                    member,
+                    member.var.scope,
+                    union_pts,
+                    member_diff,
+                    widened=widened,
+                )
+            for succ, succ_pts in pfg.propagate(rep, union_pts):
+                succ_rep = pfg.get_representative(succ)
+                delta = succ_pts - self.state.get_points_to(succ_rep)
+                if delta.is_empty():
+                    continue
+                succ_scope = succ_rep.var.scope if isinstance(succ_rep, NormalNode) else None
+                self.state._worklist.add((succ_scope, succ_rep, delta))
+
     def _apply_dynamic(
         self, scope: "Scope", node: "PointerFlowNode", pts: "PointsToSet"
     ) -> "PointerAnalysisState":
+        pfg = self.state.pointer_flow_graph
+        node = pfg.get_representative(node)
         if isinstance(node, NormalNode):
             assert isinstance(node.var, Ctx), f"node.var must be a Ctx, but got {type(node.var)}"
         pts, diff = self._widen_points_to_if_needed(node, pts)
         if not diff.is_empty():
-            if node in self._widened_points_to_nodes:
+            widened = node in self._widened_points_to_nodes
+            if isinstance(node, NormalNode):
+                for member_node in pfg.equivalence_members(node):
+                    member_diff = (
+                        diff
+                        if member_node is node
+                        else (pts - self.state.get_points_to(member_node.var))
+                    )
+                    self._sync_normal_member(member_node, scope, pts, member_diff, widened=widened)
+            elif widened:
                 self.state.replace_points_to(node, pts)
             else:
                 self.state.set_points_to(node, diff)
 
-            # apply the constraints associated with the variable
-            if isinstance(node, NormalNode):
-                self.processor.handle_pts(self, node.var, scope, diff)
-
-                if node in self._widened_points_to_nodes:
-                    self.state.replace_points_to(node.var, pts)
-                else:
-                    self.state.set_points_to(node.var, diff)
-                for constraint_scope, constraint in self.state.constraints.iter_scoped_by_variable(
-                    node.var
-                ):
-                    self._apply_constraint(constraint_scope, node.var, constraint, diff)
-
-            for succ, succ_pts in self.state.pointer_flow_graph.propagate(node, diff):
-                succ_pts = succ_pts - self.state.get_points_to(succ)
+            for succ, succ_pts in pfg.propagate(node, diff):
+                succ_rep = pfg.get_representative(succ)
+                succ_pts = succ_pts - self.state.get_points_to(succ_rep)
                 if succ_pts.is_empty():
                     continue
-                succ_scope = succ.var.scope if isinstance(succ, NormalNode) else None
-                self.state._worklist.add((succ_scope, succ, succ_pts))
+                succ_scope = succ_rep.var.scope if isinstance(succ_rep, NormalNode) else None
+                self.state._worklist.add((succ_scope, succ_rep, succ_pts))
         return self.state
 
     def _widen_points_to_if_needed(
@@ -1428,10 +1534,11 @@ class PointerSolver(
 
     def handle_new_points_to(self, target: "Ctx[Any]", scope: "Scope", pts: "PointsToSet") -> None:
         if not self.processor.handle_new_points_to(self, target, scope, pts):
-            node = self.state.normal_node(target)
+            node = self.state.pointer_flow_graph.get_representative(self.state.normal_node(target))
             delta = pts - self.state.get_points_to(node)
             if not delta.is_empty():
-                self.state._worklist.add((scope, node, delta))
+                node_scope = node.var.scope if isinstance(node, NormalNode) else scope
+                self.state._worklist.add((node_scope, node, delta))
 
     def query(self) -> ISolverQuery:
         """Return a read-only query facade over the current fixed-point state."""

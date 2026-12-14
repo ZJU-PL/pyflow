@@ -100,6 +100,7 @@ class SolverQuery(ISolverQuery):
         """Build conservative base-to-result edges for reads absent from the PFG."""
         if self._completeness_transfer_succs is not None:
             return self._completeness_transfer_succs
+        graph = self._state.pointer_flow_graph
         successors = defaultdict(set)
         for scope, context, constraint in self._state.constraint_definitions:
             if isinstance(constraint, (LoadConstraint, AttrReadConstraint)):
@@ -110,9 +111,13 @@ class SolverQuery(ISolverQuery):
                 target = constraint.target
             else:
                 continue
-            target_node = NormalNode(self._state.get_variable(scope, context, target))
+            target_node = graph.get_representative(
+                NormalNode(self._state.get_variable(scope, context, target))
+            )
             for base in bases:
-                base_node = NormalNode(self._state.get_variable(scope, context, base))
+                base_node = graph.get_representative(
+                    NormalNode(self._state.get_variable(scope, context, base))
+                )
                 successors[base_node].add(target_node)
         self._completeness_transfer_succs = successors
         return successors
@@ -138,17 +143,19 @@ class SolverQuery(ISolverQuery):
         graph = self._state.pointer_flow_graph
         transfer_succs = self._load_completeness_successors()
         targets = set(variables)
-        target_nodes = {NormalNode(target) for target in targets}
+        target_nodes = {graph.get_representative(NormalNode(target)) for target in targets}
 
         def reaches_any_target(start_nodes) -> bool:
-            queue = deque(start_nodes)
+            queue = deque(graph.get_representative(node) for node in start_nodes)
             seen = set(queue)
             while queue:
                 node = queue.popleft()
                 if node in target_nodes:
                     return True
-                successors = [edge.target for edge in graph.succs.get(node, ())]
-                successors.extend(transfer_succs.get(node, ()))
+                successors = [
+                    graph.get_representative(edge.target) for edge in graph.succs.get(node, ())
+                ]
+                successors.extend(graph.get_representative(s) for s in transfer_succs.get(node, ()))
                 for successor in successors:
                     if successor not in seen:
                         seen.add(successor)
@@ -157,9 +164,9 @@ class SolverQuery(ISolverQuery):
 
         for incomplete_scope, scope_reasons in self._incomplete_scopes.items():
             starts = [
-                node
-                for node in graph.nodes
-                if isinstance(node, NormalNode) and node.var.scope == incomplete_scope
+                graph.get_representative(node)
+                for node in self._state._normal_nodes.values()
+                if node.var.scope == incomplete_scope
             ]
             if any(target.scope == incomplete_scope for target in targets) or reaches_any_target(
                 starts
@@ -167,7 +174,7 @@ class SolverQuery(ISolverQuery):
                 reasons.extend(scope_reasons)
 
         for source, source_reasons in self._incomplete_variables.items():
-            if reaches_any_target((NormalNode(source),)):
+            if reaches_any_target((graph.get_representative(NormalNode(source)),)):
                 reasons.extend(source_reasons)
 
         unique = []

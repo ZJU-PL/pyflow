@@ -5,7 +5,7 @@ from __future__ import annotations
 import random
 from collections import deque
 from dataclasses import dataclass
-from typing import Any, Deque, Dict, FrozenSet, Optional, Tuple, TYPE_CHECKING
+from typing import Any, Callable, Deque, Dict, FrozenSet, Optional, Tuple, TYPE_CHECKING
 
 from pyflow.analysis.alias.kcfa.graph.call_graph import AbstractCallGraph, CallEdge
 from pyflow.analysis.alias.kcfa.ir.ir_statements import IRStatement
@@ -404,18 +404,22 @@ class Worklist:
         policy: str = "fifo",
         seed: int = 0,
         arena: Optional[AnalysisArena] = None,
+        resolve_node: Optional[Callable[[PointerFlowNode], PointerFlowNode]] = None,
     ):
         if policy not in ("fifo", "lifo", "random"):
             raise ValueError(f"unsupported worklist policy: {policy}")
         self.policy = policy
         self._random = random.Random(seed)
         self.arena = arena
+        self._resolve_node = resolve_node
         self.items_list = deque()
         self.items_dict = {}
         self._next_index = 0
 
     def add(self, content: Tuple[Scope, PointerFlowNode, PointsToSet]):
         scope, node, pts = content
+        if self._resolve_node is not None:
+            node = self._resolve_node(node)
         assert isinstance(node, PointerFlowNode), f"node must be a PFNode, but got {type(node)}"
         if isinstance(node, NormalNode):
             assert isinstance(node.var, Ctx), f"node.var must be a Ctx, but got {type(node.var)}"
@@ -432,6 +436,23 @@ class Worklist:
             worklist_item: Tuple[Scope, PointerFlowNode, Box[PointsToSet]] = (scope, node, Box(pts))
             self.items_list.append(worklist_item)
             self.items_dict[node] = worklist_item
+
+    def retarget_nodes(self, get_rep: Callable[[PointerFlowNode], PointerFlowNode]) -> None:
+        """Merge queued entries for cycle-collapsed nodes onto their representatives."""
+        if not self.items_dict:
+            return
+        retargeted = []
+        for node in list(self.items_dict):
+            rep = get_rep(node)
+            if rep is not node and rep != node:
+                scope, _, box = self.items_dict.pop(node)
+                retargeted.append((scope, rep, box.val))
+        if not retargeted:
+            return
+        self.items_list = deque(item for item in self.items_list if item[1] in self.items_dict)
+        for scope, rep, pts in retargeted:
+            rep_scope = rep.var.scope if isinstance(rep, NormalNode) else scope
+            self.add((rep_scope, rep, pts))
 
     def pop(self) -> Tuple[Scope, PointerFlowNode, PointsToSet]:
         if not self.items_list:
