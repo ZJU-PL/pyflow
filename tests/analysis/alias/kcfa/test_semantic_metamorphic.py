@@ -186,3 +186,86 @@ def test_base_combination_widening_retains_reachable_attribute_facts() -> None:
     assert all(
         result.points_to("result") == results[0].points_to("result") for result in results[1:]
     )
+
+
+def test_converged_architecture_schedule_parity() -> None:
+    source = """
+import asyncio
+import dataclasses
+import functools
+
+class TokenA:
+    pass
+
+class TokenB:
+    pass
+
+class CustomError(Exception):
+    def __init__(self, payload):
+        self.payload = payload
+
+@functools.lru_cache
+def cached_identity(x):
+    return x
+
+@dataclasses.dataclass
+class Box:
+    item: object
+
+class ProtocolNum:
+    def __init__(self, marker):
+        self.marker = marker
+
+    def __abs__(self):
+        return self.marker
+
+    def __pow__(self, other):
+        return other
+
+async def worker(val):
+    if object():
+        raise CustomError(val)
+    return val
+
+async def main(a, b):
+    b_res = await asyncio.wait_for(worker(a), timeout=1.0)
+    gathered = await asyncio.gather(worker(a), worker(b))
+    return (b_res, gathered[0], gathered[1])
+
+ta = TokenA()
+tb = TokenB()
+c1 = c2 = cached_identity((x := Box(ta)))
+box_item = c1.item
+p = ProtocolNum(ta)
+abs_res = abs(p)
+pow_res = pow(p, tb)
+
+caught = None
+try:
+    coro_res = asyncio.run(main(ta, tb))
+except CustomError as exc:
+    caught = exc.payload
+"""
+    schedules = (("fifo", 0), ("lifo", 0), *(("random", seed) for seed in range(5)))
+    results = [
+        PointerAnalysis(
+            source,
+            k=1,
+            worklist_policy=policy,
+            worklist_seed=seed,
+        ).run()
+        for policy, seed in schedules
+    ]
+    baseline = results[0]
+    ta_pts = baseline.points_to("ta")
+    tb_pts = baseline.points_to("tb")
+    assert ta_pts <= baseline.points_to("box_item")
+    assert ta_pts <= baseline.points_to("abs_res")
+    assert tb_pts <= baseline.points_to("pow_res")
+    assert ta_pts <= baseline.points_to("caught")
+    assert tb_pts <= baseline.points_to("caught")
+    for res in results:
+        assert res.fixpoint_complete is True
+        assert res.complete == baseline.complete
+        for name in ("c1", "c2", "box_item", "abs_res", "pow_res", "caught", "coro_res"):
+            assert res.points_to(name) == baseline.points_to(name)

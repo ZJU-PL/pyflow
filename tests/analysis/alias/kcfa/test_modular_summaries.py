@@ -645,3 +645,84 @@ res = reader.exported.ping()
 
     assert modular.points_to("res") == monolithic.points_to("res")
     assert any("ping" in callee for _, callee in modular.call_edges())
+
+
+def test_modular_monolithic_parity_across_async_decorators_and_builtins(tmp_path) -> None:
+    (tmp_path / "proto_lib.py").write_text(
+        """
+import dataclasses
+import functools
+
+@dataclasses.dataclass
+class Envelope:
+    value: object
+
+@functools.lru_cache
+def pass_through(item):
+    return item
+
+class CustomExc(Exception):
+    def __init__(self, data):
+        self.data = data
+
+class DunderNum:
+    def __init__(self, val):
+        self.val = val
+    def __abs__(self):
+        return self.val
+    def __round__(self, ndigits=None):
+        return self.val
+
+async def compute(x):
+    if object():
+        raise CustomExc(x)
+    return pass_through(Envelope(x)).value
+""",
+        encoding="utf-8",
+    )
+    entry = tmp_path / "main.py"
+    entry.write_text(
+        """
+import asyncio
+import proto_lib
+
+class Alpha:
+    pass
+
+class Beta:
+    pass
+
+a = Alpha()
+b = Beta()
+d_abs = abs(proto_lib.DunderNum(a))
+d_round = round(proto_lib.DunderNum(b))
+
+async def drive():
+    g = await asyncio.gather(proto_lib.compute(a), proto_lib.compute(b))
+    return g[0]
+
+exc_payload = None
+try:
+    out = asyncio.run(drive())
+except proto_lib.CustomExc as err:
+    exc_payload = err.data
+""",
+        encoding="utf-8",
+    )
+
+    modular = PointerAnalysis.from_project(
+        entry, project_path=tmp_path, k=1, modular_summaries=True
+    ).run()
+    monolithic = PointerAnalysis.from_project(
+        entry, project_path=tmp_path, k=1, modular_summaries=False
+    ).run()
+
+    assert modular.fixpoint_complete is True
+    assert monolithic.fixpoint_complete is True
+    assert modular.complete == monolithic.complete
+    assert modular.points_to("a") <= modular.points_to("d_abs")
+    assert modular.points_to("b") <= modular.points_to("d_round")
+    assert modular.points_to("a") <= modular.points_to("exc_payload")
+    assert modular.points_to("b") <= modular.points_to("exc_payload")
+    for var_name in ("d_abs", "d_round", "out", "exc_payload"):
+        assert modular.points_to(var_name) == monolithic.points_to(var_name)
