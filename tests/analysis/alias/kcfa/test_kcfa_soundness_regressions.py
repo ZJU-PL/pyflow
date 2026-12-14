@@ -6756,3 +6756,85 @@ out_fwd_arg_b, out_fwd_kw_b = poly_forward(recv_b, BetaArgTag(), tag=BetaKwTag()
     assert {ce for _, ce in results["fifo"].call_edges()} == {
         ce for _, ce in results["lifo"].call_edges()
     }
+
+
+def test_wave21_polymorphic_dstar_and_dynamic_attr_order_invariance() -> None:
+    """Verify polymorphic **kwargs forwarders, dynamic **dict keys, and deferred attr name hooks."""
+    source = """
+class DevTag:
+    pass
+
+class ApiTag:
+    pass
+
+class DynValTag:
+    pass
+
+class SecretTag:
+    pass
+
+class PublicTag:
+    pass
+
+def make_local(**kwargs):
+    return kwargs.get("device")
+
+def make_remote(**kwargs):
+    return kwargs.get("api_key")
+
+_REG = {
+    "local": make_local,
+    "remote": make_remote,
+}
+
+def factory_create(mode, **kwargs):
+    fn = _REG[mode]
+    return fn(**kwargs)
+
+out_local = factory_create("local", device=DevTag())
+out_remote = factory_create("remote", api_key=ApiTag())
+
+def dyn_kw_target(alpha=None):
+    return alpha
+
+dyn_dict = {"alpha": PublicTag()}
+dyn_key = str("alpha")
+if __name__:
+    dyn_dict[dyn_key] = DynValTag()
+out_dyn_kw = dyn_kw_target(**dyn_dict)
+
+class Holder:
+    def __init__(self):
+        self.pub = PublicTag()
+        self.secret = SecretTag()
+
+def late_name():
+    return "pub"
+
+def read_holder(h):
+    name = late_name()
+    return object.__getattribute__(h, name)
+
+out_holder = read_holder(Holder())
+"""
+    results = {
+        policy: PointerAnalysis(source, k=1, worklist_policy=policy).run()
+        for policy in ("fifo", "lifo")
+    }
+    for policy, res in results.items():
+        assert any("DevTag()" in o for o in res.points_to("out_local")), policy
+        assert any("ApiTag()" in o for o in res.points_to("out_remote")), policy
+        assert any("PublicTag()" in o for o in res.points_to("out_dyn_kw")), policy
+        assert any("DynValTag()" in o for o in res.points_to("out_dyn_kw")), policy
+        assert any("PublicTag()" in o for o in res.points_to("out_holder")), policy
+        assert not any("SecretTag()" in o for o in res.points_to("out_holder")), (
+            policy,
+            res.points_to("out_holder"),
+        )
+
+    assert results["fifo"].complete == results["lifo"].complete
+    for var in ("out_local", "out_remote", "out_dyn_kw", "out_holder"):
+        assert _points(results["fifo"], var) == _points(results["lifo"], var)
+    assert {ce for _, ce in results["fifo"].call_edges()} == {
+        ce for _, ce in results["lifo"].call_edges()
+    }

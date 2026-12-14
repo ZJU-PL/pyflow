@@ -640,20 +640,32 @@ class _ReflectionBuiltinsMixin:
                 constraints.append(build_constraint(unknown()))
             return constraints
 
+        name_ctx = self.state.get_variable(scope, context, name_var)
         emitted_names: Set[str] = set()
         emitted_unknown = False
+        pending_registered = False
 
-        def emit() -> None:
-            nonlocal emitted_unknown
+        def emit(allow_empty: bool = False) -> bool:
+            nonlocal emitted_unknown, pending_registered
+            if self.state.get_points_to(name_ctx).is_empty() and not allow_empty:
+                if not pending_registered:
+                    pending_registered = True
+                    flush_key = ("dynamic-attr-empty", op_tag, scope, context, call)
+                    solver._pending_dynamic_types.append((flush_key, lambda: emit(True)))
+                return False
             const_names, has_non_const = self._resolve_attr_names(scope, context, name_var)
+            added = False
             for name in sorted(const_names):
                 if name in emitted_names:
                     continue
                 emitted_names.add(name)
                 solver.add_constraint(scope, context, build_constraint(name))
-            if not emitted_unknown and (has_non_const or not emitted_names):
+                added = True
+            if not emitted_unknown and (has_non_const or (allow_empty and not emitted_names)):
                 emitted_unknown = True
                 solver.add_constraint(scope, context, build_constraint(unknown()))
+                added = True
+            return added
 
         self._defer_on_source((op_tag, scope, context, call), scope, context, name_var, emit)
         return []

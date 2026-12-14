@@ -252,14 +252,6 @@ class _ParameterBindingMixin:
 
             keyword_parameters = [*positional_params, *func_args.kwonlyargs]
             maybe_dstar_params = set()
-            dstar_source_entries = (
-                [
-                    (keyword_index, source, source_var, self._mapping_key_sets(state, source_var))
-                    for keyword_index, source, source_var in dstar_sources
-                ]
-                if dstar_sources
-                else ()
-            )
             for param in keyword_parameters:
                 param_name = param.arg
                 if param_name in kwarg_vars or not dstar_sources:
@@ -270,14 +262,12 @@ class _ParameterBindingMixin:
                     VariableKind.TEMPORARY,
                 )
                 target_ctx = state.get_variable(scope, context, target)
-                for keyword_index, source, source_var, key_sets in dstar_source_entries:
+                for keyword_index, source, source_var in dstar_sources:
                     solver.add_constraint(
                         scope,
                         context,
                         LoadConstraint(base=source, field=key(param_name), target=target),
                     )
-                    if key_sets is not None and any(param_name in keys for keys in key_sets):
-                        continue
                     solver.add_constraint(
                         scope,
                         context,
@@ -737,6 +727,7 @@ class _ParameterBindingMixin:
                                         call,
                                         kw_idx,
                                         src_obj,
+                                        callee_scope.obj,
                                     ),
                                     (src_keys_ctx,),
                                     copy_dict_dstar_keys,
@@ -806,6 +797,7 @@ class _ParameterBindingMixin:
                                         call,
                                         kw_idx,
                                         src_obj,
+                                        callee_scope.obj,
                                     ),
                                     (k_ctx,),
                                     copy_cm_keys,
@@ -818,7 +810,7 @@ class _ParameterBindingMixin:
                                     state._add_var_points_flow(src_fld, dict_only_var)
 
                     state.dependencies.subscribe(
-                        ("dstar-forward", scope, context, call, keyword_index),
+                        ("dstar-forward", scope, context, call, keyword_index, callee_scope.obj),
                         (source_var,),
                         forward_dstar_to_kwargs,
                         run_initial=True,
