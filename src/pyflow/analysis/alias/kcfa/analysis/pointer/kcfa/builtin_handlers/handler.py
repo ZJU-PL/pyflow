@@ -7,7 +7,7 @@ import logging
 from typing import TYPE_CHECKING, Dict, List, Optional, Set, Tuple
 
 from ..builtin_types import BUILTIN_EXCEPTION_NAMES
-from ..constraints import CallConstraint
+from ..constraints import AllocConstraint, CallConstraint
 from ..heap_model import Field, FieldKind, attr, dict_keys, elem
 from ..object import (
     AllocKind,
@@ -48,6 +48,12 @@ from .iteration import _IterationBuiltinsMixin
 from .reflection import _ReflectionBuiltinsMixin
 from .primitives import _PrimitiveBuiltinsMixin
 from .generators_and_tuples import _GeneratorAndTupleBuiltinsMixin
+from .flow_specs import (
+    BuiltinFlowSpec,
+    FUNCTION_FLOW_SPECS,
+    GENERIC_OBJECT_METHOD_SPEC,
+    METHOD_FLOW_SPECS,
+)
 
 logger = logging.getLogger(__name__)
 EXCEPTION_BUILTINS = BUILTIN_EXCEPTION_NAMES
@@ -644,256 +650,336 @@ class BuiltinAPIHandler(
                 names.add(field.name)
         return names
 
+    def _apply_flow_spec(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        spec: BuiltinFlowSpec,
+        method_obj: Optional["BuiltinMethodObject"] = None,
+    ) -> List["Constraint"]:
+        """Execute a declarative ``BuiltinFlowSpec`` summary."""
+        if spec.opaque_truth_method is not None and call.args:
+            self._mark_opaque_truth_protocol_incomplete(
+                scope, context, call, spec.opaque_truth_method
+            )
+
+        for hook in spec.hooks:
+            if hook.arg_index is not None:
+                if len(call.args) <= hook.arg_index or len(call.args) < hook.min_args:
+                    continue
+                receivers = (call.args[hook.arg_index],)
+            elif hook.arg_slice_start is not None:
+                if len(call.args) < hook.min_args or len(call.args) <= hook.arg_slice_start:
+                    continue
+                receivers = call.args[hook.arg_slice_start :]
+            elif hook.kw_name is not None:
+                kw_val = next((v for k, v in call.kwargs if k == hook.kw_name), None)
+                if kw_val is None:
+                    continue
+                receivers = (kw_val,)
+            else:
+                continue
+
+            if hook.extra_args_from == "rest":
+                extra_args = call.args[1:]
+            elif hook.extra_args_from == "arg0":
+                extra_args = (call.args[0],) if call.args else ()
+            else:
+                extra_args = ()
+
+            for recv_var in receivers:
+                if hook.truth_protocol:
+                    self._install_user_truth_protocol(scope, context, call, recv_var)
+                for dunder in hook.methods:
+                    self._install_user_special_method_call(
+                        scope,
+                        context,
+                        call,
+                        recv_var,
+                        dunder,
+                        call_args=extra_args,
+                        forward_result=hook.forward_result,
+                    )
+
+        if spec.delegate_spec is not None:
+            return self._apply_flow_spec(
+                scope,
+                context,
+                call,
+                FUNCTION_FLOW_SPECS[spec.delegate_spec],
+                method_obj=method_obj,
+            )
+
+        if spec.return_const_none:
+            if call.target:
+                none_ctx = self.state.get_variable(scope, context, call.target)
+                none_obj = ConstantObject(context, AllocSite(call.stmt, AllocKind.CONSTANT), None)
+                self.state._worklist.add(
+                    (
+                        scope,
+                        NormalNode(none_ctx),
+                        PointsToSet.singleton(none_obj, arena=self.state.arena),
+                    )
+                )
+            if (
+                spec.demote_list_receiver
+                and method_obj is not None
+                and self._infer_container_type(method_obj.receiver) == "list"
+                and method_obj.receiver_var is not None
+            ):
+                return self._demote_positional_list(scope, context, call, method_obj.receiver_var)
+            return []
+
+        if spec.generic_name is not None:
+            return self._handle_generic_builtin(scope, context, call, spec.generic_name)
+
+        if spec.alloc_kind is not None and call.target:
+            return [
+                AllocConstraint(
+                    target=call.target,
+                    alloc_site=AllocSite(stmt=call.stmt, kind=spec.alloc_kind),
+                )
+            ]
+        return []
+
+    def _make_function_spec_handler(self, spec: BuiltinFlowSpec):
+        return lambda scope, context, call: self._apply_flow_spec(scope, context, call, spec)
+
+    def _make_method_spec_handler(self, spec: BuiltinFlowSpec):
+        return lambda scope, context, call, method_obj: self._apply_flow_spec(
+            scope, context, call, spec, method_obj=method_obj
+        )
+
+    def _handle_len_method(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        method_obj: "BuiltinMethodObject",
+    ) -> List["Constraint"]:
+        """Model dunder/search methods returning an integer."""
+        return self._apply_flow_spec(
+            scope, context, call, METHOD_FLOW_SPECS["__len__"], method_obj=method_obj
+        )
+
+    def _handle_bool_method(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        method_obj: "BuiltinMethodObject",
+    ) -> List["Constraint"]:
+        """Model dunder/predicate methods returning a boolean."""
+        return self._apply_flow_spec(
+            scope, context, call, METHOD_FLOW_SPECS["__bool__"], method_obj=method_obj
+        )
+
+    def _handle_generic_method(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        method_obj: "BuiltinMethodObject",
+    ) -> List["Constraint"]:
+        """Handle generic builtin method."""
+        return self._apply_flow_spec(
+            scope, context, call, GENERIC_OBJECT_METHOD_SPEC, method_obj=method_obj
+        )
+
     def _init_method_handlers(self) -> Dict[str, callable]:
         """Initialize method handler dispatch table."""
-        return {
-            # List methods
-            "append": self._handle_list_append,
-            "extend": self._handle_list_extend,
-            "insert": self._handle_list_insert,
-            "__getitem__": self._handle_container_getitem,
-            "__setitem__": self._handle_container_setitem,
-            "__delitem__": self._handle_container_delitem,
-            "__iter__": self._handle_container_iter,
-            "__add__": self._handle_container_binop,
-            "__mul__": self._handle_container_binop,
-            "__rmul__": self._handle_container_binop,
-            "__sub__": self._handle_container_binop,
-            "__truediv__": self._handle_container_binop,
-            "__floordiv__": self._handle_container_binop,
-            "__mod__": self._handle_container_binop,
-            "__pow__": self._handle_container_binop,
-            "__and__": self._handle_container_binop,
-            "__or__": self._handle_container_binop,
-            "__ror__": self._handle_container_binop,
-            "__xor__": self._handle_container_binop,
-            "__lshift__": self._handle_container_binop,
-            "__rshift__": self._handle_container_binop,
-            "__iadd__": self._handle_container_inplace_binop,
-            "__imul__": self._handle_container_inplace_binop,
-            "__iand__": self._handle_container_inplace_binop,
-            "__isub__": self._handle_container_inplace_binop,
-            "__ixor__": self._handle_container_inplace_binop,
-            "__ior__": self._handle_container_inplace_binop,
-            "__neg__": self._handle_container_binop,
-            "__pos__": self._handle_container_binop,
-            "__abs__": self._handle_container_binop,
-            "__invert__": self._handle_container_binop,
-            "copy": self._handle_container_binop,
-            "union": self._handle_container_binop,
-            "intersection": self._handle_container_binop,
-            "difference": self._handle_container_binop,
-            "symmetric_difference": self._handle_container_binop,
-            "pop": self._handle_container_pop,
-            "send": self._handle_generator_send,
-            "throw": self._handle_generator_throw,
-            "sort": self._handle_list_sort,
-            "reverse": self._handle_no_effect_method,
-            "clear": self._handle_no_effect_method,
-            "fromkeys": self._handle_dict_fromkeys,
-            "asend": self._handle_async_generator_send,
-            "aclose": self._handle_async_generator_close,
-            "athrow": self._handle_async_generator_next,
-            "__subclasses__": self._handle_class_subclasses,
-            "__class_getitem__": self._handle_class_getitem,
-            "_make": self._handle_namedtuple_make,
-            # Dict methods
-            "get": self._handle_dict_get,
-            "setdefault": self._handle_dict_setdefault,
-            "popitem": self._handle_dict_popitem,
-            "update": self._handle_container_update,
-            "keys": self._handle_dict_keys,
-            "values": self._handle_dict_values,
-            "items": self._handle_dict_items,
-            # Set methods
-            "add": self._handle_set_add,
-            "discard": self._handle_set_discard,
-            "remove": self._handle_set_remove,
-            "update": self._handle_container_update,
-            "intersection_update": self._handle_container_inplace_binop,
-            "difference_update": self._handle_container_inplace_binop,
-            "symmetric_difference_update": self._handle_container_inplace_binop,
-            "issubset": self._handle_set_predicate,
-            "issuperset": self._handle_set_predicate,
-            "isdisjoint": self._handle_set_predicate,
-            # File methods
-            "read": self._handle_generic_method,
-            "readline": self._handle_generic_method,
-            "readlines": self._handle_generic_method,
-            "write": self._handle_generic_method,
-            "writelines": self._handle_generic_method,
-            "close": self._handle_generic_method,
-            "flush": self._handle_generic_method,
-            "seek": self._handle_generic_method,
-            "tell": self._handle_generic_method,
-            "truncate": self._handle_generic_method,
-            "isatty": self._handle_generic_method,
-            "fileno": self._handle_generic_method,
-            "readable": self._handle_generic_method,
-            "writable": self._handle_generic_method,
-            "seekable": self._handle_generic_method,
-            "reconfigure": self._handle_no_effect_method,
-            "detach": self._handle_generic_method,
-            "__enter__": self._handle_enter_method,
-            "__exit__": self._handle_generic_method,
-            "__next__": self._handle_generator_next,
-            "__aiter__": self._handle_async_generator_iter,
-            "__anext__": self._handle_async_generator_next,
-            "__new__": self._handle_generic_method,
-            "__init__": self._handle_generic_method,
-            "__init_subclass__": self._handle_generic_method,
-            "__getattribute__": self._handle_object_getattribute,
-            "__setattr__": self._handle_object_setattr,
-            "__delattr__": self._handle_object_delattr,
-            "__call__": self._handle_type_call,
-            "__len__": self._handle_len_method,
-            "__bool__": self._handle_bool_method,
-            "__contains__": self._handle_container_contains,
-            "__index__": self._handle_len_method,
-            "__hash__": self._handle_len_method,
-            "__int__": self._handle_len_method,
-            "__float__": self._handle_float_method,
-            # String methods
-            "upper": self._handle_string_result,
-            "lower": self._handle_string_result,
-            "strip": self._handle_string_result,
-            "lstrip": self._handle_string_result,
-            "rstrip": self._handle_string_result,
-            "casefold": self._handle_string_result,
-            "capitalize": self._handle_string_result,
-            "title": self._handle_string_result,
-            "swapcase": self._handle_string_result,
-            "join": self._handle_string_join,
-            "replace": self._handle_string_result,
-            "translate": self._handle_string_result,
-            "removeprefix": self._handle_string_result,
-            "removesuffix": self._handle_string_result,
-            "format": self._handle_string_result,
-            "format_map": self._handle_string_result,
-            "zfill": self._handle_string_result,
-            "center": self._handle_string_result,
-            "ljust": self._handle_string_result,
-            "rjust": self._handle_string_result,
-            "expandtabs": self._handle_string_result,
-            "encode": self._handle_string_result,
-            "hex": self._handle_string_result,
-            "decode": self._handle_string_result,
-            "__str__": self._handle_string_result,
-            "__repr__": self._handle_string_result,
-            "split": self._handle_string_split,
-            "subgroup": self._handle_exception_group_subgroup,
-            "derive": self._handle_exception_group_subgroup,
-            "__get__": self._handle_slot_descriptor_get,
-            "__set__": self._handle_slot_descriptor_set,
-            "__delete__": self._handle_slot_descriptor_delete,
-            "rsplit": self._handle_string_split,
-            "splitlines": self._handle_string_split,
-            "partition": self._handle_string_split,
-            "rpartition": self._handle_string_split,
-            "startswith": self._handle_bool_method,
-            "endswith": self._handle_bool_method,
-            "isdigit": self._handle_bool_method,
-            "isalpha": self._handle_bool_method,
-            "isalnum": self._handle_bool_method,
-            "isspace": self._handle_bool_method,
-            "isidentifier": self._handle_bool_method,
-            "islower": self._handle_bool_method,
-            "isupper": self._handle_bool_method,
-            "isnumeric": self._handle_bool_method,
-            "isdecimal": self._handle_bool_method,
-            "find": self._handle_len_method,
-            "rfind": self._handle_len_method,
-            "index": self._handle_sequence_search,
-            "rindex": self._handle_len_method,
-            "count": self._handle_sequence_search,
-            # Memoryview buffer methods
-            "tolist": self._handle_memoryview_tolist,
-            "tobytes": self._handle_generic_method,
-            "toreadonly": self._handle_memoryview_view,
-            "cast": self._handle_memoryview_view,
-            "release": self._handle_no_effect_method,
+        handlers = {
+            name: self._make_method_spec_handler(spec) for name, spec in METHOD_FLOW_SPECS.items()
         }
+        handlers.update(
+            {
+                # List methods
+                "append": self._handle_list_append,
+                "extend": self._handle_list_extend,
+                "insert": self._handle_list_insert,
+                "__getitem__": self._handle_container_getitem,
+                "__setitem__": self._handle_container_setitem,
+                "__delitem__": self._handle_container_delitem,
+                "__iter__": self._handle_container_iter,
+                "__add__": self._handle_container_binop,
+                "__mul__": self._handle_container_binop,
+                "__rmul__": self._handle_container_binop,
+                "__sub__": self._handle_container_binop,
+                "__truediv__": self._handle_container_binop,
+                "__floordiv__": self._handle_container_binop,
+                "__mod__": self._handle_container_binop,
+                "__pow__": self._handle_container_binop,
+                "__and__": self._handle_container_binop,
+                "__or__": self._handle_container_binop,
+                "__ror__": self._handle_container_binop,
+                "__xor__": self._handle_container_binop,
+                "__lshift__": self._handle_container_binop,
+                "__rshift__": self._handle_container_binop,
+                "__iadd__": self._handle_container_inplace_binop,
+                "__imul__": self._handle_container_inplace_binop,
+                "__iand__": self._handle_container_inplace_binop,
+                "__isub__": self._handle_container_inplace_binop,
+                "__ixor__": self._handle_container_inplace_binop,
+                "__ior__": self._handle_container_inplace_binop,
+                "__neg__": self._handle_container_binop,
+                "__pos__": self._handle_container_binop,
+                "__abs__": self._handle_container_binop,
+                "__invert__": self._handle_container_binop,
+                "copy": self._handle_container_binop,
+                "union": self._handle_container_binop,
+                "intersection": self._handle_container_binop,
+                "difference": self._handle_container_binop,
+                "symmetric_difference": self._handle_container_binop,
+                "pop": self._handle_container_pop,
+                "send": self._handle_generator_send,
+                "throw": self._handle_generator_throw,
+                "sort": self._handle_list_sort,
+                "fromkeys": self._handle_dict_fromkeys,
+                "asend": self._handle_async_generator_send,
+                "aclose": self._handle_async_generator_close,
+                "athrow": self._handle_async_generator_next,
+                "__subclasses__": self._handle_class_subclasses,
+                "__class_getitem__": self._handle_class_getitem,
+                "_make": self._handle_namedtuple_make,
+                # Dict methods
+                "get": self._handle_dict_get,
+                "setdefault": self._handle_dict_setdefault,
+                "popitem": self._handle_dict_popitem,
+                "update": self._handle_container_update,
+                "keys": self._handle_dict_keys,
+                "values": self._handle_dict_values,
+                "items": self._handle_dict_items,
+                # Set methods
+                "add": self._handle_set_add,
+                "discard": self._handle_set_discard,
+                "remove": self._handle_set_remove,
+                "intersection_update": self._handle_container_inplace_binop,
+                "difference_update": self._handle_container_inplace_binop,
+                "symmetric_difference_update": self._handle_container_inplace_binop,
+                "issubset": self._handle_set_predicate,
+                "issuperset": self._handle_set_predicate,
+                "isdisjoint": self._handle_set_predicate,
+                # Context manager & iterator/object protocol methods
+                "__enter__": self._handle_enter_method,
+                "__next__": self._handle_generator_next,
+                "__aiter__": self._handle_async_generator_iter,
+                "__anext__": self._handle_async_generator_next,
+                "__getattribute__": self._handle_object_getattribute,
+                "__setattr__": self._handle_object_setattr,
+                "__delattr__": self._handle_object_delattr,
+                "__call__": self._handle_type_call,
+                "__contains__": self._handle_container_contains,
+                # String methods
+                "upper": self._handle_string_result,
+                "lower": self._handle_string_result,
+                "strip": self._handle_string_result,
+                "lstrip": self._handle_string_result,
+                "rstrip": self._handle_string_result,
+                "casefold": self._handle_string_result,
+                "capitalize": self._handle_string_result,
+                "title": self._handle_string_result,
+                "swapcase": self._handle_string_result,
+                "join": self._handle_string_join,
+                "replace": self._handle_string_result,
+                "translate": self._handle_string_result,
+                "removeprefix": self._handle_string_result,
+                "removesuffix": self._handle_string_result,
+                "format": self._handle_string_result,
+                "format_map": self._handle_string_result,
+                "zfill": self._handle_string_result,
+                "center": self._handle_string_result,
+                "ljust": self._handle_string_result,
+                "rjust": self._handle_string_result,
+                "expandtabs": self._handle_string_result,
+                "encode": self._handle_string_result,
+                "hex": self._handle_string_result,
+                "decode": self._handle_string_result,
+                "__str__": self._handle_string_result,
+                "__repr__": self._handle_string_result,
+                "split": self._handle_string_split,
+                "subgroup": self._handle_exception_group_subgroup,
+                "derive": self._handle_exception_group_subgroup,
+                "__get__": self._handle_slot_descriptor_get,
+                "__set__": self._handle_slot_descriptor_set,
+                "__delete__": self._handle_slot_descriptor_delete,
+                "rsplit": self._handle_string_split,
+                "splitlines": self._handle_string_split,
+                "partition": self._handle_string_split,
+                "rpartition": self._handle_string_split,
+                "index": self._handle_sequence_search,
+                "count": self._handle_sequence_search,
+                # Memoryview buffer methods
+                "tolist": self._handle_memoryview_tolist,
+                "toreadonly": self._handle_memoryview_view,
+                "cast": self._handle_memoryview_view,
+            }
+        )
+        return handlers
 
     def _init_function_handlers(self) -> Dict[str, callable]:
         """Initialize function handler dispatch table."""
         handlers = {
-            # Container constructors
-            "list": self._handle_list_constructor,
-            "dict": self._handle_dict_constructor,
-            "tuple": self._handle_tuple_constructor,
-            "set": self._handle_set_constructor,
-            "frozenset": self._handle_set_constructor,
-            # Iterator functions
-            "iter": self._handle_iter,
-            "next": self._handle_next,
-            "aiter": self._handle_aiter,
-            "anext": self._handle_anext,
-            "enumerate": self._handle_enumerate,
-            "zip": self._handle_zip,
-            "map": self._handle_map,
-            "filter": self._handle_filter,
-            "reversed": self._handle_reversed,
-            "sorted": self._handle_sorted,
-            "range": self._handle_range,
-            "slice": self._handle_slice,
-            # Type/scalar functions
-            "len": self._handle_len,
-            "isinstance": self._handle_isinstance,
-            "issubclass": self._handle_issubclass,
-            "type": self._handle_type,
-            "object": self._handle_object,
-            "open": self._handle_open,
-            "bool": self._handle_bool,
-            "int": self._handle_int,
-            "float": self._handle_float,
-            "str": self._handle_str,
-            "callable": self._handle_callable,
-            # Side-effect-only functions whose result carries no capability
-            "print": self._handle_print,
-            "input": self._handle_input,
-            "exit": self._handle_generic_precise,
-            "quit": self._handle_generic_precise,
-            # Scalar helpers whose results never carry a capability
-            "sum": self._handle_sum,
-            "min": self._handle_min_max,
-            "max": self._handle_min_max,
-            "bytes": self._handle_bytes,
-            "round": self._handle_round,
-            "abs": self._handle_abs,
-            "repr": self._handle_repr,
-            "hash": self._handle_hash,
-            "id": self._handle_generic_precise,
-            "chr": self._handle_index_to_str,
-            "ord": self._handle_generic_precise,
-            "hex": self._handle_index_to_str,
-            "oct": self._handle_index_to_str,
-            "bin": self._handle_index_to_str,
-            "format": self._handle_format,
-            "divmod": self._handle_divmod,
-            "pow": self._handle_pow,
-            "ascii": self._handle_repr,
-            "complex": self._handle_complex,
-            "bytearray": self._handle_bytearray,
-            "memoryview": self._handle_memoryview,
-            "all": self._handle_all_any,
-            "any": self._handle_all_any,
-            # Introspection/dynamic attribute functions
-            "getattr": self._handle_getattr,
-            "setattr": self._handle_setattr,
-            "hasattr": self._handle_hasattr,
-            "delattr": self._handle_delattr,
-            "vars": self._handle_vars,
-            "dir": self._handle_dir,
-            "_namedtuple_init": self._handle_namedtuple_init,
-            "_namedtuple_fields": self._handle_namedtuple_fields,
-            "_match_class_attr": self._handle_match_class_attr,
-            "globals": self._handle_globals,
-            "locals": self._handle_locals,
-            # Object-oriented functions
-            "super": self._handle_super,
-            "ExceptionGroup": self._handle_exception_group_constructor,
-            "BaseExceptionGroup": self._handle_exception_group_constructor,
+            name: self._make_function_spec_handler(spec)
+            for name, spec in FUNCTION_FLOW_SPECS.items()
         }
+        handlers.update(
+            {
+                # Container constructors
+                "list": self._handle_list_constructor,
+                "dict": self._handle_dict_constructor,
+                "tuple": self._handle_tuple_constructor,
+                "set": self._handle_set_constructor,
+                "frozenset": self._handle_set_constructor,
+                # Iterator functions
+                "iter": self._handle_iter,
+                "next": self._handle_next,
+                "aiter": self._handle_aiter,
+                "anext": self._handle_anext,
+                "enumerate": self._handle_enumerate,
+                "zip": self._handle_zip,
+                "map": self._handle_map,
+                "filter": self._handle_filter,
+                "reversed": self._handle_reversed,
+                "sorted": self._handle_sorted,
+                "range": self._handle_range,
+                "slice": self._handle_slice,
+                # Type/object/protocol functions
+                "isinstance": self._handle_isinstance,
+                "issubclass": self._handle_issubclass,
+                "type": self._handle_type,
+                "object": self._handle_object,
+                "open": self._handle_open,
+                # Side-effect / iterable / special scalar functions
+                "print": self._handle_print,
+                "sum": self._handle_sum,
+                "min": self._handle_min_max,
+                "max": self._handle_min_max,
+                "bytes": self._handle_bytes,
+                "format": self._handle_format,
+                "divmod": self._handle_divmod,
+                "bytearray": self._handle_bytearray,
+                "memoryview": self._handle_memoryview,
+                "all": self._handle_all_any,
+                "any": self._handle_all_any,
+                # Introspection/dynamic attribute functions
+                "getattr": self._handle_getattr,
+                "setattr": self._handle_setattr,
+                "hasattr": self._handle_hasattr,
+                "delattr": self._handle_delattr,
+                "vars": self._handle_vars,
+                "dir": self._handle_dir,
+                "_namedtuple_init": self._handle_namedtuple_init,
+                "_namedtuple_fields": self._handle_namedtuple_fields,
+                "_match_class_attr": self._handle_match_class_attr,
+                "globals": self._handle_globals,
+                "locals": self._handle_locals,
+                # Object-oriented functions
+                "super": self._handle_super,
+                "ExceptionGroup": self._handle_exception_group_constructor,
+                "BaseExceptionGroup": self._handle_exception_group_constructor,
+            }
+        )
         for exception_name in EXCEPTION_BUILTINS:
             handlers.setdefault(exception_name, self._handle_exception_constructor)
         return handlers

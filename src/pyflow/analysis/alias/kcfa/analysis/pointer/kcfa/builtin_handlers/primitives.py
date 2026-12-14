@@ -57,23 +57,6 @@ EXCEPTION_BUILTINS = BUILTIN_EXCEPTION_NAMES
 class _PrimitiveBuiltinsMixin:
     """Scalar, numeric, buffer, string, exception, and generic builtin handlers."""
 
-    def _handle_len(
-        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
-    ) -> List["Constraint"]:
-        """Handle len(obj)."""
-        constraints = []
-
-        if call.args:
-            self._mark_opaque_truth_protocol_incomplete(scope, context, call, "len")
-            self._install_user_special_method_call(scope, context, call, call.args[0], "__len__")
-
-        if call.target:
-            # Create int object
-            alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.INTEGER)
-            constraints.append(AllocConstraint(target=call.target, alloc_site=alloc_site))
-
-        return constraints
-
     def _handle_open(
         self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
     ) -> List["Constraint"]:
@@ -115,80 +98,6 @@ class _PrimitiveBuiltinsMixin:
             )
         return []
 
-    def _handle_bool(
-        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
-    ) -> List["Constraint"]:
-        """Handle bool(obj)."""
-        constraints = []
-
-        if call.args:
-            self._mark_opaque_truth_protocol_incomplete(scope, context, call, "bool")
-            self._install_user_truth_protocol(scope, context, call, call.args[0])
-
-        if call.target:
-            alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.BOOLEAN)
-            constraints.append(AllocConstraint(target=call.target, alloc_site=alloc_site))
-
-        return constraints
-
-    def _handle_int(
-        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
-    ) -> List["Constraint"]:
-        """Handle int(obj[, base])."""
-        constraints = []
-        if call.args:
-            self._install_user_special_method_call(scope, context, call, call.args[0], "__int__")
-            self._install_user_special_method_call(scope, context, call, call.args[0], "__index__")
-        if len(call.args) > 1:
-            self._install_user_special_method_call(scope, context, call, call.args[1], "__index__")
-        base_var = next((v for k, v in call.kwargs if k == "base"), None)
-        if base_var is not None:
-            self._install_user_special_method_call(scope, context, call, base_var, "__index__")
-
-        if call.target:
-            alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.INTEGER)
-            constraints.append(AllocConstraint(target=call.target, alloc_site=alloc_site))
-
-        return constraints
-
-    def _handle_float(
-        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
-    ) -> List["Constraint"]:
-        """Handle float(obj)."""
-        constraints = []
-        if call.args:
-            self._install_user_special_method_call(scope, context, call, call.args[0], "__float__")
-            self._install_user_special_method_call(scope, context, call, call.args[0], "__index__")
-
-        if call.target:
-            alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.FLOAT)
-            constraints.append(AllocConstraint(target=call.target, alloc_site=alloc_site))
-
-        return constraints
-
-    def _handle_str(
-        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
-    ) -> List["Constraint"]:
-        """Handle str(obj)."""
-        constraints = []
-        if call.args:
-            self._install_user_special_method_call(scope, context, call, call.args[0], "__str__")
-            self._install_user_special_method_call(scope, context, call, call.args[0], "__repr__")
-
-        if call.target:
-            alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.STRING)
-            constraints.append(AllocConstraint(target=call.target, alloc_site=alloc_site))
-
-        return constraints
-
-    def _handle_repr(
-        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
-    ) -> List["Constraint"]:
-        """Handle repr(obj) / ascii(obj)."""
-        if call.args:
-            self._install_user_special_method_call(scope, context, call, call.args[0], "__repr__")
-        return self._handle_generic_precise(scope, context, call)
-
     def _handle_format(
         self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
     ) -> List["Constraint"]:
@@ -198,30 +107,7 @@ class _PrimitiveBuiltinsMixin:
             self._emit_user_format_hooks(
                 scope, context, call, call.args[0], include_format=True, spec_var=spec_var
             )
-        return self._handle_generic_precise(scope, context, call)
-
-    def _handle_hash(
-        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
-    ) -> List["Constraint"]:
-        """Handle hash(obj)."""
-        if call.args:
-            self._install_user_special_method_call(scope, context, call, call.args[0], "__hash__")
-        return self._handle_generic_precise(scope, context, call)
-
-    def _handle_index_to_str(
-        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
-    ) -> List["Constraint"]:
-        """Model ``bin(x)``/``oct(x)``/``hex(x)``/``chr(x)`` triggering user ``__index__``."""
-        if call.args:
-            self._install_user_special_method_call(scope, context, call, call.args[0], "__index__")
-        if not call.target:
-            return []
-        return [
-            AllocConstraint(
-                target=call.target,
-                alloc_site=AllocSite(stmt=call.stmt, kind=AllocKind.STRING),
-            )
-        ]
+        return self._handle_generic_builtin(scope, context, call, "scalar")
 
     def _handle_slice(
         self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
@@ -246,42 +132,6 @@ class _PrimitiveBuiltinsMixin:
         )
         return []
 
-    def _handle_round(
-        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
-    ) -> List["Constraint"]:
-        """Handle round(obj[, ndigits])."""
-        if call.args:
-            self._install_user_special_method_call(
-                scope,
-                context,
-                call,
-                call.args[0],
-                "__round__",
-                call_args=call.args[1:],
-                forward_result=True,
-            )
-        if len(call.args) > 1:
-            self._install_user_special_method_call(scope, context, call, call.args[1], "__index__")
-        ndigits_var = next((v for k, v in call.kwargs if k == "ndigits"), None)
-        if ndigits_var is not None:
-            self._install_user_special_method_call(scope, context, call, ndigits_var, "__index__")
-        return self._handle_generic_precise(scope, context, call)
-
-    def _handle_abs(
-        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
-    ) -> List["Constraint"]:
-        """Handle abs(obj)."""
-        if call.args:
-            self._install_user_special_method_call(
-                scope,
-                context,
-                call,
-                call.args[0],
-                "__abs__",
-                forward_result=True,
-            )
-        return self._handle_generic_precise(scope, context, call)
-
     def _handle_bytes(
         self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
     ) -> List["Constraint"]:
@@ -297,7 +147,7 @@ class _PrimitiveBuiltinsMixin:
                 )
             )
             self._install_user_special_method_call(scope, context, call, elem_var, "__index__")
-        constraints.extend(self._handle_generic_precise(scope, context, call))
+        constraints.extend(self._handle_generic_builtin(scope, context, call, "scalar"))
         return constraints
 
     def _handle_bytearray(
@@ -409,32 +259,6 @@ class _PrimitiveBuiltinsMixin:
             return [CopyConstraint(source=method_obj.receiver_var, target=call.target)]
         return []
 
-    def _handle_pow(
-        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
-    ) -> List["Constraint"]:
-        """Handle ``pow(base, exp[, mod])`` with user ``__pow__``/``__rpow__`` dispatch."""
-        if call.args:
-            self._install_user_special_method_call(
-                scope,
-                context,
-                call,
-                call.args[0],
-                "__pow__",
-                call_args=call.args[1:],
-                forward_result=True,
-            )
-        if len(call.args) >= 2:
-            self._install_user_special_method_call(
-                scope,
-                context,
-                call,
-                call.args[1],
-                "__rpow__",
-                call_args=(call.args[0],),
-                forward_result=True,
-            )
-        return self._handle_generic_precise(scope, context, call)
-
     def _handle_divmod(
         self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
     ) -> List["Constraint"]:
@@ -474,29 +298,6 @@ class _PrimitiveBuiltinsMixin:
             StoreConstraint(base=call.target, field=elem(), source=scalar_var),
         ]
 
-    def _handle_complex(
-        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
-    ) -> List["Constraint"]:
-        """Handle ``complex(real[, imag])`` with user ``__complex__``/``__float__``/``__index__``."""
-        for arg in call.args[:2]:
-            self._install_user_special_method_call(
-                scope,
-                context,
-                call,
-                arg,
-                "__complex__",
-                forward_result=True,
-            )
-            self._install_user_special_method_call(scope, context, call, arg, "__float__")
-            self._install_user_special_method_call(scope, context, call, arg, "__index__")
-        for kw_name in ("real", "imag"):
-            kw_var = next((v for k, v in call.kwargs if k == kw_name), None)
-            if kw_var is not None:
-                self._install_user_special_method_call(scope, context, call, kw_var, "__complex__")
-                self._install_user_special_method_call(scope, context, call, kw_var, "__float__")
-                self._install_user_special_method_call(scope, context, call, kw_var, "__index__")
-        return self._handle_generic_precise(scope, context, call)
-
     def _handle_all_any(
         self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
     ) -> List["Constraint"]:
@@ -513,18 +314,6 @@ class _PrimitiveBuiltinsMixin:
         if call.target:
             alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.BOOLEAN)
             constraints.append(AllocConstraint(target=call.target, alloc_site=alloc_site))
-        return constraints
-
-    def _handle_callable(
-        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
-    ) -> List["Constraint"]:
-        """Handle callable(obj)."""
-        constraints = []
-
-        if call.target:
-            alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.BOOLEAN)
-            constraints.append(AllocConstraint(target=call.target, alloc_site=alloc_site))
-
         return constraints
 
     def _handle_print(
@@ -625,67 +414,6 @@ class _PrimitiveBuiltinsMixin:
             )
         else:
             sync_templates()
-
-    def _handle_input(
-        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
-    ) -> List["Constraint"]:
-        """Handle ``input(prompt=...)`` returning a ``str``."""
-        constraints: List["Constraint"] = []
-        if call.args:
-            self._install_user_special_method_call(scope, context, call, call.args[0], "__str__")
-            self._install_user_special_method_call(scope, context, call, call.args[0], "__repr__")
-        if call.target:
-            alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.STRING)
-            constraints.append(AllocConstraint(target=call.target, alloc_site=alloc_site))
-        return constraints
-
-    def _handle_generic_precise(
-        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
-    ) -> List["Constraint"]:
-        """Model a scalar builtin with an opaque, capability-free result."""
-        return self._handle_generic_builtin(scope, context, call, "scalar")
-
-    def _handle_bool_result(
-        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
-    ) -> List["Constraint"]:
-        """Model a builtin whose result is a boolean."""
-        return self._handle_bool(scope, context, call)
-
-    def _handle_len_method(
-        self,
-        scope: "Scope",
-        context: "AbstractContext",
-        call: "CallConstraint",
-        method_obj: "BuiltinMethodObject",
-    ) -> List["Constraint"]:
-        """Model dunder/search methods returning an integer (``__len__``, ``find``, ...)."""
-        if method_obj.method_name in {"find", "rfind", "rindex"} and len(call.args) > 1:
-            for bound_arg in call.args[1:]:
-                self._install_user_special_method_call(scope, context, call, bound_arg, "__index__")
-        return self._handle_len(scope, context, call)
-
-    def _handle_bool_method(
-        self,
-        scope: "Scope",
-        context: "AbstractContext",
-        call: "CallConstraint",
-        method_obj: "BuiltinMethodObject",
-    ) -> List["Constraint"]:
-        """Model dunder/predicate methods returning a boolean (``__bool__``, ``startswith``, ...)."""
-        if method_obj.method_name in {"startswith", "endswith"} and len(call.args) > 1:
-            for bound_arg in call.args[1:]:
-                self._install_user_special_method_call(scope, context, call, bound_arg, "__index__")
-        return self._handle_bool(scope, context, call)
-
-    def _handle_float_method(
-        self,
-        scope: "Scope",
-        context: "AbstractContext",
-        call: "CallConstraint",
-        method_obj: "BuiltinMethodObject",
-    ) -> List["Constraint"]:
-        """Model dunder methods returning a float (``__float__``)."""
-        return self._handle_float(scope, context, call)
 
     def _handle_generic_constructor(
         self, scope: "Scope", context: "AbstractContext", call: "CallConstraint", builtin_name: str
@@ -1649,21 +1377,4 @@ class _PrimitiveBuiltinsMixin:
             )
         else:
             emit_split()
-        return constraints
-
-    def _handle_generic_method(
-        self,
-        scope: "Scope",
-        context: "AbstractContext",
-        call: "CallConstraint",
-        method_obj: "BuiltinMethodObject",
-    ) -> List["Constraint"]:
-        """Handle generic builtin method."""
-        constraints = []
-
-        if call.target:
-            logger.debug(f"Generic builtin method: {method_obj.method_name}")
-            alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.OBJECT)
-            constraints.append(AllocConstraint(target=call.target, alloc_site=alloc_site))
-
         return constraints

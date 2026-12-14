@@ -1380,32 +1380,6 @@ class _SequenceBuiltinsMixin:
             )
         return constraints
 
-    def _handle_no_effect_method(
-        self,
-        scope: "Scope",
-        context: "AbstractContext",
-        call: "CallConstraint",
-        method_obj: "BuiltinMethodObject",
-    ) -> List["Constraint"]:
-        """Handle sound in-place container methods returning ``None`` (``clear``, ``reverse``)."""
-        if call.target:
-            none_ctx = self.state.get_variable(scope, context, call.target)
-            none_obj = ConstantObject(context, AllocSite(call.stmt, AllocKind.CONSTANT), None)
-            self.state._worklist.add(
-                (
-                    scope,
-                    NormalNode(none_ctx),
-                    PointsToSet.singleton(none_obj, arena=self.state.arena),
-                )
-            )
-        if (
-            method_obj.method_name == "reverse"
-            and self._infer_container_type(method_obj.receiver) == "list"
-            and method_obj.receiver_var is not None
-        ):
-            return self._demote_positional_list(scope, context, call, method_obj.receiver_var)
-        return []
-
     def _handle_list_sort(
         self,
         scope: "Scope",

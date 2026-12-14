@@ -695,21 +695,14 @@ class PythonCallService(
             logger.info(f"is not function object, {type(func_obj)} got!")
             return False
 
-        if self._handle_dynamic_import_call(solver, scope, context, call, func_obj):
-            return True
-
-        if self._handle_pkgutil_iter_modules(solver, scope, context, call, func_obj):
-            return True
-
-        if not _skip_bare_decorator and self._handle_lru_cache_call(
-            solver, scope, context, call, func_obj
+        if self._dispatch_special_function_call(
+            solver,
+            scope,
+            context,
+            call,
+            func_obj,
+            skip_bare_decorator=_skip_bare_decorator,
         ):
-            return True
-
-        if self._handle_fastapi_depends_call(solver, scope, context, call, func_obj):
-            return True
-
-        if self._handle_asyncio_run_call(solver, scope, context, call, func_obj):
             return True
 
         if self._defer_unpack_dependent_call(

@@ -43,6 +43,15 @@ logger = logging.getLogger(__name__)
 
 
 class _SolverCallsAndNativeMixin:
+    """Call constraint dispatch, native return effects, and special-call hooks."""
+
+    _SOLVER_SPECIAL_FUNCTION_HANDLERS = {
+        "dataclasses.asdict": "_handle_dataclass_conversion",
+        "dataclasses.astuple": "_handle_dataclass_conversion",
+        "sys.exc_info": "_handle_sys_exc_query",
+        "sys.exception": "_handle_sys_exc_query",
+        "inspect.signature": "_handle_inspect_signature",
+    }
     """Call constraint dispatch, native summary return effects, and builtin/object/type calls."""
 
     def _apply_call(
@@ -141,27 +150,15 @@ class _SolverCallsAndNativeMixin:
                 PointerEvent(PointerEventKind.CALL, scope, context, c, callee_obj)
             )
             self._apply_configured_return_effects(scope, context, c, callee_obj)
-            if (
-                isinstance(callee_obj, FunctionObject)
-                and callee_obj.ir.get_qualname() in {"dataclasses.asdict", "dataclasses.astuple"}
-                and self._handle_dataclass_conversion(scope, context, c, callee_obj)
-            ):
-                changed = True
-                continue
-            if (
-                isinstance(callee_obj, FunctionObject)
-                and callee_obj.ir.get_qualname() in {"sys.exc_info", "sys.exception"}
-                and self._handle_sys_exc_query(scope, context, c, callee_obj)
-            ):
-                changed = True
-                continue
-            if (
-                isinstance(callee_obj, FunctionObject)
-                and callee_obj.ir.get_qualname() == "inspect.signature"
-                and self._handle_inspect_signature(scope, context, c, callee_obj)
-            ):
-                changed = True
-                continue
+            if isinstance(callee_obj, FunctionObject):
+                special_handler_name = self._SOLVER_SPECIAL_FUNCTION_HANDLERS.get(
+                    callee_obj.ir.get_qualname()
+                )
+                if special_handler_name is not None and getattr(self, special_handler_name)(
+                    scope, context, c, callee_obj
+                ):
+                    changed = True
+                    continue
             # logger.info(f"Handling function call: {c.call_site} -> {callee_obj.alloc_site.stmt}\n    {type(callee_obj)} {type(callee_obj.alloc_site.stmt)}")
             if isinstance(callee_obj, NativeObject):
                 changed = self._handle_native_call(scope, context, c, callee_obj)

@@ -466,6 +466,31 @@ class _SpecialCallsMixin:
             )
         return len(callables) == len(pts)
 
+    def _dispatch_special_function_call(
+        self,
+        solver: "PointerSolver",
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        func_obj: FunctionObject,
+        *,
+        skip_bare_decorator: bool = False,
+    ) -> bool:
+        """Dispatch stdlib/framework special function calls through a single routing gate."""
+        if self._handle_dynamic_import_call(solver, scope, context, call, func_obj):
+            return True
+        if self._handle_pkgutil_iter_modules(solver, scope, context, call, func_obj):
+            return True
+        qualname = func_obj.ir.get_qualname()
+        if not skip_bare_decorator and qualname in self._BARE_DECORATOR_WRAPPERS:
+            if self._handle_lru_cache_call(solver, scope, context, call, func_obj):
+                return True
+        if qualname in {"fastapi.Depends", "fastapi.Security"}:
+            return self._handle_fastapi_depends_call(solver, scope, context, call, func_obj)
+        if qualname in self._ASYNCIO_RUN_QUALNAMES:
+            return self._handle_asyncio_run_call(solver, scope, context, call, func_obj)
+        return False
+
     def _handle_lru_cache_call(
         self,
         solver: "PointerSolver",
