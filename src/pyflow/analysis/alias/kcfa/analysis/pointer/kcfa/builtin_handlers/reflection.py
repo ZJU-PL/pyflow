@@ -1213,7 +1213,13 @@ class _ReflectionBuiltinsMixin:
                         discovered.update(solver._module_bound_names(mod_scope))
                         mod_ir = getattr(mod_scope, "stmt", None)
                         if mod_ir is not None and self.state.scope_manager is not None:
-                            for sub in self.state.scope_manager.get_subscopes(mod_ir):
+                            canon = self.state.scope_manager.get_ir(mod_ir, "canonical_ir")
+                            subs = (
+                                canon.subscopes
+                                if canon is not None
+                                else self.state.scope_manager.get_subscopes(mod_ir)
+                            )
+                            for sub in subs:
                                 sub_name = getattr(sub, "name", None)
                                 if sub_name:
                                     discovered.add(sub_name)

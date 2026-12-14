@@ -726,3 +726,86 @@ except proto_lib.CustomExc as err:
     assert modular.points_to("b") <= modular.points_to("exc_payload")
     for var_name in ("d_abs", "d_round", "out", "exc_payload"):
         assert modular.points_to(var_name) == monolithic.points_to(var_name)
+
+
+def test_multimodule_schedule_and_modular_parity_with_cycles_and_closures(tmp_path) -> None:
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "pkg" / "leaf.py").write_text(
+        """
+class Box:
+    def __init__(self, item):
+        self.item = item
+
+def make_closure(seed):
+    captured = Box(seed)
+    def reader():
+        return captured.item
+    return reader
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "pkg" / "ring_a.py").write_text(
+        """
+import pkg.ring_b as ring_b
+from .leaf import make_closure
+
+def bounce(x, depth=0):
+    if depth:
+        return make_closure(x)()
+    return ring_b.bounce_back(x)
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "pkg" / "ring_b.py").write_text(
+        """
+import pkg.ring_a as ring_a
+
+def bounce_back(y):
+    def gen():
+        yield ring_a.bounce(y, depth=1)
+    return next(gen())
+""",
+        encoding="utf-8",
+    )
+    entry = tmp_path / "entry.py"
+    entry.write_text(
+        """
+from pkg.ring_a import bounce
+
+class TokenA:
+    pass
+
+class TokenB:
+    pass
+
+a = TokenA()
+b = TokenB()
+out_a = bounce(a)
+out_b = bounce(b)
+""",
+        encoding="utf-8",
+    )
+
+    runs = [
+        PointerAnalysis.from_project(
+            entry,
+            project_path=tmp_path,
+            k=1,
+            modular_summaries=mod_flag,
+            worklist_policy=policy,
+            worklist_seed=seed,
+        ).run()
+        for mod_flag in (True, False)
+        for policy, seed in (("fifo", 0), ("lifo", 0), ("random", 7))
+    ]
+    baseline = runs[0]
+    assert baseline.fixpoint_complete is True
+    assert baseline.complete is True
+    assert baseline.points_to("a") <= baseline.points_to("out_a")
+    assert baseline.points_to("b") <= baseline.points_to("out_b")
+    for other in runs[1:]:
+        assert other.fixpoint_complete is True
+        assert other.complete is True
+        assert other.points_to("out_a") == baseline.points_to("out_a")
+        assert other.points_to("out_b") == baseline.points_to("out_b")

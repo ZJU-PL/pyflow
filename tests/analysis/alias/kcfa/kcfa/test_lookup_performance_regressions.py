@@ -335,10 +335,10 @@ dyn_loaded = h.missing_name
     assert any("__setattr__" in c for c in callees)
 
 
-def test_fstring_format_spec_three_address_lowering_preserves_unparse():
-    from pyflow.analysis.alias.kcfa.analysis.transform.three_address import (
-        ThreeAddressTransformer,
-    )
+def test_fstring_format_spec_lowering_preserves_parts():
+    from pyflow.analysis.alias.kcfa.analysis.transform.lower import lower_module_to_graph
+    from pyflow.analysis.alias.kcfa.analysis.transform.verify import assert_canonical_ir
+    from pyflow.analysis.alias.kcfa.ir.canonical import FormatString, Reg
 
     module_ast = ast.parse(
         "def fmt(value, width, prec):\n"
@@ -346,10 +346,16 @@ def test_fstring_format_spec_three_address_lowering_preserves_unparse():
         '    b = f"{value:{width}.{prec}f}"\n'
         "    return a, b\n"
     )
-    transformed = ThreeAddressTransformer().visit(module_ast)
-    ast.fix_missing_locations(transformed)
-    rendered = ast.unparse(transformed)
-    assert "value" in rendered
+    graph = lower_module_to_graph(module_ast, qualname="fmt_mod")
+    assert_canonical_ir(graph, recursive=True)
+    fmt_fn = graph.subscopes[0]
+    fmt_instrs = [ins for _, ins in fmt_fn.iter_instrs() if isinstance(ins, FormatString)]
+    assert len(fmt_instrs) >= 2
+    assert any(part.format_spec is not None for ins in fmt_instrs for part in ins.parts)
+    used_reg_names = {
+        part.value.name for ins in fmt_instrs for part in ins.parts if isinstance(part.value, Reg)
+    }
+    assert {"value", "width", "prec"} <= used_reg_names
 
     result = PointerAnalysis(
         "def f(x):\n" '    return f"{x:.2f}"\n' "out = f(3.14)\n",

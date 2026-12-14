@@ -184,10 +184,25 @@ class PointerAnalysis(AnalysisDriver):
 
         for mod, stmt in tuple(self.world.unresolved_imports):
             statement = getattr(stmt, "stmt", None)
-            line = getattr(statement, "lineno", 0)
-            column = getattr(statement, "col_offset", 0)
+            span = getattr(stmt, "span", None)
+            line = getattr(statement, "lineno", None) or getattr(span, "lineno", 0) or 0
+            column = getattr(statement, "col_offset", None) or getattr(span, "col_offset", 0) or 0
             location = f"{mod.get_qualname()}:{line}:{column}"
-            message = f"unresolved project import: {stmt}"
+            if statement is not None:
+                stmt_desc = str(stmt)
+            elif (
+                getattr(stmt, "module", None) is not None or int(getattr(stmt, "level", 0) or 0) > 0
+            ):
+                dots = "." * int(getattr(stmt, "level", 0) or 0)
+                mod_name = getattr(stmt, "module", None) or ""
+                alias = getattr(stmt, "asname", None)
+                sym = f"{stmt.name} as {alias}" if alias else stmt.name
+                stmt_desc = f"from {dots}{mod_name} import {sym}"
+            else:
+                alias = getattr(stmt, "asname", None)
+                sym = f"{stmt.name} as {alias}" if alias else stmt.name
+                stmt_desc = f"import {sym}"
+            message = f"unresolved project import: {stmt_desc}"
             if mod is scope:
                 self.solver.mark_semantic_incomplete(
                     scopes=(ctx_scope,),

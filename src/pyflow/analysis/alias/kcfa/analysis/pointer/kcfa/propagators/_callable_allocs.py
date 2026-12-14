@@ -7,14 +7,7 @@ import logging
 from typing import Any, Optional, Set, TYPE_CHECKING
 
 from pyflow.analysis.alias.kcfa.ir.canonical import IRScopeGraph, ImportModule, Reg, StorageKind
-from pyflow.analysis.alias.kcfa.ir.ir_statements import (
-    IRAssign,
-    IRClass,
-    IRFunc,
-    IRImport,
-    IRModule,
-    IRStoreSubscr,
-)
+from pyflow.analysis.alias.kcfa.ir.ir_statements import IRClass, IRFunc, IRModule
 
 from ..constraints import AllocConstraint
 from ..context import AbstractContext, Ctx, Scope
@@ -46,22 +39,7 @@ class _CallableAllocMixin:
     def _infer_free_vars(self, ir_func: Any) -> Set[str]:
         if isinstance(ir_func, IRScopeGraph):
             return ir_func.get_free_vars()
-        ir = self.state.scope_manager.get_ir(ir_func, "ir")
-        if ir is None:
-            return set()
-        loads = set()
-        stores = set()
-        for stmt in ir:
-            loads.update(stmt.get_loads())
-            stores.update(stmt.get_stores())
-            if isinstance(stmt, IRStoreSubscr):
-                subslice = stmt.get_slice()
-                if isinstance(subslice, ast.Name):
-                    loads.add(subslice.id)
-        free_vars = loads - stores - ir_func.get_arg_names()
-        free_vars.difference_update(ir_func.get_global_vars())
-        free_vars.difference_update(ir_func.get_nonlocal_vars())
-        return {name for name in free_vars if name and name.isidentifier()}
+        return set()
 
     def _function_binders(self, ir_func: Any) -> Set[str]:
         if isinstance(ir_func, IRScopeGraph):
@@ -71,20 +49,6 @@ class _CallableAllocMixin:
                 if name and name.isidentifier()
             }
         binders = set(ir_func.get_arg_names())
-        ir = self.state.scope_manager.get_ir(ir_func, "ir") or ()
-        for stmt in ir:
-            if isinstance(stmt, IRFunc):
-                binders.add(stmt.name)
-                if stmt.name.startswith("$func_"):
-                    binders.update(stmt.get_nonlocal_vars())
-            elif isinstance(stmt, IRClass):
-                binders.add(stmt.name)
-            elif isinstance(stmt, IRImport):
-                bound = stmt.asname if stmt.asname is not None else stmt.name.split(".", 1)[0]
-                if bound and bound != "*":
-                    binders.add(bound)
-            else:
-                binders.update(stmt.get_stores())
         binders.difference_update(ir_func.get_global_vars())
         binders.difference_update(ir_func.get_nonlocal_vars())
         return {name for name in binders if name and name.isidentifier()}

@@ -16,7 +16,7 @@ from pyflow.analysis.alias.kcfa.ir.canonical import (
     Reg,
     StorageKind,
 )
-from pyflow.analysis.alias.kcfa.ir.ir_statements import IRAssign, IRCall, IRClass, IRCopy
+from pyflow.analysis.alias.kcfa.ir.ir_statements import IRClass
 
 from ..constraints import AllocConstraint, CallConstraint, LoadConstraint, StoreConstraint
 from ..context import AbstractContext, CallSite, Scope
@@ -518,59 +518,6 @@ class _DataclassesMixin:
                     for target in statement.targets:
                         if isinstance(target, ast.Name):
                             assigned_values[target.id] = statement.value
-            field_calls = {}
-            class_ir = self.state.scope_manager.get_ir(owner.ir, "ir") or ()
-            calls = {
-                statement.get_target(): statement
-                for statement in class_ir
-                if isinstance(statement, IRCall) and statement.get_target()
-            }
-            copies = {
-                statement.get_lval().id: statement.get_rval().id
-                for statement in class_ir
-                if isinstance(statement, IRCopy)
-            }
-            class_scope_for_consts = self.state.get_internal_scope(owner)
-            if class_scope_for_consts is None:
-                class_scope_for_consts = owner.container_scope
-
-            def const_value(name):
-                ctx = self.state.get_variable(
-                    class_scope_for_consts,
-                    class_scope_for_consts.context,
-                    Variable(name, VariableKind.TEMPORARY),
-                )
-                values = list(self.state.get_points_to(ctx))
-                if len(values) == 1 and isinstance(values[0], ConstantObject):
-                    return values[0].value
-                return None
-
-            for field_name, temp_name in copies.items():
-                call = calls.get(temp_name)
-                if call is None or call.get_func_name().rsplit(".", 1)[-1] != "field":
-                    continue
-                ir_spec = {
-                    "factory_name": None,
-                    "default_name": None,
-                    "init": True,
-                    "kw_only": False,
-                    "has_dynamic_args": bool(call.get_args())
-                    or any(keyword is None for keyword, _ in call.get_keywords()),
-                }
-                for keyword, argument in call.get_keywords():
-                    if keyword == "default_factory":
-                        ir_spec["factory_name"] = argument
-                    elif keyword == "default":
-                        ir_spec["default_name"] = argument
-                    elif keyword == "init":
-                        value = const_value(argument)
-                        if isinstance(value, bool):
-                            ir_spec["init"] = value
-                    elif keyword == "kw_only":
-                        value = const_value(argument)
-                        if isinstance(value, bool):
-                            ir_spec["kw_only"] = value
-                field_calls[field_name] = ir_spec
             for node in body:
                 if not isinstance(node, ast.AnnAssign) or not isinstance(node.target, ast.Name):
                     continue
@@ -584,20 +531,16 @@ class _DataclassesMixin:
                 seen.add(name)
                 value = node.value if node.value is not None else assigned_values.get(name)
                 default, factory, init, kw_only = self._dataclass_field_defaults(value)
-                ir_spec = field_calls.get(name, {})
-                if ir_spec.get("factory_name"):
-                    factory = ast.Name(id=ir_spec["factory_name"], ctx=ast.Load())
                 specs.append(
                     {
                         "name": name,
                         "default": default,
                         "factory": factory,
-                        "factory_name": ir_spec.get("factory_name"),
-                        "init": ir_spec.get("init", init),
-                        "kw_only": ir_spec.get("kw_only", kw_only),
-                        "default_name": ir_spec.get("default_name"),
-                        "is_field_call": (name in field_calls)
-                        and not ir_spec.get("has_dynamic_args"),
+                        "factory_name": None,
+                        "init": init,
+                        "kw_only": kw_only,
+                        "default_name": None,
+                        "is_field_call": False,
                         "initvar": is_initvar,
                         "owner": owner,
                         "node": node,

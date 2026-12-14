@@ -190,7 +190,7 @@ res = ping(3, item)
                         "name": "pointer-analysis",
                         "id": "PointerAnalysis",
                         "description": "k-CFA pointer analysis",
-                        "prev_analysis": ["cfg"],
+                        "prev_analysis": ["lower"],
                         "inter_procedure": True,
                         "options": {
                             "type": "pointer analysis",

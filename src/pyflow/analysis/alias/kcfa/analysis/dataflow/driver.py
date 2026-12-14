@@ -25,9 +25,9 @@ class DataflowAnalysisDriver(Generic[Fact], AnalysisDriver):
     def analyze(self, scope: IRScope, prev_results):
         from pyflow.analysis.alias.kcfa.world import World
 
-        ir_name = self.config.options.get("ir", "cfg")
+        ir_name = self.config.options.get("ir", "canonical_ir")
         cfg = World().scope_manager.get_ir(scope, ir_name)
-        if cfg is None and ir_name == "cfg":
+        if cfg is None and ir_name != "canonical_ir":
             cfg = World().scope_manager.get_ir(scope, "canonical_ir")
 
         analyzer = self.analysis(scope, cfg, self.config)

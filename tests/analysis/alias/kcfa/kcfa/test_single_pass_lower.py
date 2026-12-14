@@ -355,9 +355,11 @@ def test_ai_and_dataflow_operate_directly_on_canonical_scope_graph() -> None:
 
 
 def test_pipeline_populates_canonical_ir_in_scope_manager(tmp_path) -> None:
+    from pyflow.analysis.alias.kcfa.ir.canonical import ImportModule
+
     entry = tmp_path / "mod.py"
     entry.write_text(
-        "def f(x):\n" "    if x is not None:\n" "        return x\n" "    return 0\n",
+        "import os\n" "def f(x):\n" "    if x is not None:\n" "        return x\n" "    return 0\n",
         encoding="utf-8",
     )
     pipeline = Pipeline(
@@ -379,3 +381,8 @@ def test_pipeline_populates_canonical_ir_in_scope_manager(tmp_path) -> None:
     assert_canonical_ir(canon, recursive=True)
     lexical = pipeline.world.scope_manager.get_ir(mod, "lexical_info")
     assert lexical == canon.lexical
+    imports = pipeline.world.scope_manager.get_ir(mod, "imports")
+    assert isinstance(imports, list) and len(imports) == 1
+    assert isinstance(imports[0], ImportModule) and imports[0].name == "os"
+    for retired in ("three address form", "ir", "block cfg", "cfg", "closure"):
+        assert pipeline.world.scope_manager.get_ir(mod, retired) is None

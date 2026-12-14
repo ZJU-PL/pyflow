@@ -3445,9 +3445,23 @@ class Lower(Transform):
                 scope_mgr.set_ir(sub, "canonical_ir", sub)
                 scope_mgr.set_ir(sub, "lexical_info", sub.lexical)
                 scope_mgr.father.setdefault(sub, parent_scope)
+                scope_mgr.scopes.add(sub)
+                scope_mgr.names2scope[sub.qualname] = sub
+                scope_mgr.subscope_idx[(parent_scope, sub.name)] = sub
+                children = scope_mgr.subscopes.setdefault(parent_scope, [])
+                if sub not in children:
+                    children.append(sub)
                 _bind_canonical_subscopes(sub, sub)
 
+        imports = [
+            ins
+            for scope_graph in graph.iter_all_scopes()
+            for blk in scope_graph.blocks
+            for ins in blk.instrs
+            if isinstance(ins, ImportModule)
+        ]
         scope_mgr.set_ir(module, "canonical_ir", graph)
         scope_mgr.set_ir(module, "lexical_info", graph.lexical)
+        scope_mgr.set_ir(module, "imports", imports)
         _bind_canonical_subscopes(module, graph)
         self.results = graph

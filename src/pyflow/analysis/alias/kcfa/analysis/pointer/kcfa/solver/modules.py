@@ -70,8 +70,8 @@ class _SolverModulesMixin:
             self.add_constraint(ctx_scope, ctx_scope.context, constraint)
 
     def _lower_lazy_module(self, module: IRModule) -> None:
-        """Run the prerequisite lowering passes for an on-demand module."""
-        if self.state.scope_manager.get_ir(module, "ir") is not None:
+        """Run the prerequisite single-pass lowering for an on-demand module."""
+        if self.state.scope_manager.get_ir(module, "canonical_ir") is not None:
             return
         try:
             from pyflow.analysis.alias.kcfa.world.world import World
@@ -81,8 +81,7 @@ class _SolverModulesMixin:
             analysis_manager = None
         if analysis_manager is None:
             return
-        for name in ("lower", "three address", "ir", "block cfg", "cfg", "closure"):
-            analysis_manager.analysis(name, module)
+        analysis_manager.analysis("lower", module)
 
     def _lazy_load_module(self, name: str):
         """Best-effort load of a module reached only through a dynamic import.
@@ -193,7 +192,7 @@ class _SolverModulesMixin:
                 if dep_module not in graph.nodes:
                     self._lazy_modules_loaded = getattr(self, "_lazy_modules_loaded", 0) + 1
                     graph.add_node(dep_module)
-                if scope_manager.get_ir(dep_module, "ir") is None:
+                if scope_manager.get_ir(dep_module, "canonical_ir") is None:
                     try:
                         self._lower_lazy_module(dep_module)
                     except Exception:

@@ -32,7 +32,6 @@ from ..object import (
 from ..points_to_set import PointsToSet
 from ..type_ref import TypeRefKind
 from ..variable import Variable
-from pyflow.analysis.alias.kcfa.ir.ir_statements import Goto, IRAssign, IRCall, JumpIfFalse, Label
 
 if TYPE_CHECKING:
     from ..config import Config
@@ -564,66 +563,6 @@ class _IterationBuiltinsMixin:
                         return True
                     return False
             return False
-        if not isinstance(statement, IRCall):
-            return False
-        statements = self.state.scope_manager.get_ir(scope.stmt, "ir") or ()
-        call_index = next((i for i, item in enumerate(statements) if item is statement), None)
-        if call_index is None:
-            return False
-
-        default_name = call.args[1].name
-        guard_name = None
-        for candidate in statements[call_index + 1 : call_index + 6]:
-            if isinstance(candidate, IRAssign):
-                expression = candidate.get_rval()
-                if (
-                    isinstance(expression, ast.Compare)
-                    and len(expression.ops) == 1
-                    and isinstance(expression.ops[0], ast.IsNot)
-                    and isinstance(expression.left, ast.Name)
-                    and expression.left.id == target.name
-                    and isinstance(expression.comparators[0], ast.Name)
-                    and expression.comparators[0].id == default_name
-                ):
-                    guard_name = candidate.get_lval().id
-            elif (
-                guard_name is not None
-                and isinstance(candidate, JumpIfFalse)
-                and isinstance(candidate.test, ast.Name)
-                and candidate.test.id == guard_name
-            ):
-                return True
-            elif (
-                guard_name is not None
-                and isinstance(candidate, Goto)
-                and candidate.label is not None
-            ):
-                # Loop-back ``next(..., sentinel)`` ends with ``goto loop_head``
-                # right back to the ``Label`` before ``if not guard goto exit``.
-                target_idx = getattr(candidate.label, "idx", None)
-                label_pos = next(
-                    (
-                        i
-                        for i, stmt in enumerate(statements)
-                        if isinstance(stmt, Label)
-                        and (
-                            stmt is candidate.label
-                            or (target_idx is not None and stmt.idx == target_idx)
-                        )
-                    ),
-                    None,
-                )
-                if label_pos is not None:
-                    for follow in statements[label_pos + 1 : label_pos + 4]:
-                        if isinstance(follow, Label):
-                            continue
-                        if (
-                            isinstance(follow, JumpIfFalse)
-                            and isinstance(follow.test, ast.Name)
-                            and follow.test.id == guard_name
-                        ):
-                            return True
-                        break
         return False
 
     def _handle_enumerate(

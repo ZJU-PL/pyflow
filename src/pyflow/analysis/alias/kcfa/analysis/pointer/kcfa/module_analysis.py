@@ -20,14 +20,7 @@ from pyflow.analysis.alias.kcfa.ir.canonical import (
     Raise as CanonicalRaise,
     Yield as CanonicalYield,
 )
-from pyflow.analysis.alias.kcfa.ir.ir_statements import (
-    IRAwait,
-    IRClass,
-    IRFunc,
-    IRModule,
-    IRRaise,
-    IRYield,
-)
+from pyflow.analysis.alias.kcfa.ir.ir_statements import IRClass, IRFunc, IRModule
 
 from .class_hierarchy import ClassHierarchyManager
 from .config import Config
@@ -203,10 +196,6 @@ def compute_closed_function_summary(
     elif scope_manager is not None:
         if scope_manager.get_subscopes(func_ir):
             return unclosed
-        ir_stmts = scope_manager.get_ir(func_ir, "ir") or ()
-        for stmt in ir_stmts:
-            if isinstance(stmt, (IRYield, IRAwait, IRRaise)):
-                return unclosed
 
     constraint_list = list(constraints)
     reverse_edges: Dict[Variable, List[Variable]] = defaultdict(list)

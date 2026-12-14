@@ -16,7 +16,7 @@ from pyflow.analysis.alias.kcfa.ir.canonical import (
     Reg,
     StorageKind,
 )
-from pyflow.analysis.alias.kcfa.ir.ir_statements import IRAssign, IRClass, IRCopy, IRFunc
+from pyflow.analysis.alias.kcfa.ir.ir_statements import IRAssign, IRClass, IRFunc
 
 from ..constraints import (
     AllocConstraint,
@@ -324,12 +324,7 @@ class _ClassConstructionMixin:
                 )
         else:
             body = getattr(class_obj.ir.get_ast(), "body", ()) or ()
-            class_ir = self.state.scope_manager.get_ir(class_obj.ir, "ir") or ()
-            copies_legacy = {
-                statement.get_lval().id: statement.get_rval().id
-                for statement in class_ir
-                if isinstance(statement, IRCopy)
-            }
+            copies_legacy = {}
             entries = []
             for node in body:
                 if not isinstance(node, ast.Assign):
@@ -349,8 +344,6 @@ class _ClassConstructionMixin:
                         and value_node.id in self._enum_member_names[class_obj]
                     ):
                         alias_target = value_node.id
-                    elif copies_legacy.get(target.id) in self._enum_member_names[class_obj]:
-                        alias_target = copies_legacy[target.id]
                     entries.append(
                         (
                             target.id,

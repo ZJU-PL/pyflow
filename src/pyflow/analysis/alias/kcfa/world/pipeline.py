@@ -53,13 +53,8 @@ class Pipeline:
         return self.world
 
     def _lower_module(self, module: IRModule) -> None:
-        """Run the prerequisite lowering pipeline once for ``module``."""
+        """Run the prerequisite single-pass lowering once for ``module``."""
         self.analysis_manager.analysis("lower", module)
-        self.analysis_manager.analysis("three address", module)
-        self.analysis_manager.analysis("ir", module)
-        self.analysis_manager.analysis("block cfg", module)
-        self.analysis_manager.analysis("cfg", module)
-        self.analysis_manager.analysis("closure", module)
 
     def build_scope_graph(self, entry_path: str):
         """Discover modules and run prerequisite lowering passes.

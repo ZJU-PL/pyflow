@@ -7,7 +7,7 @@ from typing import Any, Dict, Optional, Tuple, TYPE_CHECKING
 
 from pyflow.analysis.alias.kcfa.graph.call_graph import CallEdge, CallKind
 from pyflow.analysis.alias.kcfa.ir.canonical import IRScopeGraph, MakeClass, MakeFunc, Raise
-from pyflow.analysis.alias.kcfa.ir.ir_statements import IRCatchException, IRClass, IRFunc, IRRaise
+from pyflow.analysis.alias.kcfa.ir.ir_statements import IRClass, IRFunc
 
 from ..processor import Processor
 from .frame_channels import ACTIVE_EXC_VAR, CAUGHT_EXC_VAR, RAISED_EXC_VAR, RETURN_VAR
@@ -428,17 +428,14 @@ class PythonCallService(
         caller_ir = getattr(caller_scope, "stmt", None)
         callee_ir = getattr(callee_scope, "stmt", None)
         scope_mgr = getattr(solver.state, "scope_manager", None)
-        if caller_ir is not None and scope_mgr is not None:
+        if caller_ir is not None:
             if isinstance(caller_ir, IRScopeGraph):
                 caller_has_catch = any(
                     not edge.is_with_cleanup and not edge.is_finally
                     for edge in caller_ir.exception_edges
                 )
             else:
-                caller_has_catch = any(
-                    isinstance(st, IRCatchException)
-                    for st in scope_mgr.get_ir(caller_ir, "ir") or ()
-                )
+                caller_has_catch = False
             if not caller_has_catch:
                 caller_raised = solver.variable_factory.make_variable(
                     RAISED_EXC_VAR, VariableKind.TEMPORARY
@@ -452,17 +449,11 @@ class PythonCallService(
             CAUGHT_EXC_VAR, VariableKind.TEMPORARY
         )
         has_bare_raise = False
-        if callee_ir is not None and scope_mgr is not None:
-            if isinstance(callee_ir, IRScopeGraph):
-                has_bare_raise = any(
-                    isinstance(blk.terminator, Raise) and blk.terminator.exc is None
-                    for blk in callee_ir.blocks
-                )
-            else:
-                for st in scope_mgr.get_ir(callee_ir, "ir") or ():
-                    if isinstance(st, IRRaise) and st.exc is None:
-                        has_bare_raise = True
-                        break
+        if isinstance(callee_ir, IRScopeGraph):
+            has_bare_raise = any(
+                isinstance(blk.terminator, Raise) and blk.terminator.exc is None
+                for blk in callee_ir.blocks
+            )
         if has_bare_raise:
             callee_caught_var = solver.state.get_variable(
                 callee_scope, callee_context, callee_caught

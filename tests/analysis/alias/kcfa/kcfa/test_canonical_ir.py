@@ -3,23 +3,18 @@
 from __future__ import annotations
 
 import ast
+from pathlib import Path
 import textwrap
 
-from pyflow.analysis.alias.kcfa.analysis.transform.ir import lower_ast_statements
+from pyflow.analysis.alias.kcfa.analysis.transform.lower import lower_module_to_graph
 from pyflow.analysis.alias.kcfa.analysis.transform.verify import assert_canonical_ir
-from pyflow.analysis.alias.kcfa.ir.ir_statements import IRModule
-from pyflow.analysis.alias.kcfa.world import World
+from pyflow.analysis.alias.kcfa.ir.canonical import AllocDict, AllocSequence, IRScopeGraph
 
 
-def _lower_source(source: str):
+def _lower_source(source: str) -> IRScopeGraph:
     code = textwrap.dedent(source)
     tree = ast.parse(code)
-    world = World.fresh()
-    world.setup()
-    world.scope_manager.build()
-    module = IRModule("<verify_mod>", tree, name="verify_mod")
-    stmts = lower_ast_statements(module, tree.body)
-    return stmts, world.scope_manager
+    return lower_module_to_graph(tree, qualname="<verify_mod>", name="verify_mod")
 
 
 def test_canonical_ir_verifier_passes_across_python_constructs():
@@ -64,8 +59,8 @@ def test_canonical_ir_verifier_passes_across_python_constructs():
             case _:
                 res = tail
     """
-    stmts, scope_mgr = _lower_source(source)
-    assert_canonical_ir(stmts, scope_manager=scope_mgr, recursive=True)
+    graph = _lower_source(source)
+    assert_canonical_ir(graph, recursive=True)
 
 
 def test_canonical_ir_verifier_edge_forms_and_chained_mutations():
@@ -91,8 +86,8 @@ def test_canonical_ir_verifier_edge_forms_and_chained_mutations():
     except* (ValueError, RuntimeError) as eg:
         raised_eg = eg
     """
-    stmts, scope_mgr = _lower_source(source)
-    assert_canonical_ir(stmts, scope_manager=scope_mgr, recursive=True)
+    graph = _lower_source(source)
+    assert_canonical_ir(graph, recursive=True)
 
 
 def test_canonical_ir_chained_and_walrus_share_single_list_allocation():
@@ -100,20 +95,16 @@ def test_canonical_ir_chained_and_walrus_share_single_list_allocation():
     a = b = []
     c = (d := {})
     """
-    stmts, _scope_mgr = _lower_source(source)
-    list_allocs = [
-        s for s in stmts if hasattr(s, "get_rval") and isinstance(s.get_rval(), ast.List)
-    ]
-    dict_allocs = [
-        s for s in stmts if hasattr(s, "get_rval") and isinstance(s.get_rval(), ast.Dict)
-    ]
+    graph = _lower_source(source)
+    assert_canonical_ir(graph, recursive=True)
+    instrs = [ins for _, ins in graph.iter_instrs()]
+    list_allocs = [ins for ins in instrs if isinstance(ins, AllocSequence)]
+    dict_allocs = [ins for ins in instrs if isinstance(ins, AllocDict)]
     assert len(list_allocs) == 1
     assert len(dict_allocs) == 1
 
 
 def test_canonical_ir_verifier_passes_on_real_stdlib_modules():
-    from pathlib import Path
-
     stub_root = Path("src/pyflow/analysis/alias/kcfa/stubs/stdlib")
     for rel in (
         "functools.py",
@@ -125,11 +116,5 @@ def test_canonical_ir_verifier_passes_on_real_stdlib_modules():
     ):
         path = stub_root / rel
         tree = ast.parse(path.read_text(encoding="utf-8"))
-        world = World.fresh()
-        world.setup()
-        world.scope_manager.build()
-        module = IRModule(str(path), tree, name=rel)
-        stmts = lower_ast_statements(module, tree.body)
-        assert_canonical_ir(
-            stmts, scope_manager=world.scope_manager, scope_label=rel, recursive=True
-        )
+        graph = lower_module_to_graph(tree, qualname=rel, name=rel, filename=str(path))
+        assert_canonical_ir(graph, scope_label=rel, recursive=True)

@@ -16,9 +16,7 @@ class ReachingDefinitionAnalysis(DataflowAnalysis[Set[Any]]):
         if cfg is None:
             from pyflow.analysis.alias.kcfa.world import World
 
-            cfg = World().scope_manager.get_ir(scope, "cfg") or World().scope_manager.get_ir(
-                scope, "canonical_ir"
-            )
+            cfg = World().scope_manager.get_ir(scope, "canonical_ir")
         self.defs = self.compute_defs(scope, cfg)
         super().__init__(scope, cfg, config)
 

@@ -3,9 +3,8 @@
 import ast
 import os
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from pyflow.analysis.alias.kcfa.ir import IRImport
 from pyflow.analysis.alias.kcfa.utils.common import (
     builtin_module_names,
     is_src_file,
@@ -205,8 +204,6 @@ class NamespaceManager:
         self.ns2path[ns] = module_path
         self.names2path[ns.to_str()] = module_path
         return ns
-
-    def names_from_import(self, ir: IRImport) -> List[str]: ...
 
     def _cache_ns_path(self, ns: Namespace, path: str) -> str:
         self.ns2path[ns] = path
@@ -457,31 +454,35 @@ class NamespaceManager:
 
         return None
 
-    def get_import(self, cur_ns: Namespace, ir: IRImport) -> Optional[Tuple[Namespace, str]]:
+    def get_import(self, cur_ns: Namespace, ir: Any) -> Optional[Tuple[Namespace, str]]:
         """
         Get namespace and path of the imported module from cur_ns and ir.
 
         Args:
             cur_ns: Current namespace
-            ir: Import statement
+            ir: Import statement (``ImportModule`` or legacy ``IRImport``)
 
         Returns:
             Tuple[Namespace, str]: Namespace and path of the imported module
         """
-        if isinstance(ir.stmt, ast.Import):
+        stmt = getattr(ir, "stmt", None)
+        is_plain_import = (
+            isinstance(stmt, ast.Import)
+            if stmt is not None
+            else (getattr(ir, "module", None) is None and int(getattr(ir, "level", 0) or 0) == 0)
+        )
+        if is_plain_import:
             return self.resolve_import(ir.name)
-        elif isinstance(ir.stmt, ast.ImportFrom):
-            if ir.level == 0:
-                ret = self.resolve_importfrom(ir.module, ir.name)
-                # assert ret is not None, f"Failed to resolve import: {ir.module}, {ir.name}"
-                return ret
-            else:
-                try:
-                    ret = self.resolve_rel_importfrom(cur_ns, ir.module, ir.name, ir.level)
-                except ValueError:
-                    # Relative import climbs above the import root; leave the
-                    # module unresolved so the pipeline can report it.
-                    return None
-                # assert ret is not None, f"Failed to resolve relative import: {ir.module}, {ir.name}, {ir.level}"
-                return ret
+        is_from_import = isinstance(stmt, ast.ImportFrom) or stmt is None
+        if is_from_import:
+            mod_name = getattr(ir, "module", None) or ""
+            level = int(getattr(ir, "level", 0) or 0)
+            if level == 0:
+                return self.resolve_importfrom(mod_name, ir.name)
+            try:
+                return self.resolve_rel_importfrom(cur_ns, mod_name, ir.name, level)
+            except ValueError:
+                # Relative import climbs above the import root; leave the
+                # module unresolved so the pipeline can report it.
+                return None
         return None

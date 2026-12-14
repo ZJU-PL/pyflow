@@ -11,24 +11,12 @@ from pyflow.analysis.alias.kcfa.ir import IRModule
 from pyflow.analysis.alias.kcfa.analysis.transform import TransformDriver
 from pyflow.analysis.alias.kcfa.analysis.dataflow import DataflowAnalysisDriver
 from pyflow.analysis.alias.kcfa.analysis.pointer import PointerAnalysisDriver
-from pyflow.analysis.alias.kcfa.analysis.closure import ClosureAnalysis
 
 DEFAULT_ANALYSIS = [
     AnalysisConfig(name="lower", id="Lower", options={"type": "transform"}),
-    AnalysisConfig(name="three address", id="ThreeAddress", options={"type": "transform"}),
-    AnalysisConfig(
-        name="ir", id="IR", prev_analysis=["three address"], options={"type": "transform"}
-    ),
-    AnalysisConfig(
-        name="block cfg", id="BlockCFG", prev_analysis=["ir"], options={"type": "transform"}
-    ),
-    AnalysisConfig(
-        name="cfg", id="CFG", prev_analysis=["block cfg"], options={"type": "transform"}
-    ),
-    AnalysisConfig(
-        name="closure", id="Closure", prev_analysis=["cfg"], options={"type": "closure analysis"}
-    ),
 ]
+
+_LEGACY_LOWERING_PREREQS = frozenset({"three address", "ir", "block cfg", "cfg", "closure"})
 
 
 class AnalysisManager:
@@ -74,8 +62,10 @@ class AnalysisManager:
         self.prev_analyzers[name] = []
         self.next_analyzers[name] = []
         for prev_name in config.prev_analysis:
-            self.prev_analyzers[name].append(prev_name)
-            self.next_analyzers[prev_name].append(name)
+            resolved_prev = "lower" if prev_name in _LEGACY_LOWERING_PREREQS else prev_name
+            if resolved_prev not in self.prev_analyzers[name]:
+                self.prev_analyzers[name].append(resolved_prev)
+                self.next_analyzers[resolved_prev].append(name)
 
     def gen_analyzer(self, config: AnalysisConfig) -> AnalysisDriver:
         """Create the driver implementation selected by ``config.type``."""
@@ -87,8 +77,6 @@ class AnalysisManager:
             analyzer = PointerAnalysisDriver(config)
         elif config.type == "ai analysis":
             raise NotImplementedError("Does not provide an AIAnalysisDriver")
-        elif config.type == "closure analysis":
-            analyzer = ClosureAnalysis(config)
         else:
             raise NotImplementedError(f"Unknown analysis type: {config.type}")
         return analyzer

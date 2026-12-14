@@ -431,7 +431,7 @@ first = error.args[0]
         assert manager.resolve_import("missing_dependency") is None
         assert lookups == 1
 
-    def test_project_closure_analysis_visits_each_scope_once(self, tmp_path, monkeypatch) -> None:
+    def test_project_lowering_visits_each_module_once(self, tmp_path, monkeypatch) -> None:
         (tmp_path / "first.py").write_text(
             "def outer():\n"
             "    value = object()\n"
@@ -447,14 +447,17 @@ first = error.args[0]
         entry = tmp_path / "main.py"
         entry.write_text("import first\nimport second\n", encoding="utf-8")
 
-        original = DataflowAnalysisDriver.analyze
+        from collections import Counter
+        from pyflow.analysis.alias.kcfa.analysis.transform.lower import Lower
+
+        original = Lower.transform
         visits = []
 
-        def record_scope(driver, scope, prev_results):
-            visits.append(scope.get_qualname())
-            return original(driver, scope, prev_results)
+        def record_module(driver, module):
+            visits.append(module.get_qualname())
+            return original(driver, module)
 
-        monkeypatch.setattr(DataflowAnalysisDriver, "analyze", record_scope)
+        monkeypatch.setattr(Lower, "transform", record_module)
         pipeline = Pipeline(
             config={
                 "filename": str(entry),
@@ -470,11 +473,15 @@ first = error.args[0]
         )
 
         expected = {
-            scope.get_qualname()
-            for scope in pipeline.world.scope_manager.get_scopes()
-            if pipeline.world.scope_manager.get_ir(scope, "cfg") is not None
+            mod.get_qualname() for mod in pipeline.world.scope_manager.module_graph.get_modules()
         }
         assert Counter(visits) == Counter({name: 1 for name in expected})
+        first_mod = pipeline.world.scope_manager.get_module("first")
+        first_canon = pipeline.world.scope_manager.get_ir(first_mod, "canonical_ir")
+        outer_graph = next(sub for sub in first_canon.subscopes if sub.name == "outer")
+        inner_graph = next(sub for sub in outer_graph.subscopes if sub.name == "inner")
+        assert "value" in outer_graph.lexical.cell_vars
+        assert "value" in inner_graph.lexical.free_vars
 
     def test_nested_imports_expand_the_eager_module_graph(self, tmp_path) -> None:
         eager = tmp_path / "eager.py"
@@ -1341,7 +1348,7 @@ r2 = first(y, x)
                         "name": "pointer-analysis",
                         "id": "PointerAnalysis",
                         "description": "k-CFA pointer analysis",
-                        "prev_analysis": ["cfg"],
+                        "prev_analysis": ["lower"],
                         "inter_procedure": True,
                         "options": {
                             "type": "pointer analysis",

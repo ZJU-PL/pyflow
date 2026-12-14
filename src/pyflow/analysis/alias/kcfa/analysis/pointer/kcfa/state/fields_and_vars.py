@@ -19,7 +19,7 @@ from typing import (
 )
 
 from pyflow.analysis.alias.kcfa.ir.canonical import IRScopeGraph
-from pyflow.analysis.alias.kcfa.ir.ir_statements import IRClass, IRFunc, IRImport, IRModule
+from pyflow.analysis.alias.kcfa.ir.ir_statements import IRClass, IRFunc, IRModule
 
 from ..context import AbstractContext, Ctx, Scope
 from ..heap_model import Field, FieldKind, dynamic_attr, elem_only, key
@@ -701,26 +701,6 @@ class _FieldsAndVarsStateMixin:
             return False
         if name in func_ir.get_arg_names():
             return True
-        scope_mgr = getattr(self, "scope_manager", None)
-        stmts = scope_mgr.get_ir(func_ir, "ir") if scope_mgr is not None else None
-        if not stmts:
-            return False
-        for stmt in stmts:
-            if isinstance(stmt, IRFunc):
-                if stmt.name == name:
-                    return True
-                # PEP 572 walrus targets inside a generator expression bind in
-                # the enclosing function scope.
-                if stmt.name.startswith("$func_") and name in stmt.get_nonlocal_vars():
-                    return True
-            elif isinstance(stmt, IRClass) and stmt.name == name:
-                return True
-            if isinstance(stmt, IRImport):
-                bound = stmt.asname if stmt.asname is not None else stmt.name.split(".", 1)[0]
-                if bound == name:
-                    return True
-            elif name in (stmt.get_stores() or ()):
-                return True
         return False
 
     def set_variable(

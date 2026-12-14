@@ -218,7 +218,7 @@ def test_recursion_error_is_reported_as_failed_entry(tmp_path, capsys) -> None:
 
     source = tmp_path / "long_chain.py"
     source.write_text(
-        "import os\nx = " + "+".join(["1"] * 600) + "\nos.system('x')\n",
+        "import os\nx = " + "+".join(["1"] * 1200) + "\nos.system('x')\n",
         encoding="utf-8",
     )
 

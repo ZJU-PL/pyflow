@@ -35,7 +35,7 @@ from ..unknown_tracker import UnknownKind
 from ..stable_key import stable_token
 from pyflow.analysis.alias.kcfa.graph.call_graph import CallEdge, CallKind
 from pyflow.analysis.alias.kcfa.ir.canonical import IRScopeGraph
-from pyflow.analysis.alias.kcfa.ir.ir_statements import IRFunc, IRYield
+from pyflow.analysis.alias.kcfa.ir.ir_statements import IRFunc
 
 if TYPE_CHECKING:
     from ..solver import PointerSolver
@@ -73,22 +73,6 @@ class GeneratorProcessor(Processor):
         """Check if function is a generator (contains yield statements)."""
         if isinstance(func_ir, IRScopeGraph):
             return bool(func_ir.is_generator)
-        if func_ir in self._checked_funcs:
-            return func_ir in self._generator_funcs
-
-        self._checked_funcs.add(func_ir)
-
-        # Get function IR statements
-        stmts = solver.state.scope_manager.get_ir(func_ir, "ir")
-        if stmts is None:
-            return False
-
-        # Check for yield statements
-        for stmt in stmts:
-            if isinstance(stmt, IRYield):
-                self._generator_funcs.add(func_ir)
-                return True
-
         return False
 
     def handle_call(
