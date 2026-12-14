@@ -7099,3 +7099,51 @@ out_pep695_sub = SubBox(TagA()).v
     assert {ce for _, ce in results["fifo"].call_edges()} == {
         ce for _, ce in results["lifo"].call_edges()
     }
+
+
+def test_wave26_enum_mro_new_order_invariance_inspect_signature_and_metaclass_new_ns():
+    """Wave-26 soundness: enum __new__ MRO order invariance, inspect.signature defaults, and metaclass __new__ custom dict."""
+    source = """
+import enum
+import inspect
+
+class TagA: pass
+class TagB: pass
+
+class Code(enum.IntEnum):
+    OK = 1
+
+def fn(x=TagA(), *, kw=TagA()):
+    return x
+
+sig = inspect.signature(fn)
+out_sig_pos = sig.parameters["x"].default
+out_sig_kw = sig.parameters["kw"].default
+
+class Meta(type):
+    def __new__(mcs, name, bases, ns):
+        copied = dict(ns)
+        copied["injected"] = TagA()
+        return super().__new__(mcs, name, bases, copied)
+
+class Built(metaclass=Meta):
+    pass
+
+out_meta_new = Built.injected
+out_enum_code = TagA() if Code(1) == 1 else TagB()
+"""
+    results = {
+        policy: PointerAnalysis(source, k=1, worklist_policy=policy).run()
+        for policy in ("fifo", "lifo")
+    }
+    expected_vars = ("out_sig_pos", "out_sig_kw", "out_meta_new", "out_enum_code")
+    for policy, res in results.items():
+        for var in expected_vars:
+            assert any("TagA()" in o for o in res.points_to(var)), (policy, var, res.points_to(var))
+
+    assert results["fifo"].complete == results["lifo"].complete
+    for var in expected_vars:
+        assert _points(results["fifo"], var) == _points(results["lifo"], var)
+    assert {ce for _, ce in results["fifo"].call_edges()} == {
+        ce for _, ce in results["lifo"].call_edges()
+    }

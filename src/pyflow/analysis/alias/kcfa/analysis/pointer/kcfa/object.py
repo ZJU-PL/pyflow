@@ -635,6 +635,8 @@ class TypeNewObject(AbstractObject):
 
     __hash__ = AbstractObject.__hash__
 
+    namespace_ctx: Optional[Any] = None
+
     def __str__(self) -> str:
         return "<type.__new__ result>"
 

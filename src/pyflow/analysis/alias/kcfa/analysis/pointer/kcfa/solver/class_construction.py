@@ -258,6 +258,7 @@ class _SolverClassConstructionMixin:
             for statement in class_ir
             if isinstance(statement, IRCopy)
         }
+        member_fields = []
         for node in body:
             if not isinstance(node, ast.Assign):
                 continue
@@ -333,15 +334,7 @@ class _SolverClassConstructionMixin:
                     class_obj,
                 )
                 value_field = state.get_field(class_scope, class_context, member, attr("_value_"))
-                if self._enum_class_defines_new(class_obj):
-                    # The synthesized member bypasses a user-defined
-                    # ``__new__``; make the resulting attributes incomplete
-                    # instead of silently empty.
-                    self.mark_semantic_incomplete(
-                        variables=(class_field,),
-                        kind="enum_member_new_unmodeled",
-                        message="enum member __new__ is not modeled",
-                    )
+                member_fields.append(class_field)
                 if values:
                     self.handle_new_points_to(
                         value_field,
@@ -423,6 +416,30 @@ class _SolverClassConstructionMixin:
                     class_scope,
                     member_pts,
                 )
+
+        if member_fields:
+            new_marked = False
+
+            def sync_enum_new() -> None:
+                nonlocal new_marked
+                if new_marked or not self._enum_class_defines_new(class_obj):
+                    return
+                new_marked = True
+                # Re-check across all MRO updates so FIFO vs LIFO worklist ordering
+                # cannot miss an inherited enum ``__new__`` (e.g. ``IntEnum``).
+                self.mark_semantic_incomplete(
+                    variables=tuple(member_fields),
+                    kind="enum_member_new_unmodeled",
+                    message="enum member __new__ is not modeled",
+                )
+
+            sync_enum_new()
+            state.dependencies.subscribe(
+                ("enum-member-new-check", class_obj),
+                (("class-variants", class_obj),),
+                sync_enum_new,
+                run_initial=False,
+            )
 
     def _install_enum_member_init(
         self,
@@ -744,9 +761,30 @@ class _SolverClassConstructionMixin:
                 ),
             )
             result_ctx = self.state.get_variable(scope, context, result_var)
+            synced_namespaces = set()
 
             def install_type_new_hooks() -> None:
                 points = self.state.get_points_to(result_ctx)
+                for obj in points:
+                    if (
+                        isinstance(obj, TypeNewObject)
+                        and obj.namespace_ctx is not None
+                        and obj.namespace_ctx not in synced_namespaces
+                    ):
+                        synced_namespaces.add(obj.namespace_ctx)
+                        ns_ctx = obj.namespace_ctx
+                        self.state.dependencies.subscribe(
+                            ("type-new-namespace", class_obj, ns_ctx),
+                            (ns_ctx,),
+                            lambda nc=ns_ctx: self._sync_namespace_entries_to_class(
+                                scope,
+                                context,
+                                class_obj,
+                                self.state.get_points_to(nc),
+                                forward_class_vars=False,
+                            ),
+                            run_initial=True,
+                        )
                 if class_obj in points:
                     self._install_class_owner_hooks(scope, context, class_obj)
                     return
@@ -1017,27 +1055,45 @@ class _SolverClassConstructionMixin:
     def _populate_class_namespace_objects(
         self, scope, context, class_obj, namespace_points
     ) -> None:
+        self._sync_namespace_entries_to_class(
+            scope,
+            context,
+            class_obj,
+            namespace_points,
+            forward_class_vars=True,
+        )
+
+    def _sync_namespace_entries_to_class(
+        self,
+        scope,
+        context,
+        class_obj,
+        namespace_points,
+        *,
+        forward_class_vars: bool,
+    ) -> None:
         class_scope = self.state.get_internal_scope(class_obj)
         if class_scope is None:
             return
         for namespace_obj in namespace_points:
-            if not isinstance(namespace_obj, DictObject):
-                self.mark_semantic_incomplete(
-                    scopes=(class_scope,),
-                    message=(
-                        "custom prepared namespace writes are modeled as "
-                        "raw mapping entries; __setitem__ effects are unknown"
-                    ),
-                )
-            for inner_var in self.ir_translator.get_class_used_variables(class_obj.ir):
-                inner_ctx = self.state.get_variable(class_scope, class_obj.context, inner_var)
-                field_ctx = self.state.raw_field(
-                    scope,
-                    context,
-                    namespace_obj,
-                    key(inner_var.name),
-                )
-                self.state._add_var_points_flow(inner_ctx, field_ctx)
+            if forward_class_vars:
+                if not isinstance(namespace_obj, DictObject):
+                    self.mark_semantic_incomplete(
+                        scopes=(class_scope,),
+                        message=(
+                            "custom prepared namespace writes are modeled as "
+                            "raw mapping entries; __setitem__ effects are unknown"
+                        ),
+                    )
+                for inner_var in self.ir_translator.get_class_used_variables(class_obj.ir):
+                    inner_ctx = self.state.get_variable(class_scope, class_obj.context, inner_var)
+                    field_ctx = self.state.raw_field(
+                        scope,
+                        context,
+                        namespace_obj,
+                        key(inner_var.name),
+                    )
+                    self.state._add_var_points_flow(inner_ctx, field_ctx)
             dict_keys_ctx = self.state.raw_field(scope, context, namespace_obj, dict_keys())
 
             def sync_namespace_keys(ns_obj=namespace_obj, keys_ctx=dict_keys_ctx) -> None:

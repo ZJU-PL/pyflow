@@ -23,6 +23,7 @@ from ..object import (
     BuiltinMethodObject,
     ClassObject,
     ConstantObject,
+    DictObject,
     FunctionObject,
     InstanceObject,
     MethodObject,
@@ -33,6 +34,7 @@ from ..object import (
     canonicalize_native_access_path,
 )
 from ..points_to_set import PointsToSet
+from ..stable_key import stable_token
 from ..unknown_tracker import UnknownKind
 from ..variable import Variable, VariableKind
 
@@ -124,6 +126,13 @@ class _SolverCallsAndNativeMixin:
                 isinstance(callee_obj, FunctionObject)
                 and callee_obj.ir.get_qualname() in {"sys.exc_info", "sys.exception"}
                 and self._handle_sys_exc_query(scope, context, c, callee_obj)
+            ):
+                changed = True
+                continue
+            if (
+                isinstance(callee_obj, FunctionObject)
+                and callee_obj.ir.get_qualname() == "inspect.signature"
+                and self._handle_inspect_signature(scope, context, c, callee_obj)
             ):
                 changed = True
                 continue
@@ -229,6 +238,184 @@ class _SolverCallsAndNativeMixin:
             ("sys-exc-info-types", scope, context, call, tup_obj),
             (caught_ctx, active_ctx),
             sync_exc_types,
+            run_initial=True,
+        )
+        return True
+
+    def _handle_inspect_signature(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        callee: "FunctionObject",
+    ) -> bool:
+        """Model ``inspect.signature(fn).parameters[name].default`` from callable defaults."""
+        if not call.target or not call.args:
+            return False
+        mod_scope = callee.container_scope
+        if mod_scope is None:
+            return False
+        sig_cls_ctx = self.state.get_variable(
+            mod_scope, mod_scope.context, Variable("Signature", VariableKind.GLOBAL)
+        )
+        param_cls_ctx = self.state.get_variable(
+            mod_scope, mod_scope.context, Variable("Parameter", VariableKind.GLOBAL)
+        )
+        sig_cls = next(
+            (o for o in self.state.get_points_to(sig_cls_ctx) if isinstance(o, ClassObject)), None
+        )
+        param_cls = next(
+            (o for o in self.state.get_points_to(param_cls_ctx) if isinstance(o, ClassObject)),
+            None,
+        )
+        if sig_cls is None or param_cls is None:
+            return False
+
+        call_service = next(
+            (
+                p
+                for p in getattr(self.processor, "processors", ())
+                if hasattr(p, "_materialize_default")
+            ),
+            None,
+        )
+        target_ctx = self.state.get_variable(scope, context, call.target)
+        sig_obj = InstanceObject(
+            context, AllocSite(call.call_site.statement, AllocKind.INSTANCE), sig_cls
+        )
+        params_dict = DictObject(context, AllocSite(call.call_site.statement, AllocKind.DICT))
+        self.state._precise_container_objects.add(params_dict)
+        self.handle_new_points_to(
+            target_ctx, scope, PointsToSet.singleton(sig_obj, arena=self.state.arena)
+        )
+        self.handle_new_points_to(
+            self.state.raw_field(scope, context, sig_obj, attr("parameters")),
+            scope,
+            PointsToSet.singleton(params_dict, arena=self.state.arena),
+        )
+        empty_ctx = self.state.raw_field(mod_scope, mod_scope.context, param_cls, attr("empty"))
+        self.state._add_var_points_flow(
+            empty_ctx, self.state.raw_field(scope, context, sig_obj, attr("return_annotation"))
+        )
+
+        dict_elem = self.state.raw_field(scope, context, params_dict, elem())
+        dict_keys_field = self.state.raw_field(scope, context, params_dict, dict_keys())
+        arg0_ctx = self.state.get_variable(scope, context, call.args[0])
+        seen_funcs = set()
+        seen_params = {}
+
+        def emit_func(func_obj: "FunctionObject | MethodObject") -> None:
+            if func_obj in seen_funcs:
+                return
+            seen_funcs.add(func_obj)
+            func_ir = getattr(func_obj, "ir", None)
+            func_args = getattr(func_ir, "args", None) if func_ir is not None else None
+            if func_args is None:
+                return
+            def_scope = func_obj.container_scope
+            def_context = def_scope.context
+            pos_params = list(getattr(func_args, "posonlyargs", ()) or ()) + list(
+                getattr(func_args, "args", ()) or ()
+            )
+            defaults = tuple(getattr(func_args, "defaults", ()) or ())
+            first_default_idx = len(pos_params) - len(defaults)
+            skip_self = isinstance(func_obj, MethodObject) and (
+                func_obj.instance_obj is not None or getattr(func_ir, "is_class_method", False)
+            )
+            start_idx = 1 if (skip_self and pos_params) else 0
+
+            def record_param(param_name: str, default_expr, default_index: int | None) -> None:
+                p_obj = seen_params.get(param_name)
+                if p_obj is None:
+                    p_obj = InstanceObject(
+                        context,
+                        AllocSite(
+                            f"<inspect-param:{stable_token(call.call_site.statement)}:{param_name}>",
+                            AllocKind.INSTANCE,
+                        ),
+                        param_cls,
+                    )
+                    seen_params[param_name] = p_obj
+                    name_const = ConstantObject(
+                        context,
+                        AllocSite(
+                            f"<inspect-param-name:{stable_token(call.call_site.statement)}:{param_name}>",
+                            AllocKind.CONSTANT,
+                        ),
+                        param_name,
+                    )
+                    name_pts = PointsToSet.singleton(name_const, arena=self.state.arena)
+                    self.handle_new_points_to(
+                        self.state.raw_field(scope, context, p_obj, attr("name")),
+                        scope,
+                        name_pts,
+                    )
+                    self.handle_new_points_to(dict_keys_field, scope, name_pts)
+                    p_pts = PointsToSet.singleton(p_obj, arena=self.state.arena)
+                    self.handle_new_points_to(
+                        self.state.raw_field(scope, context, params_dict, key(param_name)),
+                        scope,
+                        p_pts,
+                    )
+                    self.handle_new_points_to(dict_elem, scope, p_pts)
+
+                p_default = self.state.raw_field(scope, context, p_obj, attr("default"))
+                if (
+                    default_expr is not None
+                    and call_service is not None
+                    and default_index is not None
+                ):
+                    default_ctx = call_service._materialize_default(
+                        solver=self,
+                        func_ir=func_ir,
+                        def_scope=def_scope,
+                        def_context=def_context,
+                        param_name=param_name,
+                        default_index=default_index,
+                        default_expr=default_expr,
+                        callee_obj=func_obj,
+                    )
+                    self.state._add_var_points_flow(default_ctx, p_default)
+                else:
+                    self.state._add_var_points_flow(empty_ctx, p_default)
+
+            for idx in range(start_idx, len(pos_params)):
+                param = pos_params[idx]
+                has_def = idx >= first_default_idx
+                record_param(
+                    param.arg,
+                    defaults[idx - first_default_idx] if has_def else None,
+                    idx if has_def else None,
+                )
+            kwonlyargs = tuple(getattr(func_args, "kwonlyargs", ()) or ())
+            kw_defaults = tuple(getattr(func_args, "kw_defaults", ()) or ())
+            for kw_idx, param in enumerate(kwonlyargs):
+                kw_expr = kw_defaults[kw_idx] if kw_idx < len(kw_defaults) else None
+                record_param(param.arg, kw_expr, kw_idx if kw_expr is not None else None)
+
+        watched_wrapped = set()
+
+        def sync_sig() -> None:
+            for obj in self.state.get_points_to(arg0_ctx):
+                if isinstance(obj, (FunctionObject, MethodObject)):
+                    emit_func(obj)
+                    wrapped_ctx = self.state.raw_field(scope, context, obj, attr("__wrapped__"))
+                    if wrapped_ctx not in watched_wrapped:
+                        watched_wrapped.add(wrapped_ctx)
+                        for w in self.state.get_points_to(wrapped_ctx):
+                            if isinstance(w, (FunctionObject, MethodObject)):
+                                emit_func(w)
+                        self.state.dependencies.subscribe(
+                            ("inspect-sig-wrapped", scope, context, call, wrapped_ctx),
+                            (wrapped_ctx,),
+                            sync_sig,
+                            run_initial=False,
+                        )
+
+        self.state.dependencies.subscribe(
+            ("inspect-signature", scope, context, call, arg0_ctx),
+            (arg0_ctx,),
+            sync_sig,
             run_initial=True,
         )
         return True
@@ -1109,6 +1296,7 @@ class _SolverCallsAndNativeMixin:
                     marker = TypeNewObject(
                         context=context,
                         alloc_site=AllocSite(call.call_site.statement, AllocKind.CLASS),
+                        namespace_ctx=self.state.get_variable(scope, context, call.args[3]),
                     )
                     self.handle_new_points_to(
                         target, scope, PointsToSet.singleton(marker, arena=self.state.arena)
