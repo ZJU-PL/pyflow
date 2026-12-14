@@ -16,7 +16,7 @@ from ..constraints import (
     StoreConstraint,
     StoreSubscrConstraint,
 )
-from ..heap_model import attr, dict_keys, elem, elem_only, is_dunder_name, key
+from ..heap_model import attr, dict_keys, dynamic_attr, elem, elem_only, is_dunder_name, key
 from ..object import (
     AllocKind,
     AllocSite,
@@ -352,17 +352,21 @@ class _MappingBuiltinsMixin:
             ]
 
         def is_dict_like(obj) -> bool:
-            return isinstance(obj, DictObject) or (
+            return isinstance(obj, (DictObject, DictViewObject)) or (
                 isinstance(obj, InstanceObject)
                 and self.state.builtin_base_name(obj.class_obj) == "dict"
             )
 
+        dict_like_installed = False
+
         def emit() -> None:
+            nonlocal dict_like_installed
             source_ctx = self.state.get_variable(scope, context, source_var)
             points = self.state.get_points_to(source_ctx)
             if not points:
                 return
-            if any(is_dict_like(obj) for obj in points):
+            if not dict_like_installed and any(is_dict_like(obj) for obj in points):
+                dict_like_installed = True
                 for field, suffix in ((dict_keys(), "key"), (elem(), "value")):
                     tmp_var = self._make_temp_var(f"dict_ctor_{suffix}", call)
                     solver.add_constraint(
@@ -625,18 +629,76 @@ class _MappingBuiltinsMixin:
                 points = self.state.get_points_to(src_ctx)
                 if not points:
                     return
-                if any(isinstance(obj, DictObject) for obj in points):
+                if any(isinstance(obj, (DictObject, DictViewObject)) for obj in points):
                     src_var_ctx = self.state.get_variable(scope, context, src_var)
                     recv_ctx = self.state.get_variable(scope, context, recv_var)
                     seen_src_objs: Set[DictObject] = set()
+                    seen_src_views: Dict[DictViewObject, "Ctx[Any]"] = {}
                     wired_keys: Set[Tuple[DictObject, object, object]] = set()
                     wired_unknown: Set[Tuple[DictObject, object]] = set()
+                    wired_views: Set[Tuple[DictViewObject, object]] = set()
                     subscribed_view_unknown: Set[Tuple[DictObject, object]] = set()
 
                     def sync_known_keys(
                         src_c: "Ctx[Any]" = src_var_ctx, dst_ctx: "Ctx[Any]" = recv_ctx
                     ) -> None:
                         for src_obj in self.state.get_points_to(src_c):
+                            if isinstance(src_obj, DictViewObject):
+                                val_ctx = seen_src_views.get(src_obj)
+                                if val_ctx is None:
+                                    val_var = self._make_temp_var(
+                                        f"dict_update_view_val_{src_idx}_{stable_token(src_obj)}",
+                                        call,
+                                    )
+                                    val_ctx = self.state.get_variable(scope, context, val_var)
+                                    seen_src_views[src_obj] = val_ctx
+                                    inst = src_obj.instance
+                                    self.state._add_var_points_flow(
+                                        self.state.raw_field(scope, context, inst, elem()),
+                                        val_ctx,
+                                    )
+                                    self.state._add_var_points_flow(
+                                        self.state.raw_field(scope, context, inst, dynamic_attr()),
+                                        val_ctx,
+                                    )
+                                    self.state.register_dynamic_attr_wildcard_reader(inst, val_ctx)
+                                src_keys_ctx = self.state.raw_field(
+                                    scope, context, src_obj.instance, dict_keys()
+                                )
+                                for dst_obj in self.state.get_points_to(dst_ctx):
+                                    view_pair = (src_obj, dst_obj)
+                                    if view_pair in wired_views:
+                                        continue
+                                    wired_views.add(view_pair)
+                                    if isinstance(dst_obj, DictViewObject):
+                                        dyn_field = self.state.activate_dynamic_attr_writer(
+                                            scope, context, dst_obj.instance
+                                        )
+                                        self.state._add_var_points_flow(val_ctx, dyn_field)
+                                        self.state._add_var_points_flow(
+                                            src_keys_ctx,
+                                            self.state.raw_field(
+                                                scope, context, dst_obj.instance, dict_keys()
+                                            ),
+                                        )
+                                    else:
+                                        self.state._add_var_points_flow(
+                                            src_keys_ctx,
+                                            self.state.raw_field(
+                                                scope, context, dst_obj, dict_keys()
+                                            ),
+                                        )
+                                        self.state._add_var_points_flow(
+                                            val_ctx,
+                                            self.state.raw_field(scope, context, dst_obj, elem()),
+                                        )
+                                        self.state._add_var_points_flow(
+                                            val_ctx,
+                                            self.state.raw_field(
+                                                scope, context, dst_obj, elem_only()
+                                            ),
+                                        )
+                                continue
                             if not isinstance(src_obj, DictObject):
                                 continue
                             if src_obj not in seen_src_objs:
@@ -773,7 +835,7 @@ class _MappingBuiltinsMixin:
                 has_custom_map = False
                 has_pair_source = False
                 for obj in points:
-                    if isinstance(obj, DictObject):
+                    if isinstance(obj, (DictObject, DictViewObject)):
                         continue
                     if isinstance(obj, InstanceObject):
                         if isinstance(getattr(obj, "class_obj", None), ClassObject):

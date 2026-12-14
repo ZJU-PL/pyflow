@@ -86,7 +86,7 @@ def singledispatch(func):
         if func is not None:
             registered.append(func)
             return func
-        if callable(cls):
+        if not isinstance(cls, type) and callable(cls):
             registered.append(cls)
             return cls
 
@@ -145,7 +145,9 @@ class singledispatchmethod:
         if func is not None:
             self.registered.append(func)
             return func
-        if callable(cls):
+        if not isinstance(cls, type) and (
+            callable(cls) or isinstance(cls, (classmethod, staticmethod)) or hasattr(cls, "__get__")
+        ):
             self.registered.append(cls)
             return cls
 
@@ -156,15 +158,16 @@ class singledispatchmethod:
         return decorator
 
     def __get__(self, obj, owner=None):
-        if obj is None:
+        if obj is None and owner is None:
             return self
 
         def wrapper(*args, **kwargs):
-            result = self.func(obj, *args, **kwargs)
+            result = self.func.__get__(obj, owner)(*args, **kwargs)
             for implementation in self.registered:
-                result = implementation(obj, *args, **kwargs)
+                result = implementation.__get__(obj, owner)(*args, **kwargs)
             return result
 
+        wrapper.register = self.register
         return wrapper
 
 

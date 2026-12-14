@@ -6838,3 +6838,90 @@ out_holder = read_holder(Holder())
     assert {ce for _, ce in results["fifo"].call_edges()} == {
         ce for _, ce in results["lifo"].call_edges()
     }
+
+
+def test_wave22_dictview_copy_replace_singledispatchmethod_and_class_closure():
+    """Wave-22 soundness: dict/update on __dict__, copy.replace, singledispatchmethod classmethod, and nested class closures."""
+    source = """
+import copy
+import dataclasses
+import functools
+
+class TagA: pass
+class TagB: pass
+class Box: pass
+
+obj = Box()
+obj.x = TagA()
+dict_from_view = dict(obj.__dict__)
+out_dv_ctor = dict_from_view["x"]
+
+dict_updated = {}
+dict_updated.update(obj.__dict__)
+out_dv_update = dict_updated["x"]
+
+@dataclasses.dataclass(frozen=True)
+class FrozenDC:
+    x: object
+    y: object
+
+@dataclasses.dataclass
+class PlainDC:
+    x: object
+
+out_dc_replace = copy.replace(FrozenDC(TagB(), TagB()), x=TagA()).x
+out_dc_plain_replace = copy.replace(PlainDC(TagB()), x=TagA()).x
+
+class Handler:
+    tag = TagA()
+
+    @functools.singledispatchmethod
+    @classmethod
+    def handle(cls, arg):
+        return TagB()
+
+    @handle.register
+    @classmethod
+    def _handle_int(cls, arg: int):
+        return cls.tag
+
+out_sdm_cls = Handler.handle(1)
+
+def run_closure(p):
+    class Holder:
+        class Inner:
+            @functools.singledispatchmethod
+            def h(self, a):
+                return TagB()
+
+            @h.register
+            def _hi(self, a: int):
+                return p
+
+    return Holder.Inner().h(1)
+
+out_class_closure = run_closure(TagA())
+"""
+    results = {
+        policy: PointerAnalysis(source, k=1, worklist_policy=policy).run()
+        for policy in ("fifo", "lifo")
+    }
+    expected_vars = (
+        "out_dv_ctor",
+        "out_dv_update",
+        "out_dc_replace",
+        "out_dc_plain_replace",
+        "out_sdm_cls",
+        "out_class_closure",
+    )
+    for policy, res in results.items():
+        assert res.complete, policy
+        for var in expected_vars:
+            assert any("TagA()" in o for o in res.points_to(var)), (policy, var, res.points_to(var))
+
+    assert results["fifo"].complete == results["lifo"].complete
+    for var in expected_vars:
+        assert _points(results["fifo"], var) == _points(results["lifo"], var)
+    assert {ce for _, ce in results["fifo"].call_edges()} == {
+        ce for _, ce in results["lifo"].call_edges()
+    }

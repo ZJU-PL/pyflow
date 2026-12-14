@@ -367,6 +367,48 @@ class _SolverAllocationsMixin:
             )
         return None
 
+    def _enclosing_lexical_scope(self, scope: "Scope") -> "Scope":
+        """Walk past class body scopes to find the enclosing lexical function/module scope."""
+        current = scope
+        while isinstance(getattr(current, "stmt", None), IRClass) and current.parent is not None:
+            current = current.parent
+        return current
+
+    def _populate_callable_closure(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        ir_func: IRFunc,
+        obj: "FunctionObject | MethodObject",
+    ) -> None:
+        """Bind free, global, and nonlocal variables using the enclosing lexical scope."""
+        closure_scope = self._enclosing_lexical_scope(scope)
+        closure_context = closure_scope.context if closure_scope is not scope else context
+
+        cell_vars = {}
+        cell_var_names = set(ir_func.get_cell_vars())
+        if not cell_var_names:
+            cell_var_names = self._infer_free_vars(ir_func)
+        cell_var_names.difference_update(self._function_binders(ir_func))
+        for var_name in cell_var_names:
+            var_kind = self._resolve_outer_var_kind(closure_scope, var_name)
+            var = self.variable_factory.make_variable(var_name, var_kind)
+            cell_vars[var_name] = self.state.get_variable(closure_scope, closure_context, var)
+        self.state.set_cell_vars(obj, cell_vars)
+
+        global_vars = {}
+        for var_name in ir_func.get_global_vars():
+            var = self.variable_factory.make_variable(var_name, VariableKind.GLOBAL)
+            global_vars[var_name] = self.state.get_variable(closure_scope, closure_context, var)
+        self.state.set_global_vars(obj, global_vars)
+
+        nonlocal_vars = {}
+        for var_name in ir_func.get_nonlocal_vars():
+            binding = self._resolve_nonlocal_binding(scope, var_name)
+            if binding is not None:
+                nonlocal_vars[var_name] = binding
+        self.state.set_nonlocal_vars(obj, nonlocal_vars)
+
     def _alloc_method(
         self, scope: "Scope", context: "AbstractContext", c: "AllocConstraint"
     ) -> "MethodObject":
@@ -375,7 +417,7 @@ class _SolverAllocationsMixin:
             ir_func, IRFunc
         ), f"AllocSite to be allocated as function {c.alloc_site} should be IRFunc, {type(ir_func)} got!"
 
-        lexical_scope = scope.parent if isinstance(scope.stmt, IRClass) else scope
+        lexical_scope = self._enclosing_lexical_scope(scope)
         obj = MethodObject(
             context,
             c.alloc_site,
@@ -385,34 +427,7 @@ class _SolverAllocationsMixin:
             None,
             scope.obj if isinstance(scope.obj, ClassObject) else None,
         )
-
-        # process cell vars into the closure
-        cell_vars = {}
-        cell_var_names = set(ir_func.get_cell_vars())
-        if not cell_var_names:
-            cell_var_names = self._infer_free_vars(ir_func)
-        cell_var_names.difference_update(self._function_binders(ir_func))
-        closure_scope = scope.parent or scope
-        for var_name in cell_var_names:
-            var_kind = self._resolve_outer_var_kind(closure_scope, var_name)
-            var = self.variable_factory.make_variable(var_name, var_kind)
-            cell_vars[var_name] = self.state.get_variable(closure_scope, context, var)
-        self.state.set_cell_vars(obj, cell_vars)
-
-        # collect global vars into the closure
-        global_vars = {}
-        for var_name in ir_func.get_global_vars():
-            var = self.variable_factory.make_variable(var_name, VariableKind.GLOBAL)
-            global_vars[var_name] = self.state.get_variable(scope.parent, context, var)
-        self.state.set_global_vars(obj, global_vars)
-
-        # collect nonlocal vars into the closure
-        nonlocal_vars = {}
-        for var_name in ir_func.get_nonlocal_vars():
-            binding = self._resolve_nonlocal_binding(scope, var_name)
-            if binding is not None:
-                nonlocal_vars[var_name] = binding
-        self.state.set_nonlocal_vars(obj, nonlocal_vars)
+        self._populate_callable_closure(scope, context, ir_func, obj)
         return obj
 
     def _alloc_function(
@@ -424,40 +439,14 @@ class _SolverAllocationsMixin:
             ir_func, IRFunc
         ), f"AllocSite to be allocated as function {c.alloc_site} should be IRFunc, {type(ir_func)} got!"
 
-        lexical_scope = scope.parent if isinstance(scope.stmt, IRClass) else scope
+        lexical_scope = self._enclosing_lexical_scope(scope)
         obj = FunctionObject(
             context,
             c.alloc_site,
             lexical_scope,
             c.alloc_site.stmt,
         )
-
-        # process cell vars into the closure
-        cell_vars = {}
-        cell_var_names = set(ir_func.get_cell_vars())
-        if not cell_var_names:
-            cell_var_names = self._infer_free_vars(ir_func)
-        cell_var_names.difference_update(self._function_binders(ir_func))
-        for var_name in cell_var_names:
-            var_kind = self._resolve_outer_var_kind(scope, var_name)
-            var = self.variable_factory.make_variable(var_name, var_kind)
-            cell_vars[var_name] = self.state.get_variable(scope, context, var)
-        self.state.set_cell_vars(obj, cell_vars)
-
-        # collect global vars into the closure
-        global_vars = {}
-        for var_name in ir_func.get_global_vars():
-            var = self.variable_factory.make_variable(var_name, VariableKind.GLOBAL)
-            global_vars[var_name] = self.state.get_variable(scope, context, var)
-        self.state.set_global_vars(obj, global_vars)
-
-        # collect nonlocal vars into the closure
-        nonlocal_vars = {}
-        for var_name in ir_func.get_nonlocal_vars():
-            binding = self._resolve_nonlocal_binding(scope, var_name)
-            if binding is not None:
-                nonlocal_vars[var_name] = binding
-        self.state.set_nonlocal_vars(obj, nonlocal_vars)
+        self._populate_callable_closure(scope, context, ir_func, obj)
         return obj
 
     def _alloc_module(

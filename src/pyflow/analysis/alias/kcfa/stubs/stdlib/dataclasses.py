@@ -43,6 +43,10 @@ def field(
     return Field(default, default_factory, repr, hash, init, compare, metadata, kw_only)
 
 
+def _dc_replace(self, **changes):
+    return replace(self, **changes)
+
+
 def _process_dataclass(
     cls,
     *,
@@ -111,6 +115,7 @@ def _process_dataclass(
     if match_args:
         cls.__match_args__ = tuple(cls.__dataclass_fields__.keys())
 
+    cls.__replace__ = _dc_replace
     return cls
 
 
@@ -159,6 +164,7 @@ def _wrap_dataclass(target_cls):
 
     target_cls.__eq__ = __eq__
     target_cls.__match_args__ = tuple(target_cls.__dataclass_fields__.keys())
+    target_cls.__replace__ = _dc_replace
     return target_cls
 
 
