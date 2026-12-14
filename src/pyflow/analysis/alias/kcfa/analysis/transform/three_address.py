@@ -341,7 +341,7 @@ class ThreeAddressTransformer(NodeTransformer):
     def visit_NamedExpr(self, node):
         AGGRESSIVE = True
         if AGGRESSIVE:
-            v_blk, v_elt = self.visit(node.value)
+            v_blk, v_elt = self.split_expr(node.value)
             t_blk, t_elt = self.visit(node.target)
             ins = ast.Assign(targets=[t_elt], value=v_elt)
             ast.copy_location(ins, node)
@@ -1113,8 +1113,11 @@ class ThreeAddressTransformer(NodeTransformer):
 
     def visit_Assign(self, node):
         tgts = node.targets
-        blk, exp = self.visit(node.value)
-        for tgt in tgts[::-1]:
+        if len(tgts) > 1:
+            blk, exp = self.split_expr(node.value)
+        else:
+            blk, exp = self.visit(node.value)
+        for tgt in tgts:
             tblk = self.resolve_single_Assign(tgt, exp, node)
             blk.extend(tblk)
         return blk

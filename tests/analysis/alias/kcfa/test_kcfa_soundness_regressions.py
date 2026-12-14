@@ -7147,3 +7147,81 @@ out_enum_code = TagA() if Code(1) == 1 else TagB()
     assert {ce for _, ce in results["fifo"].call_edges()} == {
         ce for _, ce in results["lifo"].call_edges()
     }
+
+
+def test_wave27_chained_assign_wraps_signature_and_coroutine_await_exc():
+    """Baseline regressions: chained/walrus aliases, transitive @wraps signature, and coroutine await exceptions."""
+    source = """
+import asyncio
+import functools
+import inspect
+
+class TagA:
+    pass
+
+class TagB:
+    pass
+
+_a = _b = []
+_a.append(TagA())
+out_chain_list = _b[0]
+
+_wa = (_wb := [])
+_wb.append(TagA())
+out_walrus_list = _wa[0]
+
+def _orig(val=TagA()):
+    return val
+
+@functools.wraps(_orig)
+def _wrapped_once(val=TagB()):
+    return val
+
+@functools.wraps(_wrapped_once)
+def _wrapped_twice(*args, **kwargs):
+    return args
+
+out_sig_wraps_once = inspect.signature(_wrapped_once).parameters["val"].default
+out_sig_wraps_twice = inspect.signature(_wrapped_twice).parameters["val"].default
+
+async def _boom(v):
+    raise ValueError(v)
+
+async def _mid(v):
+    return await _boom(v)
+
+async def _handler(v):
+    try:
+        return await _mid(v)
+    except ValueError as err:
+        return err.args[0]
+
+out_coro_await_exc = asyncio.run(_handler(TagA()))
+
+try:
+    asyncio.run(_boom(TagA()))
+except ValueError as direct_err:
+    out_asyncio_run_exc = direct_err.args[0]
+"""
+    results = {
+        policy: PointerAnalysis(source, k=1, worklist_policy=policy).run()
+        for policy in ("fifo", "lifo")
+    }
+    expected_vars = (
+        "out_chain_list",
+        "out_walrus_list",
+        "out_sig_wraps_once",
+        "out_sig_wraps_twice",
+        "out_coro_await_exc",
+        "out_asyncio_run_exc",
+    )
+    for policy, res in results.items():
+        for var in expected_vars:
+            assert any("TagA()" in o for o in res.points_to(var)), (policy, var, res.points_to(var))
+
+    assert results["fifo"].complete == results["lifo"].complete
+    for var in expected_vars:
+        assert _points(results["fifo"], var) == _points(results["lifo"], var), var
+    assert {ce for _, ce in results["fifo"].call_edges()} == {
+        ce for _, ce in results["lifo"].call_edges()
+    }

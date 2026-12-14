@@ -396,21 +396,26 @@ class _SolverCallsAndNativeMixin:
         watched_wrapped = set()
 
         def sync_sig() -> None:
-            for obj in self.state.get_points_to(arg0_ctx):
+            pending = list(self.state.get_points_to(arg0_ctx))
+            visited = set()
+            while pending:
+                obj = pending.pop()
+                if obj in visited:
+                    continue
+                visited.add(obj)
                 if isinstance(obj, (FunctionObject, MethodObject)):
                     emit_func(obj)
+                if isinstance(obj, (FunctionObject, MethodObject, InstanceObject)):
                     wrapped_ctx = self.state.raw_field(scope, context, obj, attr("__wrapped__"))
                     if wrapped_ctx not in watched_wrapped:
                         watched_wrapped.add(wrapped_ctx)
-                        for w in self.state.get_points_to(wrapped_ctx):
-                            if isinstance(w, (FunctionObject, MethodObject)):
-                                emit_func(w)
                         self.state.dependencies.subscribe(
                             ("inspect-sig-wrapped", scope, context, call, wrapped_ctx),
                             (wrapped_ctx,),
                             sync_sig,
                             run_initial=False,
                         )
+                    pending.extend(self.state.get_points_to(wrapped_ctx))
 
         self.state.dependencies.subscribe(
             ("inspect-signature", scope, context, call, arg0_ctx),

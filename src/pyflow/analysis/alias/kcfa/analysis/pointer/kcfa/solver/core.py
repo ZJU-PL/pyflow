@@ -788,12 +788,41 @@ class PointerSolver(
                 ),
             )
 
+            wired_coros = set()
+            target_ctx = (
+                self.state.get_variable(scope, context, target) if target is not None else None
+            )
+            caught_ctx = self.state.get_variable(
+                scope,
+                context,
+                self.variable_factory.make_variable("$caught_exception", VariableKind.TEMPORARY),
+            )
+            raised_ctx = self.state.get_variable(
+                scope,
+                context,
+                self.variable_factory.make_variable("$raised_exception", VariableKind.TEMPORARY),
+            )
+
             def install_user_await_protocol() -> None:
                 for awaitable_obj in self.state.get_points_to(awaitable):
                     if isinstance(awaitable_obj, (CoroutineObject, GeneratorObject)) or (
                         getattr(getattr(awaitable_obj, "alloc_site", None), "kind", None)
                         is AllocKind.COROUTINE
                     ):
+                        if awaitable_obj not in wired_coros:
+                            wired_coros.add(awaitable_obj)
+                            coro_raised = self.state.raw_field(
+                                scope, context, awaitable_obj, attr("$raised_exception")
+                            )
+                            self.state._add_var_points_flow(coro_raised, caught_ctx)
+                            self.state._add_var_points_flow(coro_raised, raised_ctx)
+                            if target_ctx is not None and isinstance(
+                                awaitable_obj, GeneratorObject
+                            ):
+                                yf_return = self.state.raw_field(
+                                    scope, context, awaitable_obj, attr("$yield_from_return")
+                                )
+                                self.state._add_var_points_flow(yf_return, target_ctx)
                         continue
                     if not isinstance(awaitable_obj, InstanceObject):
                         affected = (
