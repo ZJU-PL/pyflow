@@ -6,9 +6,39 @@ from ..analysis import AnalysisConfig
 from .transform import Transform
 from pyflow.analysis.alias.kcfa.world import World
 from pyflow.analysis.alias.kcfa.ir import *
+from pyflow.analysis.alias.kcfa.ir.frame_slots import CAUGHT_EXCEPT_SENTINEL
 
-__all__ = ["STAGE_NAME", "IR", "IRTransformer"]
+__all__ = ["STAGE_NAME", "IR", "IRTransformer", "lower_ast_statements"]
 STAGE_NAME = "ir"
+
+
+def lower_ast_statements(
+    scope_ir: IRScope,
+    stmts: List[stmt],
+    *,
+    token: Optional[str] = None,
+) -> List[IRStatement]:
+    """Lower Python AST statements through ThreeAddress + IRTransformer in one canonical step."""
+    from .three_address import ThreeAddressTransformer
+
+    three_address = ThreeAddressTransformer()
+    if token is not None:
+        three_address.reset(
+            v_tmpl=f"$dynamic_tmp_{token}_%d",
+            fn_tmpl=f"$dynamic_func_{token}_%d",
+            c_tmpl=f"$dynamic_const_{token}_%d",
+        )
+    lowered = three_address.visit_stmt_list(stmts)
+    const_stmts = [
+        ast.Assign(
+            targets=[ast.Name(id=name, ctx=ast.Store())],
+            value=ast.Constant(value=value),
+        )
+        for name, value in three_address.const_colle.dump()
+    ]
+    transformer = IRTransformer(scope_ir)
+    transformer.process_stmts([*const_stmts, *lowered])
+    return transformer.get_stmts()
 
 
 class IR(Transform):
@@ -474,7 +504,7 @@ label_fin:
         self.stmts.append(IRPass())
         self._emit_assign(
             ast.Name(id=with_exc_var, ctx=ast.Store()),
-            ast.Name(id="@caught_except", ctx=Load()),
+            ast.Name(id=CAUGHT_EXCEPT_SENTINEL, ctx=Load()),
             node,
         )
         label_fin = self.label_gen.gen()
@@ -492,15 +522,21 @@ label_fin:
             ),
             node,
         )
+        none_var = self._new_temporary("with_none")
+        self._emit_assign(
+            ast.Name(id=none_var, ctx=ast.Store()),
+            ast.Constant(None),
+            node,
+        )
         exit_call_var = self._new_temporary("with_exit_call" if is_async else "with_exit")
         self._emit_assign(
             ast.Name(id=exit_call_var, ctx=ast.Store()),
             ast.Call(
                 func=ast.Name(id=exit_method_var, ctx=ast.Load()),
                 args=[
-                    ast.Constant(None),
+                    ast.Name(id=none_var, ctx=ast.Load()),
                     ast.Name(id=with_exc_var, ctx=ast.Load()),
-                    ast.Constant(None),
+                    ast.Name(id=none_var, ctx=ast.Load()),
                 ],
                 keywords=[],
             ),

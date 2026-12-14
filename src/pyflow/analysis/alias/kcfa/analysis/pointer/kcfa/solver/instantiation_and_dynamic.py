@@ -1004,34 +1004,18 @@ class _SolverInstantiationAndDynamicMixin:
                         else:
                             parsed_statements = ast.parse(source_text, mode="exec").body
 
-                        from pyflow.analysis.alias.kcfa.analysis.transform.three_address import (
-                            ThreeAddressTransformer,
-                        )
                         from pyflow.analysis.alias.kcfa.analysis.transform.ir import (
-                            IRTransformer,
+                            lower_ast_statements,
                         )
 
                         token = stable_token((call.call_site, source_text))
-                        three_address = ThreeAddressTransformer()
-                        three_address.reset(
-                            v_tmpl=f"$dynamic_tmp_{token}_%d",
-                            fn_tmpl=f"$dynamic_func_{token}_%d",
-                            c_tmpl=f"$dynamic_const_{token}_%d",
+                        lowered_stmts = lower_ast_statements(
+                            scope.stmt, parsed_statements, token=token
                         )
-                        lowered = three_address.visit_stmt_list(parsed_statements)
-                        constant_statements = [
-                            ast.Assign(
-                                targets=[ast.Name(id=name, ctx=ast.Store())],
-                                value=ast.Constant(value=value_),
-                            )
-                            for name, value_ in three_address.const_colle.dump()
-                        ]
-                        ir_transformer = IRTransformer(scope.stmt)
-                        ir_transformer.process_stmts([*constant_statements, *lowered])
                         old_scope = self.ir_translator._current_scope
                         self.ir_translator._current_scope = scope.stmt
                         try:
-                            for statement in ir_transformer.get_stmts():
+                            for statement in lowered_stmts:
                                 for constraint in self.ir_translator._process_stmt(statement):
                                     self.add_constraint(scope, context, constraint)
                         finally:

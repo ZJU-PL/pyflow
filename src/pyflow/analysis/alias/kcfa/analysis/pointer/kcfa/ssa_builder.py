@@ -34,24 +34,18 @@ from pyflow.analysis.alias.kcfa.ir.ir_statements import (
     JumpIfTrue,
     Label,
 )
+from pyflow.analysis.alias.kcfa.ir.frame_slots import (
+    CAUGHT_EXCEPT_SENTINEL,
+    CAUGHT_EXC_VAR,
+    NEVER_SSA_NAMES as _NEVER_SSA_NAMES,
+    RAISED_EXC_VAR,
+)
 from .variable import Variable, VariableFactory, VariableKind
 
 __all__ = ["SSAScopePlan", "build_ssa_scope_plan", "may_raise_implicitly"]
 
 UNDEF = -1
 ENTRY_VER = 0
-
-_NEVER_SSA_NAMES = frozenset(
-    {
-        "__class__",
-        "$return",
-        "$generator",
-        "$coroutine",
-        "$raised_exception",
-        "$caught_exception",
-        "None",
-    }
-)
 
 
 def _is_eligible_name(name: Optional[str]) -> bool:
@@ -107,14 +101,14 @@ def _statement_loads(stmt: IRStatement, scope: IRScope, *, include_exprs: bool =
     """Return all identifier names read by ``stmt`` during pointer translation."""
     loads: Set[str] = set()
     if isinstance(stmt, IRCopy):
-        if stmt.get_rval().id != "@caught_except":
+        if stmt.get_rval().id != CAUGHT_EXCEPT_SENTINEL:
             loads.add(stmt.get_rval().id)
         if stmt.get_rval().id == "__class__" and isinstance(scope, IRFunc) and scope.args.args:
             loads.add(scope.args.args[0].arg)
     elif isinstance(stmt, IRAssign):
         rval = stmt.get_rval()
         if isinstance(rval, ast.Name):
-            if rval.id != "@caught_except":
+            if rval.id != CAUGHT_EXCEPT_SENTINEL:
                 loads.add(rval.id)
             if rval.id == "__class__" and isinstance(scope, IRFunc) and scope.args.args:
                 loads.add(scope.args.args[0].arg)

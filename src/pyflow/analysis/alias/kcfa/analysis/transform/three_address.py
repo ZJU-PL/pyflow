@@ -1541,13 +1541,7 @@ class ThreeAddressTransformer(NodeTransformer):
         stmts = []
         for old_handler in node.handlers:
             if old_handler.type is not None:
-                t_blk, t_elt = self.visit(old_handler.type)
-                if not isinstance(t_elt, ast.Name):
-                    tmp_l, tmp_s = self.tmp_gen()
-                    ins = ast.Assign(targets=[tmp_s], value=t_elt)
-                    ast.copy_location(ins, old_handler.type)
-                    t_blk.append(ins)
-                    t_elt = tmp_l
+                t_blk, t_elt = self.split_expr(old_handler.type)
                 stmts.extend(t_blk)
             else:
                 t_elt = None
@@ -2180,7 +2174,7 @@ class ThreeAddressTransformer(NodeTransformer):
         blk.append(ins)
         return blk
 
-    def visit_FunctionDef(self, node):
+    def _lower_func_def(self, node, func_cls):
         if getattr(node, "lineno", None) is None:
             ast.fix_missing_locations(node)
         blk, args = self.visit_arguments(node.args)
@@ -2189,7 +2183,7 @@ class ThreeAddressTransformer(NodeTransformer):
             fn_body = self.visit_stmt_list(node.body)
         finally:
             self._func_depth -= 1
-        ins = ast.FunctionDef(
+        ins = func_cls(
             name=node.name,
             args=args,
             body=fn_body,
@@ -2205,28 +2199,11 @@ class ThreeAddressTransformer(NodeTransformer):
         blk.append(ins)
         return blk
 
+    def visit_FunctionDef(self, node):
+        return self._lower_func_def(node, ast.FunctionDef)
+
     def visit_AsyncFunctionDef(self, node):
-        blk, args = self.visit_arguments(node.args)
-        self._func_depth += 1
-        try:
-            fn_body = self.visit_stmt_list(node.body)
-        finally:
-            self._func_depth -= 1
-        ins = ast.AsyncFunctionDef(
-            name=node.name,
-            args=args,
-            body=fn_body,
-            decorator_list=node.decorator_list,
-            returns=node.returns,
-            type_comment=node.type_comment,
-        )
-        if hasattr(node, "type_params"):
-            ins.type_params = node.type_params
-        if getattr(node, "_kcfa_is_lambda", False):
-            ins._kcfa_is_lambda = True
-        ast.copy_location(ins, node)
-        blk.append(ins)
-        return blk
+        return self._lower_func_def(node, ast.AsyncFunctionDef)
 
     def visit_arguments(self, node):
         blk = []

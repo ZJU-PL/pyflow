@@ -9,6 +9,20 @@ from __future__ import annotations
 
 from typing import Optional, TYPE_CHECKING
 
+from pyflow.analysis.alias.kcfa.ir.frame_slots import (
+    ACTIVE_EXC_VAR,
+    ALL_FRAME_TEMP_SLOTS,
+    AWAIT_RESULT_FIELD,
+    CAUGHT_EXC_VAR,
+    COROUTINE_VAR,
+    GENERATOR_VAR,
+    RAISED_EXC_FIELD,
+    RAISED_EXC_VAR,
+    RETURN_VAR,
+    SENT_FIELD,
+    YIELD_FROM_DELEGATE_FIELD,
+    YIELD_FROM_RETURN_FIELD,
+)
 from ...constraints import (
     AllocConstraint,
     AttrReadConstraint,
@@ -34,29 +48,6 @@ if TYPE_CHECKING:
     from ...context import AbstractContext, Ctx, Scope
     from ...object import AbstractObject
     from ...solver import PointerSolver
-
-RETURN_VAR = "$return"
-GENERATOR_VAR = "$generator"
-COROUTINE_VAR = "$coroutine"
-RAISED_EXC_VAR = "$raised_exception"
-CAUGHT_EXC_VAR = "$caught_exception"
-ACTIVE_EXC_VAR = "$active_exception"
-
-RAISED_EXC_FIELD = "$raised_exception"
-AWAIT_RESULT_FIELD = "$await_result"
-YIELD_FROM_RETURN_FIELD = "$yield_from_return"
-YIELD_FROM_DELEGATE_FIELD = "$yield_from_delegate"
-SENT_FIELD = "$sent"
-
-ALL_FRAME_TEMP_SLOTS = frozenset(
-    {
-        RETURN_VAR,
-        GENERATOR_VAR,
-        COROUTINE_VAR,
-        RAISED_EXC_VAR,
-        CAUGHT_EXC_VAR,
-    }
-)
 
 
 def is_suspendable_object(obj: "AbstractObject") -> bool:

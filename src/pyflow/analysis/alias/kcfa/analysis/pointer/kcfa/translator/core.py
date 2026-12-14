@@ -8,6 +8,7 @@ from collections import defaultdict
 from dataclasses import replace
 from typing import Dict, List, Optional, Sequence, Set, Tuple, TYPE_CHECKING, Union
 
+from pyflow.analysis.alias.kcfa.ir.frame_slots import CAUGHT_EXC_VAR, RAISED_EXC_VAR
 from pyflow.analysis.alias.kcfa.ir.ir_statements import (
     IRAssign,
     IRAwait,
@@ -238,8 +239,8 @@ class IRTranslator(
         ]
         if not handlers:
             return
-        caught = self._make_variable("$caught_exception")
-        raised = self._make_variable("$raised_exception")
+        caught = self._make_variable(CAUGHT_EXC_VAR)
+        raised = self._make_variable(RAISED_EXC_VAR)
         for handler in handlers:
             start = positions.get(handler.from_label)
             end = positions.get(handler.to_label)

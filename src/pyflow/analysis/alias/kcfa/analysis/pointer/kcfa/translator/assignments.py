@@ -7,6 +7,12 @@ import copy
 import logging
 from typing import List, Tuple, TYPE_CHECKING
 
+from pyflow.analysis.alias.kcfa.ir.frame_slots import (
+    CAUGHT_EXCEPT_SENTINEL,
+    CAUGHT_EXC_VAR,
+    GENERATOR_VAR,
+    SENT_FIELD,
+)
 from pyflow.analysis.alias.kcfa.ir.ir_statements import (
     IRAssign,
     IRAwait,
@@ -116,7 +122,7 @@ class _AssignmentsTranslationMixin:
         rval = stmt.get_rval().id
         self._register_local_var(lval)
         target_var = self._make_variable(lval, for_store=True)
-        source_var = self._make_variable("$caught_exception" if rval == "@caught_except" else rval)
+        source_var = self._make_variable(CAUGHT_EXC_VAR if rval == CAUGHT_EXCEPT_SENTINEL else rval)
         constraints.append(CopyConstraint(source=source_var, target=target_var))
         if rval == "__class__" and isinstance(self._current_scope, IRFunc):
             first_params = [
@@ -160,7 +166,7 @@ class _AssignmentsTranslationMixin:
         constraints = []
 
         # Get or create the generator variable for this scope
-        generator_var = self._make_variable("$generator")
+        generator_var = self._make_variable(GENERATOR_VAR)
 
         # If there's a value being yielded, store it to generator.elem()
         if stmt.value is not None:
@@ -175,7 +181,7 @@ class _AssignmentsTranslationMixin:
             target_var = self._make_variable(target_name, for_store=True)
             # Load from generator.$sent field (populated by generator.send())
             constraints.append(
-                LoadConstraint(base=generator_var, field=attr("$sent"), target=target_var)
+                LoadConstraint(base=generator_var, field=attr(SENT_FIELD), target=target_var)
             )
 
         constraints.append(
@@ -299,10 +305,10 @@ class _AssignmentsTranslationMixin:
             # populated by ``_translate_raise`` rather than treating it as an
             # unresolved module global.
             source_var = self._make_variable(
-                "$caught_exception" if rval.id == "@caught_except" else rval.id
+                CAUGHT_EXC_VAR if rval.id == CAUGHT_EXCEPT_SENTINEL else rval.id
             )
             constraints.append(CopyConstraint(source=source_var, target=target_var))
-            if rval.id == "@caught_except" and getattr(stmt.stmt, "_pyflow_trystar", False):
+            if rval.id == CAUGHT_EXCEPT_SENTINEL and getattr(stmt.stmt, "_pyflow_trystar", False):
                 # ``except*`` wraps non-group exceptions in an ExceptionGroup
                 # whose ``.exceptions`` tuple holds the caught exception.
                 stmt_tok = stable_token(stmt)

@@ -6,6 +6,15 @@ import ast
 import logging
 from typing import List, Optional, Set, TYPE_CHECKING
 
+from pyflow.analysis.alias.kcfa.ir.frame_slots import (
+    AWAIT_RESULT_FIELD,
+    CAUGHT_EXC_VAR,
+    COROUTINE_VAR,
+    GENERATOR_VAR,
+    RAISED_EXC_VAR,
+    RETURN_VAR,
+    YIELD_FROM_RETURN_FIELD,
+)
 from pyflow.analysis.alias.kcfa.ir.ir_statements import (
     IRAssign,
     IRCall,
@@ -305,8 +314,8 @@ class _ControlAndOpsTranslationMixin:
                 )
             constraints.append(
                 StoreConstraint(
-                    base=self._make_variable("$generator"),
-                    field=attr("$yield_from_return"),
+                    base=self._make_variable(GENERATOR_VAR),
+                    field=attr(YIELD_FROM_RETURN_FIELD),
                     source=source_var,
                 )
             )
@@ -319,21 +328,23 @@ class _ControlAndOpsTranslationMixin:
 
         if is_async:
             # For async functions, store to coroutine's $await_result field
-            coroutine_var = self._make_variable("$coroutine")
+            coroutine_var = self._make_variable(COROUTINE_VAR)
             constraints.append(
-                StoreConstraint(base=coroutine_var, field=attr("$await_result"), source=source_var)
+                StoreConstraint(
+                    base=coroutine_var, field=attr(AWAIT_RESULT_FIELD), source=source_var
+                )
             )
 
         # Always copy to $return for normal call handling
-        return_var = self._make_variable("$return")
+        return_var = self._make_variable(RETURN_VAR)
         constraints.append(CopyConstraint(source=source_var, target=return_var))
 
         return constraints
 
     def _translate_raise(self, stmt: IRRaise) -> List["Constraint"]:
         """Propagate raised values into the exception-handler flow variable."""
-        raised_var = self._make_variable("$raised_exception")
-        caught_var = self._make_variable("$caught_exception")
+        raised_var = self._make_variable(RAISED_EXC_VAR)
+        caught_var = self._make_variable(CAUGHT_EXC_VAR)
         constraints = []
 
         if isinstance(stmt.exc, ast.Name):
