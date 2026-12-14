@@ -520,14 +520,51 @@ class _IterationBuiltinsMixin:
 
     def _is_for_loop_next_probe(self, scope, call: "CallConstraint") -> bool:
         """Recognise the synthetic next/default comparison guarding a for body."""
+        from pyflow.analysis.alias.kcfa.ir.canonical import (
+            Branch as CanonBranch,
+            Call as CanonCall,
+            CompareOp as CanonCompareOp,
+            CompareOpKind,
+            ConstOperand,
+            IRScopeGraph,
+            Reg,
+        )
+
         target = call.target
         statement = call.call_site.statement
-        if (
-            target is None
-            or not target.name.startswith("$")
-            or len(call.args) < 2
-            or not isinstance(statement, IRCall)
-        ):
+        if target is None or not target.name.startswith("$") or len(call.args) < 2:
+            return False
+        if isinstance(statement, CanonCall):
+            canon = (
+                scope.stmt
+                if isinstance(scope.stmt, IRScopeGraph)
+                else self.state.scope_manager.get_ir(scope.stmt, "canonical_ir")
+            )
+            if not isinstance(canon, IRScopeGraph):
+                return False
+            for blk in canon.blocks:
+                for idx, ins in enumerate(blk.instrs):
+                    if ins is not statement:
+                        continue
+                    guard_regs = set()
+                    for follow in blk.instrs[idx + 1 :]:
+                        if (
+                            isinstance(follow, CanonCompareOp)
+                            and follow.op is CompareOpKind.IS_NOT
+                            and isinstance(follow.left, Reg)
+                            and follow.left.name == target.name
+                            and isinstance(follow.right, ConstOperand)
+                            and follow.right.value is None
+                        ):
+                            guard_regs.add(follow.target)
+                    if (
+                        isinstance(blk.terminator, CanonBranch)
+                        and blk.terminator.cond in guard_regs
+                    ):
+                        return True
+                    return False
+            return False
+        if not isinstance(statement, IRCall):
             return False
         statements = self.state.scope_manager.get_ir(scope.stmt, "ir") or ()
         call_index = next((i for i, item in enumerate(statements) if item is statement), None)

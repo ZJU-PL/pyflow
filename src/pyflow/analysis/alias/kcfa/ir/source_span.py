@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import ast
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Optional, Tuple
 
 __all__ = ["SourceSpan"]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class SourceSpan:
     """Compact source location metadata carried by IR nodes, sites, and diagnostics."""
 
@@ -20,6 +20,43 @@ class SourceSpan:
     end_col_offset: int = 0
     label: str = ""
     qualname: str = ""
+    _cached_hash: int = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "_cached_hash",
+            hash(
+                (
+                    self.filename,
+                    self.lineno,
+                    self.col_offset,
+                    self.end_lineno,
+                    self.end_col_offset,
+                    self.label,
+                    self.qualname,
+                )
+            ),
+        )
+
+    def __hash__(self) -> int:
+        return self._cached_hash
+
+    def __eq__(self, other: Any) -> bool:
+        if self is other:
+            return True
+        if type(other) is not SourceSpan:
+            return False
+        return (
+            self._cached_hash == other._cached_hash
+            and self.filename == other.filename
+            and self.lineno == other.lineno
+            and self.col_offset == other.col_offset
+            and self.end_lineno == other.end_lineno
+            and self.end_col_offset == other.end_col_offset
+            and self.label == other.label
+            and self.qualname == other.qualname
+        )
 
     @classmethod
     def from_node(
@@ -45,6 +82,8 @@ class SourceSpan:
             )
 
         existing = getattr(node, "span", None)
+        if existing is None and hasattr(node, "lexical"):
+            existing = getattr(node.lexical, "span", None)
         if isinstance(existing, cls):
             return cls.from_node(
                 existing,
@@ -91,7 +130,14 @@ class SourceSpan:
         col_offset = int(getattr(ast_node, "col_offset", 0) or 0)
         end_lineno = int(getattr(ast_node, "end_lineno", lineno) or lineno)
         end_col_offset = int(getattr(ast_node, "end_col_offset", col_offset) or col_offset)
-        resolved_label = label if label is not None else (str(node) if node is not None else "")
+        if label is not None:
+            resolved_label = label
+        elif isinstance(node, ast.AST):
+            resolved_label = ""
+        elif node is not None:
+            resolved_label = str(node)
+        else:
+            resolved_label = ""
         return cls(
             filename=resolved_filename,
             lineno=lineno,

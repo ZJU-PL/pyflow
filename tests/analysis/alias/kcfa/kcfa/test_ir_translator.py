@@ -18,7 +18,16 @@ from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.variable import (
     VariableFactory,
     VariableKind,
 )
-from pyflow.analysis.alias.kcfa.ir.ir_statements import IRAssign, IRModule
+from pyflow.analysis.alias.kcfa.ir.canonical import (
+    BasicBlock,
+    Exit,
+    IRScopeGraph,
+    Reg,
+    ScopeLexicalInfo,
+    StorageKind,
+    UnaryOp,
+    UnaryOpKind,
+)
 
 
 class TestIRTranslatorInitialization:
@@ -35,20 +44,21 @@ class TestIRTranslatorInitialization:
 
     def test_not_calls_truth_protocol_without_propagating_its_return(self):
         translator = IRTranslator(Config())
-        translator._current_scope = IRModule("test", ast.parse(""), name="test")
+        graph = IRScopeGraph(
+            lexical=ScopeLexicalInfo(qualname="test", name="test", kind="module"),
+            blocks=(BasicBlock(block_id=0, terminator=Exit()),),
+        )
+        translator._current_scope = graph
+        translator._current_graph = graph
         operand = Variable("operand", VariableKind.LOCAL)
         target = Variable("result", VariableKind.LOCAL)
-        statement = IRAssign(
-            ast.Assign(
-                targets=[ast.Name(id="result", ctx=ast.Store())],
-                value=ast.UnaryOp(
-                    op=ast.Not(),
-                    operand=ast.Name(id="operand", ctx=ast.Load()),
-                ),
-            )
+        instr = UnaryOp(
+            target=Reg("result", storage=StorageKind.GLOBAL_SLOT),
+            op=UnaryOpKind.NOT,
+            operand=Reg("operand", storage=StorageKind.GLOBAL_SLOT),
         )
 
-        constraints = translator._translate_unary_op(operand, target, ast.Not(), statement)
+        constraints = translator._translate_unary_op(operand, target, UnaryOpKind.NOT, instr)
 
         calls = [item for item in constraints if isinstance(item, CallConstraint)]
         assert len(calls) == 1

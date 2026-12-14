@@ -1,7 +1,5 @@
 """Current IRTranslator coverage for container field population."""
 
-import ast
-
 from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.config import Config
 from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.constraints import (
     AllocConstraint,
@@ -11,14 +9,47 @@ from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.constraints import (
 from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.heap_model import FieldKind
 from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.translator import IRTranslator
 from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.object import AllocKind
-from pyflow.analysis.alias.kcfa.ir.ir_statements import IRAssign, IRModule
+from pyflow.analysis.alias.kcfa.ir.canonical import (
+    AllocDict,
+    AllocSequence,
+    BasicBlock,
+    ConstOperand,
+    ContainerKind,
+    Copy,
+    Exit,
+    IRScopeGraph,
+    Reg,
+    ScopeLexicalInfo,
+)
+from pyflow.analysis.alias.kcfa.ir.source_span import SourceSpan
 
 
-def _translate_assignment(source: str):
-    stmt = ast.parse(source).body[0]
+def _named_scope():
+    span = SourceSpan(
+        filename="test.py",
+        lineno=1,
+        col_offset=0,
+        end_lineno=1,
+        end_col_offset=0,
+        qualname="test_module",
+    )
+    return IRScopeGraph(
+        lexical=ScopeLexicalInfo(
+            qualname="test_module",
+            name="test_module",
+            kind="module",
+            span=span,
+        ),
+        blocks=(BasicBlock(block_id=0, label="entry", terminator=Exit(span=span)),),
+    )
+
+
+def _translate_instruction(instr):
     translator = IRTranslator(Config(index_sensitive=True))
-    translator._current_scope = IRModule("test_module", ast.parse(""), name="test_module")
-    return translator._translate_assign(IRAssign(stmt))
+    scope = _named_scope()
+    translator._current_scope = scope
+    translator._current_graph = scope
+    return translator._process_instr(instr)
 
 
 def _alloc_kinds(constraints):
@@ -34,7 +65,12 @@ def _store_fields(constraints):
 
 
 def test_list_elements_populate_generic_and_index_fields():
-    constraints = _translate_assignment("tmp = [x, y, z]")
+    instr = AllocSequence(
+        target=Reg("tmp"),
+        kind=ContainerKind.LIST,
+        elements=((Reg("x"), False), (Reg("y"), False), (Reg("z"), False)),
+    )
+    constraints = _translate_instruction(instr)
 
     assert _alloc_kinds(constraints) == [AllocKind.LIST]
     assert _store_sources(constraints).count("x") == 2
@@ -47,12 +83,14 @@ def test_list_elements_populate_generic_and_index_fields():
 
 
 def test_name_assignment_generates_copy_constraint():
-    constraints = _translate_assignment("dst = src")
+    instr = Copy(target=Reg("dst"), src=Reg("src"))
+    constraints = _translate_instruction(instr)
 
     assert constraints == [
         CopyConstraint(
             source=constraints[0].source,
             target=constraints[0].target,
+            site=instr,
         )
     ]
     assert constraints[0].source.name == "src"
@@ -60,7 +98,14 @@ def test_name_assignment_generates_copy_constraint():
 
 
 def test_dict_values_populate_key_and_generic_fields():
-    constraints = _translate_assignment('tmp = {"a": x, "b": y}')
+    instr = AllocDict(
+        target=Reg("tmp"),
+        entries=(
+            (ConstOperand("a"), Reg("x")),
+            (ConstOperand("b"), Reg("y")),
+        ),
+    )
+    constraints = _translate_instruction(instr)
 
     kinds = _alloc_kinds(constraints)
     assert kinds[0] == AllocKind.DICT
@@ -77,7 +122,12 @@ def test_dict_values_populate_key_and_generic_fields():
 
 
 def test_tuple_elements_populate_generic_and_index_fields():
-    constraints = _translate_assignment("tmp = (a, b, c)")
+    instr = AllocSequence(
+        target=Reg("tmp"),
+        kind=ContainerKind.TUPLE,
+        elements=((Reg("a"), False), (Reg("b"), False), (Reg("c"), False)),
+    )
+    constraints = _translate_instruction(instr)
 
     assert _alloc_kinds(constraints) == [AllocKind.TUPLE]
     assert _store_sources(constraints).count("a") == 2
@@ -89,7 +139,12 @@ def test_tuple_elements_populate_generic_and_index_fields():
 
 
 def test_set_elements_populate_generic_element_fields():
-    constraints = _translate_assignment("tmp = {x, y}")
+    instr = AllocSequence(
+        target=Reg("tmp"),
+        kind=ContainerKind.SET,
+        elements=((Reg("x"), False), (Reg("y"), False)),
+    )
+    constraints = _translate_instruction(instr)
 
     assert _alloc_kinds(constraints) == [AllocKind.SET]
     assert _store_sources(constraints) == ["x", "y"]

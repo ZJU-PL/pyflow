@@ -14,6 +14,12 @@ from dataclasses import replace
 import logging
 from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Set, Tuple, TYPE_CHECKING
 
+from pyflow.analysis.alias.kcfa.ir.canonical import (
+    Await as CanonicalAwait,
+    IRScopeGraph,
+    Raise as CanonicalRaise,
+    Yield as CanonicalYield,
+)
 from pyflow.analysis.alias.kcfa.ir.ir_statements import (
     IRAwait,
     IRClass,
@@ -174,7 +180,9 @@ def compute_closed_function_summary(
     param_names = _formal_param_names(func_ir)
     unclosed = FunctionSummary(name=func_name, params=param_names, func_ir=func_ir)
 
-    if not isinstance(func_ir, IRFunc) or getattr(func_ir, "is_async", False):
+    if not isinstance(func_ir, (IRFunc, IRScopeGraph)) or getattr(func_ir, "is_async", False):
+        return unclosed
+    if isinstance(func_ir, IRScopeGraph) and func_ir.lexical.kind != "function":
         return unclosed
     if func_ir.get_global_vars() or func_ir.get_nonlocal_vars() or func_ir.get_cell_vars():
         return unclosed
@@ -183,7 +191,16 @@ def compute_closed_function_summary(
     if args is not None and (args.vararg is not None or args.kwarg is not None):
         return unclosed
 
-    if scope_manager is not None:
+    if isinstance(func_ir, IRScopeGraph):
+        if func_ir.subscopes or func_ir.is_generator:
+            return unclosed
+        for blk in func_ir.blocks:
+            if isinstance(blk.terminator, CanonicalRaise):
+                return unclosed
+            for ins in blk.instrs:
+                if isinstance(ins, (CanonicalYield, CanonicalAwait)):
+                    return unclosed
+    elif scope_manager is not None:
         if scope_manager.get_subscopes(func_ir):
             return unclosed
         ir_stmts = scope_manager.get_ir(func_ir, "ir") or ()
@@ -268,8 +285,20 @@ def compute_closed_function_summary(
     )
 
 
-def _iter_scope_functions(scope_manager: Any, root_scope: Any) -> Iterable[IRFunc]:
+def _iter_scope_functions(scope_manager: Any, root_scope: Any) -> Iterable[Any]:
     if scope_manager is None:
+        return
+    canon = (
+        root_scope
+        if isinstance(root_scope, IRScopeGraph)
+        else scope_manager.get_ir(root_scope, "canonical_ir")
+    )
+    if isinstance(canon, IRScopeGraph):
+        for sub in canon.iter_all_scopes():
+            if sub is canon:
+                continue
+            if sub.lexical.kind == "function":
+                yield sub
         return
     for child in scope_manager.get_subscopes(root_scope):
         if isinstance(child, IRFunc):

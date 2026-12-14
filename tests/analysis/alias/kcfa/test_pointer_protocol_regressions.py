@@ -611,7 +611,9 @@ b_init = B.__init__
     fn_obj = next(iter(fn_pts))
     assert "AllocKind.FUNCTION" in fn_obj
     assert "AllocKind.METHOD" not in fn_obj
-    assert result.points_to("out_a") == {"$const_2 = 'only_a'@AllocKind.CONSTANT@Ctx[]"}
+    out_a = result.points_to("out_a")
+    assert len(out_a) == 1
+    assert any("only_a" in pts and "AllocKind.CONSTANT" in pts for pts in out_a)
     assert result.points_to("a_init") != result.points_to("b_init")
     assert any("A.__init__" in obj for obj in result.points_to("a_init"))
     assert any("B.__init__" in obj for obj in result.points_to("b_init"))

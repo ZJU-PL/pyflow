@@ -6,6 +6,16 @@ import ast
 import logging
 from typing import Any, TYPE_CHECKING
 
+from pyflow.analysis.alias.kcfa.ir.canonical import (
+    AllocSequence,
+    AssignConst,
+    ContainerKind,
+    Copy,
+    IRScopeGraph,
+    LoadAttr,
+    Reg,
+    StorageKind,
+)
 from pyflow.analysis.alias.kcfa.ir.ir_statements import IRAssign, IRClass, IRCopy, IRFunc
 
 from ..constraints import (
@@ -55,7 +65,7 @@ class _SolverClassConstructionMixin:
         ir_cls = c.alloc_site.stmt
         # logger.info(f"alloc class {c}")
         assert isinstance(
-            ir_cls, IRClass
+            ir_cls, (IRClass, IRScopeGraph)
         ), f"AllocSite to be allocated as class {c.alloc_site} should be IRClass, {type(ir_cls)} got!"
 
         base_variables = self.ir_translator.get_class_base_variables(ir_cls)
@@ -169,13 +179,35 @@ class _SolverClassConstructionMixin:
     def _is_enum_class(self, class_obj: ClassObject) -> bool:
         """Whether ``class_obj`` directly inherits from an enum base."""
         stmt = class_obj.alloc_site.stmt
-        if not isinstance(stmt, IRClass):
-            return False
         enum_bases = {"Enum", "IntEnum", "StrEnum", "Flag", "IntFlag"}
-        for base in stmt.get_bases():
-            name = base.id if isinstance(base, ast.Name) else getattr(base, "attr", None)
-            if name in enum_bases:
-                return True
+        if isinstance(stmt, IRScopeGraph) and stmt.class_meta is not None:
+            parent_scope = getattr(class_obj, "container_scope", None)
+            parent_ir = getattr(parent_scope, "stmt", None)
+            parent_canon = (
+                parent_ir
+                if isinstance(parent_ir, IRScopeGraph)
+                else (
+                    self.state.scope_manager.get_ir(parent_ir, "canonical_ir")
+                    if parent_ir is not None
+                    else None
+                )
+            )
+            load_attrs = {}
+            if isinstance(parent_canon, IRScopeGraph):
+                for _, ins in parent_canon.iter_instrs():
+                    if isinstance(ins, LoadAttr):
+                        load_attrs[ins.target] = ins.attr
+            for base_op, _ in stmt.class_meta.bases:
+                if isinstance(base_op, Reg):
+                    if base_op.name in enum_bases or load_attrs.get(base_op) in enum_bases:
+                        return True
+        elif isinstance(stmt, IRClass):
+            for base in stmt.get_bases():
+                name = base.id if isinstance(base, ast.Name) else getattr(base, "attr", None)
+                if name in enum_bases:
+                    return True
+        else:
+            return False
         for base_var in class_obj.base_variables:
             scope = class_obj.container_scope
             base_ctx = self.state.get_variable(scope, scope.context, base_var)
@@ -251,171 +283,214 @@ class _SolverClassConstructionMixin:
             return
         self._enum_members_installed.add(class_obj)
         state = self.state
-        body = getattr(class_obj.ir.get_ast(), "body", ()) or ()
-        class_ir = self.state.scope_manager.get_ir(class_obj.ir, "ir") or ()
-        copies = {
-            statement.get_lval().id: statement.get_rval().id
-            for statement in class_ir
-            if isinstance(statement, IRCopy)
-        }
-        member_fields = []
-        for node in body:
-            if not isinstance(node, ast.Assign):
-                continue
-            for target in node.targets:
+        if isinstance(class_obj.ir, IRScopeGraph):
+            meta = class_obj.ir.class_meta
+            if meta is None:
+                return
+            copies_canon = {
+                ins.target.name: ins.src.name
+                for _, ins in class_obj.ir.iter_instrs()
+                if isinstance(ins, Copy) and ins.target.storage is StorageKind.CLASS_SLOT
+            }
+            const_by_reg = {}
+            const_by_name = {}
+            for _, ins in class_obj.ir.iter_instrs():
+                if isinstance(ins, AssignConst):
+                    const_by_reg[ins.target] = ins.value.value
+                    const_by_name.setdefault(ins.target.name, ins.value.value)
+                elif isinstance(ins, Copy) and ins.src in const_by_reg:
+                    const_by_name.setdefault(ins.target.name, const_by_reg[ins.src])
+
+            entries = []
+            for spec in meta.fields:
                 if (
-                    not isinstance(target, ast.Name)
-                    or target.id.startswith("_")
-                    or target.id.startswith("$")
-                    or target.id.startswith("__pyflow_comp_")
+                    spec.has_annotation
+                    or spec.name.startswith("_")
+                    or spec.name.startswith("$")
+                    or spec.name.startswith("__pyflow_comp_")
                 ):
                     continue
-                name = target.id
-                class_field = state.raw_field(class_scope, class_context, class_obj, attr(name))
-                value_node = getattr(node, "value", None)
-                alias_target = None
-                if (
-                    isinstance(value_node, ast.Name)
-                    and value_node.id in self._enum_member_names[class_obj]
-                ):
-                    alias_target = value_node.id
-                elif copies.get(name) in self._enum_member_names[class_obj]:
-                    alias_target = copies[name]
-                if alias_target is not None:
-                    # Enum alias (e.g. ``ALIAS = A``): forward the existing member
-                    # directly rather than creating a disconnected empty member.
-                    orig_field = state.raw_field(
-                        class_scope, class_context, class_obj, attr(alias_target)
+                alias_target = spec.alias_of
+                if alias_target is None and copies_canon.get(spec.name) in {e[0] for e in entries}:
+                    alias_target = copies_canon[spec.name]
+                entries.append(
+                    (
+                        spec.name,
+                        alias_target,
+                        const_by_name.get(spec.name),
+                        spec.name in const_by_name,
+                        spec.enum_value_tuple_len,
                     )
-                    state._add_var_points_flow(orig_field, class_field)
-                    state._add_var_points_flow(
-                        orig_field,
-                        state.raw_field(class_scope, class_context, class_obj, key(name)),
-                    )
-                    self._enum_member_names[class_obj].add(name)
-                    continue
-                values = list(state.get_points_to(class_field))
-                source_ctx = None
-                if not values:
-                    source = copies.get(name)
-                    if source is not None:
-                        source_var = self.variable_factory.make_variable(
-                            source, VariableKind.TEMPORARY
-                        )
-                        source_ctx = state.get_variable(class_scope, class_context, source_var)
-                        values = list(state.get_points_to(source_ctx))
-                if not values:
-                    enum_value_name = self.ir_translator.get_enum_value_variable(class_obj.ir, name)
-                    if enum_value_name is not None:
-                        enum_var = self.variable_factory.make_variable(
-                            enum_value_name, VariableKind.TEMPORARY
-                        )
-                        source_ctx = state.get_variable(class_scope, class_context, enum_var)
-                        values = list(state.get_points_to(source_ctx))
-                if not values:
-                    value_node = getattr(node, "value", None)
-                    if isinstance(value_node, ast.Constant):
-                        values = [
-                            ConstantObject(
-                                class_context,
-                                AllocSite(
-                                    f"<enum-value:{class_obj.ir.get_qualname()}:{name}>",
-                                    AllocKind.CONSTANT,
-                                ),
-                                value_node.value,
-                            )
-                        ]
-                member = InstanceObject(
-                    class_context,
-                    AllocSite(
-                        f"<enum-member:{class_obj.ir.get_qualname()}:{name}>",
-                        AllocKind.INSTANCE,
-                    ),
-                    class_obj,
                 )
-                value_field = state.get_field(class_scope, class_context, member, attr("_value_"))
-                member_fields.append(class_field)
-                if values:
+        else:
+            body = getattr(class_obj.ir.get_ast(), "body", ()) or ()
+            class_ir = self.state.scope_manager.get_ir(class_obj.ir, "ir") or ()
+            copies_legacy = {
+                statement.get_lval().id: statement.get_rval().id
+                for statement in class_ir
+                if isinstance(statement, IRCopy)
+            }
+            entries = []
+            for node in body:
+                if not isinstance(node, ast.Assign):
+                    continue
+                value_node = getattr(node, "value", None)
+                for target in node.targets:
+                    if (
+                        not isinstance(target, ast.Name)
+                        or target.id.startswith("_")
+                        or target.id.startswith("$")
+                        or target.id.startswith("__pyflow_comp_")
+                    ):
+                        continue
+                    alias_target = None
+                    if (
+                        isinstance(value_node, ast.Name)
+                        and value_node.id in self._enum_member_names[class_obj]
+                    ):
+                        alias_target = value_node.id
+                    elif copies_legacy.get(target.id) in self._enum_member_names[class_obj]:
+                        alias_target = copies_legacy[target.id]
+                    entries.append(
+                        (
+                            target.id,
+                            alias_target,
+                            value_node.value if isinstance(value_node, ast.Constant) else None,
+                            isinstance(value_node, ast.Constant),
+                            value_node,
+                        )
+                    )
+                    copies_canon = copies_legacy
+
+        member_fields = []
+        copies = copies_canon if isinstance(class_obj.ir, IRScopeGraph) else copies_legacy
+        for name, alias_target, const_val, has_const_val, tuple_spec in entries:
+            class_field = state.raw_field(class_scope, class_context, class_obj, attr(name))
+            if alias_target is None and copies.get(name) in self._enum_member_names[class_obj]:
+                alias_target = copies[name]
+            if alias_target is not None and alias_target in self._enum_member_names[class_obj]:
+                orig_field = state.raw_field(
+                    class_scope, class_context, class_obj, attr(alias_target)
+                )
+                state._add_var_points_flow(orig_field, class_field)
+                state._add_var_points_flow(
+                    orig_field,
+                    state.raw_field(class_scope, class_context, class_obj, key(name)),
+                )
+                self._enum_member_names[class_obj].add(name)
+                continue
+            values = list(state.get_points_to(class_field))
+            source_ctx = None
+            if not values:
+                source = copies.get(name)
+                if source is not None:
+                    source_var = self.variable_factory.make_variable(source, VariableKind.TEMPORARY)
+                    source_ctx = state.get_variable(class_scope, class_context, source_var)
+                    values = list(state.get_points_to(source_ctx))
+            if not values:
+                enum_value_name = self.ir_translator.get_enum_value_variable(class_obj.ir, name)
+                if enum_value_name is not None:
+                    enum_var = self.variable_factory.make_variable(
+                        enum_value_name, VariableKind.TEMPORARY
+                    )
+                    source_ctx = state.get_variable(class_scope, class_context, enum_var)
+                    values = list(state.get_points_to(source_ctx))
+            if not values and has_const_val:
+                values = [
+                    ConstantObject(
+                        class_context,
+                        AllocSite(
+                            f"<enum-value:{class_obj.ir.get_qualname()}:{name}>",
+                            AllocKind.CONSTANT,
+                        ),
+                        const_val,
+                    )
+                ]
+            member = InstanceObject(
+                class_context,
+                AllocSite(
+                    f"<enum-member:{class_obj.ir.get_qualname()}:{name}>",
+                    AllocKind.INSTANCE,
+                ),
+                class_obj,
+            )
+            value_field = state.get_field(class_scope, class_context, member, attr("_value_"))
+            member_fields.append(class_field)
+            if values:
+                self.handle_new_points_to(
+                    value_field,
+                    class_scope,
+                    PointsToSet.from_objects(values, arena=state.arena),
+                )
+            value_sources = (
+                (class_field, source_ctx)
+                if source_ctx is not None and source_ctx != class_field
+                else (class_field,)
+            )
+
+            def sync_enum_value(
+                value_field=value_field,
+                value_sources=value_sources,
+                member=member,
+            ) -> None:
+                objs = [
+                    obj
+                    for src in value_sources
+                    for obj in state.get_points_to(src)
+                    if obj != member
+                ]
+                if objs:
                     self.handle_new_points_to(
                         value_field,
                         class_scope,
-                        PointsToSet.from_objects(values, arena=state.arena),
+                        PointsToSet.from_objects(objs, arena=state.arena),
                     )
-                # Always subscribe to ``class_field`` (and ``source_ctx`` when
-                # distinct) rather than relying on whichever happened to be
-                # populated first.  Under FIFO vs LIFO, a class-body expression
-                # referencing an enclosing variable (``A = _t``) writes into
-                # ``class_field`` asynchronously, whereas a synthetic local
-                # ``source_ctx`` may stay empty.
-                value_sources = (
-                    (class_field, source_ctx)
-                    if source_ctx is not None and source_ctx != class_field
-                    else (class_field,)
-                )
 
-                def sync_enum_value(
-                    value_field=value_field,
-                    value_sources=value_sources,
-                    member=member,
-                ) -> None:
-                    objs = [
-                        obj
-                        for src in value_sources
-                        for obj in state.get_points_to(src)
-                        if obj != member
-                    ]
-                    if objs:
-                        self.handle_new_points_to(
-                            value_field,
-                            class_scope,
-                            PointsToSet.from_objects(objs, arena=state.arena),
-                        )
-
-                state.dependencies.subscribe(
-                    ("enum-member-value", class_obj, name),
-                    value_sources,
-                    sync_enum_value,
-                    run_initial=True,
-                )
-                self._install_enum_member_init(
-                    class_obj,
-                    member,
-                    class_scope,
-                    class_context,
-                    getattr(node, "value", None),
-                    value_field,
-                )
-                name_field = state.get_field(class_scope, class_context, member, attr("_name_"))
-                name_obj = ConstantObject(
-                    class_context,
-                    AllocSite(
-                        f"<enum-name:{class_obj.ir.get_qualname()}:{name}>",
-                        AllocKind.CONSTANT,
-                    ),
-                    name,
-                )
-                self.handle_new_points_to(
-                    name_field,
-                    class_scope,
-                    PointsToSet.singleton(name_obj, state.arena),
-                )
-                self._enum_member_names[class_obj].add(name)
-                member_pts = PointsToSet.singleton(member, state.arena)
-                self.handle_new_points_to(
-                    class_field,
-                    class_scope,
-                    member_pts,
-                )
-                self.handle_new_points_to(
-                    state.raw_field(class_scope, class_context, class_obj, key(name)),
-                    class_scope,
-                    member_pts,
-                )
-                self.handle_new_points_to(
-                    state.raw_field(class_scope, class_context, class_obj, elem()),
-                    class_scope,
-                    member_pts,
-                )
+            state.dependencies.subscribe(
+                ("enum-member-value", class_obj, name),
+                value_sources,
+                sync_enum_value,
+                run_initial=True,
+            )
+            self._install_enum_member_init(
+                class_obj,
+                member,
+                class_scope,
+                class_context,
+                tuple_spec,
+                value_field,
+            )
+            name_field = state.get_field(class_scope, class_context, member, attr("_name_"))
+            name_obj = ConstantObject(
+                class_context,
+                AllocSite(
+                    f"<enum-name:{class_obj.ir.get_qualname()}:{name}>",
+                    AllocKind.CONSTANT,
+                ),
+                name,
+            )
+            self.handle_new_points_to(
+                name_field,
+                class_scope,
+                PointsToSet.singleton(name_obj, state.arena),
+            )
+            self._enum_member_names[class_obj].add(name)
+            member_pts = PointsToSet.singleton(member, state.arena)
+            self.handle_new_points_to(
+                class_field,
+                class_scope,
+                member_pts,
+            )
+            self.handle_new_points_to(
+                state.raw_field(class_scope, class_context, class_obj, key(name)),
+                class_scope,
+                member_pts,
+            )
+            self.handle_new_points_to(
+                state.raw_field(class_scope, class_context, class_obj, elem()),
+                class_scope,
+                member_pts,
+            )
 
         if member_fields:
             new_marked = False
@@ -464,8 +539,18 @@ class _SolverClassConstructionMixin:
             target = type_ref.target
             if not isinstance(target, ClassObject):
                 continue
-            ir = self.ir_translator.scope_manager.get_subscope(target.ir, "__init__")
-            if isinstance(ir, IRFunc):
+            if isinstance(target.ir, IRScopeGraph):
+                ir = next(
+                    (
+                        sub
+                        for sub in target.ir.subscopes
+                        if sub.lexical.kind == "function" and sub.name == "__init__"
+                    ),
+                    None,
+                )
+            else:
+                ir = self.ir_translator.scope_manager.get_subscope(target.ir, "__init__")
+            if isinstance(ir, (IRFunc, IRScopeGraph)):
                 init_ir = ir
                 break
         if init_ir is None:
@@ -488,8 +573,13 @@ class _SolverClassConstructionMixin:
         value_ctx = self.state.get_variable(class_scope, class_context, value_var)
         self.state._add_var_points_flow(value_field, value_ctx)
         arg_vars = []
-        if isinstance(value_node, ast.Tuple):
-            for index in range(len(value_node.elts)):
+        tuple_len = (
+            value_node
+            if isinstance(value_node, int)
+            else (len(value_node.elts) if isinstance(value_node, ast.Tuple) else None)
+        )
+        if tuple_len is not None:
+            for index in range(tuple_len):
                 arg_var = Variable(name=f"$enum_arg@{token}:{index}", kind=VariableKind.TEMPORARY)
                 self.add_constraint(
                     class_scope,
@@ -541,11 +631,27 @@ class _SolverClassConstructionMixin:
                     continue
                 if not isinstance(slot_obj, (TupleObject, ListObject)):
                     continue
-                statement = slot_obj.alloc_site.stmt
-                value_ast = statement.get_rval() if isinstance(statement, IRAssign) else None
-                if not isinstance(value_ast, (ast.Tuple, ast.List)):
+                site = getattr(slot_obj, "alloc_site", None)
+                elem_count = getattr(site, "literal_length", None)
+                if getattr(site, "positions_complete", None) is False:
+                    elem_count = None
+                elif elem_count is None:
+                    statement = getattr(site, "stmt", None)
+                    if (
+                        isinstance(statement, AllocSequence)
+                        and statement.kind in (ContainerKind.TUPLE, ContainerKind.LIST)
+                        and not any(starred for _, starred in statement.elements)
+                    ):
+                        elem_count = len(statement.elements)
+                    else:
+                        value_ast = (
+                            statement.get_rval() if isinstance(statement, IRAssign) else None
+                        )
+                        if isinstance(value_ast, (ast.Tuple, ast.List)):
+                            elem_count = len(value_ast.elts)
+                if elem_count is None:
                     continue
-                if not value_ast.elts:
+                if elem_count == 0:
                     self._publish_class_slots(scope, context, class_obj, ())
                     continue
                 element_fields = tuple(
@@ -555,7 +661,7 @@ class _SolverClassConstructionMixin:
                         slot_obj,
                         key(index) if self.config.index_sensitive else elem(),
                     )
-                    for index in range(len(value_ast.elts))
+                    for index in range(elem_count)
                 )
 
                 def resolve_elements(
@@ -670,8 +776,18 @@ class _SolverClassConstructionMixin:
             target = type_ref.target
             if not isinstance(target, ClassObject):
                 continue
-            ir = self.ir_translator.scope_manager.get_subscope(target.ir, method_name)
-            if isinstance(ir, IRFunc):
+            if isinstance(target.ir, IRScopeGraph):
+                ir = next(
+                    (
+                        sub
+                        for sub in target.ir.subscopes
+                        if sub.lexical.kind == "function" and sub.name == method_name
+                    ),
+                    None,
+                )
+            else:
+                ir = self.ir_translator.scope_manager.get_subscope(target.ir, method_name)
+            if isinstance(ir, (IRFunc, IRScopeGraph)):
                 return {
                     arg.arg
                     for arg in (

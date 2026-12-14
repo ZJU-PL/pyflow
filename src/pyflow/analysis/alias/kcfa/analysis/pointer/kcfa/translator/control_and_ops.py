@@ -1,11 +1,27 @@
-"""Call, return, raise, context-manager, iteration, and unary/binary operator translation."""
+"""Call, return, raise, truthiness, and unary/binary operator translation (Phase D)."""
 
 from __future__ import annotations
 
-import ast
 import logging
-from typing import List, Optional, Set, TYPE_CHECKING
+from typing import Dict, List, Optional, Set, Union
 
+from pyflow.analysis.alias.kcfa.ir.canonical import (
+    BinaryOp,
+    BinaryOpKind,
+    CompareOp,
+    CompareOpKind,
+    ConstOperand,
+    Copy,
+    IRInstr,
+    IRScopeGraph,
+    LoadAttr,
+    Raise,
+    Reg,
+    Return,
+    StorageKind,
+    UnaryOp,
+    UnaryOpKind,
+)
 from pyflow.analysis.alias.kcfa.ir.frame_slots import (
     AWAIT_RESULT_FIELD,
     CAUGHT_EXC_VAR,
@@ -16,20 +32,6 @@ from pyflow.analysis.alias.kcfa.ir.frame_slots import (
     YIELD_FROM_RETURN_FIELD,
 )
 from pyflow.analysis.alias.kcfa.ir.source_span import SourceSpan
-from pyflow.analysis.alias.kcfa.ir.ir_statements import (
-    IRAssign,
-    IRCall,
-    IRClass,
-    IRCopy,
-    IRFunc,
-    IRImport,
-    IRLoadAttr,
-    IRModule,
-    IRRaise,
-    IRReturn,
-    IRStatement,
-    IRYield,
-)
 
 from ..builtin_types import BUILTIN_EXCEPTION_NAMES
 from ..constraints import (
@@ -51,65 +53,134 @@ from ..variable import Variable, VariableKind
 
 logger = logging.getLogger(__name__)
 
-BINOP_TABLE = {
-    ast.Add: "__add__",  # +
-    ast.Sub: "__sub__",  # -
-    ast.Mult: "__mul__",  # *
-    ast.Div: "__truediv__",  # /
-    ast.FloorDiv: "__floordiv__",  # //
-    ast.Mod: "__mod__",  # %
-    ast.Pow: "__pow__",  # **
-    ast.LShift: "__lshift__",  # <<
-    ast.RShift: "__rshift__",  # >>
-    ast.BitOr: "__or__",  # |
-    ast.BitXor: "__xor__",  # ^
-    ast.BitAnd: "__and__",  # &
-    ast.MatMult: "__matmul__",  # @ (矩阵乘法)
-    ast.Eq: "__eq__",  # ==
-    ast.NotEq: "__ne__",  # !=
-    ast.Lt: "__lt__",  # <
-    ast.LtE: "__le__",  # <=
-    ast.Gt: "__gt__",  # >
-    ast.GtE: "__ge__",  # >=
-    ast.In: "__contains__",  # in
-    ast.NotIn: "__contains__",  # not in
+BINOP_TABLE: Dict[Union[BinaryOpKind, CompareOpKind], str] = {
+    BinaryOpKind.ADD: "__add__",
+    BinaryOpKind.SUB: "__sub__",
+    BinaryOpKind.MULT: "__mul__",
+    BinaryOpKind.DIV: "__truediv__",
+    BinaryOpKind.FLOORDIV: "__floordiv__",
+    BinaryOpKind.MOD: "__mod__",
+    BinaryOpKind.POW: "__pow__",
+    BinaryOpKind.LSHIFT: "__lshift__",
+    BinaryOpKind.RSHIFT: "__rshift__",
+    BinaryOpKind.BITOR: "__or__",
+    BinaryOpKind.BITXOR: "__xor__",
+    BinaryOpKind.BITAND: "__and__",
+    BinaryOpKind.MATMULT: "__matmul__",
+    CompareOpKind.EQ: "__eq__",
+    CompareOpKind.NE: "__ne__",
+    CompareOpKind.LT: "__lt__",
+    CompareOpKind.LE: "__le__",
+    CompareOpKind.GT: "__gt__",
+    CompareOpKind.GE: "__ge__",
+    CompareOpKind.IN: "__contains__",
+    CompareOpKind.NOT_IN: "__contains__",
 }
 
-REFLECTED_BINOP_TABLE = {
-    ast.Add: "__radd__",
-    ast.Sub: "__rsub__",
-    ast.Mult: "__rmul__",
-    ast.Div: "__rtruediv__",
-    ast.FloorDiv: "__rfloordiv__",
-    ast.Mod: "__rmod__",
-    ast.Pow: "__rpow__",
-    ast.LShift: "__rlshift__",
-    ast.RShift: "__rrshift__",
-    ast.BitOr: "__ror__",
-    ast.BitXor: "__rxor__",
-    ast.BitAnd: "__rand__",
-    ast.MatMult: "__rmatmul__",
-    ast.Eq: "__eq__",
-    ast.NotEq: "__ne__",
-    ast.Lt: "__gt__",
-    ast.LtE: "__ge__",
-    ast.Gt: "__lt__",
-    ast.GtE: "__le__",
+REFLECTED_BINOP_TABLE: Dict[Union[BinaryOpKind, CompareOpKind], str] = {
+    BinaryOpKind.ADD: "__radd__",
+    BinaryOpKind.SUB: "__rsub__",
+    BinaryOpKind.MULT: "__rmul__",
+    BinaryOpKind.DIV: "__rtruediv__",
+    BinaryOpKind.FLOORDIV: "__rfloordiv__",
+    BinaryOpKind.MOD: "__rmod__",
+    BinaryOpKind.POW: "__rpow__",
+    BinaryOpKind.LSHIFT: "__rlshift__",
+    BinaryOpKind.RSHIFT: "__rrshift__",
+    BinaryOpKind.BITOR: "__ror__",
+    BinaryOpKind.BITXOR: "__rxor__",
+    BinaryOpKind.BITAND: "__rand__",
+    BinaryOpKind.MATMULT: "__rmatmul__",
+    CompareOpKind.EQ: "__eq__",
+    CompareOpKind.NE: "__ne__",
+    CompareOpKind.LT: "__gt__",
+    CompareOpKind.LE: "__ge__",
+    CompareOpKind.GT: "__lt__",
+    CompareOpKind.GE: "__le__",
 }
 
-UNARYOP_TABLE = {
-    ast.UAdd: "__pos__",  # +x
-    ast.USub: "__neg__",  # -x
-    ast.Not: "__bool__",  # not x
-    ast.Invert: "__invert__",  # ~x
+UNARYOP_TABLE: Dict[UnaryOpKind, str] = {
+    UnaryOpKind.POS: "__pos__",
+    UnaryOpKind.NEG: "__neg__",
+    UnaryOpKind.NOT: "__bool__",
+    UnaryOpKind.INVERT: "__invert__",
 }
 
 
 class _ControlAndOpsTranslationMixin:
-    """Call, return, raise, context-manager, iteration, and unary/binary operator translation."""
+    """Call, return, raise, truthiness, and unary/binary operator translation."""
 
-    def _translate_truthiness(self, value: "Variable", site: "IRStatement") -> List["Constraint"]:
-        """Use builtin bool dispatch to model __bool__/__len__ on user objects."""
+    def _get_current_scope_label(self) -> str:
+        if self._current_graph is not None:
+            return self._current_graph.qualname
+        if self._current_scope is None:
+            return "<unknown>"
+        return getattr(self._current_scope, "get_qualname", lambda: repr(self._current_scope))()
+
+    def _parent_of_scope(self, scope: Optional[object]) -> Optional[object]:
+        if scope is None:
+            return None
+        parent = self.scope_manager.father.get(scope)
+        if parent is not None:
+            return parent
+        return self._subscope_parents.get(scope)
+
+    def _is_in_class_method(self) -> bool:
+        g = self._current_graph
+        if g is None or g.lexical.kind != "function":
+            return False
+        parent = self._parent_of_scope(self._current_scope)
+        if parent is None and g is not None:
+            parent = self._subscope_parents.get(g)
+        parent_g = self._get_canonical_graph(parent) if parent is not None else None
+        return parent_g is not None and parent_g.lexical.kind == "class"
+
+    def _resolve_enclosing_variable_kind(self, name: str) -> Optional[VariableKind]:
+        cur = self._current_scope if self._current_scope is not None else self._current_graph
+        seen: Set[object] = set()
+        while cur is not None and cur not in seen:
+            seen.add(cur)
+            parent = self._parent_of_scope(cur)
+            if parent is None and cur is self._current_scope and self._current_graph is not None:
+                parent = self._subscope_parents.get(self._current_graph)
+            if parent is None:
+                break
+            parent_g = self._get_canonical_graph(parent)
+            if parent_g is None:
+                cur = parent
+                continue
+            if parent_g.lexical.kind == "function":
+                if name in parent_g.lexical.globals:
+                    return VariableKind.GLOBAL
+                if name in parent_g.lexical.nonlocals:
+                    return VariableKind.NONLOCAL
+                if name in parent_g.lexical.locals or name in parent_g.lexical.arg_names:
+                    return VariableKind.CELL
+                if name in parent_g.lexical.cell_vars or name in parent_g.lexical.free_vars:
+                    return VariableKind.CELL
+            elif parent_g.lexical.kind == "class":
+                cur_g = self._current_graph
+                if (
+                    cur_g is not None
+                    and cur_g.lexical.kind == "class"
+                    and name in parent_g.lexical.locals
+                ):
+                    return VariableKind.LOCAL
+            elif parent_g.lexical.kind == "module":
+                if name in parent_g.lexical.locals or name in parent_g.lexical.globals:
+                    return VariableKind.GLOBAL
+            cur = parent
+        return None
+
+    def _record_class_member_var(self, target_var: Variable) -> None:
+        if (
+            self._current_graph is not None
+            and self._current_graph.lexical.kind == "class"
+            and not target_var.is_temporary
+        ):
+            self.used_variables.append(target_var)
+
+    def _translate_truthiness(self, value: Variable, site: object) -> List[Constraint]:
         if self._scope_binds_name("bool"):
             return [
                 SemanticGapConstraint(
@@ -117,326 +188,211 @@ class _ControlAndOpsTranslationMixin:
                     message="truth protocol could not be resolved because bool is shadowed",
                 )
             ]
-        call_site = CallSite(statement=site, scope_name=self._get_current_scope_label())
         return [
             CallConstraint(
                 callee=self._make_variable("bool"),
                 args=(value,),
                 kwargs=(),
                 target=None,
-                call_site=call_site,
+                call_site=CallSite(statement=site, scope_name=self._get_current_scope_label()),
             )
         ]
 
-    def _translate_call(self, stmt: IRCall) -> List["Constraint"]:
-        """Translate IRCall: target = callee(args...)"""
-        # TODO all conditions of arguments should be translated to constraints
-        constraints = []
+    def _translate_call(self, instr: Call) -> List[Constraint]:
+        constraints: List[Constraint] = []
+        callee_var = self._operand_var(instr.callee, constraints, instr, "callee")
+        if instr.is_optional and not callee_var.name.startswith("$optional_callee@"):
+            opt_var = self._make_variable(f"$optional_callee@call:{stable_token(instr)}")
+            constraints.append(CopyConstraint(source=callee_var, target=opt_var))
+            callee_var = opt_var
 
-        lval = stmt.get_target()
-        callee_expr = stmt.get_func_name()
-        args = stmt.get_args()
-
-        callee_var = self._make_variable(callee_expr)
         arg_vars = []
         starred = []
-        for idx, (arg, is_starred) in enumerate(args):
-            if arg.startswith("<Constant: ") and arg.endswith(">"):
-                value_str = arg[len("<Constant: ") : -1]
-                try:
-                    const_value = ast.literal_eval(value_str)
-                except Exception:
-                    const_value = value_str
-                const_name = f"$const_{stable_token(stmt)}_{idx}"
-                const_var = self._make_variable(const_name)
-                const_alloc = AllocSite.constant(const_value, token=const_name, site=stmt)
-                constraints.append(AllocConstraint(target=const_var, alloc_site=const_alloc))
-                arg_vars.append(const_var)
-            else:
-                arg_vars.append(self._make_variable(arg))
+        for idx, (arg_op, is_starred) in enumerate(instr.pos_args):
+            arg_vars.append(self._operand_var(arg_op, constraints, instr, f"arg{idx}"))
             starred.append(is_starred)
-        arg_vars = tuple(arg_vars)
 
-        target_var = None
-        if lval:
-            self._register_local_var(lval)
-            target_var = self._make_variable(lval, for_store=True)
-
-        call_site_scope = self._get_current_scope_label()
-        call_site = CallSite(statement=stmt, scope_name=call_site_scope)
-        keyword_vars = tuple(
-            (kw_name, self._make_variable(kw_val)) for kw_name, kw_val in stmt.get_keywords()
+        kw_vars = tuple(
+            (kw_name, self._operand_var(kw_op, constraints, instr, f"kw{idx}"))
+            for idx, (kw_name, kw_op) in enumerate(instr.kw_args)
         )
+
+        target_var = self._var_from_reg(instr.target) if instr.target is not None else None
+        if target_var is not None:
+            self._register_local_var(target_var)
+            self._record_class_member_var(target_var)
+
         constraints.append(
             CallConstraint(
                 callee=callee_var,
-                args=arg_vars,
-                kwargs=keyword_vars,
+                args=tuple(arg_vars),
+                kwargs=kw_vars,
                 target=target_var,
-                call_site=call_site,
+                call_site=CallSite(statement=instr, scope_name=self._get_current_scope_label()),
                 starred=tuple(starred),
             )
         )
-
-        # for fields of class, we need to store the value to the class
-        if (
-            isinstance(self._current_scope, IRClass)
-            and target_var is not None
-            and not target_var.is_temporary
-        ):  # only store the field to the class if it is not a temporary variable
-            self.used_variables.append(target_var)
-
         return constraints
 
-    def _get_current_scope_label(self) -> str:
-        """Return a stable string label for the current scope."""
-        if self._current_scope is None:
-            return "<unknown>"
-
-        if hasattr(self._current_scope, "get_qualname"):
-            return self._current_scope.get_qualname()
-
-        if hasattr(self._current_scope, "name"):
-            return self._current_scope.name
-
-        return str(self._current_scope)
-
-    def _enclosing_func_binders(self, func_ir: IRFunc) -> Set[str]:
-        """Collect variable names locally bound in ``func_ir``."""
-        cached = self._func_binders_cache.get(func_ir)
-        if cached is not None:
-            return cached
-        binders: Set[str] = set(getattr(func_ir, "arg_names", ()))
-        for stmt in self.scope_manager.get_ir(func_ir, "ir") or ():
-            if isinstance(stmt, IRImport):
-                if stmt.asname is not None:
-                    binders.add(stmt.asname)
-                elif stmt.name and stmt.name != "*":
-                    binders.add(stmt.name)
-            elif isinstance(stmt, (IRFunc, IRClass)):
-                binders.add(stmt.name)
-            else:
-                get_stores = getattr(stmt, "get_stores", None)
-                if callable(get_stores):
-                    binders.update(get_stores())
-        binders.difference_update(func_ir.get_global_vars())
-        binders.difference_update(func_ir.get_nonlocal_vars())
-        result = {name for name in binders if name and name.isidentifier()}
-        self._func_binders_cache[func_ir] = result
-        return result
-
-    def _resolve_enclosing_variable_kind(self, name: str) -> Optional[VariableKind]:
-        """Infer variable kind from enclosing scopes when closure metadata is missing."""
-        if self._current_scope is None:
-            return None
-
-        father_map = getattr(self.scope_manager, "father", {})
-        parent = father_map.get(self._current_scope)
-
-        while parent is not None:
-            locals_in_parent = self._local_vars.get(parent, set())
-            if isinstance(parent, IRFunc):
-                arg_names = getattr(parent, "arg_names", set())
-                if name in parent.get_global_vars():
-                    return VariableKind.GLOBAL
-                if name in parent.get_nonlocal_vars():
-                    return VariableKind.CELL
-                if (
-                    name in locals_in_parent
-                    or name in arg_names
-                    or name in self._enclosing_func_binders(parent)
-                ):
-                    return VariableKind.CELL
-            elif isinstance(parent, IRClass):
-                if not isinstance(self._current_scope, IRFunc) and name in locals_in_parent:
-                    return VariableKind.NONLOCAL
-            elif isinstance(parent, IRModule):
-                return VariableKind.GLOBAL
-            parent = father_map.get(parent)
-
-        return None
-
-    def _translate_return(self, stmt: IRReturn) -> List["Constraint"]:
-        """Translate IRReturn: return value.
-
-        For regular functions: stores to $return variable.
-        For async functions: stores to $coroutine.$await_result field.
-        For generators, retain the value used by ``yield from``'s
-        ``StopIteration.value`` as well as the ordinary return flow.
-        """
-        rval = stmt.get_value()
-        constraints = []
-        source_var = self._make_variable(rval) if rval else None
+    def _translate_return(self, term: Return) -> List[Constraint]:
+        g = self._current_graph
+        constraints: List[Constraint] = []
+        val_op = term.value
+        ret_var = (
+            self._operand_var(val_op, constraints, term, "ret") if val_op is not None else None
+        )
         if (
-            getattr(rval, "id", rval) == "__class__"
-            and source_var is not None
-            and isinstance(self._current_scope, IRFunc)
-            and self._current_scope.args.args
+            isinstance(val_op, Reg)
+            and val_op.name == "__class__"
+            and ret_var is not None
+            and g is not None
+            and g.lexical.kind == "function"
+            and g.func_meta is not None
         ):
-            # ``return __class__`` in a method denotes the defining class.
-            self_var = self._make_variable(self._current_scope.args.args[0].arg)
-            constraints.append(
-                AttrReadConstraint(
-                    base=self_var,
-                    attr="__class__",
-                    target=source_var,
-                    call_site=CallSite(
-                        statement=stmt,
-                        scope_name=self._get_current_scope_label(),
-                    ),
+            first_params = [p for p in g.func_meta.params if p.kind in ("posonly", "pos_or_kw")]
+            if first_params:
+                self_var = self._make_variable(first_params[0].name)
+                constraints.append(
+                    AttrReadConstraint(
+                        base=self_var,
+                        attr="__class__",
+                        target=ret_var,
+                        call_site=CallSite(
+                            statement=term, scope_name=self._get_current_scope_label()
+                        ),
+                    )
                 )
-            )
 
-        is_generator = False
-        if isinstance(self._current_scope, IRFunc):
-            body = self.scope_manager.get_ir(self._current_scope, "ir") or ()
-            is_generator = any(isinstance(item, IRYield) for item in body)
-        if is_generator:
-            if source_var is None:
-                none_name = f"$yield_from_none@{stable_token(stmt)}"
-                source_var = self._make_variable(none_name)
+        if g is not None and g.is_generator:
+            gen_ret_var = ret_var
+            if gen_ret_var is None:
+                none_name = f"$yield_from_none@{stable_token(term)}"
+                gen_ret_var = self._make_variable(none_name)
                 constraints.append(
                     AllocConstraint(
-                        target=source_var,
-                        alloc_site=AllocSite.constant(None, token=none_name, site=stmt),
+                        target=gen_ret_var,
+                        alloc_site=AllocSite.constant(None, token=none_name, site=term),
                     )
                 )
             constraints.append(
                 StoreConstraint(
                     base=self._make_variable(GENERATOR_VAR),
                     field=attr(YIELD_FROM_RETURN_FIELD),
-                    source=source_var,
+                    source=gen_ret_var,
                 )
             )
+            ret_var = gen_ret_var
 
-        if source_var is None:
+        if ret_var is None:
             return constraints
 
-        # Check if we're in an async function
-        is_async = isinstance(self._current_scope, IRFunc) and self._current_scope.is_async
-
-        if is_async:
-            # For async functions, store to coroutine's $await_result field
-            coroutine_var = self._make_variable(COROUTINE_VAR)
+        if g is not None and g.is_async:
+            coro_var = self._make_variable(COROUTINE_VAR)
             constraints.append(
-                StoreConstraint(
-                    base=coroutine_var, field=attr(AWAIT_RESULT_FIELD), source=source_var
-                )
+                StoreConstraint(base=coro_var, field=attr(AWAIT_RESULT_FIELD), source=ret_var)
             )
 
-        # Always copy to $return for normal call handling
         return_var = self._make_variable(RETURN_VAR)
-        constraints.append(CopyConstraint(source=source_var, target=return_var))
-
+        constraints.append(CopyConstraint(source=ret_var, target=return_var))
         return constraints
 
-    def _translate_raise(self, stmt: IRRaise) -> List["Constraint"]:
-        """Propagate raised values into the exception-handler flow variable."""
+    def _translate_raise(self, term: Raise) -> List[Constraint]:
         raised_var = self._make_variable(RAISED_EXC_VAR)
         caught_var = self._make_variable(CAUGHT_EXC_VAR)
-        constraints = []
+        constraints: List[Constraint] = []
+        site_label = self._get_current_scope_label()
 
-        if isinstance(stmt.exc, ast.Name):
-            exception = self._make_variable(stmt.exc.id)
-            if self._is_known_exception_class(stmt.exc.id):
+        if term.exc is None:
+            constraints.append(CopyConstraint(source=caught_var, target=raised_var))
+        elif isinstance(term.exc, Reg):
+            exc_var = self._var_from_reg(term.exc)
+            if term.exc.storage is StorageKind.TEMPORARY:
+                if self._temp_reg_may_be_class(term.exc):
+                    constraints.extend(
+                        [
+                            CopyConstraint(source=exc_var, target=raised_var),
+                            CallConstraint(
+                                callee=exc_var,
+                                args=(),
+                                kwargs=(),
+                                target=raised_var,
+                                call_site=CallSite(statement=term, scope_name=site_label),
+                            ),
+                            SemanticGapConstraint(
+                                target=raised_var,
+                                kind="ambiguous_raise_value",
+                                message=(
+                                    f"raised expression {term.exc.name!r} may be an exception class or instance"
+                                ),
+                            ),
+                        ]
+                    )
+                else:
+                    constraints.append(CopyConstraint(source=exc_var, target=raised_var))
+            elif self._is_known_exception_class(term.exc.name):
                 constraints.append(
                     CallConstraint(
-                        callee=exception,
+                        callee=exc_var,
                         args=(),
                         kwargs=(),
                         target=raised_var,
-                        call_site=CallSite(
-                            statement=stmt,
-                            scope_name=self._get_current_scope_label(),
-                        ),
+                        call_site=CallSite(statement=term, scope_name=site_label),
                     )
                 )
-            elif self._raise_name_may_be_a_class(stmt.exc.id):
-                constraints.append(CopyConstraint(source=exception, target=raised_var))
-                constraints.append(
-                    CallConstraint(
-                        callee=exception,
-                        args=(),
-                        kwargs=(),
-                        target=raised_var,
-                        call_site=CallSite(
-                            statement=stmt,
-                            scope_name=self._get_current_scope_label(),
+            elif self._raise_name_may_be_a_class(term.exc.name):
+                constraints.extend(
+                    [
+                        CopyConstraint(source=exc_var, target=raised_var),
+                        CallConstraint(
+                            callee=exc_var,
+                            args=(),
+                            kwargs=(),
+                            target=raised_var,
+                            call_site=CallSite(statement=term, scope_name=site_label),
                         ),
-                    )
-                )
-                constraints.append(
-                    SemanticGapConstraint(
-                        target=raised_var,
-                        kind="ambiguous_raise_value",
-                        message=(
-                            f"raised name {stmt.exc.id!r} may be an exception class or instance"
+                        SemanticGapConstraint(
+                            target=raised_var,
+                            kind="ambiguous_raise_value",
+                            message=(
+                                f"raised name {term.exc.name!r} may be an exception class or instance"
+                            ),
                         ),
-                    )
+                    ]
                 )
             else:
-                constraints.append(CopyConstraint(source=exception, target=raised_var))
-        elif isinstance(stmt.exc, ast.Call) and isinstance(stmt.exc.func, ast.Name):
-            # A direct ``raise ExceptionType(...)`` is not otherwise lowered
-            # to an IRCall.  Route it through the usual call translator so
-            # builtin and project exception constructors get their normal
-            # points-to model.
-            assignment = ast.Assign(
-                targets=[ast.Name(id="$raised_exception_call", ctx=ast.Store())],
-                value=stmt.exc,
-            )
-            ast.copy_location(assignment, stmt.get_ast())
-            constraints.extend(self._translate_call(IRCall(assignment)))
-            constraints.append(
-                CopyConstraint(
-                    source=self._make_variable("$raised_exception_call"), target=raised_var
-                )
-            )
-        elif stmt.exc is None:
-            # Bare ``raise`` re-raises the active handler exception.
-            constraints.append(CopyConstraint(source=caught_var, target=raised_var))
+                constraints.append(CopyConstraint(source=exc_var, target=raised_var))
         else:
-            constraints.append(
-                SemanticGapConstraint(
-                    target=caught_var,
-                    kind="unsupported_raise_expression",
-                    message=(
-                        "raised exception expression was not modeled: " f"{ast.unparse(stmt.exc)}"
-                    ),
-                )
-            )
+            exc_var = self._operand_var(term.exc, constraints, term, "exc")
+            constraints.append(CopyConstraint(source=exc_var, target=raised_var))
 
         constraints.append(CopyConstraint(source=raised_var, target=caught_var))
-        cause = self._make_variable(stmt.cause.id) if isinstance(stmt.cause, ast.Name) else None
-        if cause is not None:
+        cause_var = (
+            self._operand_var(term.cause, constraints, term, "cause")
+            if term.cause is not None
+            else None
+        )
+        if cause_var is not None:
             constraints.append(
                 AttrWriteConstraint(
                     base=raised_var,
                     attr="__cause__",
-                    source=cause,
-                    call_site=CallSite(
-                        statement=stmt,
-                        scope_name=self._get_current_scope_label(),
-                    ),
+                    source=cause_var,
+                    call_site=CallSite(statement=term, scope_name=site_label),
                 )
             )
-        if stmt.exc is not None:
+        if term.exc is not None:
             constraints.append(
                 AttrWriteConstraint(
                     base=raised_var,
                     attr="__context__",
                     source=caught_var,
-                    call_site=CallSite(
-                        statement=stmt,
-                        scope_name=self._get_current_scope_label(),
-                    ),
+                    call_site=CallSite(statement=term, scope_name=site_label),
                 )
             )
-        constraints.append(RaiseConstraint(exception=raised_var, cause=cause))
+        constraints.append(RaiseConstraint(exception=raised_var, cause=cause_var))
         return constraints
 
     def _is_known_exception_class(self, name: str, seen: Optional[Set[str]] = None) -> bool:
-        """Whether a bare raised name denotes a class that must be instantiated."""
         if seen is None:
             seen = set()
         if name in seen:
@@ -444,227 +400,87 @@ class _ControlAndOpsTranslationMixin:
         seen.add(name)
         if name in BUILTIN_EXCEPTION_NAMES:
             return True
-        if name in self._import_aliases and name[:1].isupper():
-            return True
-        if any(
-            isinstance(scope, IRClass) and scope.name == name for scope in self.scope_manager.father
-        ):
-            return True
-        scopes = {self._current_scope, self._enclosing_module()}
-        for scope in scopes:
-            if scope is None:
-                continue
-            for stmt in self.scope_manager.get_ir(scope, "ir") or ():
-                if not isinstance(stmt, (IRAssign, IRCopy)):
+        if name in self._import_aliases:
+            return False
+        return any(
+            getattr(scope, "lexical", None) is not None
+            and scope.lexical.kind == "class"
+            and scope.name == name
+            for scope in self._subscope_graphs.values()
+        )
+
+    def _temp_reg_may_be_class(self, reg: Reg) -> bool:
+        g = self._current_graph
+        if g is None:
+            return False
+        cur: Optional[Reg] = reg
+        seen: Set[Reg] = set()
+        while cur is not None and cur not in seen:
+            seen.add(cur)
+            found = False
+            for _, ins in g.iter_instrs():
+                if getattr(ins, "target", None) != cur:
                     continue
-                target = stmt.get_lval()
-                value = stmt.get_rval()
-                if (
-                    isinstance(target, ast.Name)
-                    and target.id == name
-                    and isinstance(value, ast.Name)
-                    and self._is_known_exception_class(value.id, seen)
-                ):
-                    return True
+                if isinstance(ins, LoadAttr):
+                    return ins.attr[:1].isupper()
+                if isinstance(ins, Copy) and isinstance(ins.src, Reg):
+                    cur = ins.src
+                    found = True
+                    break
+                return False
+            if not found:
+                return False
         return False
 
     def _raise_name_may_be_a_class(self, name: str, seen: Optional[Set[str]] = None) -> bool:
-        """Whether name-based raise semantics depend on an unknown runtime type."""
         if seen is None:
             seen = set()
         if name in seen:
             return False
         seen.add(name)
-        if name in self._import_aliases:
+        if self._is_known_exception_class(name, seen):
             return True
-        if isinstance(self._current_scope, IRFunc) and name in self._current_scope.arg_names:
+        g = self._current_graph
+        if g is not None and name in g.lexical.arg_names:
             return True
-        for scope in {self._current_scope, self._enclosing_module()}:
-            if scope is None:
-                continue
-            for stmt in self.scope_manager.get_ir(scope, "ir") or ():
-                if (
-                    isinstance(stmt, IRLoadAttr)
-                    and stmt.get_lval().id == name
-                    and stmt.get_attr()[:1].isupper()
-                ):
-                    return True
-                if not isinstance(stmt, (IRAssign, IRCopy)):
-                    continue
-                target = stmt.get_lval()
-                value = stmt.get_rval()
-                if (
-                    isinstance(target, ast.Name)
-                    and target.id == name
-                    and isinstance(value, ast.Name)
-                    and self._raise_name_may_be_a_class(value.id, seen)
-                ):
-                    return True
-        return False
+        alias = self._import_aliases.get(name)
+        if alias is not None and alias.rsplit(".", 1)[-1] in BUILTIN_EXCEPTION_NAMES:
+            return True
+        return name[:1].isupper()
 
-    def _translate_with_enter(
-        self, context_manager_var: "Variable", target_var: "Variable"
-    ) -> List["Constraint"]:
-        """Generate constraints for context manager __enter__.
-        Used for: with obj as target: ...
-        Generates: temp = obj.__enter__; target = temp()
-        """
-        constraints = []
-
-        enter_method_var = self._make_variable(
-            f"$optional_callee@enter:{stable_token(context_manager_var)}"
-        )
-        call_site = CallSite(
-            statement=SourceSpan(label=f"[{target_var}] = {context_manager_var}.__enter__()"),
-            scope_name=self._get_current_scope_label(),
-        )
-        constraints.append(
-            AttrReadConstraint(
-                base=context_manager_var,
-                attr="__enter__",
-                target=enter_method_var,
-                call_site=call_site,
-            )
-        )
-
-        constraints.append(
-            CallConstraint(
-                callee=enter_method_var, args=(), kwargs=(), target=target_var, call_site=call_site
-            )
-        )
-
-        return constraints
-
-    def _translate_with_exit(self, context_manager_var: "Variable") -> List["Constraint"]:
-        """Generate constraints for context manager __exit__.
-        Used for: with obj: ... (at exit)
-        Generates: temp = obj.__exit__; temp(None, None, None)
-        """
-        constraints = []
-
-        exit_method_var = self._make_variable(
-            f"$optional_callee@exit:{stable_token(context_manager_var)}"
-        )
-        call_site = CallSite(
-            statement=SourceSpan(label=f"{context_manager_var}.__exit__(None, None, None)"),
-            scope_name=self._get_current_scope_label(),
-        )
-        constraints.append(
-            AttrReadConstraint(
-                base=context_manager_var,
-                attr="__exit__",
-                target=exit_method_var,
-                call_site=call_site,
-            )
-        )
-
-        constraints.append(
-            CallConstraint(
-                callee=exit_method_var, args=(), kwargs=(), target=None, call_site=call_site
-            )
-        )
-
-        return constraints
-
-    def _translate_iter(
-        self, iterable_var: "Variable", target_var: "Variable"
-    ) -> List["Constraint"]:
-        """Generate constraints for iterator creation.
-        Used for: for item in obj: ...
-        Generates: iter_temp = obj.__iter__; target = iter_temp()
-        """
-        constraints = []
-
-        iter_method_var = self._make_variable(f"$optional_callee@iter:{stable_token(iterable_var)}")
-        call_site = CallSite(
-            statement=SourceSpan(label=f"[{target_var}] = {iterable_var}.__iter__()"),
-            scope_name=self._get_current_scope_label(),
-        )
-        constraints.append(
-            AttrReadConstraint(
-                base=iterable_var,
-                attr="__iter__",
-                target=iter_method_var,
-                call_site=call_site,
-            )
-        )
-
-        constraints.append(
-            CallConstraint(
-                callee=iter_method_var, args=(), kwargs=(), target=target_var, call_site=call_site
-            )
-        )
-
-        return constraints
-
-    def _translate_next(
-        self, iterator_var: "Variable", target_var: "Variable"
-    ) -> List["Constraint"]:
-        """Generate constraints for iterator next."""
-        constraints = []
-
-        next_method_var = self._make_variable(f"$optional_callee@next:{stable_token(iterator_var)}")
-        call_site = CallSite(
-            statement=SourceSpan(label=f"[{target_var}] = {iterator_var}.__next__()"),
-            scope_name=self._get_current_scope_label(),
-        )
-        constraints.append(
-            AttrReadConstraint(
-                base=iterator_var,
-                attr="__next__",
-                target=next_method_var,
-                call_site=call_site,
-            )
-        )
-
-        constraints.append(
-            CallConstraint(
-                callee=next_method_var, args=(), kwargs=(), target=target_var, call_site=call_site
-            )
-        )
-
-        return constraints
-
-    def _translate_binary_op(
-        self, left_var: "Variable", right_var: "Variable", target_var: "Variable", op: ast.operator
-    ) -> List["Constraint"]:
-        constraints = []
-
-        # ``BINOP_TABLE`` is keyed by AST *classes*; look up with ``type(op)``
-        # (previously this compared a class against an instance and therefore
-        # never matched, so ``a / b`` and friends were never modelled as dunder
-        # calls -- which silently broke e.g. ``Path(a) / b``).
-        op_name = BINOP_TABLE.get(type(op), None)
+    def _emit_binary_dunder_pair(
+        self,
+        left_var: Variable,
+        right_var: Variable,
+        target_var: Variable,
+        op_kind: Union[BinaryOpKind, CompareOpKind],
+    ) -> List[Constraint]:
+        constraints: List[Constraint] = []
+        op_name = BINOP_TABLE.get(op_kind)
         if not op_name:
             return constraints
 
-        # Optional protocol hook: an operand without this dunder (``int + int``)
-        # is not an analysis gap, so do not emit unknown-callee diagnostics.
         token = stable_token(left_var)
         method_var = self._make_variable(f"$optional_callee@binop:{op_name}@{token}")
         call_site = CallSite(
             statement=SourceSpan(label=f"{op_name}(_right)"),
             scope_name=self._get_current_scope_label(),
         )
-        constraints.append(
-            AttrReadConstraint(
-                base=left_var,
-                attr=op_name,
-                target=method_var,
-                call_site=call_site,
-            )
+        constraints.extend(
+            [
+                AttrReadConstraint(
+                    base=left_var, attr=op_name, target=method_var, call_site=call_site
+                ),
+                CallConstraint(
+                    callee=method_var,
+                    args=(right_var,),
+                    kwargs=(),
+                    target=target_var,
+                    call_site=call_site,
+                ),
+            ]
         )
-        constraints.append(
-            CallConstraint(
-                callee=method_var,
-                args=(right_var,),
-                kwargs=(),
-                target=target_var,
-                call_site=call_site,
-            )
-        )
-
-        rop_name = REFLECTED_BINOP_TABLE.get(type(op), None)
+        rop_name = REFLECTED_BINOP_TABLE.get(op_kind)
         if rop_name is not None:
             rtoken = stable_token(right_var)
             rmethod_var = self._make_variable(f"$optional_callee@rbinop:{rop_name}@{rtoken}")
@@ -672,59 +488,138 @@ class _ControlAndOpsTranslationMixin:
                 statement=SourceSpan(label=f"{rop_name}(_left)"),
                 scope_name=self._get_current_scope_label(),
             )
-            constraints.append(
-                AttrReadConstraint(
-                    base=right_var,
-                    attr=rop_name,
-                    target=rmethod_var,
-                    call_site=rcall_site,
+            constraints.extend(
+                [
+                    AttrReadConstraint(
+                        base=right_var, attr=rop_name, target=rmethod_var, call_site=rcall_site
+                    ),
+                    CallConstraint(
+                        callee=rmethod_var,
+                        args=(left_var,),
+                        kwargs=(),
+                        target=target_var,
+                        call_site=rcall_site,
+                    ),
+                ]
+            )
+        self._record_class_member_var(target_var)
+        return constraints
+
+    def _translate_binary_op_instr(self, instr: BinaryOp) -> List[Constraint]:
+        constraints: List[Constraint] = []
+        target_var = self._var_from_reg(instr.target)
+        left_var = self._operand_var(instr.left, constraints, instr, "left")
+        right_var = self._operand_var(instr.right, constraints, instr, "right")
+        constraints.append(
+            AllocConstraint(
+                target=target_var,
+                alloc_site=AllocSite.from_ir_node(instr, AllocKind.UNKNOWN),
+            )
+        )
+        constraints.extend(self._emit_binary_dunder_pair(left_var, right_var, target_var, instr.op))
+        return constraints
+
+    def _translate_compare_op_instr(self, instr: CompareOp) -> List[Constraint]:
+        constraints: List[Constraint] = []
+        target_var = self._var_from_reg(instr.target)
+        left_var = self._operand_var(instr.left, constraints, instr, "left")
+        right_var = self._operand_var(instr.right, constraints, instr, "right")
+
+        constraints.append(
+            AllocConstraint(
+                target=target_var,
+                alloc_site=AllocSite.from_ir_node(instr, AllocKind.UNKNOWN),
+            )
+        )
+        if instr.op in (CompareOpKind.IS, CompareOpKind.IS_NOT):
+            self._record_class_member_var(target_var)
+            return constraints
+
+        dunder_left, dunder_right = left_var, right_var
+        if instr.op in (CompareOpKind.IN, CompareOpKind.NOT_IN):
+            dunder_left, dunder_right = right_var, left_var
+        constraints.extend(
+            self._emit_binary_dunder_pair(dunder_left, dunder_right, target_var, instr.op)
+        )
+        if instr.op is CompareOpKind.NE:
+            eq_fallback = self._make_variable(f"$ne_eq_fallback@{stable_token(instr)}")
+            constraints.extend(
+                self._emit_binary_dunder_pair(
+                    dunder_left, dunder_right, eq_fallback, CompareOpKind.EQ
                 )
             )
-            constraints.append(
-                CallConstraint(
-                    callee=rmethod_var,
-                    args=(left_var,),
-                    kwargs=(),
-                    target=target_var,
-                    call_site=rcall_site,
-                )
+        if instr.op in (CompareOpKind.IN, CompareOpKind.NOT_IN):
+            tok = stable_token(instr)
+            iter_site = CallSite(statement=instr, scope_name=self._get_current_scope_label())
+            in_iter_fn = self._make_variable(f"$optional_callee@in_iter@{tok}")
+            in_iter_obj = self._make_variable(f"$in_iter_obj@{tok}")
+            in_next_fn = self._make_variable(f"$optional_callee@in_next@{tok}")
+            in_gi_fn = self._make_variable(f"$optional_callee@in_getitem@{tok}")
+            in_gi_idx = self._make_variable(f"$in_getitem_idx@{tok}")
+            constraints.extend(
+                [
+                    AttrReadConstraint(
+                        base=dunder_left, attr="__iter__", target=in_iter_fn, call_site=iter_site
+                    ),
+                    CallConstraint(
+                        callee=in_iter_fn,
+                        args=(),
+                        kwargs=(),
+                        target=in_iter_obj,
+                        call_site=iter_site,
+                    ),
+                    AttrReadConstraint(
+                        base=in_iter_obj, attr="__next__", target=in_next_fn, call_site=iter_site
+                    ),
+                    CallConstraint(
+                        callee=in_next_fn, args=(), kwargs=(), target=None, call_site=iter_site
+                    ),
+                    AllocConstraint(
+                        target=in_gi_idx,
+                        alloc_site=AllocSite.constant(0, token=in_gi_idx.name, site=instr),
+                    ),
+                    AttrReadConstraint(
+                        base=dunder_left, attr="__getitem__", target=in_gi_fn, call_site=iter_site
+                    ),
+                    CallConstraint(
+                        callee=in_gi_fn,
+                        args=(in_gi_idx,),
+                        kwargs=(),
+                        target=None,
+                        call_site=iter_site,
+                    ),
+                ]
             )
-
-        if (
-            isinstance(self._current_scope, IRClass) and not target_var.is_temporary
-        ):  # only store the field to the class if it is not a temporary variable
-            self.used_variables.append(target_var)
-
         return constraints
 
     def _translate_unary_op(
         self,
-        operand_var: "Variable",
-        target_var: "Variable",
-        op: ast.unaryop,
-        stmt: "IRAssign",
-    ) -> List["Constraint"]:
-        constraints = []
-
-        if isinstance(op, ast.Not):
-            constraints.extend(self._translate_truthiness(operand_var, stmt))
-            rval = stmt.get_rval()
-            if isinstance(rval, ast.UnaryOp) and isinstance(rval.operand, ast.Constant):
-                outcomes = (not bool(rval.operand.value),)
-            else:
-                outcomes = (False, True)
+        operand_var: Variable,
+        target_var: Variable,
+        op: UnaryOpKind,
+        site: object,
+        *,
+        const_operand: Optional[ConstOperand] = None,
+    ) -> List[Constraint]:
+        constraints: List[Constraint] = []
+        if op is UnaryOpKind.NOT:
+            constraints.extend(self._translate_truthiness(operand_var, site))
+            outcomes = (
+                (not bool(const_operand.value),) if const_operand is not None else (False, True)
+            )
             for outcome in outcomes:
                 constraints.append(
                     AllocConstraint(
                         target=target_var,
                         alloc_site=AllocSite.constant(
-                            outcome, token=("not-op", stable_token(stmt)), site=stmt
+                            outcome, token=("not-op", stable_token(site)), site=site
                         ),
                     )
                 )
+            self._record_class_member_var(target_var)
             return constraints
 
-        op_name = UNARYOP_TABLE.get(type(op), None)
+        op_name = UNARYOP_TABLE.get(op)
         if not op_name:
             return constraints
 
@@ -734,23 +629,35 @@ class _ControlAndOpsTranslationMixin:
             statement=SourceSpan(label=f"{op_name}()"),
             scope_name=self._get_current_scope_label(),
         )
-        constraints.append(
-            AttrReadConstraint(
-                base=operand_var,
-                attr=op_name,
-                target=method_var,
-                call_site=call_site,
+        constraints.extend(
+            [
+                AllocConstraint(
+                    target=target_var,
+                    alloc_site=AllocSite.from_ir_node(site, AllocKind.UNKNOWN),
+                ),
+                AttrReadConstraint(
+                    base=operand_var, attr=op_name, target=method_var, call_site=call_site
+                ),
+                CallConstraint(
+                    callee=method_var,
+                    args=(),
+                    kwargs=(),
+                    target=target_var,
+                    call_site=call_site,
+                ),
+            ]
+        )
+        self._record_class_member_var(target_var)
+        return constraints
+
+    def _translate_unary_op_instr(self, instr: UnaryOp) -> List[Constraint]:
+        constraints: List[Constraint] = []
+        operand_var = self._operand_var(instr.operand, constraints, instr, "operand")
+        target_var = self._var_from_reg(instr.target)
+        const_op = instr.operand if isinstance(instr.operand, ConstOperand) else None
+        constraints.extend(
+            self._translate_unary_op(
+                operand_var, target_var, instr.op, instr, const_operand=const_op
             )
         )
-        constraints.append(
-            CallConstraint(
-                callee=method_var, args=(), kwargs=(), target=target_var, call_site=call_site
-            )
-        )
-
-        if (
-            isinstance(self._current_scope, IRClass) and not target_var.is_temporary
-        ):  # only store the field to the class if it is not a temporary variable
-            self.used_variables.append(target_var)
-
         return constraints

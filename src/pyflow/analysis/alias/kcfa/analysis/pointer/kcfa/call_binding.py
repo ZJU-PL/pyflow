@@ -91,19 +91,53 @@ def _constant_name_value(state, source_var, name: str):
                 return alloc_site.constant_value
     scope_stmt = source_var.scope.stmt
     ast_cache = getattr(state, "_ast_constant_assigns", None)
+    scope_graph = (
+        scope_stmt if hasattr(scope_stmt, "blocks") and hasattr(scope_stmt, "lexical") else None
+    )
+    if scope_graph is None and hasattr(state, "scope_manager") and state.scope_manager is not None:
+        scope_graph = state.scope_manager.get_ir(scope_stmt, "canonical_ir")
     if ast_cache is not None:
         scope_map = ast_cache.get(scope_stmt)
         if scope_map is None:
             scope_map = {}
-            scope_ast = scope_stmt.get_ast()
-            for node in ast.walk(scope_ast):
-                if not isinstance(node, ast.Assign) or not node.targets:
-                    continue
-                target = node.targets[0]
-                if isinstance(target, ast.Name) and isinstance(node.value, ast.Constant):
-                    scope_map.setdefault(target.id, node.value.value)
+            if scope_graph is not None:
+                from pyflow.analysis.alias.kcfa.ir.canonical import (
+                    AssignConst,
+                    ConstOperand,
+                    Copy,
+                    Reg,
+                )
+
+                const_regs = {}
+                for _, ins in scope_graph.iter_instrs():
+                    if isinstance(ins, AssignConst):
+                        const_regs[ins.target] = ins.value.value
+                        if ins.target.name.isidentifier():
+                            scope_map.setdefault(ins.target.name, ins.value.value)
+                    elif isinstance(ins, Copy) and ins.src in const_regs:
+                        scope_map.setdefault(ins.target.name, const_regs[ins.src])
+            elif hasattr(scope_stmt, "get_ast"):
+                scope_ast = scope_stmt.get_ast()
+                for node in ast.walk(scope_ast):
+                    if not isinstance(node, ast.Assign) or not node.targets:
+                        continue
+                    target = node.targets[0]
+                    if isinstance(target, ast.Name) and isinstance(node.value, ast.Constant):
+                        scope_map.setdefault(target.id, node.value.value)
             ast_cache[scope_stmt] = scope_map
         return scope_map.get(name)
+    if scope_graph is not None:
+        from pyflow.analysis.alias.kcfa.ir.canonical import AssignConst, Copy
+
+        const_regs = {}
+        for _, ins in scope_graph.iter_instrs():
+            if isinstance(ins, AssignConst):
+                const_regs[ins.target] = ins.value.value
+                if ins.target.name == name:
+                    return ins.value.value
+            elif isinstance(ins, Copy) and ins.src in const_regs and ins.target.name == name:
+                return const_regs[ins.src]
+        return None
     scope_ast = scope_stmt.get_ast()
     for node in ast.walk(scope_ast):
         if not isinstance(node, ast.Assign) or not node.targets:

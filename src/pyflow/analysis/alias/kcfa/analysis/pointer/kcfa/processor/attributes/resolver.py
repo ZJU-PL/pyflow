@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 from typing import Any, Dict, Optional, Set, Tuple, TYPE_CHECKING
 
+from pyflow.analysis.alias.kcfa.ir.canonical import IRScopeGraph
 from pyflow.analysis.alias.kcfa.ir.ir_statements import IRAssign
 
 from ..processor import Processor
@@ -1026,6 +1027,8 @@ class AttributeResolver(
         stmt = getattr(getattr(class_obj, "alloc_site", None), "stmt", None)
         if stmt is None:
             return False
+        if isinstance(stmt, IRScopeGraph):
+            return bool(stmt.class_meta and stmt.class_meta.is_dataclass)
         for decorator in getattr(stmt, "decorator_list", ()) or ():
             expr = decorator.func if isinstance(decorator, ast.Call) else decorator
             if isinstance(expr, ast.Name) and expr.id == "dataclass":

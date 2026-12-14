@@ -51,9 +51,41 @@ def _describe_uncached(value: Any) -> str:
         and hasattr(value, "label")
     ):
         return _fold_description(
-            f"SourceSpan:{value.filename}:{value.lineno}:{value.col_offset}:"
+            f"SourceSpan:{value.lineno}:{value.col_offset}:"
             f"{value.end_lineno}:{value.end_col_offset}:{value.qualname or value.label}"
         )
+    if hasattr(value, "lexical") and hasattr(value, "blocks") and hasattr(value, "qualname"):
+        lex = value.lexical
+        return _fold_description(
+            f"IRScopeGraph:{lex.kind}:{value.qualname!r}:{_describe(lex.span)}"
+        )
+    if hasattr(value, "span") and not isinstance(value, ast.AST):
+        cls_name = type(value).__qualname__
+        if hasattr(value, "storage") and hasattr(value, "version"):
+            return f"Reg:{value.storage.value}:{value.name}@{value.version}"
+        parts = [cls_name, _describe(value.span)]
+        for fname in (
+            "target",
+            "callee",
+            "base",
+            "src",
+            "attr",
+            "op",
+            "scope_qualname",
+            "module",
+            "names",
+            "kind",
+            "value",
+        ):
+            if hasattr(value, fname):
+                fval = getattr(value, fname)
+                if fval is not None:
+                    parts.append(f"{fname}={_describe(fval)}")
+        return _fold_description(":".join(parts))
+    if hasattr(value, "storage") and hasattr(value, "name") and hasattr(value, "version"):
+        return f"Reg:{value.storage.value}:{value.name}@{value.version}"
+    if type(value).__name__ == "ConstOperand" and hasattr(value, "value"):
+        return _fold_description(f"Const:{type(value.value).__qualname__}:{value.value!r}")
     get_ast = getattr(value, "get_ast", None)
     if callable(get_ast):
         node = get_ast()

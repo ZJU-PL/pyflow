@@ -220,16 +220,17 @@ class PtaQueryAdapter:
         ir_func = None
         if hasattr(scope, "stmt"):
             ir_stmt = scope.stmt
+            from pyflow.analysis.alias.kcfa.ir.canonical import IRScopeGraph
             from pyflow.analysis.alias.kcfa.ir.ir_statements import IRFunc
 
-            if isinstance(ir_stmt, IRFunc):
+            if isinstance(ir_stmt, (IRFunc, IRScopeGraph)):
                 ir_func = ir_stmt
 
         if ir_func is None:
             return result
 
         # Get cell_vars from the IRFunc
-        cell_var_names = ir_func.cell_vars
+        cell_var_names = ir_func.get_cell_vars()
 
         # For each cell var, try to find its binding in the function's closure
         # The closure is typically stored as a special field on the function object
@@ -288,16 +289,17 @@ class PtaQueryAdapter:
         ir_func = None
         if hasattr(scope, "stmt"):
             ir_stmt = scope.stmt
+            from pyflow.analysis.alias.kcfa.ir.canonical import IRScopeGraph
             from pyflow.analysis.alias.kcfa.ir.ir_statements import IRFunc
 
-            if isinstance(ir_stmt, IRFunc):
+            if isinstance(ir_stmt, (IRFunc, IRScopeGraph)):
                 ir_func = ir_stmt
 
         if ir_func is None:
             return result
 
         # Get global_vars from the IRFunc
-        global_var_names = ir_func.global_vars
+        global_var_names = ir_func.get_global_vars()
 
         # Try to find the module object containing this function
         # This is a heuristic - look for MODULE kind objects

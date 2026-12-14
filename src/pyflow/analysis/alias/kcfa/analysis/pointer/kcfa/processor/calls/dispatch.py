@@ -6,6 +6,7 @@ import logging
 from typing import Any, Dict, Optional, Tuple, TYPE_CHECKING
 
 from pyflow.analysis.alias.kcfa.graph.call_graph import CallEdge, CallKind
+from pyflow.analysis.alias.kcfa.ir.canonical import IRScopeGraph, MakeClass, MakeFunc, Raise
 from pyflow.analysis.alias.kcfa.ir.ir_statements import IRCatchException, IRClass, IRFunc, IRRaise
 
 from ..processor import Processor
@@ -137,7 +138,10 @@ class PythonCallService(
             isinstance(caller_ctx, CallStringContext)
             and 1 <= caller_ctx.k < 3
             and caller_ctx.call_sites
-            and isinstance(getattr(caller_ctx.call_sites[0], "statement", None), (IRClass, IRFunc))
+            and isinstance(
+                getattr(caller_ctx.call_sites[0], "statement", None),
+                (IRClass, IRFunc, MakeClass, MakeFunc, IRScopeGraph),
+            )
             and len(caller_ctx.call_sites) < 3
             and call_site not in caller_ctx.call_sites
         ):
@@ -425,9 +429,16 @@ class PythonCallService(
         callee_ir = getattr(callee_scope, "stmt", None)
         scope_mgr = getattr(solver.state, "scope_manager", None)
         if caller_ir is not None and scope_mgr is not None:
-            caller_has_catch = any(
-                isinstance(st, IRCatchException) for st in scope_mgr.get_ir(caller_ir, "ir") or ()
-            )
+            if isinstance(caller_ir, IRScopeGraph):
+                caller_has_catch = any(
+                    not edge.is_with_cleanup and not edge.is_finally
+                    for edge in caller_ir.exception_edges
+                )
+            else:
+                caller_has_catch = any(
+                    isinstance(st, IRCatchException)
+                    for st in scope_mgr.get_ir(caller_ir, "ir") or ()
+                )
             if not caller_has_catch:
                 caller_raised = solver.variable_factory.make_variable(
                     RAISED_EXC_VAR, VariableKind.TEMPORARY
@@ -442,10 +453,16 @@ class PythonCallService(
         )
         has_bare_raise = False
         if callee_ir is not None and scope_mgr is not None:
-            for st in scope_mgr.get_ir(callee_ir, "ir") or ():
-                if isinstance(st, IRRaise) and st.exc is None:
-                    has_bare_raise = True
-                    break
+            if isinstance(callee_ir, IRScopeGraph):
+                has_bare_raise = any(
+                    isinstance(blk.terminator, Raise) and blk.terminator.exc is None
+                    for blk in callee_ir.blocks
+                )
+            else:
+                for st in scope_mgr.get_ir(callee_ir, "ir") or ():
+                    if isinstance(st, IRRaise) and st.exc is None:
+                        has_bare_raise = True
+                        break
         if has_bare_raise:
             callee_caught_var = solver.state.get_variable(
                 callee_scope, callee_context, callee_caught
@@ -481,9 +498,9 @@ class PythonCallService(
             logger.info(f"is not method object, {type(method_obj)} got!")
             return False
 
-        func_ir: IRFunc = method_obj.alloc_site.stmt
+        func_ir = method_obj.alloc_site.stmt
         assert isinstance(
-            func_ir, IRFunc
+            func_ir, (IRFunc, IRScopeGraph)
         ), f"MethodObject alloc site stmt should be IRFunc, {type(func_ir)} got!"
         if func_ir.is_static_method:
             return self._handle_function_call(solver, scope, context, call, method_obj)

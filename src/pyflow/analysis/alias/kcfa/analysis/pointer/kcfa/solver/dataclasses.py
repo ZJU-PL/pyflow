@@ -6,6 +6,16 @@ import ast
 import logging
 from typing import Any, Dict, Optional, Set, Tuple, TYPE_CHECKING
 
+from pyflow.analysis.alias.kcfa.ir.canonical import (
+    AssignConst,
+    Call as CanonCall,
+    ConstOperand,
+    Copy,
+    IRScopeGraph,
+    LoadAttr,
+    Reg,
+    StorageKind,
+)
 from pyflow.analysis.alias.kcfa.ir.ir_statements import IRAssign, IRCall, IRClass, IRCopy
 
 from ..constraints import AllocConstraint, CallConstraint, LoadConstraint, StoreConstraint
@@ -257,6 +267,8 @@ class _SolverDataclassesMixin:
         if not isinstance(class_obj, ClassObject):
             return False
         stmt = class_obj.alloc_site.stmt
+        if isinstance(stmt, IRScopeGraph):
+            return bool(stmt.class_meta and stmt.class_meta.is_dataclass)
         if not isinstance(stmt, IRClass):
             return False
         for decorator in getattr(stmt, "decorator_list", ()) or ():
@@ -273,6 +285,8 @@ class _SolverDataclassesMixin:
         if not isinstance(class_obj, ClassObject):
             return False
         stmt = class_obj.alloc_site.stmt
+        if isinstance(stmt, IRScopeGraph):
+            return bool(stmt.class_meta and stmt.class_meta.is_namedtuple)
         if not isinstance(stmt, IRClass):
             return False
         ast_node = stmt.get_ast()
@@ -298,6 +312,10 @@ class _SolverDataclassesMixin:
             except Exception:
                 pass
         for owner in owners:
+            if isinstance(owner.ir, IRScopeGraph):
+                if owner.ir.class_meta and owner.ir.class_meta.defines_init:
+                    return True
+                continue
             body = getattr(owner.ir.get_ast(), "body", ()) or ()
             if any(
                 isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
@@ -368,6 +386,129 @@ class _SolverDataclassesMixin:
         specs = []
         seen = set()
         for owner in reversed(owners):
+            if isinstance(owner.ir, IRScopeGraph):
+                meta = owner.ir.class_meta
+                if meta is None:
+                    continue
+                class_scope_for_consts = self.state.get_internal_scope(owner)
+                if class_scope_for_consts is None:
+                    class_scope_for_consts = owner.container_scope
+
+                def const_value_canon(reg: Reg):
+                    ctx = self.state.get_variable(
+                        class_scope_for_consts,
+                        class_scope_for_consts.context,
+                        Variable(
+                            reg.name,
+                            (
+                                VariableKind.TEMPORARY
+                                if reg.storage is StorageKind.TEMPORARY
+                                else VariableKind.LOCAL
+                            ),
+                        ),
+                    )
+                    values = list(self.state.get_points_to(ctx))
+                    if len(values) == 1 and isinstance(values[0], ConstantObject):
+                        return values[0].value
+                    return None
+
+                calls_canon = {}
+                load_attrs_canon = {}
+                copies_canon = {}
+                consts_canon = {}
+                for _, ins in owner.ir.iter_instrs():
+                    if isinstance(ins, AssignConst):
+                        consts_canon[ins.target] = ins.value.value
+                    elif isinstance(ins, LoadAttr):
+                        load_attrs_canon[ins.target] = ins.attr
+                    elif isinstance(ins, CanonCall) and ins.target is not None:
+                        calls_canon[ins.target] = ins
+                    elif isinstance(ins, Copy) and ins.target.storage is StorageKind.CLASS_SLOT:
+                        copies_canon[ins.target.name] = ins.src
+
+                field_calls_canon = {}
+                for fname, src_reg in copies_canon.items():
+                    c = calls_canon.get(src_reg)
+                    if c is None:
+                        continue
+                    callee_name = ""
+                    if isinstance(c.callee, Reg):
+                        callee_name = load_attrs_canon.get(c.callee, c.callee.name)
+                    if callee_name.rsplit(".", 1)[-1] != "field":
+                        continue
+                    ir_spec = {
+                        "factory_name": None,
+                        "default_name": None,
+                        "init": True,
+                        "kw_only": False,
+                        "has_dynamic_args": bool(c.pos_args)
+                        or any(kw_name is None for kw_name, _ in c.kw_args),
+                    }
+                    for kw_name, kw_op in c.kw_args:
+                        if kw_name == "default_factory" and isinstance(kw_op, Reg):
+                            ir_spec["factory_name"] = kw_op.name
+                        elif kw_name == "default" and isinstance(kw_op, Reg):
+                            ir_spec["default_name"] = kw_op.name
+                        elif kw_name == "init":
+                            val = (
+                                kw_op.value
+                                if isinstance(kw_op, ConstOperand)
+                                else (
+                                    consts_canon[kw_op]
+                                    if kw_op in consts_canon
+                                    else const_value_canon(kw_op)
+                                )
+                            )
+                            if isinstance(val, bool):
+                                ir_spec["init"] = val
+                        elif kw_name == "kw_only":
+                            val = (
+                                kw_op.value
+                                if isinstance(kw_op, ConstOperand)
+                                else (
+                                    consts_canon[kw_op]
+                                    if kw_op in consts_canon
+                                    else const_value_canon(kw_op)
+                                )
+                            )
+                            if isinstance(val, bool):
+                                ir_spec["kw_only"] = val
+                    field_calls_canon[fname] = ir_spec
+
+                for fspec in meta.fields:
+                    if not fspec.has_annotation or fspec.name in seen or fspec.is_classvar:
+                        continue
+                    seen.add(fspec.name)
+                    ir_spec = field_calls_canon.get(fspec.name, {})
+                    specs.append(
+                        {
+                            "name": fspec.name,
+                            "default": None,
+                            "factory": None,
+                            "factory_name": ir_spec.get("factory_name") or fspec.factory_name,
+                            "default_const": (
+                                (True, fspec.default_const_value)
+                                if fspec.has_default_const
+                                else None
+                            ),
+                            "init": ir_spec.get("init", fspec.init),
+                            "kw_only": ir_spec.get("kw_only", fspec.kw_only),
+                            "default_name": ir_spec.get("default_name") or fspec.default_name,
+                            "is_field_call": (
+                                (
+                                    fspec.name in field_calls_canon
+                                    and not ir_spec.get("has_dynamic_args")
+                                )
+                                or fspec.has_factory_call
+                            ),
+                            "has_default": fspec.has_default,
+                            "initvar": fspec.is_initvar,
+                            "owner": owner,
+                            "node": None,
+                        }
+                    )
+                continue
+
             body = getattr(owner.ir.get_ast(), "body", ()) or ()
             assigned_values = {}
             for statement in body:
@@ -462,6 +603,26 @@ class _SolverDataclassesMixin:
                 )
         return specs
 
+    def _dataclass_const_default_points(
+        self,
+        class_obj: ClassObject,
+        spec: dict,
+        instance_ctx: AbstractContext,
+    ) -> Optional[PointsToSet]:
+        default_const = spec.get("default_const")
+        if default_const is None or not default_const[0]:
+            return None
+        token = stable_token(class_obj) + ":" + spec["name"]
+        obj = ConstantObject(
+            instance_ctx,
+            AllocSite(
+                f"<dataclass-default:{default_const[1]!r}:{token}>",
+                AllocKind.CONSTANT,
+            ),
+            default_const[1],
+        )
+        return PointsToSet.singleton(obj, self.state.arena)
+
     def _dataclass_default_points(
         self,
         spec: dict,
@@ -472,9 +633,19 @@ class _SolverDataclassesMixin:
     ) -> Optional[PointsToSet]:
         """Materialize a dataclass field default for the abstract heap."""
         expr = spec.get("factory") or spec.get("default")
-        if expr is None:
+        default_const = spec.get("default_const")
+        if (
+            expr is None
+            and default_const is None
+            and not spec.get("has_default")
+            and not spec.get("factory_name")
+            and not spec.get("default_name")
+        ):
             return None
         token = stable_token(class_obj) + ":" + spec["name"]
+        const_pts = self._dataclass_const_default_points(class_obj, spec, instance_ctx)
+        if const_pts is not None:
+            return const_pts
         if isinstance(expr, ast.Constant):
             obj = ConstantObject(
                 instance_ctx,
@@ -482,7 +653,7 @@ class _SolverDataclassesMixin:
                 expr.value,
             )
             return PointsToSet.singleton(obj, self.state.arena)
-        factory_name = None
+        factory_name = spec.get("factory_name") or spec.get("default_name")
         if isinstance(expr, ast.Name):
             factory_name = expr.id
         elif isinstance(expr, ast.Call):
@@ -505,8 +676,9 @@ class _SolverDataclassesMixin:
                 AllocSite(f"<dataclass-default:{token}>", alloc_kind),
             )
             return PointsToSet.singleton(obj, self.state.arena)
-        # A user-provided default expression or factory is not evaluated here.
-        # Keep a conservative object and mark the field incomplete.
+        if spec.get("is_field_call"):
+            # Let ``_dataclass_state_defaults`` resolve explicit ``field(...)`` factories/defaults.
+            return None
         field_ctx = self.state.get_field(
             instance_scope, instance_ctx, instance_obj, attr(spec["name"])
         )
@@ -709,8 +881,11 @@ class _SolverDataclassesMixin:
                 default_ctx = state.get_variable(owner_scope, owner_scope.context, default_var)
                 direct_defaults = state.get_points_to(default_ctx)
                 if direct_defaults.is_empty():
-                    return None
+                    return self._dataclass_const_default_points(class_obj, spec, instance_ctx)
                 return direct_defaults
+            const_pts = self._dataclass_const_default_points(class_obj, spec, instance_ctx)
+            if const_pts is not None:
+                return const_pts
             # ``field(...)`` with neither ``default`` nor ``default_factory`` (e.g. ``field(init=False)``)
             return None
 

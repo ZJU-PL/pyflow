@@ -410,12 +410,20 @@ class BuiltinAPIHandler(
         for variant in self.state.class_variants(instance.class_obj):
             for type_ref in variant.mro:
                 if type_ref.kind is TypeRefKind.USER and isinstance(type_ref.target, ClassObject):
-                    class_body = type_ref.target.ir.get_ast().body
-                    methods = {
-                        stmt.name
-                        for stmt in class_body
-                        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
-                    }
+                    ir = type_ref.target.ir
+                    if hasattr(ir, "subscopes"):
+                        methods = {
+                            sub.name
+                            for sub in ir.subscopes
+                            if getattr(getattr(sub, "lexical", None), "kind", None) == "function"
+                        }
+                    else:
+                        class_body = ir.get_ast().body
+                        methods = {
+                            stmt.name
+                            for stmt in class_body
+                            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+                        }
                     if "__bool__" in methods:
                         return "__bool__"
                     if "__len__" in methods:

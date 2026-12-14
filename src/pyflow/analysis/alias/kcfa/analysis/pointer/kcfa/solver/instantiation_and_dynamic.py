@@ -7,6 +7,14 @@ import logging
 from itertools import product
 from typing import List, Optional, Set, Tuple, TYPE_CHECKING
 
+from pyflow.analysis.alias.kcfa.ir.canonical import (
+    AllocSequence,
+    ConstOperand,
+    ContainerKind,
+    Exit,
+    IRScopeGraph,
+    Return,
+)
 from pyflow.analysis.alias.kcfa.ir.ir_statements import IRAssign, IRClass, IRFunc
 
 from ..call_binding import bind_arguments
@@ -80,14 +88,21 @@ class _SolverInstantiationAndDynamicMixin:
                 constructor_owners = self.class_hierarchy.get_mro(class_obj)
             except Exception:
                 pass
-        has_custom_new = any(
-            isinstance(owner, ClassObject)
-            and any(
+
+        def _owner_defines_new(owner) -> bool:
+            if not isinstance(owner, ClassObject):
+                return False
+            if isinstance(owner.ir, IRScopeGraph):
+                return any(
+                    sub.lexical.kind == "function" and sub.name == "__new__"
+                    for sub in owner.ir.subscopes
+                )
+            return any(
                 isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name == "__new__"
                 for stmt in owner.ir.get_ast().body
             )
-            for owner in constructor_owners
-        )
+
+        has_custom_new = any(_owner_defines_new(owner) for owner in constructor_owners)
 
         def special_irs(special_name):
             special_var = self.state._get_variable_direct(
@@ -106,9 +121,16 @@ class _SolverInstantiationAndDynamicMixin:
             for owner in constructor_owners:
                 if not isinstance(owner, ClassObject):
                     continue
-                declared_ir = self.ir_translator.scope_manager.get_subscope(owner.ir, special_name)
-                if isinstance(declared_ir, IRFunc):
-                    candidate_irs.add(declared_ir)
+                if isinstance(owner.ir, IRScopeGraph):
+                    for sub in owner.ir.subscopes:
+                        if sub.lexical.kind == "function" and sub.name == special_name:
+                            candidate_irs.add(sub)
+                else:
+                    declared_ir = self.ir_translator.scope_manager.get_subscope(
+                        owner.ir, special_name
+                    )
+                    if isinstance(declared_ir, IRFunc):
+                        candidate_irs.add(declared_ir)
             return candidate_irs
 
         def bindings_for(candidate_irs):
@@ -152,6 +174,33 @@ class _SolverInstantiationAndDynamicMixin:
         # ``class_obj`` (custom __new__ may return a foreign value instead).
 
         def init_may_return_none(func_ir):
+            if isinstance(func_ir, IRScopeGraph):
+                bmap = func_ir.block_map()
+                visited = set()
+                stack = [func_ir.entry_block]
+                while stack:
+                    bid = stack.pop()
+                    if bid in visited:
+                        continue
+                    visited.add(bid)
+                    blk = bmap.get(bid)
+                    if blk is None:
+                        continue
+                    term = blk.terminator
+                    if isinstance(term, Exit):
+                        return True
+                    if isinstance(term, Return):
+                        if term.value is None or (
+                            isinstance(term.value, ConstOperand) and term.value.value is None
+                        ):
+                            return True
+                    else:
+                        for succ in func_ir.normal_successors(bid):
+                            stack.append(succ)
+                        for succ in func_ir.exception_successors(bid):
+                            stack.append(succ)
+                return False
+
             returns = []
 
             class ReturnCollector(ast.NodeVisitor):
@@ -622,10 +671,23 @@ class _SolverInstantiationAndDynamicMixin:
                     return
                 for bases_obj in bases_pts:
                     if isinstance(bases_obj, TupleObject):
-                        stmt = getattr(bases_obj.alloc_site, "stmt", None)
-                        rval = stmt.get_rval() if isinstance(stmt, IRAssign) else None
-                        if isinstance(rval, ast.Tuple):
-                            length = len(rval.elts)
+                        site = bases_obj.alloc_site
+                        stmt = getattr(site, "stmt", None)
+                        length: Optional[int] = None
+                        if getattr(site, "positions_complete", None) is not False:
+                            length = getattr(site, "literal_length", None)
+                        if length is None:
+                            if (
+                                isinstance(stmt, AllocSequence)
+                                and stmt.kind is ContainerKind.TUPLE
+                                and not any(starred for _, starred in stmt.elements)
+                            ):
+                                length = len(stmt.elements)
+                            else:
+                                rval = stmt.get_rval() if isinstance(stmt, IRAssign) else None
+                                if isinstance(rval, ast.Tuple):
+                                    length = len(rval.elts)
+                        if length is not None:
                             if length == 0:
                                 self.state.record_effective_base_sequence(target_cls, 0, ())
                                 continue
@@ -1004,22 +1066,40 @@ class _SolverInstantiationAndDynamicMixin:
                         else:
                             parsed_statements = ast.parse(source_text, mode="exec").body
 
-                        from pyflow.analysis.alias.kcfa.analysis.transform.ir import (
-                            lower_ast_statements,
+                        from pyflow.analysis.alias.kcfa.analysis.transform.lower import (
+                            lower_statements_to_graph,
                         )
 
                         token = stable_token((call.call_site, source_text))
-                        lowered_stmts = lower_ast_statements(
-                            scope.stmt, parsed_statements, token=token
+                        parent_graph = self.ir_translator._get_canonical_graph(scope.stmt)
+                        parent_lex = parent_graph.lexical if parent_graph is not None else None
+                        scope_kind = (
+                            parent_lex.kind
+                            if parent_lex is not None
+                            else (
+                                "function"
+                                if scope.kind != "module" and scope.kind != "class"
+                                else scope.kind
+                            )
                         )
-                        old_scope = self.ir_translator._current_scope
-                        self.ir_translator._current_scope = scope.stmt
-                        try:
-                            for statement in lowered_stmts:
-                                for constraint in self.ir_translator._process_stmt(statement):
-                                    self.add_constraint(scope, context, constraint)
-                        finally:
-                            self.ir_translator._current_scope = old_scope
+                        qual = (
+                            f"{parent_graph.qualname}.<dynamic>@{token}"
+                            if parent_graph is not None
+                            else f"{scope.stmt.get_qualname()}.<dynamic>@{token}"
+                        )
+                        dyn_graph = lower_statements_to_graph(
+                            parsed_statements,
+                            qualname=qual,
+                            filename=getattr(scope.stmt, "filename", "<dynamic>"),
+                            kind=scope_kind,
+                            parent_lexical=parent_lex,
+                            token=token,
+                            flow_sensitive_ssa=False,
+                        )
+                        for constraint in self.ir_translator.translate_graph(
+                            dyn_graph, target_scope=scope.stmt
+                        ):
+                            self.add_constraint(scope, context, constraint)
                     except (SyntaxError, ValueError, TypeError) as error:
                         self.mark_semantic_incomplete(
                             scopes=(scope,),

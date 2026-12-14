@@ -295,7 +295,41 @@ class PointerAnalysis(AnalysisDriver):
 
     def _seed_scope_functions(self, scope_ir, parent_scope, module_scope, empty_context) -> None:
         from .context import Scope
-        from pyflow.analysis.alias.kcfa.ir import IRClass, IRFunc
+        from pyflow.analysis.alias.kcfa.ir import IRClass, IRFunc, IRScopeGraph
+
+        canon = (
+            scope_ir
+            if isinstance(scope_ir, IRScopeGraph)
+            else self.world.scope_manager.get_ir(scope_ir, "canonical_ir")
+        )
+        if isinstance(canon, IRScopeGraph):
+            for child in canon.subscopes:
+                if child.lexical.kind == "function":
+                    if child in self.translator._scope_constraints:
+                        continue
+                    func_scope = Scope.new(None, module_scope, empty_context, child, parent_scope)
+                    if not self._scope_has_audit_marker(child):
+                        self._seed_scope_functions(child, func_scope, module_scope, empty_context)
+                        continue
+                    self._seed_annotated_parameters(func_scope, child, empty_context)
+                    if (
+                        isinstance(scope_ir, IRClass)
+                        or (isinstance(canon, IRScopeGraph) and canon.lexical.kind == "class")
+                    ) and parent_scope.parent is not None:
+                        self._seed_audit_class_receiver(
+                            scope_ir if isinstance(scope_ir, IRClass) else canon,
+                            parent_scope,
+                            func_scope,
+                            child,
+                            empty_context,
+                        )
+                    for constraint in self.translator.translate_function(child):
+                        self.solver.add_constraint(func_scope, empty_context, constraint)
+                    self._seed_scope_functions(child, func_scope, module_scope, empty_context)
+                elif child.lexical.kind == "class":
+                    class_scope = Scope.new(None, module_scope, empty_context, child, parent_scope)
+                    self._seed_scope_functions(child, class_scope, module_scope, empty_context)
+            return
 
         for child in self.world.scope_manager.get_subscopes(scope_ir):
             if isinstance(child, IRFunc):
@@ -325,7 +359,7 @@ class PointerAnalysis(AnalysisDriver):
         """Bind ``cls``/``self`` in uncalled audited class methods when the class is allocated."""
         if getattr(func_ir, "is_static_method", False):
             return
-        from pyflow.analysis.alias.kcfa.ir import IRFunc
+        from pyflow.analysis.alias.kcfa.ir import IRFunc, IRScopeGraph
         from .points_to_set import PointsToSet
         from .variable import Variable, VariableKind
 
@@ -336,9 +370,11 @@ class PointerAnalysis(AnalysisDriver):
         if not params:
             return
         owner_scope = class_scope.parent
-        owner_kind = (
-            VariableKind.LOCAL if isinstance(owner_scope.stmt, IRFunc) else VariableKind.GLOBAL
+        owner_is_func = isinstance(owner_scope.stmt, IRFunc) or (
+            isinstance(owner_scope.stmt, IRScopeGraph)
+            and owner_scope.stmt.lexical.kind == "function"
         )
+        owner_kind = VariableKind.LOCAL if owner_is_func else VariableKind.GLOBAL
         cls_var = self.solver.state.get_variable(
             owner_scope, empty_context, Variable(class_ir.name, owner_kind)
         )
@@ -397,14 +433,24 @@ class PointerAnalysis(AnalysisDriver):
             run_initial=True,
         )
         if not is_class_receiver:
-            new_ir = next(
-                (
-                    sub
-                    for sub in self.world.scope_manager.get_subscopes(class_ir)
-                    if isinstance(sub, IRFunc) and sub.name == "__new__"
-                ),
-                None,
-            )
+            if isinstance(class_ir, IRScopeGraph):
+                new_ir = next(
+                    (
+                        sub
+                        for sub in class_ir.subscopes
+                        if sub.lexical.kind == "function" and sub.name == "__new__"
+                    ),
+                    None,
+                )
+            else:
+                new_ir = next(
+                    (
+                        sub
+                        for sub in self.world.scope_manager.get_subscopes(class_ir)
+                        if isinstance(sub, IRFunc) and sub.name == "__new__"
+                    ),
+                    None,
+                )
             if new_ir is not None:
                 from .context import Scope
 
@@ -443,12 +489,57 @@ class PointerAnalysis(AnalysisDriver):
             return True
         import ast
         import fnmatch
+        from pyflow.analysis.alias.kcfa.ir.canonical import (
+            Call as CanonCall,
+            IRScopeGraph,
+            ImportModule,
+            LoadAttr,
+            Reg,
+        )
 
         def matches_name(value: str) -> bool:
             return any(
                 value.startswith(name[:-1]) if name.endswith("*") else value == name
                 for name in names
             )
+
+        if isinstance(func_ir, IRScopeGraph):
+            dotted: Dict[Reg, str] = {}
+            for _, ins in func_ir.iter_instrs():
+                if isinstance(ins, LoadAttr):
+                    base_path = dotted.get(ins.base) if isinstance(ins.base, Reg) else None
+                    if not base_path and isinstance(ins.base, Reg):
+                        base_path = ins.base.name
+                    rendered = f"{base_path}.{ins.attr}" if base_path else ins.attr
+                    dotted[ins.target] = rendered
+                    if matches_name(ins.attr) or any(
+                        fnmatch.fnmatchcase(rendered, pattern) for pattern in paths
+                    ):
+                        return True
+                elif isinstance(ins, ImportModule):
+                    mod = ins.module or ""
+                    for imp_name, asname in ins.names:
+                        candidate = f"{mod}.{imp_name}".lstrip(".")
+                        if matches_name(imp_name) or (asname and matches_name(asname)):
+                            return True
+                        if any(fnmatch.fnmatchcase(candidate, p) for p in paths):
+                            return True
+                elif isinstance(ins, CanonCall) and isinstance(ins.callee, Reg):
+                    rendered = dotted.get(ins.callee, ins.callee.name)
+                    terminal = rendered.rsplit(".", 1)[-1]
+                    if matches_name(terminal) or any(
+                        fnmatch.fnmatchcase(rendered, p) for p in paths
+                    ):
+                        return True
+                for field_val in getattr(ins, "__dict__", {}).values():
+                    if isinstance(field_val, Reg) and matches_name(field_val.name):
+                        return True
+                    if isinstance(field_val, tuple):
+                        for item in field_val:
+                            op = item[0] if isinstance(item, tuple) and item else item
+                            if isinstance(op, Reg) and matches_name(op.name):
+                                return True
+            return False
 
         for node in ast.walk(func_ir.stmt):
             if isinstance(node, ast.Call):
@@ -478,6 +569,12 @@ class PointerAnalysis(AnalysisDriver):
         ``pathlib.Path`` native object so their methods are still recognized.
         """
         import ast
+        from pyflow.analysis.alias.kcfa.ir.canonical import (
+            ConstOperand,
+            IRScopeGraph,
+            LoadAttr,
+            Reg,
+        )
 
         from .object import AllocSite, AllocKind, NativeObject
         from .points_to_set import PointsToSet
@@ -492,6 +589,50 @@ class PointerAnalysis(AnalysisDriver):
             "PureWindowsPath",
             "PathLike",
         }
+        if isinstance(func_ir, IRScopeGraph) and func_ir.func_meta is not None:
+            dotted: Dict[Reg, str] = {}
+            parent = self.world.scope_manager.father.get(
+                func_ir
+            ) or self.translator._subscope_parents.get(func_ir)
+            parent_g = self.translator._get_canonical_graph(parent) if parent is not None else None
+            if parent_g is not None:
+                for _, ins in parent_g.iter_instrs():
+                    if isinstance(ins, LoadAttr):
+                        base = (
+                            dotted.get(ins.base, ins.base.name)
+                            if isinstance(ins.base, Reg)
+                            else None
+                        )
+                        dotted[ins.target] = f"{base}.{ins.attr}" if base else ins.attr
+            for param in func_ir.func_meta.params:
+                ann = param.annotation
+                if ann is None:
+                    continue
+                if isinstance(ann, ConstOperand) and isinstance(ann.value, str):
+                    rendered = ann.value
+                elif isinstance(ann, Reg):
+                    rendered = dotted.get(ann, ann.name)
+                else:
+                    continue
+                if rendered.rsplit(".", 1)[-1].split("[", 1)[0] not in path_types:
+                    continue
+                obj = NativeObject(
+                    context=context,
+                    alloc_site=AllocSite(
+                        f"<audit-param:{func_ir.get_qualname()}:{param.name}>",
+                        AllocKind.NATIVE,
+                    ),
+                    access_path="pathlib.Path",
+                )
+                variable = self.state.get_variable(
+                    func_scope,
+                    context,
+                    Variable(param.name, VariableKind.LOCAL),
+                )
+                points_to = PointsToSet.singleton(obj, self.state.arena)
+                self.state.set_points_to(variable, points_to)
+                self.solver.handle_new_points_to(variable, func_scope, points_to)
+            return
         args = list(getattr(func_ir.args, "posonlyargs", ()))
         args += list(getattr(func_ir.args, "args", ()))
         args += list(getattr(func_ir.args, "kwonlyargs", ()))

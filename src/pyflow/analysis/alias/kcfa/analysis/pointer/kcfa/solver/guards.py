@@ -35,11 +35,19 @@ _DEFINITE_EXCLUDABLE_BUILTIN_TYPES = frozenset(
 class _SolverGuardsMixin:
     """Type-guard narrowing and callable/isinstance predicate helpers."""
 
+    @staticmethod
+    def _is_protocol_class(cls_obj: ClassObject) -> bool:
+        ir_cls = cls_obj.ir
+        meta = getattr(ir_cls, "class_meta", None)
+        if meta is not None:
+            return bool(meta.is_protocol)
+        return bool(getattr(getattr(ir_cls, "stmt", None), "_pyflow_protocol", False))
+
     def _class_has_dynamic_instancecheck(self, cls_obj: ClassObject) -> bool:
         """Return True when ``isinstance(x, cls_obj)`` cannot be decided from MRO alone."""
         if cls_obj in self._opaque_isinstance_classes:
             return True
-        if getattr(getattr(cls_obj.ir, "stmt", None), "_pyflow_protocol", False):
+        if self._is_protocol_class(cls_obj):
             return True
         variants = self.state.class_variants(cls_obj)
         if not variants:
@@ -63,7 +71,7 @@ class _SolverGuardsMixin:
                                 return True
             for ref in variant.mro:
                 if ref.target is not None and isinstance(ref.target, ClassObject):
-                    if getattr(getattr(ref.target.ir, "stmt", None), "_pyflow_protocol", False):
+                    if self._is_protocol_class(ref.target):
                         return True
                     if "__subclasshook__" in ref.target.ir.get_definitely_declared_names():
                         return True

@@ -300,7 +300,14 @@ class AllocSite:
         )
 
     @staticmethod
-    def from_ir_node(stmt: Any, kind: AllocKind) -> "AllocSite":
+    def from_ir_node(
+        stmt: Any,
+        kind: AllocKind,
+        *,
+        literal_length: Optional[int] = None,
+        positions_complete: Optional[bool] = None,
+        literal_keys: Optional[Tuple[str, ...]] = None,
+    ) -> "AllocSite":
         """Create an allocation site from an IR node, ``IRInstr``, ``IRScopeGraph``, or ``SourceSpan``."""
         assert isinstance(kind, AllocKind), f"kind must be an AllocKind, but got {type(kind)}"
         ir_statement_type = _get_ir_statement_type()
@@ -309,7 +316,14 @@ class AllocSite:
                 "stmt must be an IRStatement, IRInstr, IRScopeGraph, SourceSpan, or str, "
                 f"but got {type(stmt)}"
             )
-        return AllocSite(stmt, kind, span=SourceSpan.from_node(stmt))
+        return AllocSite(
+            stmt,
+            kind,
+            span=SourceSpan.from_node(stmt),
+            literal_length=literal_length,
+            positions_complete=positions_complete,
+            literal_keys=literal_keys,
+        )
 
 
 @dataclass(frozen=True, eq=False)

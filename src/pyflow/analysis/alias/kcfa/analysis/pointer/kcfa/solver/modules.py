@@ -81,7 +81,7 @@ class _SolverModulesMixin:
             analysis_manager = None
         if analysis_manager is None:
             return
-        for name in ("three address", "ir", "block cfg", "cfg", "closure"):
+        for name in ("lower", "three address", "ir", "block cfg", "cfg", "closure"):
             analysis_manager.analysis(name, module)
 
     def _lazy_load_module(self, name: str):

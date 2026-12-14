@@ -125,13 +125,34 @@ class CompareOpKind(Enum):
     IS_NOT = "is_not"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class Reg:
     """Symbolic value register or shared environment slot."""
 
     name: str
     version: Optional[int] = None
     storage: StorageKind = StorageKind.LOCAL_SSA
+    _cached_hash: int = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "_cached_hash", hash((self.name, self.version, self.storage.value))
+        )
+
+    def __hash__(self) -> int:
+        return self._cached_hash
+
+    def __eq__(self, other: Any) -> bool:
+        if self is other:
+            return True
+        if type(other) is not Reg:
+            return False
+        return (
+            self._cached_hash == other._cached_hash
+            and self.name == other.name
+            and self.version == other.version
+            and self.storage is other.storage
+        )
 
     def __str__(self) -> str:
         base = f"{self.name}@{self.version}" if self.version is not None else self.name
@@ -219,6 +240,7 @@ class ScopeLexicalInfo:
     cell_vars: FrozenSet[str] = frozenset()
     free_vars: FrozenSet[str] = frozenset()
     definitely_declared_names: FrozenSet[str] = frozenset()
+    single_write_globals: FrozenSet[str] = frozenset()
     has_dynamic_exec: bool = False
 
 
@@ -228,6 +250,7 @@ class FuncMetadata:
     type_params: Tuple[TypeParamSpec, ...] = ()
     return_annotation: Optional[Operand] = None
     decorators: Tuple[Operand, ...] = ()
+    decorator_labels: Tuple[str, ...] = ()
     is_async: bool = False
     is_generator: bool = False
     is_lambda: bool = False
@@ -237,6 +260,7 @@ class FuncMetadata:
     is_property_getter: bool = False
     is_property_setter: bool = False
     is_property_deleter: bool = False
+    is_overload: bool = False
 
 
 @dataclass(frozen=True)
@@ -256,6 +280,7 @@ class ClassFieldSpec:
     has_default_const: bool = False
     default_const_value: Any = None
     alias_of: Optional[str] = None
+    enum_value_tuple_len: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -263,19 +288,34 @@ class ClassMetadata:
     bases: Tuple[Tuple[Operand, bool], ...] = ()
     keywords: Tuple[Tuple[Optional[str], Operand], ...] = ()
     decorators: Tuple[Operand, ...] = ()
+    decorator_labels: Tuple[str, ...] = ()
     type_params: Tuple[TypeParamSpec, ...] = ()
     is_dataclass: bool = False
     is_namedtuple: bool = False
+    is_typeddict: bool = False
     is_protocol: bool = False
     defines_init: bool = False
     fields: Tuple[ClassFieldSpec, ...] = ()
     match_args: Optional[Tuple[str, ...]] = None
+    dataclass_decorator_mask: Tuple[bool, ...] = ()
 
 
 class IRInstr:
     """Base marker for AST-free canonical IR instructions."""
 
     span: SourceSpan
+
+    def __str__(self) -> str:
+        loc = f"@{self.span.lineno}:{self.span.col_offset}" if self.span.lineno > 0 else ""
+        if isinstance(self, Call) and self.span.label:
+            if self.target is not None:
+                return f"{self.target} = {self.span.label}"
+            return self.span.label
+        op_name = type(self).__name__
+        tgt = getattr(self, "target", None)
+        if tgt is not None:
+            return f"{op_name}({tgt}){loc}"
+        return f"{op_name}{loc}"
 
 
 @dataclass(frozen=True)
@@ -480,6 +520,14 @@ class ImportModule(IRInstr):
     is_star: bool = False
     span: SourceSpan = _EMPTY_SPAN
 
+    @property
+    def name(self) -> str:
+        return self.names[0][0] if self.names else ""
+
+    @property
+    def asname(self) -> Optional[str]:
+        return self.names[0][1] if self.names else None
+
 
 @dataclass(frozen=True)
 class Annotate(IRInstr):
@@ -495,7 +543,7 @@ class DeleteVar(IRInstr):
     span: SourceSpan = _EMPTY_SPAN
 
 
-class Terminator:
+class Terminator(IRInstr):
     """Base marker for basic-block control-flow terminators."""
 
     span: SourceSpan
@@ -546,9 +594,10 @@ class ExceptionEdge:
     exc_types: Tuple[Operand, ...] = ()
     is_with_cleanup: bool = False
     is_trystar: bool = False
+    is_finally: bool = False
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class BasicBlock:
     """A single basic block of canonical instructions ending in a terminator."""
 
@@ -556,6 +605,29 @@ class BasicBlock:
     instrs: Tuple[IRInstr, ...] = ()
     terminator: Terminator = field(default_factory=Exit)
     label: str = ""
+    _cached_hash: int = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "_cached_hash",
+            hash((self.block_id, self.instrs, self.terminator, self.label)),
+        )
+
+    def __hash__(self) -> int:
+        return self._cached_hash
+
+    def __eq__(self, other: object) -> bool:
+        if self is other:
+            return True
+        if not isinstance(other, BasicBlock) or self._cached_hash != other._cached_hash:
+            return False
+        return (
+            self.block_id == other.block_id
+            and self.instrs == other.instrs
+            and self.terminator == other.terminator
+            and self.label == other.label
+        )
 
     def phis(self) -> Tuple[Phi, ...]:
         return tuple(ins for ins in self.instrs if isinstance(ins, Phi))
@@ -565,6 +637,22 @@ class BasicBlock:
 
 
 @dataclass(frozen=True)
+class _CanonicalArg:
+    arg: str
+
+
+@dataclass(frozen=True)
+class _CanonicalArgsView:
+    posonlyargs: Tuple[_CanonicalArg, ...] = ()
+    args: Tuple[_CanonicalArg, ...] = ()
+    vararg: Optional[_CanonicalArg] = None
+    kwonlyargs: Tuple[_CanonicalArg, ...] = ()
+    kw_defaults: Tuple[Optional[Operand], ...] = ()
+    kwarg: Optional[_CanonicalArg] = None
+    defaults: Tuple[Operand, ...] = ()
+
+
+@dataclass(frozen=True, eq=False)
 class IRScopeGraph:
     """Complete AST-free BasicBlock SSA representation for one Python scope."""
 
@@ -575,6 +663,54 @@ class IRScopeGraph:
     func_meta: Optional[FuncMetadata] = None
     class_meta: Optional[ClassMetadata] = None
     subscopes: Tuple["IRScopeGraph", ...] = ()
+    exit_live_regs: Tuple[Reg, ...] = ()
+
+    def __str__(self) -> str:
+        kind = self.lexical.kind
+        if kind == "module":
+            return self.name
+        if kind == "class":
+            decs = ", ".join(self.class_meta.decorator_labels) if self.class_meta else ""
+            if decs:
+                return f"class [{decs}] {self.name}"
+            return f"class {self.name}"
+        meta = self.func_meta
+        if meta is not None and meta.is_lambda:
+            params = []
+            for param in meta.params:
+                if param.kind == "vararg":
+                    params.append(f"*{param.name}")
+                elif param.kind == "varkw":
+                    params.append(f"**{param.name}")
+                else:
+                    params.append(param.name)
+            return f"lambda {', '.join(params)}"
+        params: List[str] = []
+        decrs_list: List[str] = []
+        is_async = False
+        if meta is not None:
+            is_async = meta.is_async
+            decrs_list = list(meta.decorator_labels)
+            if meta.is_overload and not any(
+                d == "overload" or d.endswith(".overload") for d in decrs_list
+            ):
+                decrs_list.append("overload")
+            for param in meta.params:
+                if param.kind == "vararg":
+                    params.append(f"*{param.name}")
+                elif param.kind == "varkw":
+                    params.append(f"**{param.name}")
+                else:
+                    params.append(param.name)
+        args = ", ".join(params)
+        decrs = ", ".join(decrs_list)
+        if decrs:
+            fn_repr = f"fn [{decrs}] {self.name}({args})"
+        else:
+            fn_repr = f"fn {self.name}({args})"
+        if is_async:
+            fn_repr = f"async {fn_repr}"
+        return fn_repr
 
     @property
     def qualname(self) -> str:
@@ -591,6 +727,74 @@ class IRScopeGraph:
     @property
     def filename(self) -> str:
         return self.lexical.span.filename
+
+    @property
+    def is_async(self) -> bool:
+        return bool(self.func_meta and self.func_meta.is_async)
+
+    @property
+    def is_generator(self) -> bool:
+        return bool(self.func_meta and self.func_meta.is_generator)
+
+    @property
+    def is_static_method(self) -> bool:
+        return bool(self.func_meta and self.func_meta.is_staticmethod)
+
+    @property
+    def is_class_method(self) -> bool:
+        return bool(self.func_meta and self.func_meta.is_classmethod)
+
+    @property
+    def is_getter(self) -> bool:
+        return bool(self.func_meta and self.func_meta.is_property_getter)
+
+    @property
+    def is_setter(self) -> bool:
+        return bool(self.func_meta and self.func_meta.is_property_setter)
+
+    @property
+    def is_deleter(self) -> bool:
+        return bool(self.func_meta and self.func_meta.is_property_deleter)
+
+    @property
+    def is_instance_method(self) -> bool:
+        return bool(
+            self.func_meta
+            and self.func_meta.is_method
+            and not self.func_meta.is_staticmethod
+            and not self.func_meta.is_classmethod
+        )
+
+    @property
+    def args(self) -> _CanonicalArgsView:
+        meta = self.func_meta
+        if meta is None:
+            return _CanonicalArgsView()
+        posonly = tuple(_CanonicalArg(p.name) for p in meta.params if p.kind == "posonly")
+        pos_or_kw = tuple(_CanonicalArg(p.name) for p in meta.params if p.kind == "pos_or_kw")
+        kwonly = tuple(_CanonicalArg(p.name) for p in meta.params if p.kind == "kwonly")
+        vararg = next((_CanonicalArg(p.name) for p in meta.params if p.kind == "vararg"), None)
+        varkw = next((_CanonicalArg(p.name) for p in meta.params if p.kind == "varkw"), None)
+        defaults = tuple(
+            p.default
+            for p in meta.params
+            if p.kind in ("posonly", "pos_or_kw") and p.has_default and p.default is not None
+        )
+        kw_defaults = tuple(
+            p.default if p.has_default else None for p in meta.params if p.kind == "kwonly"
+        )
+        return _CanonicalArgsView(
+            posonlyargs=posonly,
+            args=pos_or_kw,
+            vararg=vararg,
+            kwonlyargs=kwonly,
+            kw_defaults=kw_defaults,
+            kwarg=varkw,
+            defaults=defaults,
+        )
+
+    def get_name(self) -> str:
+        return self.lexical.name
 
     def get_qualname(self) -> str:
         return self.lexical.qualname

@@ -6,6 +6,8 @@ import ast
 import logging
 from typing import TYPE_CHECKING, Any, List, Optional, Set, Tuple
 
+from pyflow.analysis.alias.kcfa.ir.canonical import IRScopeGraph
+
 from ..builtin_types import BUILTIN_EXCEPTION_NAMES
 from ..constraints import (
     AllocConstraint,
@@ -914,9 +916,20 @@ class _ReflectionBuiltinsMixin:
 
     @staticmethod
     def _collect_scope_names(target_scope: "Scope") -> Set[str]:
-        ast_node = getattr(target_scope, "stmt", None)
-        ast_node = getattr(ast_node, "stmt", ast_node)
-        names: Set[str] = set()
+        ir_node = getattr(target_scope, "stmt", None)
+        if isinstance(ir_node, IRScopeGraph):
+            lex = ir_node.lexical
+            names = (
+                set(lex.locals)
+                | set(lex.arg_names)
+                | set(lex.globals)
+                | set(lex.nonlocals)
+                | set(lex.free_vars)
+                | set(lex.cell_vars)
+            )
+            return {name for name in names if name.isidentifier() and not name.startswith("$")}
+        ast_node = getattr(ir_node, "stmt", ir_node)
+        names = set()
         if isinstance(ast_node, ast.AST):
             for node in ast.walk(ast_node):
                 if isinstance(node, ast.Name):

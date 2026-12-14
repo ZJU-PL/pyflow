@@ -34,6 +34,7 @@ from ..heap_model import elem, attr
 from ..unknown_tracker import UnknownKind
 from ..stable_key import stable_token
 from pyflow.analysis.alias.kcfa.graph.call_graph import CallEdge, CallKind
+from pyflow.analysis.alias.kcfa.ir.canonical import IRScopeGraph
 from pyflow.analysis.alias.kcfa.ir.ir_statements import IRFunc, IRYield
 
 if TYPE_CHECKING:
@@ -68,8 +69,10 @@ class GeneratorProcessor(Processor):
             call_service = PythonCallService()
         self._call_service = call_service
 
-    def _is_generator_function(self, func_ir: IRFunc, solver: "PointerSolver") -> bool:
+    def _is_generator_function(self, func_ir: Any, solver: "PointerSolver") -> bool:
         """Check if function is a generator (contains yield statements)."""
+        if isinstance(func_ir, IRScopeGraph):
+            return bool(func_ir.is_generator)
         if func_ir in self._checked_funcs:
             return func_ir in self._generator_funcs
 
@@ -111,7 +114,7 @@ class GeneratorProcessor(Processor):
         # Extract function IR from different callable types
         if isinstance(callee_obj, (FunctionObject, MethodObject)):
             func_obj = callee_obj
-            if isinstance(callee_obj.alloc_site.stmt, IRFunc):
+            if isinstance(callee_obj.alloc_site.stmt, (IRFunc, IRScopeGraph)):
                 func_ir = callee_obj.alloc_site.stmt
 
         if func_ir is None:

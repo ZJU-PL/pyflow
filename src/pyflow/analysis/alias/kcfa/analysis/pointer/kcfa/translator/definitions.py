@@ -1,18 +1,19 @@
-"""Function definitions, class definitions, annotations, decorators, and imports."""
+"""AST-free canonical function, class, annotation, decorator, and import translation (Phase D)."""
 
 from __future__ import annotations
 
-import ast
-import copy
 import logging
-from typing import List, Optional, Set, Tuple, TYPE_CHECKING
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
-from pyflow.analysis.alias.kcfa.ir.ir_statements import (
-    IRAssign,
-    IRClass,
-    IRFunc,
-    IRImport,
-    IRModule,
+from pyflow.analysis.alias.kcfa.ir.canonical import (
+    Annotate,
+    ConstOperand,
+    IRScopeGraph,
+    ImportModule,
+    MakeClass,
+    MakeFunc,
+    Operand,
+    Reg,
 )
 
 from ..constraints import (
@@ -34,263 +35,112 @@ logger = logging.getLogger(__name__)
 
 
 class _DefinitionsTranslationMixin:
-    """Function definitions, class definitions, annotations, decorators, and imports."""
+    """AST-free canonical translation for ``MakeFunc``, ``MakeClass``, and ``ImportModule``."""
 
-    _DESCRIPTOR_DECORATORS = frozenset({"staticmethod", "classmethod", "property"})
+    def _translate_make_func(self, instr: MakeFunc) -> List[Constraint]:
+        constraints: List[Constraint] = []
+        sub_graph = self._subscope_graphs.get(instr.scope_qualname)
+        if sub_graph is None:
+            return constraints
 
-    def _translate_function_def(self, stmt: IRFunc) -> Tuple[Variable, List["Constraint"]]:
-        """Translate function definition: allocate function object."""
-        constraints = []
-        self._local_vars.setdefault(stmt, set()).update(stmt.get_arg_names())
-        if isinstance(self._current_scope, IRClass):
-            self._local_vars.setdefault(self._current_scope, set()).add(stmt.name)
-        elif isinstance(self._current_scope, IRFunc) and (
-            stmt.name not in self._current_scope.get_global_vars()
-            and stmt.name not in self._current_scope.get_nonlocal_vars()
-        ):
-            self._register_local_var(stmt.name)
+        g = self._current_graph
+        target_var = self._var_from_reg(instr.target)
+        self._register_local_var(target_var)
+        self._local_vars.setdefault(sub_graph, set()).update(sub_graph.lexical.arg_names)
 
-        func_var = self._make_variable(stmt.name, for_store=True)
-        non_descriptor_decorators = [
-            expr
-            for expr in (getattr(stmt, "decorator_list", ()) or ())
-            if not (isinstance(expr, ast.Name) and expr.id in self._DESCRIPTOR_DECORATORS)
-            and not (
-                isinstance(expr, ast.Attribute) and expr.attr in {"setter", "getter", "deleter"}
-            )
-        ]
-        if (
-            isinstance(self._current_scope, IRClass)
-            and (not stmt.is_static_method)
-            and (not func_var.is_temporary)
-            and not non_descriptor_decorators
-        ):
-            func_alloc = AllocSite.from_ir_node(stmt, AllocKind.METHOD)
-        else:
-            func_alloc = AllocSite.from_ir_node(stmt, AllocKind.FUNCTION)
-        target_alloc_var = (
-            self._make_variable(f"$func_raw@{stable_token(stmt)}")
-            if non_descriptor_decorators
-            else func_var
+        is_method = (
+            g is not None
+            and g.lexical.kind == "class"
+            and not (sub_graph.func_meta and sub_graph.func_meta.is_lambda)
+            and not sub_graph.is_static_method
+            and not instr.decorators
         )
-        constraints.append(AllocConstraint(target=target_alloc_var, alloc_site=func_alloc))
-        constraints.extend(self._function_annotations(stmt, target_alloc_var))
+        alloc_kind = AllocKind.METHOD if is_method else AllocKind.FUNCTION
+        func_alloc = AllocSite.from_ir_node(sub_graph, alloc_kind)
+        raw_var = (
+            self._make_variable(f"$func_raw@{stable_token(instr)}")
+            if instr.decorators
+            else target_var
+        )
+        constraints.append(AllocConstraint(target=raw_var, alloc_site=func_alloc))
+        constraints.extend(self._function_annotations(sub_graph, raw_var, instr))
 
-        type_params = getattr(getattr(stmt, "stmt", None), "type_params", ())
-        if type_params:
-            type_params_var = self._make_variable(f"$function_type_params@{stable_token(stmt)}")
-            constraints.append(
-                AllocConstraint(
-                    target=type_params_var,
-                    alloc_site=AllocSite.synthetic(
-                        AllocKind.TUPLE,
-                        ("func-type-params", stable_token(stmt)),
-                        site=stmt,
-                        literal_length=len(type_params),
-                        positions_complete=True,
-                    ),
-                )
-            )
-            type_parameter_variables = {}
-
-            def type_parameter_value(expression, suffix):
-                if isinstance(expression, ast.Name):
-                    return type_parameter_variables.get(expression.id) or self._make_variable(
-                        expression.id
-                    )
-                variable = self._make_variable(
-                    f"$function_type_metadata@{stable_token(stmt)}_{suffix}"
-                )
-                if isinstance(expression, ast.Constant):
-                    alloc_site = AllocSite.constant(
-                        expression.value,
-                        token=variable.name,
-                        site=stmt,
-                    )
-                else:
-                    alloc_site = AllocSite.synthetic(
-                        AllocKind.OBJECT,
-                        ("func-type-meta", variable.name),
-                        site=stmt,
-                    )
-                constraints.append(
-                    AllocConstraint(
-                        target=variable,
-                        alloc_site=alloc_site,
-                    )
-                )
-                return variable
-
-            for index, parameter in enumerate(type_params):
-                parameter_var = self._make_variable(
-                    f"$function_type_param@{stable_token(stmt)}_{index}"
-                )
-                constraints.append(
-                    AllocConstraint(
-                        target=parameter_var,
-                        alloc_site=AllocSite.synthetic(
-                            AllocKind.OBJECT,
-                            ("func-type-param", parameter_var.name),
-                            site=stmt,
-                        ),
-                    )
-                )
-                type_parameter_variables[parameter.name] = parameter_var
-                constraints.extend(
-                    [
-                        StoreConstraint(
-                            base=type_params_var,
-                            field=key(index),
-                            source=parameter_var,
-                        ),
-                        StoreConstraint(
-                            base=type_params_var,
-                            field=elem(),
-                            source=parameter_var,
-                        ),
-                    ]
-                )
-                bound = getattr(parameter, "bound", None)
-                if isinstance(bound, ast.Tuple):
-                    constraints_var = self._make_variable(
-                        f"$function_type_constraints@{stable_token(stmt)}_{index}"
-                    )
-                    constraints.append(
-                        AllocConstraint(
-                            target=constraints_var,
-                            alloc_site=AllocSite.synthetic(
-                                AllocKind.TUPLE,
-                                ("func-type-constraints", constraints_var.name),
-                                site=stmt,
-                                literal_length=len(bound.elts),
-                                positions_complete=True,
-                            ),
-                        )
-                    )
-                    for constraint_index, expression in enumerate(bound.elts):
-                        value_var = type_parameter_value(expression, f"{index}_{constraint_index}")
-                        constraints.extend(
-                            [
-                                StoreConstraint(
-                                    base=constraints_var,
-                                    field=key(constraint_index),
-                                    source=value_var,
-                                ),
-                                StoreConstraint(
-                                    base=constraints_var,
-                                    field=elem(),
-                                    source=value_var,
-                                ),
-                            ]
-                        )
-                    constraints.append(
-                        StoreConstraint(
-                            base=parameter_var,
-                            field=attr("__constraints__"),
-                            source=constraints_var,
-                        )
-                    )
-                elif bound is not None:
-                    constraints.append(
-                        StoreConstraint(
-                            base=parameter_var,
-                            field=attr("__bound__"),
-                            source=type_parameter_value(bound, f"{index}_bound"),
-                        )
-                    )
-                default_value = getattr(parameter, "default_value", None)
-                if default_value is not None:
-                    constraints.append(
-                        StoreConstraint(
-                            base=parameter_var,
-                            field=attr("__default__"),
-                            source=type_parameter_value(default_value, f"{index}_default"),
-                        )
-                    )
-            constraints.append(
-                StoreConstraint(
-                    base=target_alloc_var,
-                    field=attr("__type_params__"),
-                    source=type_params_var,
+        if instr.type_param_values:
+            constraints.extend(
+                self._emit_type_params_attr(
+                    instr.type_param_values,
+                    raw_var,
+                    instr,
+                    f"$function_type_params@{stable_token(instr)}",
+                    "func-type-params",
                 )
             )
 
-        if hasattr(stmt, "decorator_list") and stmt.decorator_list:
-            current_var = self._apply_decorators(
-                stmt.decorator_list,
-                target_alloc_var,
-                stmt.name,
-                stmt,
+        if instr.decorators:
+            decorated_var = self._apply_decorators(
+                instr.decorators,
+                raw_var,
+                sub_graph.name,
+                instr,
                 constraints,
-                skip_descriptors=not non_descriptor_decorators,
+                site_node=sub_graph,
             )
-            # Rebind function name to final decorated result
-            constraints.append(CopyConstraint(source=current_var, target=func_var))
+            constraints.append(CopyConstraint(source=decorated_var, target=target_var))
 
-        # for fields of class, we need to store the value to the class
-        if (
-            isinstance(self._current_scope, IRClass) and not func_var.is_temporary
-        ):  # only store the field if it is not a temporary variable
-            self.used_variables.append(func_var)
+        self._record_class_member_var(target_var)
+        return constraints
 
-        return func_var, constraints
-
-    def _annotation_value_var(
+    def _emit_type_params_attr(
         self,
-        annotation: Optional[ast.expr],
-        token: str,
-        index: int,
-        constraints: List["Constraint"],
-    ) -> "Variable":
-        """Resolve an annotation expression to its variable or synthetic allocation."""
-        if isinstance(annotation, ast.Name):
-            return self._make_variable(annotation.id)
-        value_name = f"$annotation_value@{token}@{index}"
-        value_var = self._make_variable(value_name)
-        if isinstance(annotation, ast.Constant):
-            constraints.append(
-                AllocConstraint(
-                    target=value_var,
-                    alloc_site=AllocSite.constant(
-                        annotation.value, token=value_name, site=self._current_scope
-                    ),
-                )
-            )
-            return value_var
+        tp_operands: Tuple[Operand, ...],
+        owner_var: Variable,
+        site_instr: object,
+        var_name: str,
+        alloc_tag: str,
+    ) -> List[Constraint]:
+        constraints: List[Constraint] = []
+        type_params_var = self._make_variable(var_name)
         constraints.append(
             AllocConstraint(
-                target=value_var,
+                target=type_params_var,
                 alloc_site=AllocSite.synthetic(
-                    AllocKind.UNKNOWN, ("annotation-unknown", value_name), site=self._current_scope
+                    AllocKind.TUPLE,
+                    (alloc_tag, stable_token(site_instr)),
+                    site=site_instr,
+                    literal_length=len(tp_operands),
+                    positions_complete=True,
                 ),
             )
         )
-        return value_var
+        for index, tp_op in enumerate(tp_operands):
+            tp_var = self._operand_var(tp_op, constraints, site_instr, f"tp{index}")
+            constraints.extend(
+                [
+                    StoreConstraint(base=type_params_var, field=key(index), source=tp_var),
+                    StoreConstraint(base=type_params_var, field=elem(), source=tp_var),
+                ]
+            )
+        constraints.append(
+            StoreConstraint(base=owner_var, field=attr("__type_params__"), source=type_params_var)
+        )
+        return constraints
 
-    def _function_annotations(self, ir_fn: "IRFunc", func_var: "Variable") -> List["Constraint"]:
-        """Expose a function's parameter and return annotations through ``__annotations__``."""
-        fn_ast = getattr(ir_fn, "stmt", None)
-        if not isinstance(fn_ast, (ast.FunctionDef, ast.AsyncFunctionDef)):
+    def _function_annotations(
+        self, sub_graph: IRScopeGraph, func_var: Variable, site_instr: MakeFunc
+    ) -> List[Constraint]:
+        meta = sub_graph.func_meta
+        if meta is None:
             return []
-        entries: List[Tuple[str, ast.expr]] = []
-        args_node = fn_ast.args
-        for arg in (
-            *(getattr(args_node, "posonlyargs", ()) or ()),
-            *args_node.args,
-            *args_node.kwonlyargs,
-        ):
-            if arg.annotation is not None:
-                entries.append((arg.arg, arg.annotation))
-        if args_node.vararg is not None and args_node.vararg.annotation is not None:
-            entries.append((args_node.vararg.arg, args_node.vararg.annotation))
-        if args_node.kwarg is not None and args_node.kwarg.annotation is not None:
-            entries.append((args_node.kwarg.arg, args_node.kwarg.annotation))
-        if fn_ast.returns is not None:
-            entries.append(("return", fn_ast.returns))
+        entries: List[Tuple[str, Operand]] = [
+            (param.name, param.annotation) for param in meta.params if param.annotation is not None
+        ]
+        if meta.return_annotation is not None:
+            entries.append(("return", meta.return_annotation))
         if not entries:
             return []
-        constraints: List["Constraint"] = []
-        token = f"fn_{stable_token(ir_fn)}"
+
+        constraints: List[Constraint] = []
+        token = f"fn_{stable_token(sub_graph)}"
         annotations_var = self._make_variable(f"$func_annotations@{token}")
         constraints.append(
             AllocConstraint(
@@ -298,77 +148,116 @@ class _DefinitionsTranslationMixin:
                 alloc_site=AllocSite.synthetic(
                     AllocKind.DICT,
                     ("func-annotations", token),
-                    site=ir_fn,
+                    site=sub_graph,
                     positions_complete=True,
+                    literal_keys=tuple(name for name, _ in entries),
                 ),
             )
         )
-        for index, (name, ann_expr) in enumerate(entries):
+        for index, (name, ann_op) in enumerate(entries):
             key_name = f"$annotation_key@{token}@{index}"
             key_var = self._make_variable(key_name)
-            constraints.append(
-                AllocConstraint(
-                    target=key_var,
-                    alloc_site=AllocSite.constant(name, token=key_name, site=ir_fn),
-                )
+            constraints.extend(
+                [
+                    AllocConstraint(
+                        target=key_var,
+                        alloc_site=AllocSite.constant(name, token=key_name, site=sub_graph),
+                    ),
+                    StoreConstraint(base=annotations_var, field=dict_keys(), source=key_var),
+                ]
             )
-            constraints.append(
-                StoreConstraint(base=annotations_var, field=dict_keys(), source=key_var)
-            )
-            value_var = self._annotation_value_var(ann_expr, token, index, constraints)
-            constraints.append(
-                StoreConstraint(base=annotations_var, field=key(name), source=value_var)
-            )
-            constraints.append(
-                StoreConstraint(base=annotations_var, field=elem(), source=value_var)
+            value_var = self._operand_var(ann_op, constraints, site_instr, f"fann{index}")
+            constraints.extend(
+                [
+                    StoreConstraint(base=annotations_var, field=key(name), source=value_var),
+                    StoreConstraint(base=annotations_var, field=elem(), source=value_var),
+                ]
             )
         constraints.append(
             StoreConstraint(base=func_var, field=attr("__annotations__"), source=annotations_var)
         )
         return constraints
 
-    def _class_annotations(self, ir_cls: "IRClass", class_var: "Variable") -> List["Constraint"]:
-        """Expose a class's annotated field names and values through ``__annotations__``.
+    def _annotation_value_in_enclosing_scope(
+        self,
+        ann_op: Optional[Operand],
+        token: str,
+        index: int,
+        constraints: List[Constraint],
+        sub_graph: IRScopeGraph,
+    ) -> Variable:
+        if isinstance(ann_op, Reg) and ann_op.name.isidentifier():
+            return self._make_variable(ann_op.name)
+        value_name = f"$annotation_value@{token}@{index}"
+        value_var = self._make_variable(value_name)
+        if isinstance(ann_op, ConstOperand):
+            constraints.append(
+                AllocConstraint(
+                    target=value_var,
+                    alloc_site=AllocSite.constant(ann_op.value, token=value_name, site=sub_graph),
+                )
+            )
+            return value_var
+        constraints.append(
+            AllocConstraint(
+                target=value_var,
+                alloc_site=AllocSite.synthetic(
+                    AllocKind.UNKNOWN, ("annotation-unknown", value_name), site=sub_graph
+                ),
+            )
+        )
+        return value_var
 
-        ``dataclasses``, ``attrs`` and friends read ``cls.__annotations__`` to
-        discover fields; without it the dataclass stub generated an empty
-        ``__init__`` and every user dataclass lost its attributes.
-        """
-        body = getattr(getattr(ir_cls, "stmt", None), "body", ()) or ()
-        entries = [
-            (node.target.id, node.annotation)
-            for node in body
-            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)
-        ]
-        if not entries:
+    def _class_annotations(self, sub_graph: IRScopeGraph, class_var: Variable) -> List[Constraint]:
+        annotated_ops: Dict[str, Optional[Operand]] = {}
+        order: List[str] = []
+        for _, ins in sub_graph.iter_instrs():
+            if isinstance(ins, Annotate) and ins.target.name:
+                if ins.target.name not in annotated_ops:
+                    order.append(ins.target.name)
+                annotated_ops[ins.target.name] = ins.annotation
+        if sub_graph.class_meta is not None:
+            for spec in sub_graph.class_meta.fields:
+                if spec.has_annotation and spec.name not in annotated_ops:
+                    order.append(spec.name)
+                    annotated_ops[spec.name] = None
+        if not order:
             return []
-        constraints: List["Constraint"] = []
-        token = stable_token(ir_cls)
+
+        constraints: List[Constraint] = []
+        token = stable_token(sub_graph)
         annotations_var = self._make_variable(f"$class_annotations@{token}")
         constraints.append(
             AllocConstraint(
                 target=annotations_var,
-                alloc_site=AllocSite(stmt=ir_cls, kind=AllocKind.DICT),
+                alloc_site=AllocSite.from_ir_node(
+                    sub_graph,
+                    AllocKind.DICT,
+                    positions_complete=True,
+                    literal_keys=tuple(order),
+                ),
             )
         )
-        for index, (name, ann_expr) in enumerate(entries):
+        for index, name in enumerate(order):
             key_name = f"$annotation_key@{token}@{index}"
             key_var = self._make_variable(key_name)
-            constraints.append(
-                AllocConstraint(
-                    target=key_var,
-                    alloc_site=AllocSite.constant(name, token=key_name, site=ir_cls),
-                )
+            constraints.extend(
+                [
+                    AllocConstraint(
+                        target=key_var,
+                        alloc_site=AllocSite.constant(name, token=key_name, site=sub_graph),
+                    ),
+                    StoreConstraint(base=annotations_var, field=dict_keys(), source=key_var),
+                ]
             )
-            constraints.append(
-                StoreConstraint(base=annotations_var, field=dict_keys(), source=key_var)
+            value_var = self._annotation_value_in_enclosing_scope(
+                annotated_ops[name], token, index, constraints, sub_graph
             )
-            value_var = self._annotation_value_var(ann_expr, token, index, constraints)
-            constraints.append(
-                StoreConstraint(base=annotations_var, field=key(name), source=value_var)
-            )
-            constraints.append(
-                StoreConstraint(base=annotations_var, field=elem(), source=value_var)
+            constraints.extend(
+                [
+                    StoreConstraint(base=annotations_var, field=key(name), source=value_var),
+                    StoreConstraint(base=annotations_var, field=elem(), source=value_var),
+                ]
             )
         constraints.append(
             StoreConstraint(base=class_var, field=attr("__annotations__"), source=annotations_var)
@@ -377,434 +266,196 @@ class _DefinitionsTranslationMixin:
 
     def _apply_decorators(
         self,
-        decorators,
-        current_var: "Variable",
+        decorators: Sequence[Operand],
+        current_var: Variable,
         owner_name: str,
-        site_stmt,
-        constraints: List["Constraint"],
+        site_instr: object,
+        constraints: List[Constraint],
         *,
-        skip_descriptors: bool,
+        chain_result: bool = True,
         index_offset: int = 0,
-    ) -> "Variable":
-        """Bind ``name`` to ``decorator_n(...decorator_0(name))``.
-
-        Handles bare decorators, attribute decorators (``@obj.hook``) and
-        decorator *factories* (``@dataclass(slots=True)``, ``@app.route("/")``)
-        for both functions and classes.  Keyword arguments are forwarded: they
-        were previously dropped, so ``@dataclass(slots=True)`` called the
-        factory with no arguments.
-        """
-        for raw_index, decorator_expr in enumerate(reversed(list(decorators))):
+        site_node: Optional[object] = None,
+    ) -> Variable:
+        tok = stable_token(site_instr)
+        scope_label = self._get_current_scope_label()
+        call_stmt = site_node if site_node is not None else site_instr
+        for raw_index, dec_op in enumerate(reversed(list(decorators))):
             index = raw_index + index_offset
-            if isinstance(decorator_expr, ast.Attribute) and decorator_expr.attr in {
-                "setter",
-                "getter",
-                "deleter",
-            }:
-                # The property object is not a first-class abstract object in
-                # the heap model.  The class namespace already joins the getter
-                # and setter functions under the same name; treating
-                # ``@v.setter`` as a call only produced an unresolved callee.
-                continue
-            if (
-                skip_descriptors
-                and isinstance(decorator_expr, ast.Name)
-                and decorator_expr.id in self._DESCRIPTOR_DECORATORS
-            ):
-                # IRFunc records these descriptor semantics explicitly.
-                # Reapplying them as unresolved global calls loses the method.
-                continue
-            call = decorator_expr if isinstance(decorator_expr, ast.Call) else None
-            callee_expr = call.func if call is not None else decorator_expr
-            decorator_var = self._decorator_callee(callee_expr, owner_name, index, constraints)
-            if call is not None:
-                args = tuple(
-                    self._decorator_argument(
-                        value, owner_name, index, position, constraints, site_stmt=site_stmt
-                    )
-                    for position, value in enumerate(call.args)
-                )
-                kwargs = tuple(
-                    (
-                        keyword.arg,
-                        self._decorator_argument(
-                            keyword.value,
-                            owner_name,
-                            index,
-                            position,
-                            constraints,
-                            site_stmt=site_stmt,
-                        ),
-                    )
-                    for position, keyword in enumerate(call.keywords)
-                    if keyword.arg is not None
-                )
-                factory_var = self._make_variable(
-                    f"$decorator_{owner_name}@{stable_token(site_stmt)}_{index}"
-                )
-                constraints.append(
-                    CallConstraint(
-                        callee=decorator_var,
-                        args=args,
-                        kwargs=kwargs,
-                        target=factory_var,
-                        call_site=CallSite(
-                            statement=site_stmt,
-                            scope_name=self._get_current_scope_label(),
-                            index=index * 2,
-                        ),
-                    )
-                )
-                decorator_var = factory_var
-            tag = "decorated" if call is not None else "bare_decorated"
-            result_var = self._make_variable(
-                f"${owner_name}_{tag}@{stable_token(site_stmt)}_{index}"
-            )
+            dec_var = self._operand_var(dec_op, constraints, site_instr, f"dec{index}")
+            result_var = self._make_variable(f"${owner_name}_bare_decorated@{tok}_{index}")
             constraints.append(
                 CallConstraint(
-                    callee=decorator_var,
+                    callee=dec_var,
                     args=(current_var,),
                     kwargs=(),
                     target=result_var,
                     call_site=CallSite(
-                        statement=site_stmt,
-                        scope_name=self._get_current_scope_label(),
-                        index=index * 2 + 1,
+                        statement=call_stmt, scope_name=scope_label, index=index * 2 + 1
                     ),
                 )
             )
-            current_var = result_var
+            if chain_result:
+                current_var = result_var
         return current_var
 
-    def _decorator_callee(
-        self, expr, owner_name: str, index: int, constraints: List["Constraint"], depth: int = 0
-    ) -> "Variable":
-        """Resolve the callable part of a decorator expression."""
-        if isinstance(expr, ast.Name):
-            return self._make_variable(expr.id)
-        suffix = f"_{depth}" if depth else ""
-        target = self._make_variable(f"$decorator_factory_{owner_name}_{index}{suffix}")
-        if isinstance(expr, ast.Attribute):
-            obj_var = self._decorator_callee(
-                expr.value, owner_name, index, constraints, depth=depth + 1
-            )
-            constraints.append(LoadConstraint(base=obj_var, field=attr(expr.attr), target=target))
-        return target
+    def _translate_make_class(self, instr: MakeClass) -> List[Constraint]:
+        constraints: List[Constraint] = []
+        sub_graph = self._subscope_graphs.get(instr.scope_qualname)
+        if sub_graph is None:
+            return constraints
 
-    def _decorator_argument(
-        self,
-        expr,
-        owner_name: str,
-        index: int,
-        position: int,
-        constraints: List["Constraint"],
-        depth: int = 0,
-        *,
-        site_stmt=None,
-    ) -> "Variable":
-        """Resolve one decorator-factory argument."""
-        if isinstance(expr, ast.Name):
-            return self._make_variable(expr.id)
-        suffix = f"_{depth}" if depth else ""
-        stmt_tok = f"@{stable_token(site_stmt)}" if site_stmt is not None else ""
-        name = f"$decorator_arg_{owner_name}{stmt_tok}_{index}_{position}{suffix}"
-        var = self._make_variable(name)
-        if isinstance(expr, ast.Constant):
-            const_alloc = AllocSite.constant(
-                expr.value,
-                token=name,
-                site=site_stmt if site_stmt is not None else self._current_scope,
-            )
-            constraints.append(AllocConstraint(target=var, alloc_site=const_alloc))
-        elif isinstance(expr, ast.Attribute):
-            obj_var = self._decorator_argument(
-                expr.value,
-                owner_name,
-                index,
-                position,
-                constraints,
-                depth=depth + 1,
-                site_stmt=site_stmt,
-            )
-            constraints.append(LoadConstraint(base=obj_var, field=attr(expr.attr), target=var))
-        elif isinstance(expr, ast.Call):
-            callee_var = self._decorator_argument(
-                expr.func,
-                owner_name,
-                index,
-                position,
-                constraints,
-                depth=depth + 1,
-                site_stmt=site_stmt,
-            )
-            sub_args = tuple(
-                self._decorator_argument(
-                    arg,
-                    owner_name,
-                    index,
-                    position * 16 + sub_i + 1,
-                    constraints,
-                    depth=depth + 1,
-                    site_stmt=site_stmt,
-                )
-                for sub_i, arg in enumerate(expr.args)
-            )
-            sub_kwargs = tuple(
-                (
-                    kw.arg,
-                    self._decorator_argument(
-                        kw.value,
-                        owner_name,
-                        index,
-                        position * 16 + len(expr.args) + kw_i + 1,
-                        constraints,
-                        depth=depth + 1,
-                        site_stmt=site_stmt,
-                    ),
-                )
-                for kw_i, kw in enumerate(expr.keywords)
-            )
-            call_stmt = site_stmt if site_stmt is not None else self._current_scope
-            constraints.append(
-                CallConstraint(
-                    callee=callee_var,
-                    args=sub_args,
-                    kwargs=sub_kwargs,
-                    target=var,
-                    call_site=CallSite(
-                        statement=call_stmt,
-                        scope_name=self._get_current_scope_label(),
-                        index=100 + index * 32 + position * 4 + depth,
-                    ),
-                )
-            )
-        elif isinstance(expr, (ast.List, ast.Tuple)):
-            alloc_kind = AllocKind.LIST if isinstance(expr, ast.List) else AllocKind.TUPLE
-            constraints.append(
-                AllocConstraint(
-                    target=var,
-                    alloc_site=AllocSite.synthetic(
-                        alloc_kind,
-                        ("decorator-seq", name),
-                        site=site_stmt if site_stmt is not None else self._current_scope,
-                        literal_length=len(expr.elts),
-                        positions_complete=True,
-                    ),
-                )
-            )
-            for elt_i, elt in enumerate(expr.elts):
-                elt_var = self._decorator_argument(
-                    elt,
-                    owner_name,
-                    index,
-                    position * 16 + elt_i + 1,
-                    constraints,
-                    depth=depth + 1,
-                    site_stmt=site_stmt,
-                )
-                constraints.append(StoreConstraint(base=var, field=key(elt_i), source=elt_var))
-                constraints.append(StoreConstraint(base=var, field=elem(), source=elt_var))
-        return var
+        target_var = self._var_from_reg(instr.target)
+        self._register_local_var(target_var)
+        tok = stable_token(sub_graph)
 
-    def _is_dataclass_decorator(self, expr: ast.expr) -> bool:
-        """Recognize the class-preserving ``dataclasses.dataclass`` decorator."""
-        if isinstance(expr, ast.Call):
-            expr = expr.func
-        if isinstance(expr, ast.Name):
-            return (
-                expr.id == "dataclass"
-                or self._import_aliases.get(expr.id) == "dataclasses.dataclass"
-            )
-        if isinstance(expr, ast.Attribute):
-            return expr.attr == "dataclass"
-        return False
-
-    def _translate_class_def(self, ir_cls: IRClass) -> Tuple[Variable, List["Constraint"]]:
-        """Translate class definition: allocate class object and bind methods."""
-        constraints = []
-
-        # A class statement binds its name in the surrounding lexical scope.
-        # Register it before resolving the class variable so nested classes use
-        # local/cell bindings rather than being forced into module globals.
-        self._register_local_var(ir_cls.name)
-
-        base_variables = []
-        for base in ir_cls.get_bases():
-            if isinstance(base, ast.Name):
-                base_variables.append(self._make_variable(base.id))
-            elif isinstance(base, ast.Starred):
-                if isinstance(base.value, ast.Name):
-                    elem_var = self._make_variable(
-                        f"$class_base_elem@{stable_token(ir_cls)}@{len(base_variables)}"
-                    )
-                    constraints.append(
-                        LoadConstraint(
-                            base=self._make_variable(base.value.id),
-                            field=elem(),
-                            target=elem_var,
-                        )
-                    )
-                    base_variables.append(elem_var)
+        base_variables: List[Variable] = []
+        for idx, (base_op, is_starred) in enumerate(instr.bases):
+            if not is_starred:
+                base_variables.append(self._operand_var(base_op, constraints, instr, f"base{idx}"))
+            else:
+                src_var = self._operand_var(base_op, constraints, instr, f"base_star{idx}")
+                elem_var = self._make_variable(f"$class_base_elem@{tok}@{len(base_variables)}")
+                constraints.append(LoadConstraint(base=src_var, field=elem(), target=elem_var))
+                base_variables.append(elem_var)
                 constraints.append(
                     SemanticGapConstraint(
                         kind="starred_class_base",
-                        message=("starred class base was not expanded: " f"{ast.unparse(base)}"),
+                        message=f"starred class base in {sub_graph.qualname} was not expanded",
                     )
                 )
-        self._class_base_variables[ir_cls] = tuple(base_variables)
+        self._class_base_variables[sub_graph] = tuple(base_variables)
 
-        metaclass_variables = []
-        class_keyword_variables = []
-        for keyword in ir_cls.keywords:
-            if isinstance(keyword.value, ast.Name):
-                keyword_var = self._make_variable(keyword.value.id)
-            elif isinstance(keyword.value, ast.Constant):
-                keyword_name = f"$class_keyword@{stable_token(ir_cls)}@{keyword.arg}"
-                keyword_var = self._make_variable(keyword_name)
-                constraints.append(
-                    AllocConstraint(
-                        target=keyword_var,
-                        alloc_site=AllocSite.constant(
-                            keyword.value.value, token=keyword_name, site=ir_cls
-                        ),
-                    )
-                )
+        metaclass_variables: List[Variable] = []
+        class_keyword_variables: List[Tuple[Optional[str], Variable]] = []
+        for idx, (kw_name, kw_op) in enumerate(instr.keywords):
+            kw_var = self._operand_var(kw_op, constraints, instr, f"kw{idx}")
+            if kw_name == "metaclass":
+                metaclass_variables.append(kw_var)
             else:
-                continue
-            if keyword.arg == "metaclass":
-                metaclass_variables.append(keyword_var)
-            else:
-                class_keyword_variables.append((keyword.arg, keyword_var))
-        self._class_metaclass_variables[ir_cls] = tuple(metaclass_variables)
-        self._class_keyword_variables[ir_cls] = tuple(class_keyword_variables)
+                class_keyword_variables.append((kw_name, kw_var))
+        self._class_metaclass_variables[sub_graph] = tuple(metaclass_variables)
+        self._class_keyword_variables[sub_graph] = tuple(class_keyword_variables)
 
-        class_alloc = AllocSite.from_ir_node(ir_cls, AllocKind.CLASS)
-        class_var = self._make_variable(ir_cls.name, for_store=True)
-        raw_class_var = self._make_variable(f"$class_result@{stable_token(ir_cls)}")
+        class_alloc = AllocSite.from_ir_node(sub_graph, AllocKind.CLASS)
+        raw_class_var = self._make_variable(f"$class_result@{stable_token(instr)}")
         constraints.append(AllocConstraint(target=raw_class_var, alloc_site=class_alloc))
+        constraints.extend(self._class_annotations(sub_graph, raw_class_var))
 
-        # ``@dataclass`` is a class-preserving decorator.  The stub models it
-        # with a conditional return (``wrap(cls) if cls is not None else wrap``),
-        # and the flow-insensitive IR merges both branches.  The class binding
-        # therefore also acquired the ``wrap`` function, so ``D(a)`` could call
-        # ``wrap`` and leak constructor arguments into the class-call result.
-        # Run the decorator for its side effects on the class object, but keep
-        # the original class as the bound value.
-        decorators = list(ir_cls.decorator_list)
-        dataclass_decorators = [d for d in decorators if self._is_dataclass_decorator(d)]
-        other_decorators = [d for d in decorators if d not in dataclass_decorators]
+        if instr.type_param_values:
+            constraints.extend(
+                self._emit_type_params_attr(
+                    instr.type_param_values,
+                    raw_class_var,
+                    instr,
+                    f"$class_type_params@{stable_token(instr)}",
+                    "class-type-params",
+                )
+            )
+
+        dc_mask = sub_graph.class_meta.dataclass_decorator_mask if sub_graph.class_meta else ()
+        dataclass_decorators: List[Operand] = []
+        other_decorators: List[Operand] = []
+        for idx, dec_op in enumerate(instr.decorators):
+            if idx < len(dc_mask) and dc_mask[idx]:
+                dataclass_decorators.append(dec_op)
+            else:
+                other_decorators.append(dec_op)
+
         current_var = raw_class_var
-        constraints.extend(self._class_annotations(ir_cls, raw_class_var))
-        for dc_idx, decorator in enumerate(dataclass_decorators):
+        for dc_idx, dec_op in enumerate(dataclass_decorators):
             self._apply_decorators(
-                [decorator],
+                [dec_op],
                 current_var,
-                ir_cls.name,
-                ir_cls,
+                sub_graph.name,
+                instr,
                 constraints,
-                skip_descriptors=False,
+                chain_result=False,
                 index_offset=len(other_decorators) + dc_idx,
+                site_node=sub_graph,
             )
         current_var = self._apply_decorators(
             other_decorators,
             current_var,
-            ir_cls.name,
-            ir_cls,
+            sub_graph.name,
+            instr,
             constraints,
-            skip_descriptors=False,
+            chain_result=True,
+            site_node=sub_graph,
         )
-        constraints.append(CopyConstraint(source=current_var, target=class_var))
+        constraints.append(CopyConstraint(source=current_var, target=target_var))
+        self._record_class_member_var(target_var)
+        return constraints
 
-        # TODO [CRITICAL] the method of treating inheritances is totally wrong, we should use the class hierarchy manager to handle this.
-        """
-        for base_name in ir_cls.get_bases():
-            if not isinstance(base_name, ast.Name):
-                continue # TODO resolve the base name in detail
-            
-            base_var = self._make_variable(base_name.id)
-            constraints.append(StoreConstraint(
-                base=class_var,
-                field=attr("__bases__"),
-                source=base_var
-            ))
-        """
-
-        # for fields of class, we need to store the value to the class
-        if (
-            isinstance(self._current_scope, IRClass) and not class_var.is_temporary
-        ):  # only store the field if it is not a temporary variable
-            self.used_variables.append(class_var)
-
-        return class_var, constraints
-
-    def _enclosing_module(self) -> Optional["IRModule"]:
-        """Return the module containing the scope currently being translated."""
-        scope = self._current_scope
-        seen = set()
-        while scope is not None and not isinstance(scope, IRModule):
+    def _enclosing_module(self) -> Optional[object]:
+        scope: Optional[object] = (
+            self._current_scope if self._current_scope is not None else self._current_graph
+        )
+        seen: Set[object] = set()
+        while scope is not None:
+            g = self._get_canonical_graph(scope)
+            if g is not None and g.lexical.kind == "module":
+                if not isinstance(scope, IRScopeGraph):
+                    return scope
+                if self._current_module is not None:
+                    cur_g = self._get_canonical_graph(self._current_module)
+                    if cur_g is g or getattr(self._current_module, "qualname", None) == g.qualname:
+                        return self._current_module
+                return scope
             if scope in seen:
                 return None
             seen.add(scope)
-            scope = getattr(self.scope_manager, "father", {}).get(scope)
-        return scope
+            parent = self._parent_of_scope(scope)
+            if parent is None and scope is self._current_scope and self._current_graph is not None:
+                parent = self._subscope_parents.get(self._current_graph)
+            scope = parent
+        return self._current_module
 
     def _collect_star_export_names(
-        self, module_ir: "IRModule", visited: Optional[Set["IRModule"]] = None
+        self, module_ir: object, visited: Optional[Set[object]] = None
     ) -> Set[str]:
-        """Collect public export names from ``module_ir`` including transitive ``*`` re-exports."""
         if visited is None:
             visited = set()
         if module_ir in visited:
             return set()
         visited.add(module_ir)
         exported: Set[str] = set()
-        graph = self.scope_manager.get_module_graph() if self.scope_manager is not None else None
-        for statement in self.scope_manager.get_ir(module_ir, "ir") or ():
-            if isinstance(statement, (IRClass, IRFunc)):
-                exported.add(statement.name)
-            elif isinstance(statement, IRImport):
-                if getattr(statement, "name", None) == "*":
-                    if graph is not None:
-                        sub_mod = graph.get_succ_module(module_ir, statement)
-                        if sub_mod is not None:
-                            exported.update(self._collect_star_export_names(sub_mod, visited))
-                else:
-                    exported.update(name for name in statement.get_stores() if name and name != "*")
-            else:
-                exported.update(statement.get_stores())
+        mod_graph = self._get_canonical_graph(module_ir)
+        mod_graph_mgr = (
+            self.scope_manager.get_module_graph() if self.scope_manager is not None else None
+        )
+        if mod_graph is not None:
+            exported.update(mod_graph.lexical.definitely_declared_names)
+            exported.update(mod_graph.lexical.locals)
+            for _, ins in mod_graph.iter_instrs():
+                if isinstance(ins, ImportModule) and ins.is_star and mod_graph_mgr is not None:
+                    sub_mod = mod_graph_mgr.get_succ_module(module_ir, ins)
+                    if sub_mod is not None:
+                        exported.update(self._collect_star_export_names(sub_mod, visited))
         return {
             name for name in exported if name and name.isidentifier() and not name.startswith("_")
         }
 
-    def _translate_import(self, stmt: IRImport) -> List["Constraint"]:
-        """Translate import statement with transitive analysis."""
-        constraints = []
-        import_node = stmt.stmt
-        if isinstance(import_node, ast.ImportFrom):
-            prefix = import_node.module or ""
-            for alias in import_node.names:
-                local = alias.asname or alias.name
-                self._import_aliases[local] = f"{prefix}.{alias.name}".lstrip(".")
-        elif isinstance(import_node, ast.Import):
-            for alias in import_node.names:
-                local = alias.asname or alias.name.split(".", 1)[0]
-                self._import_aliases[local] = alias.name
-
-        # Import resolution always happens in the namespace of the containing
-        # module, even when the statement itself appears inside a function or
-        # class body.
-        module_scope = self._enclosing_module() or self._current_scope
-        module_ir = self.scope_manager.get_module_graph().get_succ_module(module_scope, stmt)
-        if module_ir is None:
-            # Preserve the import's canonical identity even when source is not
-            # available. Anonymous UNKNOWN objects make external APIs vanish
-            # after aliases and field loads.
-            alloc_site = AllocSite.from_ir_node(stmt, AllocKind.NATIVE)
+    def _translate_import(self, instr: ImportModule) -> List[Constraint]:
+        constraints: List[Constraint] = []
+        is_from_import = instr.module is not None or instr.level > 0
+        if is_from_import:
+            prefix = instr.module or ""
+            for imp_name, asname in instr.names:
+                local = asname or imp_name
+                self._import_aliases[local] = f"{prefix}.{imp_name}".lstrip(".")
         else:
-            alloc_site = AllocSite.from_ir_node(stmt, AllocKind.MODULE)
+            for imp_name, asname in instr.names:
+                local = asname or imp_name.split(".", 1)[0]
+                self._import_aliases[local] = imp_name
 
-        if isinstance(stmt.stmt, ast.ImportFrom) and stmt.name == "*":
-            module_var = self._make_variable(f"$import_module@{stable_token(stmt)}")
+        module_scope = self._enclosing_module() or self._current_scope
+        module_ir = self.scope_manager.get_module_graph().get_succ_module(module_scope, instr)
+        alloc_site = AllocSite.from_ir_node(
+            instr, AllocKind.NATIVE if module_ir is None else AllocKind.MODULE
+        )
+
+        if is_from_import and (instr.is_star or instr.name == "*"):
+            module_var = self._make_variable(f"$import_module@{stable_token(instr)}")
             constraints.append(AllocConstraint(target=module_var, alloc_site=alloc_site))
             if module_ir is None:
                 constraints.append(
@@ -812,70 +463,40 @@ class _DefinitionsTranslationMixin:
                         kind="import_star",
                         message=(
                             "star import from an unresolved module was not expanded: "
-                            f"{stmt.module or ''}"
+                            f"{instr.module or ''}"
                         ),
                     )
                 )
             else:
-                exported = self._collect_star_export_names(module_ir)
-                for exported_name in sorted(exported):
+                for exported_name in sorted(self._collect_star_export_names(module_ir)):
                     local_var = self._make_variable(exported_name, for_store=True)
                     constraints.append(
-                        LoadConstraint(
-                            base=module_var,
-                            field=attr(exported_name),
-                            target=local_var,
-                        )
+                        LoadConstraint(base=module_var, field=attr(exported_name), target=local_var)
                     )
             return constraints
 
-        # ``from pkg import submodule`` and ``from . import views`` resolve to
-        # the submodule itself.  Binding that module directly avoids looking
-        # up an attribute that only exists as a file on disk.
-        if (
+        if instr.target is None:
+            return constraints
+        target_var = self._var_from_reg(instr.target)
+        self._register_local_var(target_var)
+        self._record_class_member_var(target_var)
+
+        is_submodule_direct = (
             module_ir is not None
-            and isinstance(stmt.stmt, ast.ImportFrom)
-            and stmt.name
-            and module_ir.get_qualname() != (stmt.module or "")
-            and module_ir.get_qualname().rsplit(".", 1)[-1] == stmt.name
-        ):
-            local_var = self._make_variable(stmt.asname or stmt.name, for_store=True)
-            constraints.append(AllocConstraint(target=local_var, alloc_site=alloc_site))
-            if (
-                isinstance(self._current_scope, IRClass) and not local_var.is_temporary
-            ):  # only store the field to the class if it is not a temporary variable
-                self.used_variables.append(local_var)
+            and is_from_import
+            and bool(instr.name)
+            and module_ir.get_qualname() != (instr.module or "")
+            and module_ir.get_qualname().rsplit(".", 1)[-1] == instr.name
+        )
+        if not is_from_import or is_submodule_direct:
+            constraints.append(AllocConstraint(target=target_var, alloc_site=alloc_site))
             return constraints
 
-        # allocate the module variable
-        if stmt.module is None:
-            if stmt.asname is None:
-                local_var = self._make_variable(stmt.name, for_store=True)
-            else:
-                local_var = self._make_variable(stmt.asname, for_store=True)
-            constraints.append(AllocConstraint(target=local_var, alloc_site=alloc_site))
-        elif stmt.asname is None:
-            module_name = stmt.module or ""
-            # Always use a synthetic temporary base variable so ``from mod import x``
-            # never reads or mutates a user/global variable named ``mod``.
-            module_var = self._make_variable(f"$import_module@{stable_token(stmt)}")
-            constraints.append(AllocConstraint(target=module_var, alloc_site=alloc_site))
-            local_var = self._make_variable(stmt.name, for_store=True)
-            constraints.append(
-                LoadConstraint(base=module_var, field=attr(stmt.name), target=local_var)
-            )
-        else:
-            module_var = self._make_variable(f"$import_module@{stable_token(stmt)}")
-            constraints.append(AllocConstraint(target=module_var, alloc_site=alloc_site))
-            local_var = self._make_variable(stmt.asname, for_store=True)
-            constraints.append(
-                LoadConstraint(base=module_var, field=attr(stmt.name), target=local_var)
-            )
-
-        # for fields of class, we need to store the value to the class
-        if (
-            isinstance(self._current_scope, IRClass) and not local_var.is_temporary
-        ):  # only store the field to the class if it is not a temporary variable
-            self.used_variables.append(local_var)
-
+        module_var = self._make_variable(f"$import_module@{stable_token(instr)}")
+        constraints.extend(
+            [
+                AllocConstraint(target=module_var, alloc_site=alloc_site),
+                LoadConstraint(base=module_var, field=attr(instr.name), target=target_var),
+            ]
+        )
         return constraints

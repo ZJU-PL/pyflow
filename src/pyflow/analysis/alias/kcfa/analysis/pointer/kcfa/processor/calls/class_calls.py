@@ -7,6 +7,12 @@ import logging
 from itertools import product
 from typing import Any, Optional, TYPE_CHECKING
 
+from pyflow.analysis.alias.kcfa.ir.canonical import (
+    ConstOperand,
+    IRScopeGraph,
+    Reg,
+    StorageKind,
+)
 from pyflow.analysis.alias.kcfa.ir.ir_statements import IRAssign, IRClass, IRFunc
 
 from ...builtin_types import BUILTIN_EXCEPTION_NAMES
@@ -600,6 +606,21 @@ class _ClassCallsMixin:
         default_var = solver.variable_factory.make_variable(default_var_name)
         default_ctx_var = solver.state.get_variable(def_scope, def_context, default_var)
 
+        if isinstance(default_expr, ConstOperand):
+            alloc_site = self._make_default_alloc_site(
+                func_ir=func_ir,
+                param_name=param_name,
+                default_index=default_index,
+                kind=AllocKind.CONSTANT,
+                value=default_expr.value,
+            )
+            solver.add_constraint(
+                def_scope,
+                def_context,
+                AllocConstraint(target=default_var, alloc_site=alloc_site),
+            )
+            return default_ctx_var
+
         if isinstance(default_expr, ast.Constant):
             alloc_site = self._make_default_alloc_site(
                 func_ir=func_ir,
@@ -633,6 +654,43 @@ class _ClassCallsMixin:
         # scope containing the definition.  ``variable_factory.make_variable``
         # defaults to LOCAL, which silently pointed at ``[local]name`` in a
         # module scope while the module binding was ``[global]name``.
+        if isinstance(default_expr, Reg):
+            is_temp = default_expr.storage is StorageKind.TEMPORARY or default_expr.name.startswith(
+                "$"
+            )
+            target_scope = eval_scope if is_temp else def_scope
+            target_context = eval_context if is_temp else def_context
+            def_stmt = getattr(target_scope, "stmt", None)
+            is_module_scope = (
+                getattr(getattr(def_stmt, "lexical", None), "kind", None) == "module"
+                or def_scope.kind == "module"
+            )
+            ssa_ver = None
+            if default_expr.storage is StorageKind.TEMPORARY:
+                vkind = VariableKind.TEMPORARY
+            elif default_expr.storage is StorageKind.GLOBAL_SLOT:
+                vkind = VariableKind.GLOBAL
+            elif default_expr.storage is StorageKind.LOCAL_SSA:
+                vkind = VariableKind.GLOBAL if is_module_scope else VariableKind.LOCAL
+                if getattr(solver.config, "flow_sensitive_ssa", True):
+                    ssa_ver = default_expr.version
+            elif default_expr.storage in (StorageKind.PARAM, StorageKind.CLASS_SLOT):
+                vkind = VariableKind.LOCAL
+            else:
+                vkind = self._default_variable_kind(target_scope, default_expr.name)
+            source_var = solver.variable_factory.make_variable(
+                default_expr.name, vkind, ssa_version=ssa_ver
+            )
+            source_ctx = solver.state.get_variable(target_scope, target_context, source_var)
+            solver.state._add_var_points_flow(source_ctx, default_ctx_var)
+            if not is_temp and class_scope is not None:
+                cls_var = solver.variable_factory.make_variable(
+                    default_expr.name, VariableKind.LOCAL
+                )
+                cls_ctx = solver.state.get_variable(class_scope, class_scope.context, cls_var)
+                solver.state._add_var_points_flow(cls_ctx, default_ctx_var)
+            return default_ctx_var
+
         if isinstance(default_expr, ast.Name):
             target_scope = eval_scope if default_expr.id.startswith("$") else def_scope
             target_context = eval_context if default_expr.id.startswith("$") else def_context
@@ -690,8 +748,8 @@ class _ClassCallsMixin:
 
         if name.startswith("$"):
             return VariableKind.TEMPORARY
-        return (
-            VariableKind.GLOBAL
-            if isinstance(getattr(def_scope, "stmt", None), IRModule)
-            else VariableKind.LOCAL
+        stmt = getattr(def_scope, "stmt", None)
+        is_mod = isinstance(stmt, IRModule) or (
+            isinstance(stmt, IRScopeGraph) and stmt.lexical.kind == "module"
         )
+        return VariableKind.GLOBAL if is_mod else VariableKind.LOCAL

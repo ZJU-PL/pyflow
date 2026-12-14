@@ -24,6 +24,7 @@ from ..type_ref import TypeRef
 from ..unknown_tracker import UnknownKind
 from ..variable import Variable, VariableKind
 from ..builtin_types import BUILTIN_EXCEPTION_NAMES
+from pyflow.analysis.alias.kcfa.ir.canonical import AllocSequence, ContainerKind
 from pyflow.analysis.alias.kcfa.ir.ir_statements import IRAssign
 
 if TYPE_CHECKING:
@@ -361,7 +362,19 @@ class BaseResolutionProcessor(Processor):
 
     @staticmethod
     def _literal_tuple_length(result_obj: TupleObject) -> Optional[int]:
-        statement = result_obj.alloc_site.stmt
+        site = result_obj.alloc_site
+        if getattr(site, "positions_complete", None) is False:
+            return None
+        lit_len = getattr(site, "literal_length", None)
+        if lit_len is not None:
+            return lit_len
+        statement = getattr(site, "stmt", None)
+        if (
+            isinstance(statement, AllocSequence)
+            and statement.kind is ContainerKind.TUPLE
+            and not any(starred for _, starred in statement.elements)
+        ):
+            return len(statement.elements)
         if not isinstance(statement, IRAssign):
             return None
         value = statement.get_rval()

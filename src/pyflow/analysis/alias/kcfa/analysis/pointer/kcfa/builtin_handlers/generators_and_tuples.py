@@ -40,6 +40,7 @@ from ..processor.calls.frame_channels import (
 )
 from ..stable_key import stable_token
 from ..variable import Variable, VariableKind
+from pyflow.analysis.alias.kcfa.ir.canonical import AllocSequence, ConstOperand, ContainerKind
 from pyflow.analysis.alias.kcfa.ir.ir_statements import IRCall
 
 if TYPE_CHECKING:
@@ -99,25 +100,50 @@ class _GeneratorAndTupleBuiltinsMixin:
                 if names:
                     results.append(names)
                 continue
-            stmt = getattr(getattr(obj, "alloc_site", None), "stmt", None)
-            rval = stmt.get_rval() if hasattr(stmt, "get_rval") else None
-            if not isinstance(rval, (ast.List, ast.Tuple)):
+            site = getattr(obj, "alloc_site", None)
+            stmt = getattr(site, "stmt", None)
+            elem_count: int | None = None
+            if (
+                isinstance(stmt, AllocSequence)
+                and stmt.kind in (ContainerKind.LIST, ContainerKind.TUPLE)
+                and not any(starred for _, starred in stmt.elements)
+            ):
+                elem_count = len(stmt.elements)
+                direct_names = [
+                    op.value
+                    for op, _ in stmt.elements
+                    if isinstance(op, ConstOperand) and isinstance(op.value, str)
+                ]
+                if len(direct_names) == elem_count and direct_names:
+                    results.append(direct_names)
+                    continue
+            else:
+                rval = stmt.get_rval() if hasattr(stmt, "get_rval") else None
+                if isinstance(rval, (ast.List, ast.Tuple)):
+                    elem_count = len(rval.elts)
+                    names = [
+                        element.value
+                        for element in rval.elts
+                        if isinstance(element, ast.Constant) and isinstance(element.value, str)
+                    ]
+                    if len(names) == elem_count and names:
+                        results.append(names)
+                        continue
+                elif (
+                    isinstance(obj, (ListObject, TupleObject))
+                    and getattr(site, "positions_complete", None) is not False
+                    and getattr(site, "literal_length", None) is not None
+                ):
+                    elem_count = site.literal_length
+            if not elem_count:
                 continue
-            names = [
-                element.value
-                for element in rval.elts
-                if isinstance(element, ast.Constant) and isinstance(element.value, str)
-            ]
-            if len(names) == len(rval.elts) and names:
-                results.append(names)
-                continue
-            # Three-address lowering replaces string literals with constant
-            # temporaries; recover the ordered names from the precise key(i)
-            # cells and return those cells so callers can react when populated.
+            # Lowering materializes element string constants through indexed container
+            # fields; recover the ordered names from the precise key(i) cells and
+            # watch those cells so callers react once populated.
             scope_obj = self.state.get_internal_scope(obj) or scope
             ordered: List[str] = []
             complete = True
-            for index in range(len(rval.elts)):
+            for index in range(elem_count):
                 field_ctx = self.state.raw_field(scope_obj, obj.context, obj, key(index))
                 watch_cells.append(field_ctx)
                 values = sorted(
@@ -131,7 +157,7 @@ class _GeneratorAndTupleBuiltinsMixin:
                     complete = False
                     continue
                 ordered.append(values[0])
-            if complete and len(ordered) == len(rval.elts) and ordered:
+            if complete and len(ordered) == elem_count and ordered:
                 results.append(ordered)
         return results, watch_cells
 
@@ -233,15 +259,25 @@ class _GeneratorAndTupleBuiltinsMixin:
                     for def_obj in self.state.get_points_to(defaults_ctx):
                         if isinstance(def_obj, ConstantObject) and def_obj.value is None:
                             continue
-                        stmt = getattr(getattr(def_obj, "alloc_site", None), "stmt", None)
-                        rval = stmt.get_rval() if hasattr(stmt, "get_rval") else None
-                        if (
-                            isinstance(def_obj, (ListObject, TupleObject))
-                            and isinstance(rval, (ast.List, ast.Tuple))
-                            and not any(isinstance(el, ast.Starred) for el in rval.elts)
-                            and len(rval.elts) <= len(names)
-                        ):
-                            dlen = len(rval.elts)
+                        site = getattr(def_obj, "alloc_site", None)
+                        stmt = getattr(site, "stmt", None)
+                        dlen: int | None = None
+                        if isinstance(def_obj, (ListObject, TupleObject)):
+                            if (
+                                isinstance(stmt, AllocSequence)
+                                and stmt.kind in (ContainerKind.LIST, ContainerKind.TUPLE)
+                                and not any(starred for _, starred in stmt.elements)
+                            ):
+                                dlen = len(stmt.elements)
+                            elif getattr(site, "positions_complete", None) is True:
+                                dlen = getattr(site, "literal_length", None)
+                            else:
+                                rval = stmt.get_rval() if hasattr(stmt, "get_rval") else None
+                                if isinstance(rval, (ast.List, ast.Tuple)) and not any(
+                                    isinstance(el, ast.Starred) for el in rval.elts
+                                ):
+                                    dlen = len(rval.elts)
+                        if dlen is not None and dlen <= len(names):
                             offset = len(names) - dlen
                             def_scope = self.state.get_internal_scope(def_obj) or scope
                             for i in range(dlen):
@@ -350,13 +386,25 @@ class _GeneratorAndTupleBuiltinsMixin:
                 if obj in wired_objs:
                     continue
                 wired_objs.add(obj)
-                stmt = getattr(getattr(obj, "alloc_site", None), "stmt", None)
-                rval = stmt.get_rval() if hasattr(stmt, "get_rval") else None
-                if isinstance(obj, (ListObject, TupleObject)) and isinstance(
-                    rval, (ast.List, ast.Tuple)
-                ):
+                site = getattr(obj, "alloc_site", None)
+                stmt = getattr(site, "stmt", None)
+                elem_count: int | None = None
+                if isinstance(obj, (ListObject, TupleObject)):
+                    if (
+                        isinstance(stmt, AllocSequence)
+                        and stmt.kind in (ContainerKind.LIST, ContainerKind.TUPLE)
+                        and not any(starred for _, starred in stmt.elements)
+                    ):
+                        elem_count = len(stmt.elements)
+                    elif getattr(site, "positions_complete", None) is not False:
+                        elem_count = getattr(site, "literal_length", None)
+                    if elem_count is None:
+                        rval = stmt.get_rval() if hasattr(stmt, "get_rval") else None
+                        if isinstance(rval, (ast.List, ast.Tuple)):
+                            elem_count = len(rval.elts)
+                if elem_count is not None:
                     scope_obj = self.state.get_internal_scope(obj) or scope
-                    for index in range(len(rval.elts)):
+                    for index in range(elem_count):
                         src_key = self.state.raw_field(scope_obj, obj.context, obj, key(index))
                         dst_key = self.state.get_field(scope, context, tuple_obj, key(index))
                         self.state._add_var_points_flow(src_key, dst_key)

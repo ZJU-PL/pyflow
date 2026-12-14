@@ -6,6 +6,7 @@ import logging
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, TYPE_CHECKING
 
+from pyflow.analysis.alias.kcfa.ir.canonical import IRScopeGraph
 from pyflow.analysis.alias.kcfa.ir.ir_statements import IRFunc
 
 from .frame_channels import AWAIT_RESULT_FIELD, is_suspendable_object
@@ -642,7 +643,7 @@ class _SpecialCallsMixin:
             func_ir = None
             if isinstance(dep_obj, (FunctionObject, MethodObject)):
                 stmt = getattr(dep_obj.alloc_site, "stmt", None)
-                if isinstance(stmt, IRFunc):
+                if isinstance(stmt, (IRFunc, IRScopeGraph)):
                     func_ir = stmt
             if func_ir is None or not hasattr(func_ir, "args"):
                 return (), ()
@@ -769,7 +770,7 @@ class _SpecialCallsMixin:
     ) -> bool:
         """Await coroutine arguments passed to bundled ``asyncio.run`` / loop runners."""
         func_ir = getattr(func_obj.alloc_site, "stmt", None)
-        if not isinstance(func_ir, IRFunc):
+        if not isinstance(func_ir, (IRFunc, IRScopeGraph)):
             return False
         if func_ir.get_qualname() not in self._ASYNCIO_RUN_QUALNAMES:
             return False
@@ -808,7 +809,7 @@ class _SpecialCallsMixin:
         one thread's ``args``/``kwargs`` onto every other thread's ``target``.
         """
         func_ir = getattr(method_obj.alloc_site, "stmt", None)
-        if not isinstance(func_ir, IRFunc):
+        if not isinstance(func_ir, (IRFunc, IRScopeGraph)):
             return False
         if func_ir.get_qualname() != "threading.Thread.run":
             return False

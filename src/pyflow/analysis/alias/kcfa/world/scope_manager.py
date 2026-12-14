@@ -15,6 +15,7 @@ class ModuleGraph:
     preds: Dict[IRModule, List[IRModule]]
     succs: Dict[IRModule, List[IRModule]]
     succ_module_index: Dict[Tuple[IRModule, IRImport], IRModule]
+    succ_module_by_spec: Dict[Tuple[IRModule, Optional[str], str, int], IRModule]
     nodes = Set[IRModule]
 
     def __init__(self):
@@ -22,6 +23,7 @@ class ModuleGraph:
         self.succs = {}
         self.nodes = {*()}
         self.succ_module_index = {}
+        self.succ_module_by_spec = {}
 
     def add_edge(self, src: IRModule, stmt, tgt: IRModule):
         """Record that import ``stmt`` in ``src`` resolves to ``tgt``."""
@@ -36,6 +38,13 @@ class ModuleGraph:
         self.preds[tgt].append(src)
         self.succs[src].append(tgt)
         self.succ_module_index[(src, stmt)] = tgt
+        spec_key = (
+            src,
+            getattr(stmt, "module", None) or None,
+            getattr(stmt, "name", ""),
+            int(getattr(stmt, "level", 0) or 0),
+        )
+        self.succ_module_by_spec.setdefault(spec_key, tgt)
 
     def add_node(self, node: IRModule):
         """Add an isolated module node."""
@@ -57,9 +66,18 @@ class ModuleGraph:
         """Return an immutable snapshot of all registered modules."""
         return frozenset(self.nodes)
 
-    def get_succ_module(self, src: IRModule, stmt: IRImport) -> Optional[IRModule]:
+    def get_succ_module(self, src: IRModule, stmt: Any) -> Optional[IRModule]:
         """Return the module resolved for ``stmt`` in ``src``, if known."""
-        return self.succ_module_index.get((src, stmt), None)
+        found = self.succ_module_index.get((src, stmt), None)
+        if found is not None or stmt is None:
+            return found
+        spec_key = (
+            src,
+            getattr(stmt, "module", None) or None,
+            getattr(stmt, "name", ""),
+            int(getattr(stmt, "level", 0) or 0),
+        )
+        return self.succ_module_by_spec.get(spec_key, None)
 
 
 class ScopeManager:

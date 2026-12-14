@@ -18,6 +18,7 @@ from typing import (
     Union,
 )
 
+from pyflow.analysis.alias.kcfa.ir.canonical import IRScopeGraph
 from pyflow.analysis.alias.kcfa.ir.ir_statements import IRClass, IRFunc, IRImport, IRModule
 
 from ..context import AbstractContext, Ctx, Scope
@@ -520,10 +521,16 @@ class _FieldsAndVarsStateMixin:
             first_func: Optional["Scope"] = None
             while cur is not None and cur not in seen_scopes:
                 seen_scopes.add(cur)
-                if cur is scope.module or isinstance(getattr(cur, "stmt", None), IRModule):
-                    break
                 cur_stmt = getattr(cur, "stmt", None)
-                if isinstance(cur_stmt, IRFunc):
+                if (
+                    cur is scope.module
+                    or isinstance(cur_stmt, IRModule)
+                    or (isinstance(cur_stmt, IRScopeGraph) and cur_stmt.lexical.kind == "module")
+                ):
+                    break
+                if isinstance(cur_stmt, IRFunc) or (
+                    isinstance(cur_stmt, IRScopeGraph) and cur_stmt.lexical.kind == "function"
+                ):
                     if first_func is None:
                         first_func = cur
                     if var.name in cur_stmt.get_global_vars():
@@ -581,7 +588,10 @@ class _FieldsAndVarsStateMixin:
                     seen_cls_scopes = set()
                     while cur is not None and cur not in seen_cls_scopes:
                         seen_cls_scopes.add(cur)
-                        if isinstance(getattr(cur, "stmt", None), IRClass):
+                        cur_stmt = getattr(cur, "stmt", None)
+                        if isinstance(cur_stmt, IRClass) or (
+                            isinstance(cur_stmt, IRScopeGraph) and cur_stmt.lexical.kind == "class"
+                        ):
                             resolved_cls_scope = cur
                             break
                         cur_obj = getattr(cur, "obj", None)
@@ -605,10 +615,19 @@ class _FieldsAndVarsStateMixin:
                 seen_scopes = set()
                 while cur is not None and cur not in seen_scopes:
                     seen_scopes.add(cur)
-                    if cur is scope.module or isinstance(getattr(cur, "stmt", None), IRModule):
-                        break
                     cur_stmt = getattr(cur, "stmt", None)
-                    if isinstance(cur_stmt, IRFunc) and var.name in cur_stmt.get_global_vars():
+                    if (
+                        cur is scope.module
+                        or isinstance(cur_stmt, IRModule)
+                        or (
+                            isinstance(cur_stmt, IRScopeGraph) and cur_stmt.lexical.kind == "module"
+                        )
+                    ):
+                        break
+                    is_fn = isinstance(cur_stmt, IRFunc) or (
+                        isinstance(cur_stmt, IRScopeGraph) and cur_stmt.lexical.kind == "function"
+                    )
+                    if is_fn and var.name in cur_stmt.get_global_vars():
                         break
                     for candidate_kind in (
                         VariableKind.CELL,
@@ -620,9 +639,7 @@ class _FieldsAndVarsStateMixin:
                         )
                         if found is not None:
                             return found
-                    if isinstance(cur_stmt, IRFunc) and self._ir_func_binds_name(
-                        cur_stmt, var.name
-                    ):
+                    if is_fn and self._ir_func_binds_name(cur_stmt, var.name):
                         return self.get_variable(
                             cur,
                             cur.context,
@@ -681,8 +698,10 @@ class _FieldsAndVarsStateMixin:
             self.set_variable(owner_scope, owner_context, resolved_var, cvar)
         return cvar
 
-    def _ir_func_binds_name(self, func_ir: IRFunc, name: str) -> bool:
+    def _ir_func_binds_name(self, func_ir: Any, name: str) -> bool:
         """Return whether ``name`` is bound as a local/parameter in ``func_ir``."""
+        if isinstance(func_ir, IRScopeGraph):
+            return name in func_ir.lexical.locals or name in func_ir.lexical.arg_names
         if name in func_ir.get_global_vars() or name in func_ir.get_nonlocal_vars():
             return False
         if name in func_ir.get_arg_names():

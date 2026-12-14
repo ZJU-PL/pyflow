@@ -559,12 +559,20 @@ class Scope:
     _cached_hash: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self):
-        if not isinstance(self.stmt, IRScope):
+        if not isinstance(self.stmt, (IRScope, IRScopeGraph)):
             raise ValueError(f"Scope must be an IRScope, {self.stmt} got")
-        if not isinstance(self.stmt, IRModule) and self._parent is None:
+        is_module = isinstance(self.stmt, IRModule) or (
+            isinstance(self.stmt, IRScopeGraph) and self.stmt.lexical.kind == "module"
+        )
+        if not is_module and self._parent is None:
             raise ValueError("Parent is required for non-module scopes")
-        if self._module is not None and not isinstance(self._module.stmt, IRModule):
-            raise ValueError(f"Module shoud be IRModule, but got {type(self._module.stmt)}!")
+        if self._module is not None:
+            mod_stmt = self._module.stmt
+            mod_ok = isinstance(mod_stmt, IRModule) or (
+                isinstance(mod_stmt, IRScopeGraph) and mod_stmt.lexical.kind == "module"
+            )
+            if not mod_ok:
+                raise ValueError(f"Module shoud be IRModule, but got {type(mod_stmt)}!")
         object.__setattr__(self, "_cached_hash", hash((self.stmt, self.context, self.obj)))
 
     def __hash__(self) -> int:
@@ -588,10 +596,13 @@ class Scope:
         obj: "AbstractObject",
         module: "Scope",
         context: "AbstractContext",
-        stmt: IRScope,
+        stmt: Union[IRScope, IRScopeGraph],
         parent: Optional["Scope"] = None,
     ) -> "Scope":
-        if isinstance(stmt, IRModule) and parent is not None:
+        is_module = isinstance(stmt, IRModule) or (
+            isinstance(stmt, IRScopeGraph) and stmt.lexical.kind == "module"
+        )
+        if is_module and parent is not None:
             parent = None
         return cls(stmt, obj, context, parent, module)
 
@@ -639,3 +650,17 @@ class Scope:
             return "class"
         elif isinstance(self.stmt, IRModule):
             return "module"
+        elif isinstance(self.stmt, IRScopeGraph):
+            kind = self.stmt.lexical.kind
+            if kind == "function":
+                if self.stmt.is_instance_method:
+                    return "instance_method"
+                if self.stmt.is_class_method:
+                    return "class_method"
+                if self.stmt.is_static_method:
+                    return "static_method"
+                return "function"
+            if kind == "class":
+                return "class"
+            if kind == "module":
+                return "module"
