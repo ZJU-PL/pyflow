@@ -377,47 +377,43 @@ class _ReflectionBuiltinsMixin:
             arg_ctx = self.state.get_variable(scope, context, arg_var)
             target_ctx = self.state.get_variable(scope, context, call.target)
 
-            def sync_type() -> None:
-                for obj in self.state.get_points_to(arg_ctx):
-                    resolved_type = None
-                    if isinstance(obj, InstanceObject):
-                        resolved_type = obj.class_obj
-                    elif isinstance(obj, (ClassObject, BuiltinClassObject)):
-                        resolved_type = obj
-                    elif isinstance(obj, BuiltinInstanceObject):
-                        resolved_type = ObjectFactory.create_builtin_class(
-                            obj.builtin_type, context
+            def emit_type_of(obj: "AbstractObject") -> None:
+                resolved_type = None
+                if isinstance(obj, InstanceObject):
+                    resolved_type = obj.class_obj
+                elif isinstance(obj, (ClassObject, BuiltinClassObject)):
+                    resolved_type = obj
+                elif isinstance(obj, BuiltinInstanceObject):
+                    resolved_type = ObjectFactory.create_builtin_class(obj.builtin_type, context)
+                elif isinstance(obj, ListObject):
+                    resolved_type = ObjectFactory.create_builtin_class("list", context)
+                elif isinstance(obj, DictObject):
+                    resolved_type = ObjectFactory.create_builtin_class("dict", context)
+                elif isinstance(obj, TupleObject):
+                    resolved_type = ObjectFactory.create_builtin_class("tuple", context)
+                elif isinstance(obj, SetObject):
+                    resolved_type = ObjectFactory.create_builtin_class("set", context)
+                elif isinstance(obj, ConstantObject):
+                    resolved_type = ObjectFactory.create_builtin_class(
+                        type(obj.value).__name__, context
+                    )
+                elif isinstance(obj, MethodObject):
+                    resolved_type = ObjectFactory.create_builtin_class("method", context)
+                elif isinstance(obj, FunctionObject):
+                    resolved_type = ObjectFactory.create_builtin_class("function", context)
+                if resolved_type is not None:
+                    self.state._worklist.add(
+                        (
+                            scope,
+                            self.state.normal_node(target_ctx),
+                            PointsToSet.singleton(resolved_type, arena=self.state.arena),
                         )
-                    elif isinstance(obj, ListObject):
-                        resolved_type = ObjectFactory.create_builtin_class("list", context)
-                    elif isinstance(obj, DictObject):
-                        resolved_type = ObjectFactory.create_builtin_class("dict", context)
-                    elif isinstance(obj, TupleObject):
-                        resolved_type = ObjectFactory.create_builtin_class("tuple", context)
-                    elif isinstance(obj, SetObject):
-                        resolved_type = ObjectFactory.create_builtin_class("set", context)
-                    elif isinstance(obj, ConstantObject):
-                        resolved_type = ObjectFactory.create_builtin_class(
-                            type(obj.value).__name__, context
-                        )
-                    elif isinstance(obj, MethodObject):
-                        resolved_type = ObjectFactory.create_builtin_class("method", context)
-                    elif isinstance(obj, FunctionObject):
-                        resolved_type = ObjectFactory.create_builtin_class("function", context)
-                    if resolved_type is not None:
-                        self.state._worklist.add(
-                            (
-                                scope,
-                                self.state.normal_node(target_ctx),
-                                PointsToSet.singleton(resolved_type, arena=self.state.arena),
-                            )
-                        )
+                    )
 
-            self.state.dependencies.subscribe(
+            self.state.on_each_object(
                 ("builtin-type-arg", scope, context, call, arg_ctx),
-                (arg_ctx,),
-                sync_type,
-                run_initial=True,
+                arg_ctx,
+                emit_type_of,
             )
             # Keep lazy ``__class__`` read so custom metaclasses / overridden
             # ``__class__`` descriptors also contribute.
@@ -651,7 +647,7 @@ class _ReflectionBuiltinsMixin:
                 if not pending_registered:
                     pending_registered = True
                     flush_key = ("dynamic-attr-empty", op_tag, scope, context, call)
-                    solver._pending_dynamic_types.append((flush_key, lambda: emit(True)))
+                    solver.schedule_fallback(flush_key, lambda: emit(True), stratum=1)
                 return False
             const_names, has_non_const = self._resolve_attr_names(scope, context, name_var)
             added = False
@@ -1076,7 +1072,6 @@ class _ReflectionBuiltinsMixin:
         plain_keys = self.state.raw_field(scope, context, plain_dict, dict_keys())
         base_ctx = self.state.get_variable(scope, context, base_var)
 
-        watched_objs: Set[object] = set()
         wired_obj_attrs: Set[Tuple[object, str]] = set()
         emitted_key_names: Set[str] = set()
 
@@ -1113,75 +1108,66 @@ class _ReflectionBuiltinsMixin:
                     run_initial=True,
                 )
 
-        def sync_base() -> None:
-            for obj in self.state.get_points_to(base_ctx):
-                if obj in watched_objs:
-                    continue
-                watched_objs.add(obj)
-                if isinstance(obj, InstanceObject):
-                    # ``vars(inst)`` is a live view of the instance's own
-                    # ``__dict__``; writes through ``vars(inst)`` reach the
-                    # instance's attribute cells, while reads from
-                    # ``plain_dict`` expose own instance attributes only (never
-                    # class methods via MRO).
-                    view = DictViewObject(
-                        context=context,
-                        alloc_site=AllocSite(f"<dict-view:{stable_token(obj)}>", AllocKind.DICT),
-                        instance=obj,
-                    )
-                    solver.handle_new_points_to(
-                        target_ctx,
-                        scope,
-                        PointsToSet.singleton(view, arena=self.state.arena),
-                    )
-                    dyn_src = self.state.raw_field(scope, context, obj, dynamic_attr())
-                    self.state._add_var_points_flow(dyn_src, plain_elem)
-                    self.state.dependencies.subscribe(
-                        ("vars-own-attrs", scope, context, call, obj),
-                        (("object-attr-fields", obj),),
-                        lambda o=obj: sync_own_attrs(o),
-                        run_initial=True,
-                    )
-                elif isinstance(obj, ClassObject):
-                    dyn_src = self.state.raw_field(scope, context, obj, dynamic_attr())
-                    self.state._add_var_points_flow(dyn_src, plain_elem)
-                    self.state.dependencies.subscribe(
-                        ("vars-own-attrs", scope, context, call, obj),
-                        (("object-attr-fields", obj),),
-                        lambda o=obj: sync_own_attrs(o),
-                        run_initial=True,
-                    )
-                elif isinstance(obj, ModuleObject):
-                    mod_scope = self.state.get_internal_scope(obj)
-                    if mod_scope is not None:
-                        for name in sorted(solver._module_bound_names(mod_scope)):
-                            if not name or name.startswith("$"):
-                                continue
-                            mod_var = self.state.get_variable(
-                                mod_scope,
-                                mod_scope.context,
-                                Variable(name=name, kind=VariableKind.GLOBAL),
-                            )
-                            dst_key = self.state.raw_field(scope, context, plain_dict, key(name))
-                            self.state._add_var_points_flow(mod_var, dst_key)
-                            self.state._add_var_points_flow(mod_var, plain_elem)
-                            emit_key_name(name)
-                elif isinstance(obj, NativeObject):
-                    solver.handle_new_points_to(
-                        plain_elem,
-                        scope,
-                        PointsToSet.singleton(obj.child("*"), arena=self.state.arena),
-                    )
-                else:
-                    dyn_src = self.state.raw_field(scope, context, obj, dynamic_attr())
-                    self.state._add_var_points_flow(dyn_src, plain_elem)
+        def on_base_obj(obj: "AbstractObject") -> None:
+            if isinstance(obj, InstanceObject):
+                # ``vars(inst)`` is a live view of the instance's own
+                # ``__dict__``; writes through ``vars(inst)`` reach the
+                # instance's attribute cells, while reads from
+                # ``plain_dict`` expose own instance attributes only (never
+                # class methods via MRO).
+                view = DictViewObject(
+                    context=context,
+                    alloc_site=AllocSite(f"<dict-view:{stable_token(obj)}>", AllocKind.DICT),
+                    instance=obj,
+                )
+                solver.handle_new_points_to(
+                    target_ctx,
+                    scope,
+                    PointsToSet.singleton(view, arena=self.state.arena),
+                )
+                dyn_src = self.state.raw_field(scope, context, obj, dynamic_attr())
+                self.state._add_var_points_flow(dyn_src, plain_elem)
+                self.state.dependencies.subscribe(
+                    ("vars-own-attrs", scope, context, call, obj),
+                    (("object-attr-fields", obj),),
+                    lambda o=obj: sync_own_attrs(o),
+                    run_initial=True,
+                )
+            elif isinstance(obj, ClassObject):
+                dyn_src = self.state.raw_field(scope, context, obj, dynamic_attr())
+                self.state._add_var_points_flow(dyn_src, plain_elem)
+                self.state.dependencies.subscribe(
+                    ("vars-own-attrs", scope, context, call, obj),
+                    (("object-attr-fields", obj),),
+                    lambda o=obj: sync_own_attrs(o),
+                    run_initial=True,
+                )
+            elif isinstance(obj, ModuleObject):
+                mod_scope = self.state.get_internal_scope(obj)
+                if mod_scope is not None:
+                    for name in sorted(solver._module_bound_names(mod_scope)):
+                        if not name or name.startswith("$"):
+                            continue
+                        mod_var = self.state.get_variable(
+                            mod_scope,
+                            mod_scope.context,
+                            Variable(name=name, kind=VariableKind.GLOBAL),
+                        )
+                        dst_key = self.state.raw_field(scope, context, plain_dict, key(name))
+                        self.state._add_var_points_flow(mod_var, dst_key)
+                        self.state._add_var_points_flow(mod_var, plain_elem)
+                        emit_key_name(name)
+            elif isinstance(obj, NativeObject):
+                solver.handle_new_points_to(
+                    plain_elem,
+                    scope,
+                    PointsToSet.singleton(obj.child("*"), arena=self.state.arena),
+                )
+            else:
+                dyn_src = self.state.raw_field(scope, context, obj, dynamic_attr())
+                self.state._add_var_points_flow(dyn_src, plain_elem)
 
-        self.state.dependencies.subscribe(
-            ("vars-view", scope, context, call),
-            (base_ctx,),
-            sync_base,
-            run_initial=True,
-        )
+        self.state.on_each_object(("vars-view", scope, context, call), base_ctx, on_base_obj)
         return []
 
     def _handle_dir(
@@ -1375,23 +1361,17 @@ class _ReflectionBuiltinsMixin:
                 call_site=call.call_site,
                 starred=call.starred[1:] if call.starred else (),
             )
-            dispatched: Set["AbstractObject"] = set()
 
-            def sync_cls() -> None:
-                for cls_obj in self.state.get_points_to(cls_ctx):
-                    if cls_obj in dispatched:
-                        continue
-                    dispatched.add(cls_obj)
-                    if isinstance(cls_obj, ClassObject):
-                        solver._handle_class_instantiation(scope, context, shifted_call, cls_obj)
-                    elif isinstance(cls_obj, (BuiltinFunctionObject, BuiltinClassObject)):
-                        solver._handle_builtin_call(scope, context, shifted_call, cls_obj)
+            def on_cls(cls_obj: "AbstractObject") -> None:
+                if isinstance(cls_obj, ClassObject):
+                    solver._handle_class_instantiation(scope, context, shifted_call, cls_obj)
+                elif isinstance(cls_obj, (BuiltinFunctionObject, BuiltinClassObject)):
+                    solver._handle_builtin_call(scope, context, shifted_call, cls_obj)
 
-            self.state.dependencies.subscribe(
+            self.state.on_each_object(
                 ("type-dunder-call", scope, context, call, method_obj),
-                (cls_ctx,),
-                sync_cls,
-                run_initial=True,
+                cls_ctx,
+                on_cls,
             )
             return []
         return self._handle_generic_method(scope, context, call, method_obj)

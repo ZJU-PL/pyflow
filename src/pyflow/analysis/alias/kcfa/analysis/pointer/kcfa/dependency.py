@@ -51,6 +51,30 @@ class DependencyManager:
             self._schedule(key)
         return True
 
+    def add_sources(
+        self,
+        key: Hashable,
+        sources: Iterable[Hashable],
+        *,
+        schedule: bool = False,
+    ) -> bool:
+        """Attach additional sources to an existing dependency."""
+        dependency = self._dependencies.get(key)
+        if dependency is None:
+            return False
+        extra = frozenset(sources) - dependency.sources
+        if extra:
+            self._dependencies[key] = Dependency(
+                key,
+                dependency.sources | extra,
+                dependency.callback,
+            )
+            for source in extra:
+                self._by_source[source].add(key)
+        if schedule:
+            self._schedule(key)
+        return bool(extra)
+
     def subscribe_once_nonempty(
         self,
         key: Hashable,

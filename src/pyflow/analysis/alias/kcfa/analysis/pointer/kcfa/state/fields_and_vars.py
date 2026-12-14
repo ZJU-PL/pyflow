@@ -2,7 +2,21 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, FrozenSet, Optional, Set, TYPE_CHECKING, Union
+from collections import deque
+from typing import (
+    Any,
+    Callable,
+    Deque,
+    Dict,
+    FrozenSet,
+    Hashable,
+    Iterable,
+    List,
+    Optional,
+    Set,
+    TYPE_CHECKING,
+    Union,
+)
 
 from pyflow.analysis.alias.kcfa.ir.ir_statements import IRClass, IRFunc, IRImport, IRModule
 
@@ -783,3 +797,179 @@ class _FieldsAndVarsStateMixin:
             if not pts.is_empty():
                 scope = work_tgt.var.scope if isinstance(work_tgt, NormalNode) else None
                 self._worklist.add((scope, work_tgt, pts))
+
+    def on_each_object(
+        self,
+        key: Hashable,
+        source: Union["Ctx[Any]", "PointerFlowNode"],
+        handler: Callable[["AbstractObject"], None],
+        *,
+        obj_types: Any = None,
+        run_initial: bool = True,
+        immediate: bool = False,
+    ) -> bool:
+        """Invoke ``handler(obj)`` once for every object entering ``source``.
+
+        Unlike manual ``subscribe`` + full-set loops, deltas are tracked centrally
+        so callback order and late source arrivals cannot skip objects or repeat work.
+        """
+        seen: Set[AbstractObject] = set()
+        last_pts: Optional[PointsToSet] = None
+
+        def step() -> None:
+            nonlocal last_pts
+            pts = self.get_points_to(source)
+            if pts == last_pts:
+                return
+            delta = pts - last_pts if last_pts is not None and pts.arena is last_pts.arena else pts
+            last_pts = pts
+            for obj in delta:
+                if obj in seen:
+                    continue
+                seen.add(obj)
+                if obj_types is not None and not isinstance(obj, obj_types):
+                    continue
+                handler(obj)
+
+        added = self.dependencies.subscribe(
+            key,
+            (source,),
+            step,
+            run_initial=(False if immediate else run_initial),
+        )
+        if immediate and added:
+            step()
+        return added
+
+    def on_each_pair(
+        self,
+        key: Hashable,
+        left_source: Union["Ctx[Any]", "PointerFlowNode"],
+        right_source: Union["Ctx[Any]", "PointerFlowNode"],
+        handler: Callable[["AbstractObject", "AbstractObject"], None],
+        *,
+        left_types: Any = None,
+        right_types: Any = None,
+        run_initial: bool = True,
+        immediate: bool = False,
+    ) -> bool:
+        """Invoke ``handler(left_obj, right_obj)`` once per Cartesian object pair."""
+        seen_left_list: List[AbstractObject] = []
+        seen_left_set: Set[AbstractObject] = set()
+        seen_right_list: List[AbstractObject] = []
+        seen_right_set: Set[AbstractObject] = set()
+        last_left_pts: Optional[PointsToSet] = None
+        last_right_pts: Optional[PointsToSet] = None
+
+        def step() -> None:
+            nonlocal last_left_pts, last_right_pts
+            left_pts = self.get_points_to(left_source)
+            right_pts = self.get_points_to(right_source)
+            if left_pts == last_left_pts and right_pts == last_right_pts:
+                return
+            left_delta = (
+                left_pts - last_left_pts
+                if last_left_pts is not None and left_pts.arena is last_left_pts.arena
+                else left_pts
+            )
+            right_delta = (
+                right_pts - last_right_pts
+                if last_right_pts is not None and right_pts.arena is last_right_pts.arena
+                else right_pts
+            )
+            last_left_pts = left_pts
+            last_right_pts = right_pts
+
+            new_left: List[AbstractObject] = []
+            for obj in left_delta:
+                if obj in seen_left_set:
+                    continue
+                seen_left_set.add(obj)
+                if left_types is None or isinstance(obj, left_types):
+                    new_left.append(obj)
+
+            new_right: List[AbstractObject] = []
+            for obj in right_delta:
+                if obj in seen_right_set:
+                    continue
+                seen_right_set.add(obj)
+                if right_types is None or isinstance(obj, right_types):
+                    new_right.append(obj)
+
+            if new_left and seen_right_list:
+                for left_obj in new_left:
+                    for right_obj in seen_right_list:
+                        handler(left_obj, right_obj)
+            if new_right:
+                seen_left_list.extend(new_left)
+                for left_obj in seen_left_list:
+                    for right_obj in new_right:
+                        handler(left_obj, right_obj)
+                seen_right_list.extend(new_right)
+            elif new_left:
+                seen_left_list.extend(new_left)
+
+        sources = (left_source,) if left_source == right_source else (left_source, right_source)
+        added = self.dependencies.subscribe(
+            key,
+            sources,
+            step,
+            run_initial=(False if immediate else run_initial),
+        )
+        if immediate and added:
+            step()
+        return added
+
+    def on_each_reachable_object(
+        self,
+        key: Hashable,
+        root_source: Union["Ctx[Any]", "PointerFlowNode"],
+        expand_fn: Callable[["AbstractObject"], Iterable[Union["Ctx[Any]", "PointerFlowNode"]]],
+        handler: Callable[["AbstractObject"], None],
+        *,
+        expand_types: Any = None,
+        obj_types: Any = None,
+        run_initial: bool = True,
+        immediate: bool = False,
+    ) -> bool:
+        """Traverse objects from ``root_source`` across dynamically added sources."""
+        seen_objs: Set[AbstractObject] = set()
+        watched_sources: Set[Hashable] = {root_source}
+        last_pts: Dict[Hashable, PointsToSet] = {}
+
+        def step() -> None:
+            pending_sources: Deque[Hashable] = deque()
+            for src in tuple(watched_sources):
+                pts = self.get_points_to(src)
+                if last_pts.get(src) != pts:
+                    pending_sources.append(src)
+            while pending_sources:
+                src = pending_sources.popleft()
+                pts = self.get_points_to(src)
+                prev = last_pts.get(src)
+                if prev == pts:
+                    continue
+                delta = pts - prev if prev is not None and pts.arena is prev.arena else pts
+                last_pts[src] = pts
+                for obj in delta:
+                    if obj in seen_objs:
+                        continue
+                    seen_objs.add(obj)
+                    if obj_types is None or isinstance(obj, obj_types):
+                        handler(obj)
+                    if expand_types is None or isinstance(obj, expand_types):
+                        extra_srcs = [s for s in expand_fn(obj) if s not in watched_sources]
+                        if extra_srcs:
+                            watched_sources.update(extra_srcs)
+                            self.dependencies.add_sources(key, extra_srcs)
+                            pending_sources.extend(extra_srcs)
+
+        added = self.dependencies.subscribe(
+            key,
+            (root_source,),
+            step,
+            run_initial=(False if immediate else run_initial),
+        )
+        if immediate and added:
+            step()
+        return added

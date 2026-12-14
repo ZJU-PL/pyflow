@@ -6,7 +6,7 @@ import ast
 import logging
 import random
 from collections import defaultdict, deque
-from typing import Any, Dict, List, Optional, Set, Tuple, TYPE_CHECKING
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple, TYPE_CHECKING
 
 from pyflow.analysis.alias.kcfa.ir.ir_statements import IRClass
 from pyflow.analysis.alias.kcfa.utils.scc import extract_nontrivial_sccs, nuutila_sccs
@@ -477,9 +477,6 @@ class PointerSolver(
         self._scheduled_optional_calls = set()
         self._dead_guarded_vars = set()
         self._guard_target_sources: Dict[Ctx[Any], Ctx[Any]] = {}
-        self._pending_guard_arg_calls: list = []
-        self._pending_guard_arg_call_keys: Set[Any] = set()
-        self._flushed_guard_arg_calls: Set[Any] = set()
         self._installed_slot_descriptors = set()
         self._dynamic_type_irs: Dict[Any, IRClass] = {}
         self._dynamic_type_classes: Dict[Tuple[Any, ...], ClassObject] = {}
@@ -549,47 +546,68 @@ class PointerSolver(
         self._hydrated_incomplete_scope_keys: Set[Tuple[Any, str, str]] = set()
         self._hydrated_global_incomplete_keys: Set[Tuple[str, str]] = set()
         self._post_fixpoint_checks: list = []
-        self._pending_empty_subscripts: list = []
-        self._flushed_empty_subscripts: Set[Any] = set()
-        self._pending_empty_attr_builtins: list = []
-        self._flushed_empty_attr_builtins: Set[Any] = set()
-        self._pending_empty_type_guards: list = []
-        self._flushed_empty_type_guards: Set[Any] = set()
-        self._pending_dynamic_types: list = []
-        self._flushed_dynamic_types: Set[Any] = set()
+        self._fallback_rules: Dict[int, list] = defaultdict(list)
+        self._scheduled_fallbacks: Set[Tuple[int, Any]] = set()
+        self._flushed_fallbacks: Set[Tuple[int, Any]] = set()
 
     def register_post_fixpoint_check(self, check) -> None:
         self._post_fixpoint_checks.append(check)
 
-    def record_empty_subscript(self, scope: "Scope", constraint: "Constraint") -> None:
-        self._pending_empty_subscripts.append((scope, constraint))
-
-    def _flush_pending_empty_subscripts(self) -> bool:
-        if not self._pending_empty_subscripts:
+    def schedule_fallback(
+        self,
+        key: Any,
+        callback: Callable[[], bool],
+        *,
+        stratum: int = 1,
+    ) -> bool:
+        """Register a stratified default/fallback callback executed once per key."""
+        full_key = (stratum, key)
+        if full_key in self._scheduled_fallbacks or full_key in self._flushed_fallbacks:
             return False
-        added = False
-        pending = self._pending_empty_subscripts
-        self._pending_empty_subscripts = []
-        for scope, constraint in pending:
-            key = (scope, constraint)
-            if key in self._flushed_empty_subscripts or key in self._summarized_constraints:
+        self._scheduled_fallbacks.add(full_key)
+        self._fallback_rules[stratum].append((key, callback))
+        return True
+
+    def _flush_fallback_strata(self) -> bool:
+        for stratum in sorted(self._fallback_rules):
+            pending = self._fallback_rules.pop(stratum, None)
+            if not pending:
                 continue
-            self._flushed_empty_subscripts.add(key)
+            progressed = False
+            for key, callback in pending:
+                full_key = (stratum, key)
+                self._scheduled_fallbacks.discard(full_key)
+                if full_key in self._flushed_fallbacks:
+                    continue
+                self._flushed_fallbacks.add(full_key)
+                if callback():
+                    progressed = True
+            if (
+                progressed
+                or not self.state._worklist.empty()
+                or self.state._static_constraints
+                or self.state.dependencies.has_pending()
+            ):
+                return True
+        return False
+
+    def record_empty_subscript(self, scope: "Scope", constraint: "Constraint") -> None:
+        def flush_empty_subscript() -> bool:
+            if (scope, constraint) in self._summarized_constraints:
+                return False
             index = self.state.get_variable(scope, scope.context, constraint.index)
             if not self.state.get_points_to(index).is_empty():
-                continue
+                return False
             if isinstance(constraint, LoadSubscrConstraint):
                 # Emulate unresolved subscript load through ContainerProcessor
                 # once normal work drains so resolved indices stay precise.
-                base_ctx = self.state.get_variable(scope, scope.context, constraint.base)
-                empty_pts = self.state._empty_pts
                 self.add_constraint(
                     scope,
                     scope.context,
                     LoadConstraint(constraint.base, elem(), constraint.target),
                 )
-                added = True
-            elif isinstance(constraint, StoreSubscrConstraint):
+                return True
+            if isinstance(constraint, StoreSubscrConstraint):
                 self.add_constraint(
                     scope,
                     scope.context,
@@ -605,91 +623,12 @@ class PointerSolver(
                     scope.context,
                     StoreConstraint(constraint.base, dict_keys(), constraint.index),
                 )
-                added = True
-        return added
-
-    def _flush_pending_empty_attr_builtins(self) -> bool:
-        if not self._pending_empty_attr_builtins:
+                return True
             return False
-        added = False
-        pending = self._pending_empty_attr_builtins
-        self._pending_empty_attr_builtins = []
-        for scope, context, call, builtin_obj in pending:
-            key = (scope, context, call, builtin_obj)
-            if key in self._flushed_empty_attr_builtins:
-                continue
-            self._flushed_empty_attr_builtins.add(key)
-            name_ctx = self.state.get_variable(scope, context, call.args[1])
-            if not self.state.get_points_to(name_ctx).is_empty():
-                continue
-            self._handle_builtin_call(scope, context, call, builtin_obj, allow_empty_attr_name=True)
-            added = True
-        return added
 
-    def _flush_pending_empty_type_guards(self) -> bool:
-        if not self._pending_empty_type_guards:
-            return False
-        added = False
-        pending = self._pending_empty_type_guards
-        self._pending_empty_type_guards = []
-        for guard_key, flush_cb in pending:
-            if guard_key in self._flushed_empty_type_guards:
-                continue
-            self._flushed_empty_type_guards.add(guard_key)
-            if flush_cb():
-                added = True
-        return added
-
-    def _flush_pending_dynamic_types(self) -> bool:
-        if not self._pending_dynamic_types:
-            return False
-        added = False
-        pending = self._pending_dynamic_types
-        self._pending_dynamic_types = []
-        for dyn_key, flush_cb in pending:
-            if dyn_key in self._flushed_dynamic_types:
-                continue
-            self._flushed_dynamic_types.add(dyn_key)
-            if flush_cb():
-                added = True
-        return added
-
-    def _flush_pending_guard_arg_calls(self) -> bool:
-        if not self._pending_guard_arg_calls:
-            return False
-        added = False
-        pending = self._pending_guard_arg_calls
-        self._pending_guard_arg_calls = []
-        for scope, variable, c in pending:
-            key = (scope, variable, c)
-            if key in self._flushed_guard_arg_calls or key in self._summarized_constraints:
-                continue
-            self._flushed_guard_arg_calls.add(key)
-            context = scope.context
-            plain_guard_vars = [
-                a for a in c.args if not (c.starred is not None and a == c.starred)
-            ] + [kv for kn, kv in c.kwargs if kn is not None]
-            has_proven_dead_guard_arg = False
-            for av in plain_guard_vars:
-                ctx_av = self.state.get_variable(scope, context, av)
-                if not av.name.startswith("$guard@") and ctx_av not in self._guard_target_sources:
-                    continue
-                if not self.state.get_points_to(ctx_av).is_empty():
-                    continue
-                if ctx_av in self._dead_guarded_vars:
-                    has_proven_dead_guard_arg = True
-                    break
-                src_av = self._guard_target_sources.get(ctx_av)
-                if src_av is not None and not self.state.get_points_to(src_av).is_empty():
-                    has_proven_dead_guard_arg = True
-                    break
-            if has_proven_dead_guard_arg:
-                continue
-            pts = self.state.get_points_to(variable)
-            if not pts.is_empty():
-                if self._apply_call(scope, variable, c, pts, allow_empty_guard_args=True):
-                    added = True
-        return added
+        self.schedule_fallback(
+            ("empty-subscript", scope, constraint), flush_empty_subscript, stratum=1
+        )
 
     def _reset_iteration_state(self) -> None:
         self._iteration = 0
@@ -788,7 +727,6 @@ class PointerSolver(
                 ),
             )
 
-            wired_coros = set()
             target_ctx = (
                 self.state.get_variable(scope, context, target) if target is not None else None
             )
@@ -803,133 +741,115 @@ class PointerSolver(
                 self.variable_factory.make_variable("$raised_exception", VariableKind.TEMPORARY),
             )
 
-            def install_user_await_protocol() -> None:
-                for awaitable_obj in self.state.get_points_to(awaitable):
-                    if isinstance(awaitable_obj, (CoroutineObject, GeneratorObject)) or (
-                        getattr(getattr(awaitable_obj, "alloc_site", None), "kind", None)
-                        is AllocKind.COROUTINE
-                    ):
-                        if awaitable_obj not in wired_coros:
-                            wired_coros.add(awaitable_obj)
-                            coro_raised = self.state.raw_field(
-                                scope, context, awaitable_obj, attr("$raised_exception")
-                            )
-                            self.state._add_var_points_flow(coro_raised, caught_ctx)
-                            self.state._add_var_points_flow(coro_raised, raised_ctx)
-                            if target_ctx is not None and isinstance(
-                                awaitable_obj, GeneratorObject
-                            ):
-                                yf_return = self.state.raw_field(
-                                    scope, context, awaitable_obj, attr("$yield_from_return")
-                                )
-                                self.state._add_var_points_flow(yf_return, target_ctx)
-                        continue
-                    if not isinstance(awaitable_obj, InstanceObject):
-                        affected = (
-                            (self.state.get_variable(scope, context, target),)
-                            if target is not None
-                            else ()
+            def handle_awaitable(awaitable_obj: "AbstractObject") -> None:
+                if isinstance(awaitable_obj, (CoroutineObject, GeneratorObject)) or (
+                    getattr(getattr(awaitable_obj, "alloc_site", None), "kind", None)
+                    is AllocKind.COROUTINE
+                ):
+                    coro_raised = self.state.raw_field(
+                        scope, context, awaitable_obj, attr("$raised_exception")
+                    )
+                    self.state._add_var_points_flow(coro_raised, caught_ctx)
+                    self.state._add_var_points_flow(coro_raised, raised_ctx)
+                    if target_ctx is not None and isinstance(awaitable_obj, GeneratorObject):
+                        yf_return = self.state.raw_field(
+                            scope, context, awaitable_obj, attr("$yield_from_return")
                         )
-                        self.mark_semantic_incomplete(
-                            variables=affected,
-                            scopes=() if affected else (scope,),
-                            kind="await_protocol_unmodeled",
-                            message="await result came from an unmodeled awaitable object",
-                        )
-                        if target is not None:
-                            self.add_constraint(
-                                scope,
-                                context,
-                                AllocConstraint(
-                                    target=target,
-                                    alloc_site=AllocSite(site_statement, AllocKind.UNKNOWN),
-                                ),
-                            )
-                        continue
-
-                    protocol_key = ("await-protocol", scope, context, constraint, awaitable_obj)
-                    if protocol_key in self._scheduled_optional_calls:
-                        continue
-                    self._scheduled_optional_calls.add(protocol_key)
-                    target_var = (
-                        self.state.get_variable(scope, context, target)
-                        if target is not None
-                        else None
-                    )
-                    if target_var is not None:
-                        self.mark_semantic_incomplete(
-                            variables=(target_var,),
-                            kind="await_protocol_incomplete",
-                            message="user-defined __await__ execution may raise or suspend dynamically",
-                        )
-
-                    method = self.variable_factory.make_variable(
-                        f"$await_method@{stable_token(protocol_key)}", VariableKind.TEMPORARY
-                    )
-                    iterator = self.variable_factory.make_variable(
-                        f"$await_iterator@{stable_token(protocol_key)}", VariableKind.TEMPORARY
-                    )
-                    self.add_constraint(
-                        scope,
-                        context,
-                        AttrReadConstraint(
-                            base=constraint.awaitable,
-                            attr="__await__",
-                            target=method,
-                            call_site=call_site,
-                        ),
-                    )
-                    self.add_constraint(
-                        scope,
-                        context,
-                        CallConstraint(
-                            callee=method,
-                            args=(),
-                            kwargs=(),
-                            target=iterator,
-                            call_site=call_site,
-                        ),
-                    )
-                    next_function = self.variable_factory.make_variable(
-                        f"$await_next@{stable_token(protocol_key)}", VariableKind.TEMPORARY
-                    )
-                    next_function_ctx = self.state.get_variable(scope, context, next_function)
-                    self.handle_new_points_to(
-                        next_function_ctx,
-                        scope,
-                        PointsToSet.singleton(
-                            ObjectFactory.create_builtin_function("next", context),
-                            arena=self.state.arena,
-                        ),
-                    )
-                    self.add_constraint(
-                        scope,
-                        context,
-                        CallConstraint(
-                            callee=next_function,
-                            args=(iterator,),
-                            kwargs=(),
-                            target=target,
-                            call_site=call_site,
-                        ),
+                        self.state._add_var_points_flow(yf_return, target_ctx)
+                    return
+                if not isinstance(awaitable_obj, InstanceObject):
+                    affected = (target_ctx,) if target_ctx is not None else ()
+                    self.mark_semantic_incomplete(
+                        variables=affected,
+                        scopes=() if affected else (scope,),
+                        kind="await_protocol_unmodeled",
+                        message="await result came from an unmodeled awaitable object",
                     )
                     if target is not None:
-                        for await_field in (attr("$yield_from_return"), attr("$await_result")):
-                            self.add_constraint(
-                                scope,
-                                context,
-                                LoadConstraint(
-                                    base=iterator,
-                                    field=await_field,
-                                    target=target,
-                                ),
-                            )
+                        self.add_constraint(
+                            scope,
+                            context,
+                            AllocConstraint(
+                                target=target,
+                                alloc_site=AllocSite(site_statement, AllocKind.UNKNOWN),
+                            ),
+                        )
+                    return
 
-            self.state.dependencies.subscribe(
+                protocol_key = ("await-protocol", scope, context, constraint, awaitable_obj)
+                if target_ctx is not None:
+                    self.mark_semantic_incomplete(
+                        variables=(target_ctx,),
+                        kind="await_protocol_incomplete",
+                        message="user-defined __await__ execution may raise or suspend dynamically",
+                    )
+
+                method = self.variable_factory.make_variable(
+                    f"$await_method@{stable_token(protocol_key)}", VariableKind.TEMPORARY
+                )
+                iterator = self.variable_factory.make_variable(
+                    f"$await_iterator@{stable_token(protocol_key)}", VariableKind.TEMPORARY
+                )
+                self.add_constraint(
+                    scope,
+                    context,
+                    AttrReadConstraint(
+                        base=constraint.awaitable,
+                        attr="__await__",
+                        target=method,
+                        call_site=call_site,
+                    ),
+                )
+                self.add_constraint(
+                    scope,
+                    context,
+                    CallConstraint(
+                        callee=method,
+                        args=(),
+                        kwargs=(),
+                        target=iterator,
+                        call_site=call_site,
+                    ),
+                )
+                next_function = self.variable_factory.make_variable(
+                    f"$await_next@{stable_token(protocol_key)}", VariableKind.TEMPORARY
+                )
+                next_function_ctx = self.state.get_variable(scope, context, next_function)
+                self.handle_new_points_to(
+                    next_function_ctx,
+                    scope,
+                    PointsToSet.singleton(
+                        ObjectFactory.create_builtin_function("next", context),
+                        arena=self.state.arena,
+                    ),
+                )
+                self.add_constraint(
+                    scope,
+                    context,
+                    CallConstraint(
+                        callee=next_function,
+                        args=(iterator,),
+                        kwargs=(),
+                        target=target,
+                        call_site=call_site,
+                    ),
+                )
+                if target is not None:
+                    for await_field in (attr("$yield_from_return"), attr("$await_result")):
+                        self.add_constraint(
+                            scope,
+                            context,
+                            LoadConstraint(
+                                base=iterator,
+                                field=await_field,
+                                target=target,
+                            ),
+                        )
+
+            self.state.on_each_object(
                 ("await-protocol", scope, context, constraint),
-                (awaitable,),
-                install_user_await_protocol,
-                run_initial=True,
+                awaitable,
+                handle_awaitable,
             )
         else:
             if isinstance(constraint, LoadConstraint):
@@ -1003,18 +923,12 @@ class PointerSolver(
             elif isinstance(constraint, ContainerPreciseConstraint):
                 target = self.state.get_variable(scope, context, constraint.target)
                 self.state._precise_container_targets.add(target)
-
-                def mark_precise(target=target) -> None:
-                    for obj in self.state.get_points_to(target):
-                        if isinstance(obj, (ListObject, TupleObject, DictObject)):
-                            self.state._precise_container_objects.add(obj)
-
-                mark_precise()
-                self.state.dependencies.subscribe(
+                self.state.on_each_object(
                     ("precise-container", scope, context, constraint),
-                    (target,),
-                    mark_precise,
-                    run_initial=True,
+                    target,
+                    self.state._precise_container_objects.add,
+                    obj_types=(ListObject, TupleObject, DictObject),
+                    immediate=True,
                 )
 
     def solve_to_fixpoint(self) -> None:
@@ -1261,17 +1175,7 @@ class PointerSolver(
             or self.state.dependencies.has_pending()
         )
         if not has_work and self._iteration < self.config.max_iterations:
-            flushed_sub = self._flush_pending_empty_subscripts()
-            flushed_attr = self._flush_pending_empty_attr_builtins()
-            flushed_guards = self._flush_pending_empty_type_guards()
-            flushed_dyn = self._flush_pending_dynamic_types()
-            if flushed_sub or flushed_attr or flushed_guards or flushed_dyn:
-                has_work = (
-                    not self.state._worklist.empty()
-                    or bool(self.state._static_constraints)
-                    or self.state.dependencies.has_pending()
-                )
-            elif self._flush_pending_guard_arg_calls():
+            if self._flush_fallback_strata():
                 has_work = (
                     not self.state._worklist.empty()
                     or bool(self.state._static_constraints)

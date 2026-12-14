@@ -319,3 +319,39 @@ def test_random_schedule_interleaves_all_solver_queue_classes(
 
     assert all(set(order) == {"static", "dependency", "dynamic"} for order in orders)
     assert len(orders) > 1
+
+
+def test_stratum_fallback_orders_strata_and_reenters_fixpoint_on_new_work(
+    module_scope, simple_context, alloc_site_factory
+):
+    solver, state, _processor = _solver(module_scope)
+    events = []
+    seed_site = alloc_site_factory(AllocKind.OBJECT)
+    seeded = state.get_variable(module_scope, simple_context, Variable("seeded"))
+
+    def stratum1_emit():
+        events.append("stratum1")
+        solver.handle_new_points_to(
+            seeded,
+            module_scope,
+            PointsToSet.singleton(AbstractObject(simple_context, seed_site), state.arena),
+        )
+        return True
+
+    def stratum2_check():
+        events.append(("stratum2", len(state.get_points_to(seeded))))
+        return False
+
+    assert solver.schedule_fallback("k1", stratum1_emit, stratum=1)
+    assert not solver.schedule_fallback("k1", stratum1_emit, stratum=1)
+    assert solver.schedule_fallback("k2", stratum2_check, stratum=2)
+
+    state.on_each_object(
+        "watch-seeded",
+        seeded,
+        lambda _obj: events.append("stratum0_delta"),
+        run_initial=False,
+    )
+
+    solver.solve_to_fixpoint()
+    assert events == ["stratum1", "stratum0_delta", ("stratum2", 1)]

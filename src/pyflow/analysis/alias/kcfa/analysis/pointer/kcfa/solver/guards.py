@@ -338,7 +338,9 @@ class _SolverGuardsMixin:
             if not t_variants and not allow_unready:
                 if not pending_registered:
                     pending_registered = True
-                    self._pending_empty_type_guards.append((guard_key, lambda: forward(True)))
+                    self.schedule_fallback(
+                        ("empty-type-guard", guard_key), lambda: forward(True), stratum=1
+                    )
                 return False
             for tv in t_variants:
                 if tv.metaclass.kind is TypeRefKind.USER and isinstance(
@@ -374,7 +376,9 @@ class _SolverGuardsMixin:
             ):
                 if not pending_registered:
                     pending_registered = True
-                    self._pending_empty_type_guards.append((guard_key, lambda: forward(True)))
+                    self.schedule_fallback(
+                        ("empty-type-guard", guard_key), lambda: forward(True), stratum=1
+                    )
                 return False
             allowed_tuple = tuple(allowed) if types_ready else ()
             if allowed_tuple:
@@ -400,8 +404,10 @@ class _SolverGuardsMixin:
                         if not obj_variants and not allow_unready:
                             if not pending_registered:
                                 pending_registered = True
-                                self._pending_empty_type_guards.append(
-                                    (guard_key, lambda: forward(True))
+                                self.schedule_fallback(
+                                    ("empty-type-guard", guard_key),
+                                    lambda: forward(True),
+                                    stratum=1,
                                 )
                             continue
                         if c.require_callable:

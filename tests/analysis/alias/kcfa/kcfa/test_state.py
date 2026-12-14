@@ -158,3 +158,79 @@ def test_selector_is_monotone_and_independent_of_candidate_arrival_order(
     )
 
     assert low_then_high == high_then_low == low_pts.union(high_pts)
+
+
+def test_state_on_each_object_and_pair_are_incremental_and_order_invariant(
+    empty_state, module_scope, simple_context, object_factory
+):
+    from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.object import ListObject
+
+    src = empty_state.get_variable(module_scope, simple_context, Variable("src"))
+    left = empty_state.get_variable(module_scope, simple_context, Variable("left"))
+    right = empty_state.get_variable(module_scope, simple_context, Variable("right"))
+
+    obj1 = object_factory(AllocKind.OBJECT)
+    obj2 = ListObject(simple_context, obj1.alloc_site)
+    r1 = object_factory(AllocKind.DICT)
+    r2 = object_factory(AllocKind.SET)
+
+    seen_objs = []
+    seen_pairs = []
+    empty_state.on_each_object(("each", src), src, seen_objs.append, obj_types=ListObject)
+    empty_state.on_each_pair(
+        ("pair", left, right), left, right, lambda l, r: seen_pairs.append((l, r))
+    )
+
+    empty_state.set_points_to(src, PointsToSet.singleton(obj1, arena=empty_state.arena))
+    empty_state.set_points_to(src, PointsToSet.singleton(obj2, arena=empty_state.arena))
+    empty_state.set_points_to(left, PointsToSet.singleton(obj1, arena=empty_state.arena))
+    empty_state.set_points_to(right, PointsToSet.singleton(r1, arena=empty_state.arena))
+
+    while empty_state.dependencies.has_pending():
+        empty_state.dependencies.run_next()
+
+    assert seen_objs == [obj2]
+    assert seen_pairs == [(obj1, r1)]
+
+    # Adding more objects later delivers only unseen delta pairs.
+    empty_state.set_points_to(left, PointsToSet.singleton(obj2, arena=empty_state.arena))
+    empty_state.set_points_to(right, PointsToSet.singleton(r2, arena=empty_state.arena))
+    while empty_state.dependencies.has_pending():
+        empty_state.dependencies.run_next()
+
+    assert set(seen_pairs) == {(obj1, r1), (obj1, r2), (obj2, r1), (obj2, r2)}
+    assert len(seen_pairs) == 4
+
+
+def test_state_on_each_reachable_object_handles_late_links_and_cycles(
+    empty_state, module_scope, simple_context, object_factory
+):
+    root = empty_state.get_variable(module_scope, simple_context, Variable("root"))
+    head = object_factory(AllocKind.OBJECT)
+    mid = object_factory(AllocKind.OBJECT)
+    tail = object_factory(AllocKind.LIST)
+
+    empty_state.set_points_to(root, PointsToSet.singleton(head, arena=empty_state.arena))
+    seen = []
+    empty_state.on_each_reachable_object(
+        ("chain", root),
+        root,
+        lambda o: (empty_state.raw_field(module_scope, simple_context, o, attr("next")),),
+        seen.append,
+    )
+    while empty_state.dependencies.has_pending():
+        empty_state.dependencies.run_next()
+    assert seen == [head]
+
+    # Populate next chain out-of-order after initial subscription and include a cycle back to head.
+    head_next = empty_state.raw_field(module_scope, simple_context, head, attr("next"))
+    mid_next = empty_state.raw_field(module_scope, simple_context, mid, attr("next"))
+    tail_next = empty_state.raw_field(module_scope, simple_context, tail, attr("next"))
+    empty_state.set_points_to(mid_next, PointsToSet.singleton(tail, arena=empty_state.arena))
+    empty_state.set_points_to(tail_next, PointsToSet.singleton(head, arena=empty_state.arena))
+    empty_state.set_points_to(head_next, PointsToSet.singleton(mid, arena=empty_state.arena))
+    while empty_state.dependencies.has_pending():
+        empty_state.dependencies.run_next()
+
+    assert set(seen) == {head, mid, tail}
+    assert len(seen) == 3

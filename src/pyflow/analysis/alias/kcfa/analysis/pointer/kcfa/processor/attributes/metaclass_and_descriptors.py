@@ -1020,60 +1020,50 @@ class _MetaclassAndDescriptorsMixin:
     ) -> None:
         """Invoke ``@prop.setter`` or ``@prop.deleter`` methods when present on ``class_binding``."""
         state = solver.state
-        applied = set()
         subscribed_instance = False
 
-        def apply_instance_methods(instance_binding: InstanceBindingNode) -> None:
-            for method in state.get_points_to(instance_binding):
-                if not isinstance(method, MethodObject) or not getattr(method.ir, flag_name, False):
-                    continue
-                if method in applied:
-                    continue
-                applied.add(method)
-                callee_var = self._make_temp_var(
-                    hook_tag, call_site, stable_token(base_obj, method)
-                )
-                callee_ctx = state.get_variable(scope, context, callee_var)
-                solver.handle_new_points_to(
-                    callee_ctx, scope, PointsToSet.singleton(method, arena=state.arena)
-                )
-                solver.add_constraint(
-                    scope,
-                    context,
-                    CallConstraint(
-                        callee=callee_var,
-                        args=args_factory(),
-                        kwargs=(),
-                        target=None,
-                        call_site=call_site,
-                    ),
-                )
-
-        def inspect_class_binding() -> None:
-            nonlocal subscribed_instance
-            if not any(
-                isinstance(obj, (FunctionObject, MethodObject))
-                and getattr(getattr(obj, "ir", None), flag_name, False)
-                for obj in state.get_points_to(class_binding)
-            ):
+        def emit_instance_method(method: "AbstractObject") -> None:
+            if not getattr(method.ir, flag_name, False):
                 return
+            callee_var = self._make_temp_var(hook_tag, call_site, stable_token(base_obj, method))
+            callee_ctx = state.get_variable(scope, context, callee_var)
+            solver.handle_new_points_to(
+                callee_ctx, scope, PointsToSet.singleton(method, arena=state.arena)
+            )
+            solver.add_constraint(
+                scope,
+                context,
+                CallConstraint(
+                    callee=callee_var,
+                    args=args_factory(),
+                    kwargs=(),
+                    target=None,
+                    call_site=call_site,
+                ),
+            )
+
+        def inspect_class_obj(obj: "AbstractObject") -> None:
+            nonlocal subscribed_instance
+            if subscribed_instance or not getattr(getattr(obj, "ir", None), flag_name, False):
+                return
+            subscribed_instance = True
             instance_binding, _ordinary, _getters = self._ensure_instance_binding_nodes(
                 state, class_binding, class_obj, attr_field, base_obj
             )
-            apply_instance_methods(instance_binding)
-            if not subscribed_instance:
-                subscribed_instance = True
-                state.dependencies.subscribe(
-                    (hook_tag, scope, context, base_obj, attr_field, call_site),
-                    (instance_binding,),
-                    lambda ib=instance_binding: apply_instance_methods(ib),
-                )
+            state.on_each_object(
+                (hook_tag, scope, context, base_obj, attr_field, call_site),
+                instance_binding,
+                emit_instance_method,
+                obj_types=MethodObject,
+                immediate=True,
+            )
 
-        inspect_class_binding()
-        state.dependencies.subscribe(
+        state.on_each_object(
             (f"{hook_tag}-cls", scope, context, base_obj, attr_field, call_site),
-            (class_binding,),
-            inspect_class_binding,
+            class_binding,
+            inspect_class_obj,
+            obj_types=(FunctionObject, MethodObject),
+            immediate=True,
         )
 
     def _ensure_plain_instance_source(

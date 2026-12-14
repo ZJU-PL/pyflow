@@ -416,18 +416,17 @@ class _SpecialCallsMixin:
         pts = state.get_points_to(arg0_ctx)
         if pts.is_empty():
             flush_key = ("bare-decorator-empty", scope, context, call, callee_obj)
-            if flush_key not in solver._flushed_dynamic_types:
 
-                def _flush_empty_bare() -> bool:
-                    if not state.get_points_to(arg0_ctx).is_empty():
-                        return False
-                    # ``arg0`` stayed empty through fixpoint; fall back to
-                    # normal decorator-factory call so the decorated function
-                    # is never dropped.
-                    on_empty_fallback()
-                    return True
+            def _flush_empty_bare() -> bool:
+                if not state.get_points_to(arg0_ctx).is_empty():
+                    return False
+                # ``arg0`` stayed empty through fixpoint; fall back to
+                # normal decorator-factory call so the decorated function
+                # is never dropped.
+                on_empty_fallback()
+                return True
 
-                solver._pending_dynamic_types.append((flush_key, _flush_empty_bare))
+            solver.schedule_fallback(flush_key, _flush_empty_bare, stratum=1)
             return True
 
         callable_types = (

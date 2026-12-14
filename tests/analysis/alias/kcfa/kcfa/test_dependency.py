@@ -65,3 +65,22 @@ def test_dependency_subscribe_once_nonempty_already_nonempty():
 
     manager.notify_growth("src")
     assert not manager.has_pending()
+
+
+def test_dependency_add_sources_monitors_newly_attached_keys():
+    manager = DependencyManager()
+    calls = []
+
+    manager.subscribe("chain", ("a",), lambda: calls.append("tick"))
+    assert manager.add_sources("chain", ("a", "b"))
+    assert not manager.add_sources("chain", ("b",))
+
+    manager.notify_growth("b")
+    assert manager.has_pending()
+    manager.run_next()
+    assert calls == ["tick"]
+
+    assert manager.add_sources("chain", ("c",), schedule=True)
+    assert manager.has_pending()
+    manager.run_next()
+    assert calls == ["tick", "tick"]

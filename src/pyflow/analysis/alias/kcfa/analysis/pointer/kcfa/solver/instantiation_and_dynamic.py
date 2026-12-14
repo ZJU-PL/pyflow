@@ -701,66 +701,49 @@ class _SolverInstantiationAndDynamicMixin:
                 run_initial=True,
             )
 
-            def sync_namespace(target_cls: ClassObject = dyn_cls) -> None:
-                for ns_obj in self.state.get_points_to(ns_ctx):
-                    dict_keys_ctx = self.state.raw_field(scope, context, ns_obj, dict_keys())
+            def on_namespace(ns_obj: AbstractObject, target_cls: ClassObject = dyn_cls) -> None:
+                dict_keys_ctx = self.state.raw_field(scope, context, ns_obj, dict_keys())
 
-                    def sync_keys(
-                        n_obj=ns_obj, dk_ctx=dict_keys_ctx, d_cls: ClassObject = target_cls
-                    ) -> None:
-                        for k_obj in self.state.get_points_to(dk_ctx):
-                            if not isinstance(k_obj, ConstantObject) or not isinstance(
-                                k_obj.value, str
-                            ):
-                                continue
-                            attr_name = k_obj.value
-                            ns_key_field = self.state.raw_field(
-                                scope, context, n_obj, key(attr_name)
-                            )
-                            cls_attr_field = self.state.raw_field(
-                                d_cls.container_scope,
-                                d_cls.container_scope.context,
-                                d_cls,
-                                attr(attr_name),
-                            )
-                            self.state._add_var_points_flow(ns_key_field, cls_attr_field)
-                            self.state.mark_field_presence(d_cls, attr(attr_name), must_exist=False)
-
-                    self.state.dependencies.subscribe(
-                        ("dyn-type-ns", target_cls, ns_obj),
-                        (dict_keys_ctx,),
-                        sync_keys,
-                        run_initial=True,
+                def on_ns_key(
+                    k_obj: ConstantObject,
+                    n_obj: AbstractObject = ns_obj,
+                    d_cls: ClassObject = target_cls,
+                ) -> None:
+                    if not isinstance(k_obj.value, str):
+                        return
+                    attr_name = k_obj.value
+                    ns_key_field = self.state.raw_field(scope, context, n_obj, key(attr_name))
+                    cls_attr_field = self.state.raw_field(
+                        d_cls.container_scope,
+                        d_cls.container_scope.context,
+                        d_cls,
+                        attr(attr_name),
                     )
+                    self.state._add_var_points_flow(ns_key_field, cls_attr_field)
+                    self.state.mark_field_presence(d_cls, attr(attr_name), must_exist=False)
 
-            self.state.dependencies.subscribe(
+                self.state.on_each_object(
+                    ("dyn-type-ns", target_cls, ns_obj),
+                    dict_keys_ctx,
+                    on_ns_key,
+                    obj_types=ConstantObject,
+                )
+
+            self.state.on_each_object(
                 ("dyn-type-ns-ctx", dyn_cls, ns_ctx),
-                (ns_ctx,),
-                sync_namespace,
-                run_initial=True,
+                ns_ctx,
+                on_namespace,
             )
             return True
 
-        def sync_names() -> None:
-            name_pts = self.state.get_points_to(name_ctx)
-            if name_pts.is_empty():
-                return
-            has_non_const = False
-            for name_obj in name_pts:
-                if isinstance(name_obj, ConstantObject) and isinstance(name_obj.value, str):
-                    emit_dynamic_class(name_obj.value)
-                else:
-                    has_non_const = True
-            if has_non_const:
+        def on_dyn_name(name_obj: AbstractObject) -> None:
+            if isinstance(name_obj, ConstantObject) and isinstance(name_obj.value, str):
+                emit_dynamic_class(name_obj.value)
+            else:
                 emit_dynamic_class("<dynamic_type>")
 
         dyn_key = (scope, context, call.call_site)
-        self.state.dependencies.subscribe(
-            ("dyn-type-name", *dyn_key),
-            (name_ctx,),
-            sync_names,
-            run_initial=True,
-        )
+        self.state.on_each_object(("dyn-type-name", *dyn_key), name_ctx, on_dyn_name)
 
         def flush_if_empty() -> bool:
             if emitted_names or not self.state.get_points_to(name_ctx).is_empty():
@@ -768,7 +751,7 @@ class _SolverInstantiationAndDynamicMixin:
             return emit_dynamic_class("<dynamic_type>")
 
         if not emitted_names:
-            self._pending_dynamic_types.append((dyn_key, flush_if_empty))
+            self.schedule_fallback(("dyn-type", dyn_key), flush_if_empty, stratum=1)
         return True
 
     def _extract_dynamic_code_strings(self, obj: AbstractObject) -> Tuple[Tuple[str, ...], bool]:

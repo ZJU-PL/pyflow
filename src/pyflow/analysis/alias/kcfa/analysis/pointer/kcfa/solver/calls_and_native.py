@@ -76,9 +76,34 @@ class _SolverCallsAndNativeMixin:
                     plain_guard_args.append(ctx_arg)
             if plain_guard_args:
                 guard_arg_key = (scope, variable, c)
-                if guard_arg_key not in self._pending_guard_arg_call_keys:
-                    self._pending_guard_arg_call_keys.add(guard_arg_key)
-                    self._pending_guard_arg_calls.append(guard_arg_key)
+
+                def flush_guard_arg_call(sc=scope, vr=variable, cc=c) -> bool:
+                    if (sc, vr, cc) in self._summarized_constraints:
+                        return False
+                    ctx = sc.context
+                    guard_vars = [
+                        a for a in cc.args if not (cc.starred is not None and a == cc.starred)
+                    ] + [kv for kn, kv in cc.kwargs if kn is not None]
+                    for av in guard_vars:
+                        ctx_av = self.state.get_variable(sc, ctx, av)
+                        if (
+                            not av.name.startswith("$guard@")
+                            and ctx_av not in self._guard_target_sources
+                        ):
+                            continue
+                        if not self.state.get_points_to(ctx_av).is_empty():
+                            continue
+                        if ctx_av in self._dead_guarded_vars:
+                            return False
+                        src_av = self._guard_target_sources.get(ctx_av)
+                        if src_av is not None and not self.state.get_points_to(src_av).is_empty():
+                            return False
+                    pts = self.state.get_points_to(vr)
+                    if pts.is_empty():
+                        return False
+                    return bool(self._apply_call(sc, vr, cc, pts, allow_empty_guard_args=True))
+
+                if self.schedule_fallback(guard_arg_key, flush_guard_arg_call, stratum=2):
                     uniq_guards = tuple(dict.fromkeys(plain_guard_args))
                     self.state.dependencies.subscribe(
                         ("guard-arg-call", scope, variable, c),
@@ -393,35 +418,16 @@ class _SolverCallsAndNativeMixin:
                 kw_expr = kw_defaults[kw_idx] if kw_idx < len(kw_defaults) else None
                 record_param(param.arg, kw_expr, kw_idx if kw_expr is not None else None)
 
-        watched_wrapped = set()
-
-        def sync_sig() -> None:
-            pending = list(self.state.get_points_to(arg0_ctx))
-            visited = set()
-            while pending:
-                obj = pending.pop()
-                if obj in visited:
-                    continue
-                visited.add(obj)
-                if isinstance(obj, (FunctionObject, MethodObject)):
-                    emit_func(obj)
-                if isinstance(obj, (FunctionObject, MethodObject, InstanceObject)):
-                    wrapped_ctx = self.state.raw_field(scope, context, obj, attr("__wrapped__"))
-                    if wrapped_ctx not in watched_wrapped:
-                        watched_wrapped.add(wrapped_ctx)
-                        self.state.dependencies.subscribe(
-                            ("inspect-sig-wrapped", scope, context, call, wrapped_ctx),
-                            (wrapped_ctx,),
-                            sync_sig,
-                            run_initial=False,
-                        )
-                    pending.extend(self.state.get_points_to(wrapped_ctx))
-
-        self.state.dependencies.subscribe(
+        self.state.on_each_reachable_object(
             ("inspect-signature", scope, context, call, arg0_ctx),
-            (arg0_ctx,),
-            sync_sig,
-            run_initial=True,
+            arg0_ctx,
+            lambda obj: (
+                (self.state.raw_field(scope, context, obj, attr("__wrapped__")),)
+                if isinstance(obj, (FunctionObject, MethodObject, InstanceObject))
+                else ()
+            ),
+            emit_func,
+            obj_types=(FunctionObject, MethodObject),
         )
         return True
 
@@ -539,27 +545,24 @@ class _SolverCallsAndNativeMixin:
                     ),
                 )
 
-            def install_copy_hooks() -> None:
-                for obj in self.state.get_points_to(arg_ctx):
-                    if not isinstance(obj, InstanceObject):
-                        continue
-                    self._install_optional_object_method_call(
-                        scope,
-                        context,
-                        owner=obj,
-                        field=attr(hook_name),
-                        key_=("copy-protocol", scope, context, hook_name, obj, call),
-                        args_factory=(lambda _callee, mv=memo_var: (mv,) if mv is not None else ()),
-                        kwargs=(),
-                        target=call.target,
-                        call_site=call.call_site,
-                    )
+            def install_copy_hook(obj: "InstanceObject") -> None:
+                self._install_optional_object_method_call(
+                    scope,
+                    context,
+                    owner=obj,
+                    field=attr(hook_name),
+                    key_=("copy-protocol", scope, context, hook_name, obj, call),
+                    args_factory=(lambda _callee, mv=memo_var: (mv,) if mv is not None else ()),
+                    kwargs=(),
+                    target=call.target,
+                    call_site=call.call_site,
+                )
 
-            self.state.dependencies.subscribe(
+            self.state.on_each_object(
                 ("copy-protocol-arg", scope, context, call, access_path),
-                (arg_ctx,),
-                install_copy_hooks,
-                run_initial=True,
+                arg_ctx,
+                install_copy_hook,
+                obj_types=InstanceObject,
             )
 
         if access_path in {"pickle.dumps", "pickle.dump"} and call.args:
@@ -581,32 +584,29 @@ class _SolverCallsAndNativeMixin:
                 ),
             )
 
-            def install_pickle_hooks() -> None:
-                for obj in self.state.get_points_to(arg_ctx):
-                    if not isinstance(obj, InstanceObject):
-                        continue
-                    for dunder, args_f in (
-                        ("__getstate__", lambda _c: ()),
-                        ("__reduce__", lambda _c: ()),
-                        ("__reduce_ex__", lambda _c, pv=proto_var: (pv,)),
-                    ):
-                        self._install_optional_object_method_call(
-                            scope,
-                            context,
-                            owner=obj,
-                            field=attr(dunder),
-                            key_=("pickle-protocol", scope, context, dunder, obj, call),
-                            args_factory=args_f,
-                            kwargs=(),
-                            target=None,
-                            call_site=call.call_site,
-                        )
+            def install_pickle_hook(obj: "InstanceObject") -> None:
+                for dunder, args_f in (
+                    ("__getstate__", lambda _c: ()),
+                    ("__reduce__", lambda _c: ()),
+                    ("__reduce_ex__", lambda _c, pv=proto_var: (pv,)),
+                ):
+                    self._install_optional_object_method_call(
+                        scope,
+                        context,
+                        owner=obj,
+                        field=attr(dunder),
+                        key_=("pickle-protocol", scope, context, dunder, obj, call),
+                        args_factory=args_f,
+                        kwargs=(),
+                        target=None,
+                        call_site=call.call_site,
+                    )
 
-            self.state.dependencies.subscribe(
+            self.state.on_each_object(
                 ("pickle-protocol-arg", scope, context, call, access_path),
-                (arg_ctx,),
-                install_pickle_hooks,
-                run_initial=True,
+                arg_ctx,
+                install_pickle_hook,
+                obj_types=InstanceObject,
             )
 
         matched_effects = self._matching_native_effects(access_path)
@@ -1159,7 +1159,15 @@ class _SolverCallsAndNativeMixin:
                 lambda: self._handle_builtin_call(scope, context, call, builtin_obj),
             )
             if not allow_empty_attr_name and self.state.get_points_to(name_ctx).is_empty():
-                self._pending_empty_attr_builtins.append((scope, context, call, builtin_obj))
+                self.schedule_fallback(
+                    ("empty-attr-builtin", scope, context, call, builtin_obj),
+                    lambda sc=scope, ctx=context, cc=call, bo=builtin_obj, nc=name_ctx: (
+                        bool(self._handle_builtin_call(sc, ctx, cc, bo, allow_empty_attr_name=True))
+                        if self.state.get_points_to(nc).is_empty()
+                        else False
+                    ),
+                    stratum=1,
+                )
                 return True
 
         # Delegate to handler to generate constraints
@@ -1227,29 +1235,23 @@ class _SolverCallsAndNativeMixin:
         cls_var = self.state.get_variable(scope, context, call.args[0])
         target = self.state.get_variable(scope, context, call.target)
 
-        def allocate() -> None:
-            for obj in self.state.get_points_to(cls_var):
-                if not isinstance(obj, ClassObject):
-                    continue
-                fact = (target, call.call_site, obj)
-                if fact in self._scheduled_optional_calls:
-                    continue
-                self._scheduled_optional_calls.add(fact)
-                alloc_site = AllocSite(call.call_site.statement, AllocKind.INSTANCE)
-                alloc_context = context
-                if self.context_selector:
-                    alloc_context = self.context_selector.select_alloc_context(
-                        context, alloc_site, obj
-                    )
-                instance = InstanceObject(alloc_context, alloc_site, obj)
-                self.handle_new_points_to(
-                    target, scope, PointsToSet.singleton(instance, arena=self.state.arena)
-                )
+        def allocate(obj: ClassObject) -> None:
+            alloc_site = AllocSite(call.call_site.statement, AllocKind.INSTANCE)
+            alloc_context = context
+            if self.context_selector:
+                alloc_context = self.context_selector.select_alloc_context(context, alloc_site, obj)
+            instance = InstanceObject(alloc_context, alloc_site, obj)
+            self.handle_new_points_to(
+                target, scope, PointsToSet.singleton(instance, arena=self.state.arena)
+            )
 
-        self.state.dependencies.subscribe(
-            ("object-new", call.call_site, cls_var), (cls_var,), allocate
+        self.state.on_each_object(
+            ("object-new", call.call_site, cls_var),
+            cls_var,
+            allocate,
+            obj_types=ClassObject,
+            immediate=True,
         )
-        allocate()
         return True
 
     def _handle_type_new_call(
@@ -1284,19 +1286,15 @@ class _SolverCallsAndNativeMixin:
             emitted_marker = False
             dispatched_dynamic = False
 
-            def sync_mcls() -> None:
+            def on_mcls(obj: "AbstractObject") -> None:
                 nonlocal emitted_marker, dispatched_dynamic
-                mcls_pts = self.state.get_points_to(mcls_ctx)
-                has_type_builtin = any(
-                    (isinstance(obj, BuiltinFunctionObject) and obj.function_name == "type")
-                    or (isinstance(obj, BuiltinClassObject) and obj.builtin_name == "type")
-                    for obj in mcls_pts
-                )
-                has_user_meta = any(isinstance(obj, ClassObject) for obj in mcls_pts)
-                if has_type_builtin and not in_dunder_new and not dispatched_dynamic:
+                is_type_builtin = (
+                    isinstance(obj, BuiltinFunctionObject) and obj.function_name == "type"
+                ) or (isinstance(obj, BuiltinClassObject) and obj.builtin_name == "type")
+                if is_type_builtin and not in_dunder_new and not dispatched_dynamic:
                     dispatched_dynamic = True
                     self._handle_dynamic_type_call(scope, context, shifted_call)
-                if (has_user_meta or in_dunder_new) and not emitted_marker:
+                if (isinstance(obj, ClassObject) or in_dunder_new) and not emitted_marker:
                     emitted_marker = True
                     marker = TypeNewObject(
                         context=context,
@@ -1307,11 +1305,10 @@ class _SolverCallsAndNativeMixin:
                         target, scope, PointsToSet.singleton(marker, arena=self.state.arena)
                     )
 
-            self.state.dependencies.subscribe(
+            self.state.on_each_object(
                 ("type-new-dispatch", scope, context, call),
-                (mcls_ctx,),
-                sync_mcls,
-                run_initial=True,
+                mcls_ctx,
+                on_mcls,
             )
             return True
         marker = TypeNewObject(
