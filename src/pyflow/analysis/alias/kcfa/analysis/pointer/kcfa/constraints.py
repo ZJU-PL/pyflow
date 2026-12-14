@@ -592,11 +592,12 @@ class AllocConstraint(Constraint):
         global _ALLOC_SITE_TYPE, _IR_STATEMENT_TYPE
         if _ALLOC_SITE_TYPE is None:
             from .object import AllocSite
+            from pyflow.analysis.alias.kcfa.ir.canonical import IRInstr, IRScopeGraph
             from pyflow.analysis.alias.kcfa.ir.ir_statements import IRStatement
             from pyflow.analysis.alias.kcfa.ir.source_span import SourceSpan
 
             _ALLOC_SITE_TYPE = AllocSite
-            _IR_STATEMENT_TYPE = (IRStatement, SourceSpan, str)
+            _IR_STATEMENT_TYPE = (IRStatement, IRInstr, IRScopeGraph, SourceSpan, str)
 
         assert isinstance(
             self.alloc_site, _ALLOC_SITE_TYPE

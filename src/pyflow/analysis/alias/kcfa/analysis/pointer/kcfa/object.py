@@ -9,6 +9,7 @@ from enum import Enum
 import ast
 from typing import Any, Optional, Tuple, Union, Dict, TYPE_CHECKING
 
+from pyflow.analysis.alias.kcfa.ir.canonical import IRInstr, IRScopeGraph
 from pyflow.analysis.alias.kcfa.ir.source_span import SourceSpan
 
 if TYPE_CHECKING:
@@ -300,12 +301,13 @@ class AllocSite:
 
     @staticmethod
     def from_ir_node(stmt: Any, kind: AllocKind) -> "AllocSite":
-        """Create an allocation site from an IR node or ``SourceSpan``."""
+        """Create an allocation site from an IR node, ``IRInstr``, ``IRScopeGraph``, or ``SourceSpan``."""
         assert isinstance(kind, AllocKind), f"kind must be an AllocKind, but got {type(kind)}"
         ir_statement_type = _get_ir_statement_type()
-        if not isinstance(stmt, (ir_statement_type, SourceSpan, str)):
+        if not isinstance(stmt, (ir_statement_type, IRInstr, IRScopeGraph, SourceSpan, str)):
             raise AssertionError(
-                f"stmt must be an IRStatement, SourceSpan, or str, but got {type(stmt)}"
+                "stmt must be an IRStatement, IRInstr, IRScopeGraph, SourceSpan, or str, "
+                f"but got {type(stmt)}"
             )
         return AllocSite(stmt, kind, span=SourceSpan.from_node(stmt))
 

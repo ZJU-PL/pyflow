@@ -13,6 +13,7 @@ from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.object import (
     ClassObject,
     ModuleObject,
 )
+from pyflow.analysis.alias.kcfa.ir.canonical import IRInstr, IRScopeGraph
 from pyflow.analysis.alias.kcfa.ir.ir_statements import IRScope, IRModule, IRStatement
 from pyflow.analysis.alias.kcfa.ir.source_span import SourceSpan
 from .stable_key import stable_token
@@ -46,11 +47,14 @@ class CallSite:
     _cached_hash: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        if not isinstance(self.statement, (IRStatement, SourceSpan, str)):
+        if not isinstance(self.statement, (IRStatement, IRInstr, IRScopeGraph, SourceSpan, str)):
             raise ValueError(
-                f"CallSite.statement must be IRStatement, SourceSpan, or str, got {type(self.statement)}"
+                "CallSite.statement must be IRStatement, IRInstr, IRScopeGraph, SourceSpan, or str, "
+                f"got {type(self.statement)}"
             )
-        if self.span is None and isinstance(self.statement, (IRStatement, SourceSpan)):
+        if self.span is None and isinstance(
+            self.statement, (IRStatement, IRInstr, IRScopeGraph, SourceSpan)
+        ):
             object.__setattr__(self, "span", SourceSpan.from_node(self.statement))
         object.__setattr__(
             self, "_cached_hash", hash((self.statement, self.scope_name, self.index))
