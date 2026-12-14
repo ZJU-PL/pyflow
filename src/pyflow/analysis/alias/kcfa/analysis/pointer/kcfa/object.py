@@ -304,6 +304,12 @@ class FunctionObject(AbstractObject):
     container_scope: "Scope"
     ir: "IRFunc"
 
+    def __str__(self) -> str:
+        qualname = self.ir.get_qualname() if hasattr(self.ir, "get_qualname") else ""
+        if qualname:
+            return f"{self.alloc_site} [{qualname}]@{self.context}"
+        return super().__str__()
+
 
 @dataclass(frozen=True, eq=False)
 class MethodObject(FunctionObject):
@@ -314,6 +320,18 @@ class MethodObject(FunctionObject):
     class_obj: "ClassObject"
     instance_obj: Optional["InstanceObject"]
     defining_class: Optional["ClassObject"] = None
+
+    def __str__(self) -> str:
+        qualname = self.ir.get_qualname() if hasattr(self.ir, "get_qualname") else ""
+        cls_ir = getattr(self.class_obj, "ir", None)
+        cls_qualname = cls_ir.get_qualname() if hasattr(cls_ir, "get_qualname") else ""
+        if cls_qualname and qualname and not qualname.startswith(f"{cls_qualname}."):
+            label = f"{qualname} on {cls_qualname}"
+        else:
+            label = qualname or cls_qualname
+        if label:
+            return f"{self.alloc_site} [{label}]@{self.context}"
+        return super().__str__()
 
     def deliver_into(self, inst: "InstanceObject") -> "MethodObject":
         return MethodObject(
@@ -460,6 +478,13 @@ class InstanceObject(AbstractObject):
     __hash__ = AbstractObject.__hash__
 
     class_obj: "ClassObject"
+
+    def __str__(self) -> str:
+        cls_ir = getattr(self.class_obj, "ir", None)
+        cls_name = getattr(cls_ir, "get_qualname", lambda: None)() or getattr(cls_ir, "name", None)
+        if cls_name:
+            return f"{self.alloc_site} <{cls_name}>@{self.context}"
+        return super().__str__()
 
 
 @dataclass(frozen=True, eq=False)

@@ -321,6 +321,36 @@ class PointerSolver(
                 names.add(node.id)
         return names
 
+    @staticmethod
+    def _module_descriptor_builtin_refs(scope: "Scope") -> Optional[Set[str]]:
+        """Collect descriptor builtin references excluding bare skipped decorators."""
+        module = getattr(getattr(scope, "stmt", None), "stmt", None)
+        if not isinstance(module, ast.Module):
+            return None
+        skipped_decorator_nodes: Set[int] = set()
+        descriptor_names = {"classmethod", "staticmethod", "property"}
+        accessor_attrs = {"getter", "setter", "deleter"}
+        for node in ast.walk(module):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            decs = getattr(node, "decorator_list", ()) or ()
+            if not decs:
+                continue
+            all_descriptor = all(
+                (isinstance(d, ast.Name) and d.id in descriptor_names)
+                or (isinstance(d, ast.Attribute) and d.attr in accessor_attrs)
+                for d in decs
+            )
+            if all_descriptor:
+                for d in decs:
+                    if isinstance(d, ast.Name) and d.id in descriptor_names:
+                        skipped_decorator_nodes.add(id(d))
+        names: Set[str] = set()
+        for node in ast.walk(module):
+            if isinstance(node, ast.Name) and id(node) not in skipped_decorator_nodes:
+                names.add(node.id)
+        return names
+
     def initialize_builtins(self, scope: "Scope", context: "AbstractContext") -> None:
         """Initialize builtin function objects in a module-like scope.
 
@@ -357,10 +387,13 @@ class PointerSolver(
             )
         if getattr(scope.stmt, "get_qualname", lambda: "")() != "_kcfa_descriptors":
             descriptor_builtins = ("classmethod", "staticmethod", "property")
+            descriptor_refs = (
+                self._module_descriptor_builtin_refs(scope) if referenced is not None else None
+            )
             needed = [
                 name
                 for name in descriptor_builtins
-                if name not in shadowed and (referenced is None or name in referenced)
+                if name not in shadowed and (descriptor_refs is None or name in descriptor_refs)
             ]
             if needed:
                 desc_mod = self.resolve_module_by_name("_kcfa_descriptors")

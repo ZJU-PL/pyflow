@@ -62,6 +62,7 @@ class _DefinitionsTranslationMixin:
         if (
             isinstance(self._current_scope, IRClass)
             and (not stmt.is_static_method)
+            and (not func_var.is_temporary)
             and not non_descriptor_decorators
         ):
             func_alloc = AllocSite.from_ir_node(stmt, AllocKind.METHOD)

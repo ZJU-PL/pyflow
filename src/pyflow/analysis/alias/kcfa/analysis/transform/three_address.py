@@ -334,6 +334,7 @@ class ThreeAddressTransformer(NodeTransformer):
             decorator_list=[],
         )
         ast.copy_location(new_func, node)
+        new_func._kcfa_is_lambda = True
         blk.extend(self.visit_FunctionDef(new_func))
         return blk, f_load
 
@@ -2162,6 +2163,8 @@ class ThreeAddressTransformer(NodeTransformer):
         )
         if hasattr(node, "type_params"):
             ins.type_params = node.type_params
+        if getattr(node, "_kcfa_is_lambda", False):
+            ins._kcfa_is_lambda = True
         ast.copy_location(ins, node)
         if is_namedtuple:
             # ``NamedTuple`` is erased as a runtime base.  Preserve its
@@ -2193,6 +2196,8 @@ class ThreeAddressTransformer(NodeTransformer):
         )
         if hasattr(node, "type_params"):
             ins.type_params = node.type_params
+        if getattr(node, "_kcfa_is_lambda", False):
+            ins._kcfa_is_lambda = True
         ast.copy_location(ins, node)
         blk.append(ins)
         return blk
@@ -2214,6 +2219,8 @@ class ThreeAddressTransformer(NodeTransformer):
         )
         if hasattr(node, "type_params"):
             ins.type_params = node.type_params
+        if getattr(node, "_kcfa_is_lambda", False):
+            ins._kcfa_is_lambda = True
         ast.copy_location(ins, node)
         blk.append(ins)
         return blk

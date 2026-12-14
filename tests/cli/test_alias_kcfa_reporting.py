@@ -182,3 +182,56 @@ def test_budget_exhaustion_marks_remaining_files_as_skipped(tmp_path, capsys, mo
     statuses = [entry["status"] for entry in payload]
     assert statuses[0] == "partial"
     assert statuses[1:] == ["skipped", "skipped"]
+
+
+def test_text_and_json_reports_qualify_scopes_and_filter_stubs_by_default(tmp_path, capsys):
+    entry = tmp_path / "sample.py"
+    entry.write_text(
+        "from typing import Any\n"
+        "\n"
+        "class Alpha:\n"
+        "    def __init__(self):\n"
+        "        self.tag = 'alpha'\n"
+        "\n"
+        "class Beta:\n"
+        "    def __init__(self):\n"
+        "        self.tag = 'beta'\n"
+        "\n"
+        "class Meta(type):\n"
+        "    def __call__(cls, *args, **kwargs):\n"
+        "        return super().__call__(*args, **kwargs)\n"
+        "\n"
+        "class Singleton(metaclass=Meta):\n"
+        "    pass\n"
+        "\n"
+        "a = Alpha()\n"
+        "b = Beta()\n"
+        "s = Singleton()\n",
+        encoding="utf-8",
+    )
+
+    text_args = _args(entry, "--engine", "kcfa")
+    assert alias.run_alias_analysis(str(entry), text_args) == 0
+    text_out = capsys.readouterr().out
+    assert "sample.Alpha::__init__" in text_out
+    assert "sample.Beta::__init__" in text_out
+    assert "[sample.Alpha.__init__]" in text_out
+    assert "[sample.Beta.__init__]" in text_out
+    assert "<sample.Singleton>" in text_out
+    assert "Ctx[sample:" in text_out
+    assert "Ctx[__main__:" not in text_out
+    assert "typing._SpecialForm.__init__::" not in text_out
+    assert not any(line.lstrip().startswith("typing.") for line in text_out.splitlines())
+
+    stub_args = _args(entry, "--engine", "kcfa", "--include-stubs")
+    assert alias.run_alias_analysis(str(entry), stub_args) == 0
+    stub_out = capsys.readouterr().out
+    assert "typing._SpecialForm.__init__::self" in stub_out
+
+    json_args = _args(entry, "--engine", "kcfa", "--json")
+    assert alias.run_alias_analysis(str(entry), json_args) == 0
+    report = json.loads(capsys.readouterr().out)[0]
+    assert "sample.Alpha::__init__" in report["scoped_variables"]
+    assert "sample.Beta::__init__" in report["scoped_variables"]
+    assert not any(key.startswith("typing.") for key in report["scoped_variables"])
+    assert "s" in report["variables"]

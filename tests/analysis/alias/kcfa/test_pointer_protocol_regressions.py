@@ -575,3 +575,92 @@ r3 = mod2.dl_bil()
     assert any("deep_helper" in c for c in callees)
     assert result.points_to("r2")
     assert result.points_to("r3")
+
+
+def test_class_body_lambda_is_function_and_method_labels_preserve_qualname() -> None:
+    result = PointerAnalysis(
+        """
+class Holder:
+    def __init__(self, fn):
+        self.fn = fn
+
+class A:
+    h = Holder(lambda x: x)
+    def __init__(self):
+        pass
+    def ping(self):
+        return 'a'
+
+class B:
+    def __init__(self):
+        pass
+    def ping(self):
+        return 'b'
+
+val_fn = A.h.fn
+out_a = val_fn('only_a')
+a_init = A.__init__
+b_init = B.__init__
+""",
+        k=1,
+    ).run()
+
+    assert result.complete
+    fn_pts = result.points_to("val_fn")
+    assert len(fn_pts) == 1
+    fn_obj = next(iter(fn_pts))
+    assert "AllocKind.FUNCTION" in fn_obj
+    assert "AllocKind.METHOD" not in fn_obj
+    assert result.points_to("out_a") == {"$const_2 = 'only_a'@AllocKind.CONSTANT@Ctx[]"}
+    assert result.points_to("a_init") != result.points_to("b_init")
+    assert any("A.__init__" in obj for obj in result.points_to("a_init"))
+    assert any("B.__init__" in obj for obj in result.points_to("b_init"))
+
+
+def test_dict_view_known_key_write_does_not_pollute_unrelated_attributes() -> None:
+    result = PointerAnalysis(
+        """
+class Box:
+    def __init__(self):
+        self.y = 'initial_y'
+
+box = Box()
+box.__dict__['x'] = 'written_x'
+out_x = box.x
+out_y = box.y
+
+dyn = str(1)
+box2 = Box()
+box2.__dict__[dyn] = 'from_dyn'
+out_box2_y = box2.y
+""",
+        k=1,
+    ).run()
+
+    assert result.complete
+    assert any("written_x" in obj for obj in result.points_to("out_x"))
+    assert any("initial_y" in obj for obj in result.points_to("out_y"))
+    assert not any("written_x" in obj for obj in result.points_to("out_y"))
+    assert any("from_dyn" in obj for obj in result.points_to("out_box2_y"))
+
+
+def test_bare_property_decorator_does_not_inject_property_global_into_module() -> None:
+    result = PointerAnalysis(
+        """
+class Temp:
+    def __init__(self, c):
+        self._c = c
+
+    @property
+    def c(self):
+        return self._c
+
+t = Temp('warm')
+out = t.c
+""",
+        k=1,
+    ).run()
+
+    assert result.complete
+    assert any("warm" in obj for obj in result.points_to("out"))
+    assert not result.points_to_name_union("property", include_stubs=False)

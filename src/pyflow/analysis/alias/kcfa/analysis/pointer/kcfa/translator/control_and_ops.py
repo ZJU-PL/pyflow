@@ -185,26 +185,9 @@ class _ControlAndOpsTranslationMixin:
         return constraints
 
     def _get_current_scope_label(self) -> str:
-        """Return a stable string label for the current scope.
-
-        Ensures that the entry module is always labeled '__main__' so tests
-        expecting module-level calls from __main__ succeed, while other modules
-        retain their qualified names.
-        """
+        """Return a stable string label for the current scope."""
         if self._current_scope is None:
             return "<unknown>"
-
-        try:
-            entry_module = getattr(self.world, "entry_module", None)
-        # except AttributeError:
-        #     entry_module = None
-        finally:
-            ...
-
-        if isinstance(self._current_scope, IRModule):
-            if entry_module is None or self._current_scope is entry_module:
-                return "__main__"
-            return self._current_scope.get_qualname()
 
         if hasattr(self._current_scope, "get_qualname"):
             return self._current_scope.get_qualname()

@@ -121,7 +121,12 @@ class IRTransformer(NodeVisitor):
             }:
                 qualname = f"{qualname}.{decorator.attr}"
                 break
-        func = IRFunc(qualname, func_def, is_method=isinstance(self.scope, IRClass))
+        is_lambda = getattr(func_def, "_kcfa_is_lambda", False) or not func_def.name.isidentifier()
+        func = IRFunc(
+            qualname,
+            func_def,
+            is_method=isinstance(self.scope, IRClass) and not is_lambda,
+        )
         trans = IRTransformer(func)
         trans.process_stmts(func_def.body)
         World().scope_manager.add_func(self.scope, func)

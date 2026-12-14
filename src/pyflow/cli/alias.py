@@ -117,6 +117,11 @@ def add_alias_parser(subparsers):
         ),
     )
     parser.add_argument(
+        "--include-stubs",
+        action="store_true",
+        help="kcfa engine only: include stdlib/framework stub bindings in variable reports",
+    )
+    parser.add_argument(
         "--recursive",
         "-r",
         action="store_true",
@@ -396,6 +401,7 @@ def _analyze_file_kcfa(
     analyze_all_scopes: bool = False,
     max_iterations: int | None = None,
     max_points_to_size: int | None = None,
+    include_stubs: bool = False,
 ) -> None:
     source = filepath.read_text()
 
@@ -440,20 +446,21 @@ def _analyze_file_kcfa(
         for caller, callee in call_edges:
             print(f"    {caller} → {callee}")
 
-    seen_names: set[str] = set()
-    all_bindings: dict[str, list[tuple[str, set[str]]]] = {}
+    scoped_entries: dict[str, list[tuple[str, set[str]]]] = {}
     for name in _collect_variable_names(source):
-        bindings = result.bindings_for_name(name)
-        if bindings:
-            all_bindings[name] = bindings
-            seen_names.add(name)
+        for scope_label, bindings in result.scoped_bindings_for_name(
+            name, include_stubs=include_stubs
+        ).items():
+            qual = f"{scope_label}::{name}"
+            scoped_entries.setdefault(qual, []).extend(bindings)
 
-    print(f"  tracked variables: {len(seen_names)}")
-    for name in sorted(seen_names):
-        pts = result.points_to_name_union(name)
-        print(f"    {name} → {sorted(pts) if pts else '∅'}")
+    print(f"  tracked variables: {len(scoped_entries)}")
+    for qual in sorted(scoped_entries):
+        bindings = scoped_entries[qual]
+        pts = set().union(*(ctx_pts for _, ctx_pts in bindings))
+        print(f"    {qual} → {sorted(pts) if pts else '∅'}")
         if verbose:
-            for ctx, ctx_pts in all_bindings.get(name, []):
+            for ctx, ctx_pts in sorted(bindings, key=lambda item: item[0]):
                 print(f"      [{ctx}] → {sorted(ctx_pts)}")
 
     print()
@@ -499,6 +506,7 @@ def _analyze_file_kcfa_json(
     analyze_all_scopes: bool = False,
     max_iterations: int | None = None,
     max_points_to_size: int | None = None,
+    include_stubs: bool = False,
 ) -> dict:
     source = filepath.read_text()
     result_data: dict = {
@@ -542,17 +550,31 @@ def _analyze_file_kcfa_json(
     result_data["call_edges"] = [{"caller": c, "callee": t} for c, t in call_edges]
 
     variables: dict[str, object] = {}
+    scoped_variables: dict[str, object] = {}
     for name in sorted(_collect_variable_names(source)):
-        pts = result.points_to_name_union(name)
+        pts = result.points_to_name_union(name, include_stubs=include_stubs)
         if pts:
             variables[name] = {
                 "points_to": sorted(pts),
                 "bindings": [
                     {"context": ctx, "points_to": sorted(ctx_pts)}
-                    for ctx, ctx_pts in result.bindings_for_name(name)
+                    for ctx, ctx_pts in result.bindings_for_name(name, include_stubs=include_stubs)
+                ],
+            }
+        for scope_label, bindings in sorted(
+            result.scoped_bindings_for_name(name, include_stubs=include_stubs).items()
+        ):
+            scoped_pts = set().union(*(ctx_pts for _, ctx_pts in bindings))
+            scoped_variables[f"{scope_label}::{name}"] = {
+                "scope": scope_label,
+                "name": name,
+                "points_to": sorted(scoped_pts),
+                "bindings": [
+                    {"context": ctx, "points_to": sorted(ctx_pts)} for ctx, ctx_pts in bindings
                 ],
             }
     result_data["variables"] = variables
+    result_data["scoped_variables"] = scoped_variables
 
     return result_data
 
@@ -581,6 +603,7 @@ def run_alias_analysis(input_path: str, args) -> int:
     project_root = _resolve_project_root(getattr(args, "project_root", None))
     import_depth = getattr(args, "import_depth", None)
     analyze_all_scopes = bool(getattr(args, "all_scopes", False))
+    include_stubs = bool(getattr(args, "include_stubs", False))
     max_iterations = getattr(args, "max_iterations", None)
     max_points_to_size = getattr(args, "max_points_to_size", None)
 
@@ -605,6 +628,7 @@ def run_alias_analysis(input_path: str, args) -> int:
                                     analyze_all_scopes=analyze_all_scopes,
                                     max_iterations=max_iterations,
                                     max_points_to_size=max_points_to_size,
+                                    include_stubs=include_stubs,
                                 )
                                 if engine == "kcfa"
                                 else _analyze_file_flow_sensitive_json(filepath)
@@ -623,6 +647,7 @@ def run_alias_analysis(input_path: str, args) -> int:
                                     analyze_all_scopes=analyze_all_scopes,
                                     max_iterations=max_iterations,
                                     max_points_to_size=max_points_to_size,
+                                    include_stubs=include_stubs,
                                 )
                             else:
                                 _analyze_file_flow_sensitive(filepath, verbose)

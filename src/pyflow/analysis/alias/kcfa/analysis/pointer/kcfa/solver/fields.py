@@ -102,10 +102,18 @@ class _SolverFieldsMixin:
         """Map a ``__dict__`` view field to the owning instance's field."""
         if field is None:
             return dynamic_attr()
-        if field.kind in (FieldKind.KEY, FieldKind.ATTRIBUTE) and field.name:
+        if field == dict_keys():
+            return field
+        if field.kind in (FieldKind.KEY, FieldKind.ATTRIBUTE) and isinstance(field.name, str):
             return attr(field.name)
-        # elem()/elem_only()/dict_keys()/value() describe unknown or
-        # enumerated positions; route them through the dynamic attribute cell.
+        if field.kind is FieldKind.KEY:
+            # Keep non-string dict keys isolated instead of triggering wildcard
+            # dynamic-attribute pollution on all instance attributes.
+            return field
+        if field.kind is FieldKind.ELEMENT:
+            return field
+        # elem_only()/value()/dynamic_attr() represent unknown keys; route them
+        # through the dynamic attribute cell so unknown-key writes stay sound.
         return dynamic_attr()
 
     def _install_module_getattr(
@@ -221,7 +229,21 @@ class _SolverFieldsMixin:
                 view_field = self._dict_view_field(c.field)
                 field_access = self.state.raw_field(scope, context, base_obj.instance, view_field)
                 self.state._add_var_points_flow(field_access, target_var)
-                if view_field == self._DYNAMIC_ATTR_FIELD:
+                if view_field.kind is FieldKind.ATTRIBUTE and not is_dunder_name(view_field.name):
+                    self.state.register_dynamic_attr_reader(
+                        scope, context, base_obj.instance, target_var
+                    )
+                elif view_field.kind is FieldKind.KEY:
+                    self.state.register_dynamic_attr_reader(
+                        scope, context, base_obj.instance, target_var
+                    )
+                elif view_field.kind is FieldKind.ELEMENT:
+                    dyn_access = self.state.raw_field(
+                        scope, context, base_obj.instance, self._DYNAMIC_ATTR_FIELD
+                    )
+                    self.state._add_var_points_flow(dyn_access, target_var)
+                    self.state.register_dynamic_attr_wildcard_reader(base_obj.instance, target_var)
+                elif view_field == self._DYNAMIC_ATTR_FIELD:
                     self.state.register_dynamic_attr_wildcard_reader(base_obj.instance, target_var)
                 continue
 
@@ -609,6 +631,12 @@ class _SolverFieldsMixin:
                     field_access = self.state.raw_field(
                         scope, context, base_obj.instance, view_field
                     )
+                    if (
+                        view_field.kind is FieldKind.ATTRIBUTE
+                        and isinstance(view_field.name, str)
+                        and not is_dunder_name(view_field.name)
+                    ):
+                        self.state.register_named_attr_writer(base_obj.instance, field_access)
                 self.state._add_var_points_flow(source_var, field_access)
                 continue
             if c.field == self._DYNAMIC_ATTR_FIELD:

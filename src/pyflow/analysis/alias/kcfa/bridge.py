@@ -304,6 +304,20 @@ class PointerAnalysisResult:
             kind=str(kind),
         )
 
+    @staticmethod
+    def _is_stub_cvar(cvar) -> bool:
+        """Return whether ``cvar`` belongs to a bundled stdlib/framework stub."""
+        scope = getattr(cvar, "scope", None)
+        module = getattr(scope, "module", None) if scope is not None else None
+        mod_stmt = (
+            getattr(module, "stmt", None) if module is not None else getattr(scope, "stmt", None)
+        )
+        filename = getattr(mod_stmt, "filename", None)
+        if not filename:
+            return False
+        norm = str(filename).replace("\\", "/")
+        return "/kcfa/stubs/" in norm or "/stubs/stdlib/" in norm or "/stubs/frameworks/" in norm
+
     def _is_superseded_ssa_binding(self, cvar) -> bool:
         scope = getattr(cvar, "scope", None)
         content = getattr(cvar, "content", cvar)
@@ -313,13 +327,14 @@ class PointerAnalysisResult:
             return False
         return bool(checker(ir_scope, content))
 
-    def _iter_named_bindings(self, var_name: str):
+    def _iter_named_bindings(self, var_name: str, *, include_stubs: bool = True):
         seen = set()
         for cvar, pts in self._state._env.items():
             content = getattr(cvar, "content", cvar)
             if (
                 getattr(content, "name", None) == var_name
                 and hasattr(cvar, "scope")
+                and (include_stubs or not self._is_stub_cvar(cvar))
                 and not self._is_superseded_ssa_binding(cvar)
             ):
                 seen.add(cvar)
@@ -339,7 +354,11 @@ class PointerAnalysisResult:
                 if getattr(variable, "name", None) != var_name:
                     continue
                 cvar = self._state.get_variable(scope, context, variable)
-                if cvar in seen or self._is_superseded_ssa_binding(cvar):
+                if (
+                    cvar in seen
+                    or (not include_stubs and self._is_stub_cvar(cvar))
+                    or self._is_superseded_ssa_binding(cvar)
+                ):
                     continue
                 seen.add(cvar)
                 yield (
@@ -377,10 +396,11 @@ class PointerAnalysisResult:
         *,
         scope: str | None = None,
         context: str | None = None,
+        include_stubs: bool = True,
     ) -> set[str]:
         """Explicitly union bindings named ``var_name`` matching the filters."""
         result: set[str] = set()
-        for binding_id, _, pts in self._iter_named_bindings(var_name):
+        for binding_id, _, pts in self._iter_named_bindings(var_name, include_stubs=include_stubs):
             if scope is not None and binding_id.lexical_scope != scope:
                 continue
             if context is not None and binding_id.context != context:
@@ -388,11 +408,20 @@ class PointerAnalysisResult:
             result.update(PointerAnalysisResult._visible_objects(pts))
         return result
 
-    def binding_ids_for_name(self, var_name: str) -> list[BindingId]:
+    def binding_ids_for_name(self, var_name: str, *, include_stubs: bool = True) -> list[BindingId]:
         """Return stable identifiers for every analyzed binding of a name."""
-        return sorted({binding_id for binding_id, _, _ in self._iter_named_bindings(var_name)})
+        return sorted(
+            {
+                binding_id
+                for binding_id, _, _ in self._iter_named_bindings(
+                    var_name, include_stubs=include_stubs
+                )
+            }
+        )
 
-    def bindings_for_name(self, var_name: str) -> list[tuple[str, set[str]]]:
+    def bindings_for_name(
+        self, var_name: str, *, include_stubs: bool = True
+    ) -> list[tuple[str, set[str]]]:
         """Return each context-qualified binding matching ``var_name``.
 
         Each result contains the backend's printable binding identifier and
@@ -401,11 +430,32 @@ class PointerAnalysisResult:
         bindings: list[tuple[str, set[str]]] = []
         for cvar, pts in self._state._env.items():
             content = getattr(cvar, "content", cvar)
-            if getattr(content, "name", None) == var_name and not self._is_superseded_ssa_binding(
-                cvar
+            if (
+                getattr(content, "name", None) == var_name
+                and (include_stubs or not self._is_stub_cvar(cvar))
+                and not self._is_superseded_ssa_binding(cvar)
             ):
                 bindings.append((str(cvar), PointerAnalysisResult._visible_objects(pts)))
         return bindings
+
+    def scoped_bindings_for_name(
+        self, var_name: str, *, include_stubs: bool = False
+    ) -> dict[str, list[tuple[str, set[str]]]]:
+        """Group context-qualified bindings of ``var_name`` by lexical scope."""
+        grouped: dict[str, list[tuple[str, set[str]]]] = {}
+        for cvar, pts in self._state._env.items():
+            content = getattr(cvar, "content", cvar)
+            if (
+                getattr(content, "name", None) == var_name
+                and hasattr(cvar, "scope")
+                and (include_stubs or not self._is_stub_cvar(cvar))
+                and not self._is_superseded_ssa_binding(cvar)
+            ):
+                scope_label = self._scope_label(getattr(cvar, "scope", None))
+                grouped.setdefault(scope_label, []).append(
+                    (str(cvar), PointerAnalysisResult._visible_objects(pts))
+                )
+        return grouped
 
     def points_to_query(
         self,
