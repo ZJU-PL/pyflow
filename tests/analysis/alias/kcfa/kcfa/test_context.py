@@ -11,6 +11,7 @@ from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.context import (
     TypeContext,
 )
 from pyflow.analysis.alias.kcfa.ir.ir_statements import IRAstStmt
+from pyflow.analysis.alias.kcfa.ir.source_span import SourceSpan
 
 
 def test_call_site_is_bound_to_ir_statement(call_site_factory):
@@ -119,3 +120,13 @@ def test_object_context_accepts_allocation_sites_and_respects_depth(object_facto
     assert context.alloc_sites == (sites[-depth:] if depth else ())
     assert context == ObjectContext(context.alloc_sites, depth)
     assert hash(context) == hash(ObjectContext(context.alloc_sites, depth))
+
+
+def test_call_site_accepts_source_span_without_ast():
+    span = SourceSpan(filename="pkg/mod.py", lineno=42, col_offset=8, label="x.__enter__()")
+    site = CallSite(span, scope_name="pkg.mod.fn", index=3)
+
+    assert site.resolved_span is span
+    assert site._location() == (42, 8)
+    assert site.short_id() == "42:8:3"
+    assert "pkg.mod.fn:42:8:x.__enter__()#3" == site.site_id

@@ -478,19 +478,18 @@ class _PrimitiveBuiltinsMixin:
 
         exceptions_var = self._make_temp_var("exception_group_members", call)
         members_var = self._make_temp_var("exception_group_member", call)
-        alloc_site = self._exception_group_alloc_sites.get(id(call))
-        if alloc_site is None:
-            alloc_site = IRCall(
-                ast.Call(func=ast.Name(id="tuple", ctx=ast.Load()), args=[], keywords=[])
-            )
-            self._exception_group_alloc_sites[id(call)] = alloc_site
         constraints.extend(
             [
                 AllocConstraint(
                     target=exceptions_var,
                     # ``args`` already allocates a tuple at ``call.stmt``;
                     # this distinct synthetic site avoids reusing that object.
-                    alloc_site=AllocSite(stmt=alloc_site, kind=AllocKind.TUPLE),
+                    alloc_site=AllocSite.synthetic(
+                        AllocKind.TUPLE,
+                        ("exception-group-members", call.call_site.short_id()),
+                        site=call.stmt,
+                        positions_complete=False,
+                    ),
                 ),
                 LoadConstraint(base=call.args[1], field=elem(), target=members_var),
                 StoreConstraint(

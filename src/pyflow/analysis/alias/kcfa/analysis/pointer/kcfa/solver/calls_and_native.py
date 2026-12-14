@@ -1194,15 +1194,18 @@ class _SolverCallsAndNativeMixin:
         args_var = self.variable_factory.make_variable(
             f"$exc_super_args@{call.call_site.short_id()}"
         )
-        tuple_site_stmt = IRCall(
-            ast.Call(func=ast.Name(id="tuple", ctx=ast.Load()), args=[], keywords=[])
-        )
         self.add_constraint(
             scope,
             context,
             AllocConstraint(
                 target=args_var,
-                alloc_site=AllocSite(stmt=tuple_site_stmt, kind=AllocKind.TUPLE),
+                alloc_site=AllocSite.synthetic(
+                    AllocKind.TUPLE,
+                    ("exc-super-args", call.call_site.short_id()),
+                    site=call.stmt,
+                    literal_length=len(all_args),
+                    positions_complete=True,
+                ),
             ),
         )
         self.add_constraint(

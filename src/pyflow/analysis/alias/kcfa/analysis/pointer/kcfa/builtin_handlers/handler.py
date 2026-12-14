@@ -114,8 +114,6 @@ class BuiltinAPIHandler(
         self._solver: Optional["PointerSolver"] = None
         self._installed_iteration_helpers: Set = set()
         self._bytearray_objects: Set = set()
-        self._exception_group_alloc_sites: Dict[int, IRCall] = {}
-        self._synthetic_alloc_sites: Dict[tuple, IRStatement] = {}
         self._method_handlers: Dict[str, callable] = self._init_method_handlers()
         self._function_handlers: Dict[str, callable] = self._init_function_handlers()
 

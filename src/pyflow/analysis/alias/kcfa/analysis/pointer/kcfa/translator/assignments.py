@@ -82,13 +82,7 @@ class _AssignmentsTranslationMixin:
                 index_name = f"$index_{stable_token(stmt)}"
                 index_var = self._make_variable(index_name)
                 if isinstance(index_expr, ast.Constant):
-                    const_assign = IRAssign(
-                        ast.Assign(
-                            targets=[ast.Name(id=index_name, ctx=ast.Store())],
-                            value=index_expr,
-                        )
-                    )
-                    const_alloc = AllocSite.from_ir_node(const_assign, AllocKind.CONSTANT)
+                    const_alloc = AllocSite.constant(index_expr.value, token=index_name, site=stmt)
                     constraints.append(AllocConstraint(target=index_var, alloc_site=const_alloc))
             delitem_method_var = self._make_variable(
                 f"$optional_callee@delitem:{stable_token(stmt)}"
@@ -239,16 +233,10 @@ class _AssignmentsTranslationMixin:
         elem_var = self._make_variable(f"$star_elem@{tok}")
         next_fn = self._make_variable(f"$optional_callee@star_lit_next@{tok}")
         site = CallSite(statement=stmt, scope_name=self._get_current_scope_label())
-        iter_assign = IRAssign(
-            ast.Assign(
-                targets=[ast.Name(id=iter_builtin.name, ctx=ast.Store())],
-                value=ast.Name(id="iter", ctx=ast.Load()),
-            )
-        )
         return [
             AllocConstraint(
                 target=iter_builtin,
-                alloc_site=AllocSite.from_ir_node(iter_assign, AllocKind.BUILTIN),
+                alloc_site=AllocSite.builtin("iter", token=iter_builtin.name, site=stmt),
             ),
             CallConstraint(
                 callee=iter_builtin,
@@ -314,27 +302,22 @@ class _AssignmentsTranslationMixin:
                 stmt_tok = stable_token(stmt)
                 group_var = self._make_variable(f"$trystar_group@{stmt_tok}")
                 exceptions_var = self._make_variable(f"$trystar_exceptions@{stmt_tok}")
-                group_assign = IRAssign(
-                    ast.Assign(
-                        targets=[ast.Name(id=group_var.name, ctx=ast.Store())],
-                        value=ast.Constant(value=None),
-                    )
-                )
-                exceptions_assign = IRAssign(
-                    ast.Assign(
-                        targets=[ast.Name(id=exceptions_var.name, ctx=ast.Store())],
-                        value=ast.Constant(value=None),
-                    )
-                )
                 constraints.extend(
                     [
                         AllocConstraint(
                             target=group_var,
-                            alloc_site=AllocSite.from_ir_node(group_assign, AllocKind.OBJECT),
+                            alloc_site=AllocSite.synthetic(
+                                AllocKind.OBJECT, ("trystar-group", stmt_tok), site=stmt
+                            ),
                         ),
                         AllocConstraint(
                             target=exceptions_var,
-                            alloc_site=AllocSite.from_ir_node(exceptions_assign, AllocKind.TUPLE),
+                            alloc_site=AllocSite.synthetic(
+                                AllocKind.TUPLE,
+                                ("trystar-exceptions", stmt_tok),
+                                site=stmt,
+                                positions_complete=False,
+                            ),
                         ),
                         StoreConstraint(base=exceptions_var, field=elem(), source=source_var),
                         StoreConstraint(base=exceptions_var, field=elem_only(), source=source_var),
@@ -425,12 +408,6 @@ class _AssignmentsTranslationMixin:
                 in_next_fn = self._make_variable(f"$optional_callee@in_next@{tok}")
                 in_gi_fn = self._make_variable(f"$optional_callee@in_getitem@{tok}")
                 in_gi_idx = self._make_variable(f"$in_getitem_idx@{tok}")
-                in_gi_idx_assign = IRAssign(
-                    ast.Assign(
-                        targets=[ast.Name(id=in_gi_idx.name, ctx=ast.Store())],
-                        value=ast.Constant(value=0),
-                    )
-                )
                 constraints.append(
                     AttrReadConstraint(
                         base=left, attr="__iter__", target=in_iter_fn, call_site=iter_site
@@ -458,7 +435,7 @@ class _AssignmentsTranslationMixin:
                 constraints.append(
                     AllocConstraint(
                         target=in_gi_idx,
-                        alloc_site=AllocSite.from_ir_node(in_gi_idx_assign, AllocKind.CONSTANT),
+                        alloc_site=AllocSite.constant(0, token=in_gi_idx.name, site=stmt),
                     )
                 )
                 constraints.append(
@@ -539,17 +516,11 @@ class _AssignmentsTranslationMixin:
                             # Keep the key object itself for keys()/items().
                             key_name = f"$dict_key_{stable_token(stmt)}_{i}"
                             key_var = self._make_variable(key_name)
-                            key_assign = IRAssign(
-                                ast.Assign(
-                                    targets=[ast.Name(id=key_name, ctx=ast.Store())],
-                                    value=key_expr,
-                                )
-                            )
                             constraints.append(
                                 AllocConstraint(
                                     target=key_var,
-                                    alloc_site=AllocSite.from_ir_node(
-                                        key_assign, AllocKind.CONSTANT
+                                    alloc_site=AllocSite.constant(
+                                        key_expr.value, token=key_name, site=stmt
                                     ),
                                 )
                             )
@@ -659,17 +630,11 @@ class _AssignmentsTranslationMixin:
                         if empty_spec_var is None:
                             empty_spec_name = "$fstr_spec_empty"
                             empty_spec_var = self._make_variable(empty_spec_name)
-                            spec_assign = IRAssign(
-                                ast.Assign(
-                                    targets=[ast.Name(id=empty_spec_name, ctx=ast.Store())],
-                                    value=ast.Constant(value=""),
-                                )
-                            )
                             constraints.append(
                                 AllocConstraint(
                                     target=empty_spec_var,
-                                    alloc_site=AllocSite.from_ir_node(
-                                        spec_assign, AllocKind.CONSTANT
+                                    alloc_site=AllocSite.constant(
+                                        "", token=empty_spec_name, site=stmt
                                     ),
                                 )
                             )
@@ -788,16 +753,12 @@ class _AssignmentsTranslationMixin:
             constraints.extend(self._emit_slice_index_hooks(stmt, subslice))
             index_name = f"$index_{stable_token(stmt)}"
             index_var = self._make_variable(index_name)
-            slice_assign = IRAssign(
-                ast.Assign(
-                    targets=[ast.Name(id=index_name, ctx=ast.Store())],
-                    value=ast.Constant(value=None),
-                )
-            )
             constraints.append(
                 AllocConstraint(
                     target=index_var,
-                    alloc_site=AllocSite.from_ir_node(slice_assign, AllocKind.SLICE),
+                    alloc_site=AllocSite.synthetic(
+                        AllocKind.SLICE, ("load-slice-index", index_name), site=stmt
+                    ),
                 )
             )
         elif hasattr(subslice, "id"):
@@ -807,13 +768,7 @@ class _AssignmentsTranslationMixin:
             index_name = f"$index_{stable_token(stmt)}"
             index_var = self._make_variable(index_name)
             if isinstance(subslice, ast.Constant):
-                const_assign = IRAssign(
-                    ast.Assign(
-                        targets=[ast.Name(id=index_name, ctx=ast.Store())],
-                        value=subslice,
-                    )
-                )
-                const_alloc = AllocSite.from_ir_node(const_assign, AllocKind.CONSTANT)
+                const_alloc = AllocSite.constant(subslice.value, token=index_name, site=stmt)
                 constraints.append(AllocConstraint(target=index_var, alloc_site=const_alloc))
 
         # Generate LoadSubscrConstraint with index variable for dynamic resolution
@@ -877,16 +832,12 @@ class _AssignmentsTranslationMixin:
             # ``elem()`` and ``elem_only()`` so positional reads remain sound.
             index_name = f"$slice_index_{stable_token(stmt)}"
             index_var = self._make_variable(index_name)
-            slice_assign = IRAssign(
-                ast.Assign(
-                    targets=[ast.Name(id=index_name, ctx=ast.Store())],
-                    value=ast.Constant(value=None),
-                )
-            )
             constraints.append(
                 AllocConstraint(
                     target=index_var,
-                    alloc_site=AllocSite.from_ir_node(slice_assign, AllocKind.SLICE),
+                    alloc_site=AllocSite.synthetic(
+                        AllocKind.SLICE, ("store-slice-index", index_name), site=stmt
+                    ),
                 )
             )
             constraints.extend(
@@ -915,13 +866,7 @@ class _AssignmentsTranslationMixin:
                 index_name = f"$index_{stable_token(stmt)}"
                 index_var = self._make_variable(index_name)
                 if isinstance(index_expr, ast.Constant):
-                    const_assign = IRAssign(
-                        ast.Assign(
-                            targets=[ast.Name(id=index_name, ctx=ast.Store())],
-                            value=index_expr,
-                        )
-                    )
-                    const_alloc = AllocSite.from_ir_node(const_assign, AllocKind.CONSTANT)
+                    const_alloc = AllocSite.constant(index_expr.value, token=index_name, site=stmt)
                     constraints.append(AllocConstraint(target=index_var, alloc_site=const_alloc))
 
             # Generate StoreSubscrConstraint with index variable for dynamic resolution

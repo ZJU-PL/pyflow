@@ -382,19 +382,19 @@ class _GeneratorAndTupleBuiltinsMixin:
         self, call: "CallConstraint", gen_var: "Variable"
     ) -> List["Constraint"]:
         """Synthesize ``StopIteration(value=gen.$yield_from_return)`` for exception handlers."""
-        stop_site = self._synthetic_alloc_sites.get(("stop_iter", id(call)))
-        if stop_site is None:
-            stop_site = IRCall(
-                ast.Call(func=ast.Name(id="StopIteration", ctx=ast.Load()), args=[], keywords=[])
-            )
-            self._synthetic_alloc_sites[("stop_iter", id(call))] = stop_site
+        stop_site = AllocSite.synthetic(
+            AllocKind.OBJECT,
+            ("stop_iter", id(call)),
+            name="StopIteration",
+            site=call.stmt,
+        )
         stop_var = self._make_temp_var("gen_stop_iteration", call)
         ret_var = self._make_temp_var("gen_stop_value", call)
         raised_var = self._make_temp_var("gen_body_raised", call)
         return [
             AllocConstraint(
                 target=stop_var,
-                alloc_site=AllocSite(stmt=stop_site, kind=AllocKind.OBJECT),
+                alloc_site=stop_site,
             ),
             LoadConstraint(
                 base=gen_var,

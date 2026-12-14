@@ -14,6 +14,7 @@ from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.object import (
     ModuleObject,
 )
 from pyflow.analysis.alias.kcfa.ir.ir_statements import IRScope, IRModule, IRStatement
+from pyflow.analysis.alias.kcfa.ir.source_span import SourceSpan
 from .stable_key import stable_token
 
 if TYPE_CHECKING:
@@ -36,16 +37,21 @@ __all__ = [
 
 @dataclass(frozen=True, eq=False)
 class CallSite:
-    """Call site identifier bound to an IR statement."""
+    """Call site identifier bound to an IR statement or ``SourceSpan``."""
 
-    statement: IRStatement
+    statement: Any
     scope_name: Optional[str] = None
     index: int = 0
+    span: Optional[SourceSpan] = field(default=None, repr=False, compare=False)
     _cached_hash: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        if not isinstance(self.statement, IRStatement):
-            raise ValueError(f"CallSite.statement must be IRStatement, got {type(self.statement)}")
+        if not isinstance(self.statement, (IRStatement, SourceSpan, str)):
+            raise ValueError(
+                f"CallSite.statement must be IRStatement, SourceSpan, or str, got {type(self.statement)}"
+            )
+        if self.span is None and isinstance(self.statement, (IRStatement, SourceSpan)):
+            object.__setattr__(self, "span", SourceSpan.from_node(self.statement))
         object.__setattr__(
             self, "_cached_hash", hash((self.statement, self.scope_name, self.index))
         )
@@ -67,6 +73,12 @@ class CallSite:
         )
 
     @property
+    def resolved_span(self) -> SourceSpan:
+        if self.span is not None:
+            return self.span
+        return SourceSpan.from_node(self.statement)
+
+    @property
     def site_id(self) -> str:
         scope = self.scope_name or "<unknown>"
         line, col = self._location()
@@ -82,7 +94,12 @@ class CallSite:
         return f"{line}:{col}:{self.index}"
 
     def _location(self) -> Tuple[Optional[int], Optional[int]]:
-        ast_node = self.statement.get_ast()
+        if self.span is not None:
+            line, col = self.span.location_tuple()
+            if line is not None:
+                return line, col
+        get_ast = getattr(self.statement, "get_ast", None)
+        ast_node = get_ast() if callable(get_ast) else None
         if ast_node is None:
             return None, None
         line = getattr(ast_node, "lineno", None)

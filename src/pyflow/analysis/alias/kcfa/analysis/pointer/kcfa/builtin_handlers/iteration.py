@@ -232,19 +232,14 @@ class _IterationBuiltinsMixin:
             return
         self._installed_iteration_helpers.add(install_key)
 
-        idx_site_stmt = self._synthetic_alloc_sites.get(("iter_getitem_idx", id(call), key_tag))
-        if idx_site_stmt is None:
-            idx_site_stmt = IRAssign(
-                ast.Assign(
-                    targets=[ast.Name(id="$iter_idx", ctx=ast.Store())],
-                    value=ast.Constant(value=0),
-                )
-            )
-            self._synthetic_alloc_sites[("iter_getitem_idx", id(call), key_tag)] = idx_site_stmt
-
         idx_var = self._make_temp_var(f"{key_tag}_idx", call)
         idx_ctx = self.state.get_variable(scope, context, idx_var)
-        idx_int = AbstractObject(alloc_ctx, AllocSite(stmt=idx_site_stmt, kind=AllocKind.INTEGER))
+        idx_int = AbstractObject(
+            alloc_ctx,
+            AllocSite.synthetic(
+                AllocKind.INTEGER, ("iter_getitem_idx", id(call), key_tag), site=call.stmt
+            ),
+        )
         solver.handle_new_points_to(
             idx_ctx, scope, PointsToSet.singleton(idx_int, arena=self.state.arena)
         )

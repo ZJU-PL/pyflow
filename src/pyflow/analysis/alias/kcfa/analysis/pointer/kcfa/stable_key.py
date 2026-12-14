@@ -44,6 +44,16 @@ def _describe_uncached(value: Any) -> str:
     if isinstance(value, (tuple, list)):
         return _fold_description("[" + ",".join(_describe(item) for item in value) + "]")
 
+    if (
+        hasattr(value, "lineno")
+        and hasattr(value, "col_offset")
+        and hasattr(value, "end_lineno")
+        and hasattr(value, "label")
+    ):
+        return _fold_description(
+            f"SourceSpan:{value.filename}:{value.lineno}:{value.col_offset}:"
+            f"{value.end_lineno}:{value.end_col_offset}:{value.qualname or value.label}"
+        )
     get_ast = getattr(value, "get_ast", None)
     if callable(get_ast):
         node = get_ast()
@@ -73,6 +83,13 @@ def _describe_uncached(value: Any) -> str:
             f"{_describe(value.alloc_site)}:{_describe(value.context)}"
         )
     if hasattr(value, "stmt") and hasattr(value, "kind"):
+        if getattr(value, "has_constant_value", False):
+            const_val = value.constant_value
+            return _fold_description(
+                f"{type(value).__module__}.{type(value).__qualname__}:"
+                f"{_describe(value.kind)}:{_describe(value.stmt)}:"
+                f"{type(const_val).__qualname__}:{const_val!r}"
+            )
         return _fold_description(
             f"{type(value).__module__}.{type(value).__qualname__}:"
             f"{_describe(value.kind)}:{_describe(value.stmt)}"

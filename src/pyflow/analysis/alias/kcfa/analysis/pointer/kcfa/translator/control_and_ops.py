@@ -15,6 +15,7 @@ from pyflow.analysis.alias.kcfa.ir.frame_slots import (
     RETURN_VAR,
     YIELD_FROM_RETURN_FIELD,
 )
+from pyflow.analysis.alias.kcfa.ir.source_span import SourceSpan
 from pyflow.analysis.alias.kcfa.ir.ir_statements import (
     IRAssign,
     IRCall,
@@ -148,13 +149,7 @@ class _ControlAndOpsTranslationMixin:
                     const_value = value_str
                 const_name = f"$const_{stable_token(stmt)}_{idx}"
                 const_var = self._make_variable(const_name)
-                const_assign = IRAssign(
-                    ast.Assign(
-                        targets=[ast.Name(id=const_name, ctx=ast.Store())],
-                        value=ast.Constant(value=const_value),
-                    )
-                )
-                const_alloc = AllocSite.from_ir_node(const_assign, AllocKind.CONSTANT)
+                const_alloc = AllocSite.constant(const_value, token=const_name, site=stmt)
                 constraints.append(AllocConstraint(target=const_var, alloc_site=const_alloc))
                 arg_vars.append(const_var)
             else:
@@ -300,16 +295,10 @@ class _ControlAndOpsTranslationMixin:
             if source_var is None:
                 none_name = f"$yield_from_none@{stable_token(stmt)}"
                 source_var = self._make_variable(none_name)
-                none_assign = IRAssign(
-                    ast.Assign(
-                        targets=[ast.Name(id=none_name, ctx=ast.Store())],
-                        value=ast.Constant(value=None),
-                    )
-                )
                 constraints.append(
                     AllocConstraint(
                         target=source_var,
-                        alloc_site=AllocSite.from_ir_node(none_assign, AllocKind.CONSTANT),
+                        alloc_site=AllocSite.constant(None, token=none_name, site=stmt),
                     )
                 )
             constraints.append(
@@ -525,8 +514,10 @@ class _ControlAndOpsTranslationMixin:
         enter_method_var = self._make_variable(
             f"$optional_callee@enter:{stable_token(context_manager_var)}"
         )
-        call_stmt = IRCall(ast.parse(f"[{target_var}] = {context_manager_var}.__enter__()").body[0])
-        call_site = CallSite(statement=call_stmt, scope_name=self._get_current_scope_label())
+        call_site = CallSite(
+            statement=SourceSpan(label=f"[{target_var}] = {context_manager_var}.__enter__()"),
+            scope_name=self._get_current_scope_label(),
+        )
         constraints.append(
             AttrReadConstraint(
                 base=context_manager_var,
@@ -554,10 +545,10 @@ class _ControlAndOpsTranslationMixin:
         exit_method_var = self._make_variable(
             f"$optional_callee@exit:{stable_token(context_manager_var)}"
         )
-        call_stmt = IRCall(
-            ast.parse(f"{context_manager_var}.__exit__(None, None, None)").body[0].value
+        call_site = CallSite(
+            statement=SourceSpan(label=f"{context_manager_var}.__exit__(None, None, None)"),
+            scope_name=self._get_current_scope_label(),
         )
-        call_site = CallSite(statement=call_stmt, scope_name=self._get_current_scope_label())
         constraints.append(
             AttrReadConstraint(
                 base=context_manager_var,
@@ -585,8 +576,10 @@ class _ControlAndOpsTranslationMixin:
         constraints = []
 
         iter_method_var = self._make_variable(f"$optional_callee@iter:{stable_token(iterable_var)}")
-        call_stmt = IRCall(ast.parse(f"[{target_var}] = {iterable_var}.__iter__()").body[0])
-        call_site = CallSite(statement=call_stmt, scope_name=self._get_current_scope_label())
+        call_site = CallSite(
+            statement=SourceSpan(label=f"[{target_var}] = {iterable_var}.__iter__()"),
+            scope_name=self._get_current_scope_label(),
+        )
         constraints.append(
             AttrReadConstraint(
                 base=iterable_var,
@@ -611,8 +604,10 @@ class _ControlAndOpsTranslationMixin:
         constraints = []
 
         next_method_var = self._make_variable(f"$optional_callee@next:{stable_token(iterator_var)}")
-        call_stmt = IRCall(ast.parse(f"[{target_var}] = {iterator_var}.__next__()").body[0])
-        call_site = CallSite(statement=call_stmt, scope_name=self._get_current_scope_label())
+        call_site = CallSite(
+            statement=SourceSpan(label=f"[{target_var}] = {iterator_var}.__next__()"),
+            scope_name=self._get_current_scope_label(),
+        )
         constraints.append(
             AttrReadConstraint(
                 base=iterator_var,
@@ -647,18 +642,10 @@ class _ControlAndOpsTranslationMixin:
         # is not an analysis gap, so do not emit unknown-callee diagnostics.
         token = stable_token(left_var)
         method_var = self._make_variable(f"$optional_callee@binop:{op_name}@{token}")
-
-        # Syntactic placeholder only: three-address temporaries such as
-        # ``$tmp_0`` are not valid Python identifiers, and IRCall requires a
-        # bare-name callee, so the rendered call uses neutral names.
-        call_stmt = IRCall(
-            ast.Call(
-                func=ast.Name(id=op_name, ctx=ast.Load()),
-                args=[ast.Name(id="_right", ctx=ast.Load())],
-                keywords=[],
-            )
+        call_site = CallSite(
+            statement=SourceSpan(label=f"{op_name}(_right)"),
+            scope_name=self._get_current_scope_label(),
         )
-        call_site = CallSite(statement=call_stmt, scope_name=self._get_current_scope_label())
         constraints.append(
             AttrReadConstraint(
                 base=left_var,
@@ -681,14 +668,10 @@ class _ControlAndOpsTranslationMixin:
         if rop_name is not None:
             rtoken = stable_token(right_var)
             rmethod_var = self._make_variable(f"$optional_callee@rbinop:{rop_name}@{rtoken}")
-            rcall_stmt = IRCall(
-                ast.Call(
-                    func=ast.Name(id=rop_name, ctx=ast.Load()),
-                    args=[ast.Name(id="_left", ctx=ast.Load())],
-                    keywords=[],
-                )
+            rcall_site = CallSite(
+                statement=SourceSpan(label=f"{rop_name}(_left)"),
+                scope_name=self._get_current_scope_label(),
             )
-            rcall_site = CallSite(statement=rcall_stmt, scope_name=self._get_current_scope_label())
             constraints.append(
                 AttrReadConstraint(
                     base=right_var,
@@ -731,16 +714,12 @@ class _ControlAndOpsTranslationMixin:
             else:
                 outcomes = (False, True)
             for outcome in outcomes:
-                bool_assign = IRAssign(
-                    ast.Assign(
-                        targets=[ast.Name(id=target_var.name, ctx=ast.Store())],
-                        value=ast.Constant(value=outcome),
-                    )
-                )
                 constraints.append(
                     AllocConstraint(
                         target=target_var,
-                        alloc_site=AllocSite.from_ir_node(bool_assign, AllocKind.CONSTANT),
+                        alloc_site=AllocSite.constant(
+                            outcome, token=("not-op", stable_token(stmt)), site=stmt
+                        ),
                     )
                 )
             return constraints
@@ -751,10 +730,10 @@ class _ControlAndOpsTranslationMixin:
 
         token = stable_token(operand_var)
         method_var = self._make_variable(f"$optional_callee@unaryop:{op_name}@{token}")
-        call_stmt = IRCall(
-            ast.Call(func=ast.Name(id=op_name, ctx=ast.Load()), args=[], keywords=[])
+        call_site = CallSite(
+            statement=SourceSpan(label=f"{op_name}()"),
+            scope_name=self._get_current_scope_label(),
         )
-        call_site = CallSite(statement=call_stmt, scope_name=self._get_current_scope_label())
         constraints.append(
             AttrReadConstraint(
                 base=operand_var,

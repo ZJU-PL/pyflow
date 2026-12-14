@@ -84,19 +84,7 @@ class _SolverAllocationsMixin:
             )
 
         elif c.alloc_site.kind == AllocKind.BUILTIN:
-            builtin_name = (
-                c.alloc_site.stmt
-                if isinstance(c.alloc_site.stmt, str)
-                else getattr(
-                    (
-                        c.alloc_site.stmt.get_rval()
-                        if isinstance(c.alloc_site.stmt, IRAssign)
-                        else None
-                    ),
-                    "id",
-                    None,
-                )
-            )
+            builtin_name = c.alloc_site.builtin_name
             if isinstance(builtin_name, str):
                 obj = ObjectFactory.create_builtin_function(builtin_name, context)
             else:
@@ -256,14 +244,11 @@ class _SolverAllocationsMixin:
     def _alloc_constant(
         self, scope: "Scope", context: "AbstractContext", c: "AllocConstraint"
     ) -> "ConstantObject":
-        stmt: "IRAssign" = c.alloc_site.stmt
-        assert isinstance(
-            stmt, IRAssign
-        ), f"alloc_site.stmt must be an IRAssign, but got {type(stmt)}"
-        obj = ConstantObject(
-            self.context_selector.empty_context(), c.alloc_site, stmt.get_rval().value
+        return ConstantObject(
+            self.context_selector.empty_context(),
+            c.alloc_site,
+            c.alloc_site.constant_value,
         )
-        return obj
 
     def _infer_free_vars(self, ir_func: "IRFunc") -> Set[str]:
         ir = self.state.scope_manager.get_ir(ir_func, "ir")

@@ -1062,12 +1062,7 @@ class AttributeResolver(
         var = Variable(name=var_name, kind=VariableKind.TEMPORARY)
         alloc_site = self._const_alloc_sites.get(var_name)
         if alloc_site is None:
-            assign = ast.Assign(
-                targets=[ast.Name(id=var_name, ctx=ast.Store())],
-                value=ast.Constant(value=name),
-            )
-            const_assign = IRAssign(assign)
-            alloc_site = AllocSite.from_ir_node(const_assign, AllocKind.CONSTANT)
+            alloc_site = AllocSite.constant(name, token=var_name, site=call_site.statement)
             self._const_alloc_sites[var_name] = alloc_site
         solver.add_constraint(
             scope,

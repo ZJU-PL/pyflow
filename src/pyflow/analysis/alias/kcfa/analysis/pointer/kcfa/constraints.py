@@ -593,16 +593,17 @@ class AllocConstraint(Constraint):
         if _ALLOC_SITE_TYPE is None:
             from .object import AllocSite
             from pyflow.analysis.alias.kcfa.ir.ir_statements import IRStatement
+            from pyflow.analysis.alias.kcfa.ir.source_span import SourceSpan
 
             _ALLOC_SITE_TYPE = AllocSite
-            _IR_STATEMENT_TYPE = IRStatement
+            _IR_STATEMENT_TYPE = (IRStatement, SourceSpan, str)
 
         assert isinstance(
             self.alloc_site, _ALLOC_SITE_TYPE
         ), f"alloc_site must be an AllocSite, but got {type(self.alloc_site)}"
         assert isinstance(
             self.alloc_site.stmt, _IR_STATEMENT_TYPE
-        ), f"alloc_site.stmt must be an IRStatement, but got {type(self.alloc_site.stmt)}"
+        ), f"alloc_site.stmt must be an IRStatement, SourceSpan, or str, but got {type(self.alloc_site.stmt)}"
         object.__setattr__(self, "_cached_hash", hash((self.target, self.alloc_site)))
 
     def __hash__(self) -> int:

@@ -213,11 +213,11 @@ def compute_closed_function_summary(
                 return unclosed
             if empty_context is None:
                 return unclosed
-            stmt = constraint.alloc_site.stmt
-            rval = stmt.get_rval() if hasattr(stmt, "get_rval") else None
-            if not isinstance(rval, ast.Constant):
+            if not constraint.alloc_site.has_constant_value:
                 return unclosed
-            const_obj = ConstantObject(empty_context, constraint.alloc_site, rval.value)
+            const_obj = ConstantObject(
+                empty_context, constraint.alloc_site, constraint.alloc_site.constant_value
+            )
             const_objects[constraint.target].add(const_obj)
         else:
             return unclosed

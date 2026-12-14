@@ -1031,18 +1031,12 @@ class _SolverClassConstructionMixin:
 
     def _constant_string_variable(self, scope, context, variable_name, value) -> "Variable":
         variable = Variable(name=variable_name, kind=VariableKind.TEMPORARY)
-        assign = IRAssign(
-            ast.Assign(
-                targets=[ast.Name(id=variable_name, ctx=ast.Store())],
-                value=ast.Constant(value),
-            )
-        )
         self.add_constraint(
             scope,
             context,
             AllocConstraint(
                 target=variable,
-                alloc_site=AllocSite.from_ir_node(assign, AllocKind.CONSTANT),
+                alloc_site=AllocSite.constant(value, token=variable_name),
             ),
         )
         return variable
@@ -1165,18 +1159,12 @@ class _SolverClassConstructionMixin:
             return existing
         name = f"$class_name@{stable_token(class_obj.ir)}"
         variable = Variable(name=name, kind=VariableKind.TEMPORARY)
-        assign = IRAssign(
-            ast.Assign(
-                targets=[ast.Name(id=name, ctx=ast.Store())],
-                value=ast.Constant(class_obj.ir.name),
-            )
-        )
         self.add_constraint(
             scope,
             context,
             AllocConstraint(
                 target=variable,
-                alloc_site=AllocSite.from_ir_node(assign, AllocKind.CONSTANT),
+                alloc_site=AllocSite.constant(class_obj.ir.name, token=name, site=class_obj.ir),
             ),
         )
         self._class_name_variables[class_obj] = variable
@@ -1196,24 +1184,18 @@ class _SolverClassConstructionMixin:
             name=tuple_name,
             kind=VariableKind.TEMPORARY,
         )
-        tuple_assign = IRAssign(
-            ast.Assign(
-                targets=[ast.Name(id=tuple_name, ctx=ast.Store())],
-                value=ast.Tuple(
-                    elts=[
-                        ast.Name(id=base_var.name, ctx=ast.Load())
-                        for base_var in class_obj.base_variables
-                    ],
-                    ctx=ast.Load(),
-                ),
-            )
-        )
         self.add_constraint(
             scope,
             context,
             AllocConstraint(
                 target=original_bases,
-                alloc_site=AllocSite.from_ir_node(tuple_assign, AllocKind.TUPLE),
+                alloc_site=AllocSite.synthetic(
+                    AllocKind.TUPLE,
+                    ("original-bases", tuple_name),
+                    site=class_obj.ir,
+                    literal_length=len(class_obj.base_variables),
+                    positions_complete=True,
+                ),
             ),
         )
         for index, base_var in enumerate(class_obj.base_variables):
@@ -1249,18 +1231,17 @@ class _SolverClassConstructionMixin:
         token = stable_token(class_obj.ir)
         name = f"$class_namespace@{token}"
         namespace = Variable(name=name, kind=VariableKind.TEMPORARY)
-        assign = IRAssign(
-            ast.Assign(
-                targets=[ast.Name(id=name, ctx=ast.Store())],
-                value=ast.Dict(keys=[], values=[]),
-            )
-        )
         self.add_constraint(
             scope,
             context,
             AllocConstraint(
                 target=namespace,
-                alloc_site=AllocSite.from_ir_node(assign, AllocKind.DICT),
+                alloc_site=AllocSite.synthetic(
+                    AllocKind.DICT,
+                    ("class-namespace", name),
+                    site=class_obj.ir,
+                    positions_complete=False,
+                ),
             ),
         )
         namespace_ctx = self.state.get_variable(scope, context, namespace)

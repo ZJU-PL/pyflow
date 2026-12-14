@@ -43,6 +43,10 @@ def star_lengths(state, source_var) -> Optional[FrozenSet[int]]:
     for obj in points_to:
         if not isinstance(obj, TupleObject):
             return None
+        lit_len = getattr(obj.alloc_site, "literal_length", None)
+        if lit_len is not None:
+            lengths.add(lit_len)
+            continue
         stmt = getattr(obj.alloc_site, "stmt", None)
         rval = stmt.get_rval() if hasattr(stmt, "get_rval") else None
         # Tuple length is immutable, unless the literal contains starred elements
@@ -78,15 +82,13 @@ def _constant_name_value(state, source_var, name: str):
         for defining_scope, defining_context, constraint in state.constraint_definitions:
             target = getattr(constraint, "target", None)
             alloc_site = getattr(constraint, "alloc_site", None)
-            stmt = getattr(alloc_site, "stmt", None)
-            rval = stmt.get_rval() if hasattr(stmt, "get_rval") else None
             if (
                 defining_scope == source_var.scope
                 and defining_context == source_var.context
                 and getattr(target, "name", None) == name
-                and isinstance(rval, ast.Constant)
+                and getattr(alloc_site, "has_constant_value", False)
             ):
-                return rval.value
+                return alloc_site.constant_value
     scope_stmt = source_var.scope.stmt
     ast_cache = getattr(state, "_ast_constant_assigns", None)
     if ast_cache is not None:
@@ -123,6 +125,10 @@ def mapping_key_hints(state, source_var) -> Optional[Tuple[FrozenSet[str], ...]]
     if points_to.is_empty():
         return None
     for obj in points_to:
+        lit_keys = getattr(obj.alloc_site, "literal_keys", None)
+        if lit_keys is not None:
+            possibilities.add(frozenset(lit_keys))
+            continue
         stmt = getattr(obj.alloc_site, "stmt", None)
         rval = stmt.get_rval() if hasattr(stmt, "get_rval") else None
         if not isinstance(rval, ast.Dict):

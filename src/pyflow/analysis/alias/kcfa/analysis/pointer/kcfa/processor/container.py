@@ -52,7 +52,6 @@ class ContainerProcessor(Processor):
     def __init__(self, index_sensitive: bool = True):
         """Initialize the processor and optionally retain constant indices."""
         self.index_sensitive = index_sensitive
-        self._slice_alloc_sites: dict[tuple, IRAssign] = {}
         self._installed_slice_ops: set[tuple] = set()
 
     def handle_allocation(
@@ -125,6 +124,9 @@ class ContainerProcessor(Processor):
     @staticmethod
     def _literal_positions_are_complete(alloc_site) -> bool:
         """Whether a literal has a key cell for every element."""
+        explicit = getattr(alloc_site, "positions_complete", None)
+        if explicit is not None:
+            return explicit
         stmt = getattr(alloc_site, "stmt", None)
         rval = stmt.get_rval() if hasattr(stmt, "get_rval") else None
         if isinstance(rval, ast.List) or isinstance(rval, ast.Tuple):
@@ -157,7 +159,13 @@ class ContainerProcessor(Processor):
         ``None`` means the length cannot be determined (non-literal container,
         starred element, or an unsupported literal form).
         """
-        stmt = getattr(getattr(obj, "alloc_site", None), "stmt", None)
+        alloc_site = getattr(obj, "alloc_site", None)
+        explicit_len = getattr(alloc_site, "literal_length", None)
+        if explicit_len is not None:
+            return explicit_len
+        if getattr(alloc_site, "positions_complete", None) is False:
+            return None
+        stmt = getattr(alloc_site, "stmt", None)
         rval = stmt.get_rval() if hasattr(stmt, "get_rval") else None
         if not isinstance(rval, (ast.List, ast.Tuple)):
             return None
@@ -300,19 +308,12 @@ class ContainerProcessor(Processor):
                     continue
                 self._installed_slice_ops.add(slice_key)
                 c_tok = stable_token((scope, scope.context, c.base, c.index, c.target))
-                site_stmt = self._slice_alloc_sites.get(slice_key)
-                if site_stmt is None:
-                    # Use a non-literal rval (not ast.List/ast.Tuple) so slice
-                    # results are never mistaken for 0-element literal
-                    # sequences by ``star_lengths`` or
-                    # ``_literal_sequence_length``.
-                    site_stmt = IRAssign(
-                        ast.Assign(
-                            targets=[ast.Name(id=f"$slice_res_{kind.value}", ctx=ast.Store())],
-                            value=ast.Constant(value=None),
-                        )
-                    )
-                    self._slice_alloc_sites[slice_key] = site_stmt
+                slice_site = AllocSite.synthetic(
+                    kind,
+                    ("load-slice", c_tok, kind.value),
+                    site=c.site,
+                    positions_complete=False,
+                )
                 slice_var = Variable(
                     name=f"$slice_result@{c_tok}@{kind.value}", kind=VariableKind.TEMPORARY
                 )
@@ -322,7 +323,7 @@ class ContainerProcessor(Processor):
                 solver.add_constraint(
                     scope,
                     scope.context,
-                    AllocConstraint(target=slice_var, alloc_site=AllocSite(site_stmt, kind)),
+                    AllocConstraint(target=slice_var, alloc_site=slice_site),
                 )
                 solver.add_constraint(
                     scope, scope.context, LoadConstraint(c.base, elem(), slice_elem)

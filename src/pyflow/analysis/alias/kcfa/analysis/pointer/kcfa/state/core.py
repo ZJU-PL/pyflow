@@ -210,16 +210,13 @@ class PointerAnalysisState(
         return tuple(self._constraint_definitions)
 
     def _index_constraint_definition(self, scope, context, constraint) -> None:
-        if type(constraint) is AllocConstraint:
-            stmt = getattr(constraint.alloc_site, "stmt", None)
-            rval = stmt.get_rval() if hasattr(stmt, "get_rval") else None
-            if isinstance(rval, ast.Constant):
-                target_name = getattr(constraint.target, "name", None)
-                if target_name is not None:
-                    self._constant_alloc_definitions.setdefault(
-                        (scope, context, target_name),
-                        rval.value,
-                    )
+        if type(constraint) is AllocConstraint and constraint.alloc_site.has_constant_value:
+            target_name = getattr(constraint.target, "name", None)
+            if target_name is not None:
+                self._constant_alloc_definitions.setdefault(
+                    (scope, context, target_name),
+                    constraint.alloc_site.constant_value,
+                )
 
     def record_constraint_definition(self, scope, context, constraint) -> bool:
         key = (scope, context, constraint)

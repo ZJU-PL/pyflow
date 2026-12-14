@@ -962,18 +962,12 @@ class _ReflectionBuiltinsMixin:
                     source = Variable(name, VariableKind.GLOBAL)
                     key_name = f"$scope_key@module@{name}"
                     key_var = Variable(key_name, VariableKind.TEMPORARY)
-                    key_assign = IRAssign(
-                        ast.Assign(
-                            targets=[ast.Name(id=key_name, ctx=ast.Store())],
-                            value=ast.Constant(value=name),
-                        )
-                    )
                     solver.add_constraint(
                         target_scope,
                         target_scope.context,
                         AllocConstraint(
                             target=key_var,
-                            alloc_site=AllocSite.from_ir_node(key_assign, AllocKind.CONSTANT),
+                            alloc_site=AllocSite.constant(name, token=key_name, site=call.stmt),
                         ),
                     )
                     solver.add_constraint(
@@ -1020,16 +1014,10 @@ class _ReflectionBuiltinsMixin:
             )
             key_name = f"$scope_key@{call.call_site.short_id()}@{name}"
             key_var = Variable(key_name, VariableKind.TEMPORARY)
-            key_assign = IRAssign(
-                ast.Assign(
-                    targets=[ast.Name(id=key_name, ctx=ast.Store())],
-                    value=ast.Constant(value=name),
-                )
-            )
             constraints.append(
                 AllocConstraint(
                     target=key_var,
-                    alloc_site=AllocSite.from_ir_node(key_assign, AllocKind.CONSTANT),
+                    alloc_site=AllocSite.constant(name, token=key_name, site=call.stmt),
                 )
             )
             constraints.append(StoreConstraint(base=call.target, field=key(name), source=source))

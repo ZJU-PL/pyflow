@@ -1447,6 +1447,20 @@ class DefensiveCapabilityAnalysis:
             or getattr(scope, "filename", None)
             or "<unknown>"
         )
+        site_span = getattr(site, "span", None)
+        if site_span is not None and getattr(site_span, "lineno", 0):
+            resolved_file = (
+                site_span.filename
+                if site_span.filename and site_span.filename != "<unknown>"
+                else str(filename)
+            )
+            return SourceLocation(
+                filename=resolved_file,
+                line=int(site_span.lineno),
+                column=int(getattr(site_span, "col_offset", 0) or 0),
+                end_line=int(getattr(site_span, "end_lineno", site_span.lineno) or 0),
+                end_column=int(getattr(site_span, "end_col_offset", 0) or 0),
+            )
         ast_node = site.get_ast() if site is not None and hasattr(site, "get_ast") else None
         # TAC call assignments can inherit a synthetic line while their callee
         # expression retains the original source location.

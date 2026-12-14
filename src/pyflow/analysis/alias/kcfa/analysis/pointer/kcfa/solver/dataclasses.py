@@ -73,18 +73,17 @@ class _SolverDataclassesMixin:
             factory_list_var = self.variable_factory.make_variable(
                 factory_list_name, VariableKind.TEMPORARY
             )
-            list_assign = IRAssign(
-                ast.Assign(
-                    targets=[ast.Name(id=factory_list_name, ctx=ast.Store())],
-                    value=ast.List(elts=[], ctx=ast.Load()),
-                )
-            )
             self.add_constraint(
                 scope,
                 context,
                 AllocConstraint(
                     target=factory_list_var,
-                    alloc_site=AllocSite.from_ir_node(list_assign, AllocKind.LIST),
+                    alloc_site=AllocSite.synthetic(
+                        AllocKind.LIST,
+                        ("dataclass-factory-arg", factory_list_name),
+                        site=call.stmt,
+                        positions_complete=False,
+                    ),
                 ),
             )
             self.add_constraint(
@@ -166,18 +165,12 @@ class _SolverDataclassesMixin:
                 if as_dict:
                     key_name = f"$dataclass_asdict_key@{call.call_site.short_id()}@{stable_token(target_container)}@{name}"
                     key_var = self.variable_factory.make_variable(key_name, VariableKind.TEMPORARY)
-                    key_assign = IRAssign(
-                        ast.Assign(
-                            targets=[ast.Name(id=key_name, ctx=ast.Store())],
-                            value=ast.Constant(value=name),
-                        )
-                    )
                     self.add_constraint(
                         scope,
                         context,
                         AllocConstraint(
                             target=key_var,
-                            alloc_site=AllocSite.from_ir_node(key_assign, AllocKind.CONSTANT),
+                            alloc_site=AllocSite.constant(name, token=key_name, site=call.stmt),
                         ),
                     )
                     keys_field = self.state.get_field(scope, context, target_container, dict_keys())
@@ -193,12 +186,6 @@ class _SolverDataclassesMixin:
                         pair_var = self.variable_factory.make_variable(
                             pair_name, VariableKind.TEMPORARY
                         )
-                        pair_assign = IRAssign(
-                            ast.Assign(
-                                targets=[ast.Name(id=pair_name, ctx=ast.Store())],
-                                value=ast.Tuple(elts=[], ctx=ast.Load()),
-                            )
-                        )
                         val_var = self.variable_factory.make_variable(
                             f"$dataclass_asdict_val@{call.call_site.short_id()}@{stable_token(instance)}@{name}",
                             VariableKind.TEMPORARY,
@@ -210,7 +197,13 @@ class _SolverDataclassesMixin:
                             context,
                             AllocConstraint(
                                 target=pair_var,
-                                alloc_site=AllocSite.from_ir_node(pair_assign, AllocKind.TUPLE),
+                                alloc_site=AllocSite.synthetic(
+                                    AllocKind.TUPLE,
+                                    ("dataclass-pair", pair_name),
+                                    site=call.stmt,
+                                    literal_length=2,
+                                    positions_complete=True,
+                                ),
                             ),
                         )
                         self.add_constraint(

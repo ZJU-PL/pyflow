@@ -12,7 +12,7 @@ Extended to support closure/scope queries:
 import ast
 from typing import Dict, FrozenSet, List, TYPE_CHECKING, Optional, Tuple
 
-from pyflow.analysis.alias.kcfa.ir.ir_statements import IRCall
+from pyflow.analysis.alias.kcfa.ir.source_span import SourceSpan
 from .context import CallSite
 
 if TYPE_CHECKING:
@@ -55,8 +55,10 @@ class PtaQueryAdapter:
     def _get_call_site(self, callsite_id: str) -> CallSite:
         if callsite_id in self._callsite_cache:
             return self._callsite_cache[callsite_id]
-        call_stmt = IRCall(ast.parse("callsite()").body[0].value)
-        call_site = CallSite(statement=call_stmt, scope_name=callsite_id)
+        call_site = CallSite(
+            statement=SourceSpan(label=callsite_id),
+            scope_name=callsite_id,
+        )
         self._callsite_cache[callsite_id] = call_site
         return call_site
 

@@ -280,19 +280,12 @@ class _SequenceBuiltinsMixin:
                 gi_key = ("iter-elem-getitem", scope, context, call, source_var, elem_var)
                 if gi_key not in self._installed_iteration_helpers:
                     self._installed_iteration_helpers.add(gi_key)
-                    idx_site_stmt = self._synthetic_alloc_sites.get(("iter_elem_gi_idx", id(call)))
-                    if idx_site_stmt is None:
-                        idx_site_stmt = IRAssign(
-                            ast.Assign(
-                                targets=[ast.Name(id="$iter_elem_idx", ctx=ast.Store())],
-                                value=ast.Constant(value=0),
-                            )
-                        )
-                        self._synthetic_alloc_sites[("iter_elem_gi_idx", id(call))] = idx_site_stmt
                     idx_var = self._make_temp_var(f"{prefix}_gi_idx", call)
                     idx_ctx = self.state.get_variable(scope, context, idx_var)
                     idx_const = ConstantObject(
-                        context, AllocSite(stmt=idx_site_stmt, kind=AllocKind.CONSTANT), 0
+                        context,
+                        AllocSite.constant(0, token=("iter_elem_gi_idx", id(call)), site=call.stmt),
+                        0,
                     )
                     solver.handle_new_points_to(
                         idx_ctx, scope, PointsToSet.singleton(idx_const, arena=self.state.arena)

@@ -615,12 +615,6 @@ class _ParameterBindingMixin:
                     # Keep the *key* as a real string constant so that
                     # ``kwargs.items()`` yields usable names.
                     key_var_name = f"$kw_key@{call.call_site.short_id()}@{kw_name}"
-                    key_stmt = IRAssign(
-                        ast.Assign(
-                            targets=[ast.Name(id=key_var_name, ctx=ast.Store())],
-                            value=ast.Constant(value=kw_name),
-                        )
-                    )
                     key_var = state.get_variable(
                         callee_scope,
                         call_context,
@@ -633,7 +627,9 @@ class _ParameterBindingMixin:
                             target=solver.variable_factory.make_variable(
                                 key_var_name, VariableKind.TEMPORARY
                             ),
-                            alloc_site=AllocSite.from_ir_node(key_stmt, AllocKind.CONSTANT),
+                            alloc_site=AllocSite.constant(
+                                kw_name, token=key_var_name, site=call.stmt
+                            ),
                         ),
                     )
                     keys_field = state.get_field(

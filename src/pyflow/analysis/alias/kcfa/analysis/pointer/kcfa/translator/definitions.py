@@ -79,16 +79,16 @@ class _DefinitionsTranslationMixin:
         type_params = getattr(getattr(stmt, "stmt", None), "type_params", ())
         if type_params:
             type_params_var = self._make_variable(f"$function_type_params@{stable_token(stmt)}")
-            type_params_site = IRAssign(
-                ast.Assign(
-                    targets=[ast.Name(id=type_params_var.name, ctx=ast.Store())],
-                    value=ast.Constant(value=None),
-                )
-            )
             constraints.append(
                 AllocConstraint(
                     target=type_params_var,
-                    alloc_site=AllocSite.from_ir_node(type_params_site, AllocKind.TUPLE),
+                    alloc_site=AllocSite.synthetic(
+                        AllocKind.TUPLE,
+                        ("func-type-params", stable_token(stmt)),
+                        site=stmt,
+                        literal_length=len(type_params),
+                        positions_complete=True,
+                    ),
                 )
             )
             type_parameter_variables = {}
@@ -101,19 +101,22 @@ class _DefinitionsTranslationMixin:
                 variable = self._make_variable(
                     f"$function_type_metadata@{stable_token(stmt)}_{suffix}"
                 )
-                assign = IRAssign(
-                    ast.Assign(
-                        targets=[ast.Name(id=variable.name, ctx=ast.Store())],
-                        value=copy.deepcopy(expression),
+                if isinstance(expression, ast.Constant):
+                    alloc_site = AllocSite.constant(
+                        expression.value,
+                        token=variable.name,
+                        site=stmt,
                     )
-                )
-                kind = (
-                    AllocKind.CONSTANT if isinstance(expression, ast.Constant) else AllocKind.OBJECT
-                )
+                else:
+                    alloc_site = AllocSite.synthetic(
+                        AllocKind.OBJECT,
+                        ("func-type-meta", variable.name),
+                        site=stmt,
+                    )
                 constraints.append(
                     AllocConstraint(
                         target=variable,
-                        alloc_site=AllocSite.from_ir_node(assign, kind),
+                        alloc_site=alloc_site,
                     )
                 )
                 return variable
@@ -122,16 +125,14 @@ class _DefinitionsTranslationMixin:
                 parameter_var = self._make_variable(
                     f"$function_type_param@{stable_token(stmt)}_{index}"
                 )
-                parameter_site = IRAssign(
-                    ast.Assign(
-                        targets=[ast.Name(id=parameter_var.name, ctx=ast.Store())],
-                        value=ast.Constant(value=None),
-                    )
-                )
                 constraints.append(
                     AllocConstraint(
                         target=parameter_var,
-                        alloc_site=AllocSite.from_ir_node(parameter_site, AllocKind.OBJECT),
+                        alloc_site=AllocSite.synthetic(
+                            AllocKind.OBJECT,
+                            ("func-type-param", parameter_var.name),
+                            site=stmt,
+                        ),
                     )
                 )
                 type_parameter_variables[parameter.name] = parameter_var
@@ -154,16 +155,16 @@ class _DefinitionsTranslationMixin:
                     constraints_var = self._make_variable(
                         f"$function_type_constraints@{stable_token(stmt)}_{index}"
                     )
-                    constraints_site = IRAssign(
-                        ast.Assign(
-                            targets=[ast.Name(id=constraints_var.name, ctx=ast.Store())],
-                            value=ast.Constant(value=None),
-                        )
-                    )
                     constraints.append(
                         AllocConstraint(
                             target=constraints_var,
-                            alloc_site=AllocSite.from_ir_node(constraints_site, AllocKind.TUPLE),
+                            alloc_site=AllocSite.synthetic(
+                                AllocKind.TUPLE,
+                                ("func-type-constraints", constraints_var.name),
+                                site=stmt,
+                                literal_length=len(bound.elts),
+                                positions_complete=True,
+                            ),
                         )
                     )
                     for constraint_index, expression in enumerate(bound.elts):
@@ -247,29 +248,21 @@ class _DefinitionsTranslationMixin:
         value_name = f"$annotation_value@{token}@{index}"
         value_var = self._make_variable(value_name)
         if isinstance(annotation, ast.Constant):
-            value_stmt = IRAssign(
-                ast.Assign(
-                    targets=[ast.Name(id=value_name, ctx=ast.Store())],
-                    value=annotation,
-                )
-            )
             constraints.append(
                 AllocConstraint(
                     target=value_var,
-                    alloc_site=AllocSite.from_ir_node(value_stmt, AllocKind.CONSTANT),
+                    alloc_site=AllocSite.constant(
+                        annotation.value, token=value_name, site=self._current_scope
+                    ),
                 )
             )
             return value_var
-        value_stmt = IRAssign(
-            ast.Assign(
-                targets=[ast.Name(id=value_name, ctx=ast.Store())],
-                value=ast.Constant(value=None),
-            )
-        )
         constraints.append(
             AllocConstraint(
                 target=value_var,
-                alloc_site=AllocSite.from_ir_node(value_stmt, AllocKind.UNKNOWN),
+                alloc_site=AllocSite.synthetic(
+                    AllocKind.UNKNOWN, ("annotation-unknown", value_name), site=self._current_scope
+                ),
             )
         )
         return value_var
@@ -299,31 +292,24 @@ class _DefinitionsTranslationMixin:
         constraints: List["Constraint"] = []
         token = f"fn_{stable_token(ir_fn)}"
         annotations_var = self._make_variable(f"$func_annotations@{token}")
-        ann_site = IRAssign(
-            ast.Assign(
-                targets=[ast.Name(id=annotations_var.name, ctx=ast.Store())],
-                value=ast.Dict(keys=[], values=[]),
-            )
-        )
         constraints.append(
             AllocConstraint(
                 target=annotations_var,
-                alloc_site=AllocSite.from_ir_node(ann_site, AllocKind.DICT),
+                alloc_site=AllocSite.synthetic(
+                    AllocKind.DICT,
+                    ("func-annotations", token),
+                    site=ir_fn,
+                    positions_complete=True,
+                ),
             )
         )
         for index, (name, ann_expr) in enumerate(entries):
             key_name = f"$annotation_key@{token}@{index}"
             key_var = self._make_variable(key_name)
-            key_stmt = IRAssign(
-                ast.Assign(
-                    targets=[ast.Name(id=key_name, ctx=ast.Store())],
-                    value=ast.Constant(value=name),
-                )
-            )
             constraints.append(
                 AllocConstraint(
                     target=key_var,
-                    alloc_site=AllocSite.from_ir_node(key_stmt, AllocKind.CONSTANT),
+                    alloc_site=AllocSite.constant(name, token=key_name, site=ir_fn),
                 )
             )
             constraints.append(
@@ -368,16 +354,10 @@ class _DefinitionsTranslationMixin:
         for index, (name, ann_expr) in enumerate(entries):
             key_name = f"$annotation_key@{token}@{index}"
             key_var = self._make_variable(key_name)
-            key_stmt = IRAssign(
-                ast.Assign(
-                    targets=[ast.Name(id=key_name, ctx=ast.Store())],
-                    value=ast.Constant(value=name),
-                )
-            )
             constraints.append(
                 AllocConstraint(
                     target=key_var,
-                    alloc_site=AllocSite.from_ir_node(key_stmt, AllocKind.CONSTANT),
+                    alloc_site=AllocSite.constant(name, token=key_name, site=ir_cls),
                 )
             )
             constraints.append(
@@ -530,8 +510,11 @@ class _DefinitionsTranslationMixin:
         name = f"$decorator_arg_{owner_name}{stmt_tok}_{index}_{position}{suffix}"
         var = self._make_variable(name)
         if isinstance(expr, ast.Constant):
-            assignment = ast.Assign(targets=[ast.Name(id=name, ctx=ast.Store())], value=expr)
-            const_alloc = AllocSite.from_ir_node(IRAssign(assignment), AllocKind.CONSTANT)
+            const_alloc = AllocSite.constant(
+                expr.value,
+                token=name,
+                site=site_stmt if site_stmt is not None else self._current_scope,
+            )
             constraints.append(AllocConstraint(target=var, alloc_site=const_alloc))
         elif isinstance(expr, ast.Attribute):
             obj_var = self._decorator_argument(
@@ -597,14 +580,17 @@ class _DefinitionsTranslationMixin:
             )
         elif isinstance(expr, (ast.List, ast.Tuple)):
             alloc_kind = AllocKind.LIST if isinstance(expr, ast.List) else AllocKind.TUPLE
-            assign = IRAssign(
-                ast.Assign(
-                    targets=[ast.Name(id=name, ctx=ast.Store())],
-                    value=ast.Constant(value=None),
-                )
-            )
             constraints.append(
-                AllocConstraint(target=var, alloc_site=AllocSite.from_ir_node(assign, alloc_kind))
+                AllocConstraint(
+                    target=var,
+                    alloc_site=AllocSite.synthetic(
+                        alloc_kind,
+                        ("decorator-seq", name),
+                        site=site_stmt if site_stmt is not None else self._current_scope,
+                        literal_length=len(expr.elts),
+                        positions_complete=True,
+                    ),
+                )
             )
             for elt_i, elt in enumerate(expr.elts):
                 elt_var = self._decorator_argument(
@@ -675,14 +661,12 @@ class _DefinitionsTranslationMixin:
             elif isinstance(keyword.value, ast.Constant):
                 keyword_name = f"$class_keyword@{stable_token(ir_cls)}@{keyword.arg}"
                 keyword_var = self._make_variable(keyword_name)
-                assignment = ast.Assign(
-                    targets=[ast.Name(id=keyword_name, ctx=ast.Store())],
-                    value=keyword.value,
-                )
                 constraints.append(
                     AllocConstraint(
                         target=keyword_var,
-                        alloc_site=AllocSite.from_ir_node(IRAssign(assignment), AllocKind.CONSTANT),
+                        alloc_site=AllocSite.constant(
+                            keyword.value.value, token=keyword_name, site=ir_cls
+                        ),
                     )
                 )
             else:

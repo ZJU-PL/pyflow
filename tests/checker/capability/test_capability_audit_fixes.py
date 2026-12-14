@@ -464,3 +464,20 @@ def test_reexport_only_fast_path_detection(tmp_path) -> None:
     call = tmp_path / "call.py"
     call.write_text("from json import dumps\ndumps({})\n", encoding="utf-8")
     assert not _is_safe_reexport_only(call, registry)
+
+
+def test_capability_location_uses_source_span_without_ast() -> None:
+    from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.object import AllocKind, AllocSite
+    from pyflow.analysis.alias.kcfa.ir.source_span import SourceSpan
+    from pyflow.checker.capability import DefensiveCapabilityAnalysis
+
+    span = SourceSpan(
+        filename="app/worker.py", lineno=17, col_offset=4, end_lineno=17, end_col_offset=20
+    )
+    site = AllocSite.synthetic(AllocKind.OBJECT, "span-test", span=span)
+    loc = DefensiveCapabilityAnalysis._location(None, site)
+    assert loc.filename == "app/worker.py"
+    assert loc.line == 17
+    assert loc.column == 4
+    assert loc.end_line == 17
+    assert loc.end_column == 20

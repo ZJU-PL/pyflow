@@ -9,6 +9,8 @@ from enum import Enum
 import ast
 from typing import Any, Optional, Tuple, Union, Dict, TYPE_CHECKING
 
+from pyflow.analysis.alias.kcfa.ir.source_span import SourceSpan
+
 if TYPE_CHECKING:
     from pyflow.analysis.alias.kcfa.ir.ir_statements import *
     from .context import AbstractContext, Scope, Ctx
@@ -85,6 +87,7 @@ _NON_CTX_INIT_FIELDS_CACHE: Dict[type, Tuple[str, ...]] = {}
 _TRUNCATED_CTX_CACHE: Dict[type, Any] = {}
 _SUMMARY_CTX_CACHE: Dict[Any, Any] = {}
 _CONTEXT_CLASSES = None
+_NO_SITE_VALUE = object()
 
 
 def _get_ir_statement_type():
@@ -132,36 +135,32 @@ def _get_context_classes():
 
 @dataclass(frozen=True, eq=False)
 class AllocSite:
-    """Allocation site with source location information.
+    """Allocation site with optional constant/builtin payload and source span."""
 
-    An allocation site represents a program location where an object is created.
-    This forms the static part of an abstract object's identity.
-
-    Attributes:
-        file: Source file name
-        line: Line number
-        col: Column offset
-        kind: Type of allocation
-        name: Optional name for named allocations (functions, classes)
-    """
-
-    stmt: "IRStatement"
+    stmt: Any
     kind: AllocKind
+    value: Any = field(default=_NO_SITE_VALUE, repr=False)
+    span: Optional[SourceSpan] = field(default=None, repr=False, compare=False)
+    site_name: Optional[str] = field(default=None, repr=False, compare=False)
+    literal_length: Optional[int] = field(default=None, repr=False, compare=False)
+    positions_complete: Optional[bool] = field(default=None, repr=False, compare=False)
+    literal_keys: Optional[Tuple[str, ...]] = field(default=None, repr=False, compare=False)
     _cached_hash: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self):
         assert isinstance(
             self.kind, AllocKind
         ), f"kind must be an AllocKind, but got {type(self.kind)}"
-        # For user-defined objects, stmt should be IRStatement
-        # For builtin objects and instances, stmt can be a string identifier
-        # INSTANCE allocations use call site strings for context sensitivity
-        if self.kind in (AllocKind.CLASS, AllocKind.FUNCTION, AllocKind.METHOD):
-            ir_statement_type = _get_ir_statement_type()
-            assert isinstance(
-                self.stmt, ir_statement_type
-            ), f"stmt must be an IRStatement, but got {type(self.stmt)}"
-        object.__setattr__(self, "_cached_hash", hash((self.stmt, self.kind)))
+        # User-defined scope objects typically bind to an IRStatement, while
+        # synthetic/constant/builtin allocations may use lightweight tokens and
+        # an explicit SourceSpan without synthesizing AST wrapper nodes.
+        if self.span is None and self.stmt is not None and not isinstance(self.stmt, str):
+            object.__setattr__(self, "span", SourceSpan.from_node(self.stmt))
+        if self.value is _NO_SITE_VALUE:
+            site_hash = hash((self.stmt, self.kind))
+        else:
+            site_hash = hash((self.stmt, self.kind, type(self.value), self.value))
+        object.__setattr__(self, "_cached_hash", site_hash)
 
     def __hash__(self) -> int:
         return self._cached_hash
@@ -173,57 +172,142 @@ class AllocSite:
             return False
         if self._cached_hash != other._cached_hash:
             return False
-        return self.kind == other.kind and self.stmt == other.stmt
+        if self.kind != other.kind or self.stmt != other.stmt:
+            return False
+        if self.value is _NO_SITE_VALUE or other.value is _NO_SITE_VALUE:
+            return self.value is other.value
+        return type(self.value) is type(other.value) and self.value == other.value
 
     def __str__(self) -> str:
         """String representation for debugging and display."""
-        if (
-            self.kind == AllocKind.FUNCTION
-            or self.kind == AllocKind.METHOD
-            or self.kind == AllocKind.CLASS
-        ):
-            ir_statement_type = _get_ir_statement_type()
-            assert isinstance(
-                self.stmt, ir_statement_type
-            ), f"stmt must be an IRStatement, but got {type(self.stmt)}"
         return f"{self.stmt}@{self.kind}"
 
     @property
-    def line(self) -> str:
-        return self.stmt.get_ast().getattr("line", 0)
+    def resolved_span(self) -> SourceSpan:
+        if self.span is not None:
+            return self.span
+        return SourceSpan.from_node(self.stmt)
 
     @property
-    def col(self) -> str:
-        return self.stmt.get_ast().getattr("col_offset", 0)
+    def line(self) -> int:
+        return self.resolved_span.lineno
+
+    @property
+    def col(self) -> int:
+        return self.resolved_span.col_offset
 
     @property
     def name(self) -> Optional[str]:
+        if self.site_name is not None:
+            return self.site_name
         return getattr(self.stmt, "name", None)
 
+    @property
+    def has_constant_value(self) -> bool:
+        if self.kind is not AllocKind.CONSTANT:
+            return False
+        if self.value is not _NO_SITE_VALUE:
+            return True
+        get_rval = getattr(self.stmt, "get_rval", None)
+        return callable(get_rval) and isinstance(get_rval(), ast.Constant)
+
+    @property
+    def constant_value(self) -> Any:
+        if self.value is not _NO_SITE_VALUE:
+            return self.value
+        get_rval = getattr(self.stmt, "get_rval", None)
+        rval = get_rval() if callable(get_rval) else None
+        if isinstance(rval, ast.Constant):
+            return rval.value
+        raise TypeError(f"AllocSite has no constant value: {self!r}")
+
+    @property
+    def builtin_name(self) -> Optional[str]:
+        if self.value is not _NO_SITE_VALUE and isinstance(self.value, str):
+            return self.value
+        if isinstance(self.stmt, str):
+            return self.stmt
+        get_rval = getattr(self.stmt, "get_rval", None)
+        rval = get_rval() if callable(get_rval) else None
+        return getattr(rval, "id", None)
+
+    @classmethod
+    def constant(
+        cls,
+        value: Any,
+        *,
+        token: Any = None,
+        site: Any = None,
+        span: Optional[SourceSpan] = None,
+    ) -> "AllocSite":
+        """Create a constant allocation site without constructing a fake AST statement."""
+        resolved_span = (
+            span if span is not None else (SourceSpan.from_node(site) if site is not None else None)
+        )
+        label = f"<const:{value!r}:{token}>" if token is not None else f"<const:{value!r}>"
+        return cls(stmt=label, kind=AllocKind.CONSTANT, value=value, span=resolved_span)
+
+    @classmethod
+    def builtin(
+        cls,
+        name: str,
+        *,
+        token: Any = None,
+        site: Any = None,
+        span: Optional[SourceSpan] = None,
+    ) -> "AllocSite":
+        """Create a builtin allocation site without constructing a fake AST statement."""
+        resolved_span = (
+            span if span is not None else (SourceSpan.from_node(site) if site is not None else None)
+        )
+        label = f"<builtin:{name}:{token}>" if token is not None else f"<builtin:{name}>"
+        return cls(
+            stmt=label,
+            kind=AllocKind.BUILTIN,
+            value=name,
+            span=resolved_span,
+            site_name=name,
+        )
+
+    @classmethod
+    def synthetic(
+        cls,
+        kind: AllocKind,
+        token: Any,
+        *,
+        name: Optional[str] = None,
+        site: Any = None,
+        span: Optional[SourceSpan] = None,
+        value: Any = _NO_SITE_VALUE,
+        literal_length: Optional[int] = None,
+        positions_complete: Optional[bool] = None,
+        literal_keys: Optional[Tuple[str, ...]] = None,
+    ) -> "AllocSite":
+        """Create a non-AST allocation site backed by a stable token and optional SourceSpan."""
+        resolved_span = (
+            span if span is not None else (SourceSpan.from_node(site) if site is not None else None)
+        )
+        return cls(
+            stmt=f"<synthetic:{kind.value}:{token}>",
+            kind=kind,
+            value=value,
+            span=resolved_span,
+            site_name=name,
+            literal_length=literal_length,
+            positions_complete=positions_complete,
+            literal_keys=literal_keys,
+        )
+
     @staticmethod
-    def from_ir_node(stmt: "IRStatement", kind: AllocKind) -> "AllocSite":
-        """Create allocation site from IR node.
-        Extract source location from IR node.
-        IR nodes typically have file, line, col attributes.
-
-        Args:
-            stmt: IR node
-            kind: Allocation kind
-
-        Returns:
-            AllocSite extracted from node
-        """
-        ir_statement_type = _get_ir_statement_type()
-        assert isinstance(
-            stmt, (ir_statement_type,)
-        ), f"stmt must be an IRStatement, but got {type(stmt)}"
+    def from_ir_node(stmt: Any, kind: AllocKind) -> "AllocSite":
+        """Create an allocation site from an IR node or ``SourceSpan``."""
         assert isinstance(kind, AllocKind), f"kind must be an AllocKind, but got {type(kind)}"
-        if kind == AllocKind.FUNCTION or kind == AllocKind.METHOD or kind == AllocKind.CLASS:
-            assert isinstance(
-                stmt, ir_statement_type
-            ), f"stmt must be an IRStatement, but got {type(stmt)}"
-
-        return AllocSite(stmt, kind)
+        ir_statement_type = _get_ir_statement_type()
+        if not isinstance(stmt, (ir_statement_type, SourceSpan, str)):
+            raise AssertionError(
+                f"stmt must be an IRStatement, SourceSpan, or str, but got {type(stmt)}"
+            )
+        return AllocSite(stmt, kind, span=SourceSpan.from_node(stmt))
 
 
 @dataclass(frozen=True, eq=False)

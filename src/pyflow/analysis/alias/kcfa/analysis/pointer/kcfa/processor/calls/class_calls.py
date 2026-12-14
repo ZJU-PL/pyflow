@@ -570,13 +570,10 @@ class _ClassCallsMixin:
         alloc_site = self._default_alloc_sites.get(key)
         if alloc_site is None:
             default_var_name = self._default_var_name(func_ir, param_name, default_index, kind)
-            const_assign = IRAssign(
-                ast.Assign(
-                    targets=[ast.Name(id=default_var_name, ctx=ast.Store())],
-                    value=ast.Constant(value=value),
-                )
-            )
-            alloc_site = AllocSite.from_ir_node(const_assign, kind)
+            if kind is AllocKind.CONSTANT:
+                alloc_site = AllocSite.constant(value, token=default_var_name, site=func_ir)
+            else:
+                alloc_site = AllocSite.synthetic(kind, default_var_name, site=func_ir)
             self._default_alloc_sites[key] = alloc_site
         return alloc_site
 
