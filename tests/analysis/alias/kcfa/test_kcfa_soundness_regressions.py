@@ -6986,3 +6986,42 @@ except LookupError:
     assert {ce for _, ce in results["fifo"].call_edges()} == {
         ce for _, ce in results["lifo"].call_edges()
     }
+
+
+def test_wave24_sequence_getitem_fallback_iteration_and_reversed():
+    """Wave-24 soundness: iter()/list()/reversed() over __getitem__-only sequences must cover non-zero indices."""
+    source = """
+class TagA: pass
+class TagB: pass
+
+class Seq:
+    def __init__(self, items):
+        self._items = items
+
+    def __len__(self):
+        return len(self._items)
+
+    def __getitem__(self, idx):
+        return self._items[idx]
+
+seq = Seq([TagA(), TagB()])
+out_rev = next(reversed(seq))
+out_list_second = list(seq)[1]
+"""
+    results = {
+        policy: PointerAnalysis(source, k=1, worklist_policy=policy).run()
+        for policy in ("fifo", "lifo")
+    }
+    for policy, res in results.items():
+        assert res.complete, policy
+        for var in ("out_rev", "out_list_second"):
+            pts = res.points_to(var)
+            assert any("TagA()" in o for o in pts), (policy, var, pts)
+            assert any("TagB()" in o for o in pts), (policy, var, pts)
+
+    assert results["fifo"].complete == results["lifo"].complete
+    for var in ("out_rev", "out_list_second"):
+        assert _points(results["fifo"], var) == _points(results["lifo"], var)
+    assert {ce for _, ce in results["fifo"].call_edges()} == {
+        ce for _, ce in results["lifo"].call_edges()
+    }

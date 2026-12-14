@@ -17,6 +17,7 @@ from ..constraints import (
 )
 from ..heap_model import attr, dict_keys, elem, elem_only, key
 from ..object import (
+    AbstractObject,
     AllocKind,
     AllocSite,
     ClassObject,
@@ -212,23 +213,26 @@ class _IterationBuiltinsMixin:
                     has_getitem = True
         return has_iter, has_getitem, is_container
 
-    def _install_getitem_iter_call(
+    def _install_getitem_elem_call(
         self,
         scope: "Scope",
         context: "AbstractContext",
         call: "CallConstraint",
         source_var: "Variable",
+        target_var: "Variable",
         alloc_ctx: "AbstractContext",
+        *,
+        key_tag: str = "iter-getitem",
     ) -> None:
-        """Model sequence fallback ``iter(x)`` via ``x.__getitem__(0)``."""
+        """Model sequence fallback via ``source.__getitem__(0)`` into ``target_var``."""
         solver = self._solver
         assert solver is not None
-        install_key = ("iter-getitem", scope, context, call)
+        install_key = (key_tag, scope, context, call, source_var, target_var)
         if install_key in self._installed_iteration_helpers:
             return
         self._installed_iteration_helpers.add(install_key)
 
-        idx_site_stmt = self._synthetic_alloc_sites.get(("iter_getitem_idx", id(call)))
+        idx_site_stmt = self._synthetic_alloc_sites.get(("iter_getitem_idx", id(call), key_tag))
         if idx_site_stmt is None:
             idx_site_stmt = IRAssign(
                 ast.Assign(
@@ -236,19 +240,16 @@ class _IterationBuiltinsMixin:
                     value=ast.Constant(value=0),
                 )
             )
-            self._synthetic_alloc_sites[("iter_getitem_idx", id(call))] = idx_site_stmt
+            self._synthetic_alloc_sites[("iter_getitem_idx", id(call), key_tag)] = idx_site_stmt
 
-        idx_var = self._make_temp_var("iter_getitem_idx", call)
+        idx_var = self._make_temp_var(f"{key_tag}_idx", call)
         idx_ctx = self.state.get_variable(scope, context, idx_var)
-        idx_const = ConstantObject(
-            alloc_ctx, AllocSite(stmt=idx_site_stmt, kind=AllocKind.CONSTANT), 0
-        )
+        idx_int = AbstractObject(alloc_ctx, AllocSite(stmt=idx_site_stmt, kind=AllocKind.INTEGER))
         solver.handle_new_points_to(
-            idx_ctx, scope, PointsToSet.singleton(idx_const, arena=self.state.arena)
+            idx_ctx, scope, PointsToSet.singleton(idx_int, arena=self.state.arena)
         )
 
-        getitem_var = self._make_temp_var("iter_getitem_dunder", call)
-        elem_out = self._make_temp_var("iter_getitem_elem", call)
+        getitem_var = self._make_temp_var(f"{key_tag}_dunder", call)
         solver.add_constraint(
             scope,
             context,
@@ -266,15 +267,40 @@ class _IterationBuiltinsMixin:
                 callee=getitem_var,
                 args=(idx_var,),
                 kwargs=(),
-                target=elem_out,
+                target=target_var,
                 call_site=call.call_site,
             ),
         )
-        solver.add_constraint(
+
+    def _install_getitem_iter_call(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        source_var: "Variable",
+        alloc_ctx: "AbstractContext",
+    ) -> None:
+        """Model sequence fallback ``iter(x)`` via ``x.__getitem__(0)``."""
+        solver = self._solver
+        assert solver is not None
+        elem_out = self._make_temp_var("iter_getitem_elem", call)
+        self._install_getitem_elem_call(
             scope,
             context,
-            StoreConstraint(base=call.target, field=elem(), source=elem_out),
+            call,
+            source_var,
+            elem_out,
+            alloc_ctx,
+            key_tag="iter-getitem",
         )
+        store_key = ("iter-getitem-store", scope, context, call)
+        if store_key not in self._installed_iteration_helpers:
+            self._installed_iteration_helpers.add(store_key)
+            solver.add_constraint(
+                scope,
+                context,
+                StoreConstraint(base=call.target, field=elem(), source=elem_out),
+            )
 
     def _install_dunder_iter_call(
         self,

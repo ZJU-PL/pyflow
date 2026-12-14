@@ -145,14 +145,47 @@ class _SequenceBuiltinsMixin:
                     context,
                     LoadConstraint(base=source_var, field=field, target=elem_var),
                 )
-            needs_dunder_iter = any(
-                isinstance(obj, InstanceObject)
-                or (
-                    isinstance(obj, ClassObject)
-                    and self._class_has_metaclass_dunder(obj, "__iter__")
+            needs_dunder_iter = False
+            needs_getitem_iter = False
+            for obj in points:
+                if isinstance(obj, ClassObject):
+                    if self._class_has_metaclass_dunder(obj, "__iter__"):
+                        needs_dunder_iter = True
+                    elif self._class_has_metaclass_dunder(obj, "__getitem__"):
+                        needs_getitem_iter = True
+                    continue
+                if not isinstance(obj, InstanceObject):
+                    continue
+                if isinstance(getattr(obj, "class_obj", None), ClassObject):
+                    self.state.dependencies.subscribe(
+                        (
+                            "iter-elem-cls",
+                            scope,
+                            context,
+                            call,
+                            source_var,
+                            elem_var,
+                            obj.class_obj,
+                        ),
+                        (("class-variants", obj.class_obj),),
+                        emit,
+                        run_initial=False,
+                    )
+                has_iter, has_getitem, is_container = self._instance_iter_capabilities(obj)
+                if has_iter or (not has_getitem and not is_container):
+                    needs_dunder_iter = True
+                elif has_getitem and not is_container:
+                    needs_getitem_iter = True
+            if needs_getitem_iter:
+                self._install_getitem_elem_call(
+                    scope,
+                    context,
+                    call,
+                    source_var,
+                    elem_var,
+                    context,
+                    key_tag=f"{prefix}-getitem",
                 )
-                for obj in points
-            )
             if needs_dunder_iter:
                 install_key = ("iter-elem-dunder", scope, context, call, source_var, elem_var)
                 if install_key not in self._installed_iteration_helpers:
