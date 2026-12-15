@@ -4,6 +4,7 @@ import ast
 import io
 import keyword
 import tokenize
+from pyflow.frontend.source import parse_expr_cached
 from .workspace import _position_to_offset, offset_to_lsp_character
 
 
@@ -68,8 +69,8 @@ def receiver_expression(tokens, end):
         [(token.type, token.string) for token in tokens[position + 1 : end]]
     )
     try:
-        return ast.parse(source, mode="eval").body
-    except SyntaxError:
+        return parse_expr_cached(source)
+    except (SyntaxError, ValueError, RecursionError):
         return None
 
 

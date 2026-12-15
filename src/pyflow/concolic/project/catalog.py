@@ -7,6 +7,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
+from pyflow.frontend.file_selection import discover_python_files
+from pyflow.language.modules.project_resolution import module_name_for_root
+from pyflow.language.modules.workspace import (
+    DEFAULT_IGNORED_DIRS,
+    parse_source_cached,
+    read_python_source,
+)
+from pyflow.language.source_compat import dotted_name_from_expr
+
 FunctionNode = ast.FunctionDef | ast.AsyncFunctionDef
 
 
@@ -77,16 +86,28 @@ def discover_targets(
 ) -> tuple[FunctionTarget, ...]:
     """Discover functions without importing or executing project modules."""
     project_root = Path(root).resolve()
-    files = (project_root,) if project_root.is_file() else tuple(_python_files(project_root))
+    files = (
+        (project_root,)
+        if project_root.is_file()
+        else tuple(
+            discover_python_files(
+                project_root,
+                recursive=True,
+                exclude=(*DEFAULT_IGNORED_DIRS, ".*"),
+            )
+        )
+    )
     targets: list[FunctionTarget] = []
     for path in files:
-        from pyflow.language.source_compat import parse_python_source
-
         try:
-            tree = parse_python_source(path.read_text(encoding="utf-8"), filename=str(path))
+            tree = parse_source_cached(read_python_source(path), filename=str(path))
         except (OSError, SyntaxError, UnicodeError):
             continue
-        module = _module_name(project_root, path)
+        module = (
+            module_name_for_root(Path(path.name), Path("."))
+            if project_root.is_file()
+            else module_name_for_root(path, project_root)
+        )
         module_hazards = _module_side_effects(tree)
         for statement in tree.body:
             if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -137,23 +158,6 @@ def discover_targets(
                         )
                     )
     return tuple(sorted(targets, key=lambda target: (str(target.path), target.line)))
-
-
-def _python_files(root: Path) -> Iterable[Path]:
-    for path in sorted(root.rglob("*.py")):
-        if any(part.startswith(".") for part in path.relative_to(root).parts):
-            continue
-        if any(part in {"__pycache__", ".venv", "venv", "build", "dist"} for part in path.parts):
-            continue
-        yield path
-
-
-def _module_name(root: Path, path: Path) -> str:
-    relative = Path(path.name) if root.is_file() else path.relative_to(root)
-    parts = list(relative.with_suffix("").parts)
-    if parts and parts[-1] == "__init__":
-        parts.pop()
-    return ".".join(parts) or path.stem
 
 
 def _function_target(
@@ -247,21 +251,12 @@ _HAZARDOUS_CALLS = {
 }
 
 
-def _call_name(node: ast.expr) -> str | None:
-    if isinstance(node, ast.Name):
-        return node.id
-    if isinstance(node, ast.Attribute):
-        prefix = _call_name(node.value)
-        return f"{prefix}.{node.attr}" if prefix else node.attr
-    return None
-
-
 def _hazards(nodes: Iterable[ast.AST]) -> tuple[str, ...]:
     found: set[str] = set()
     for root in nodes:
         for node in ast.walk(root):
             if isinstance(node, ast.Call):
-                name = _call_name(node.func)
+                name = dotted_name_from_expr(node.func, allow_partial_attribute=True)
                 if name in _HAZARDOUS_CALLS:
                     found.add(_HAZARDOUS_CALLS[name])
     return tuple(sorted(found))

@@ -24,9 +24,9 @@ from .runtime import (
 def _load_module(path: Path, cache: dict[Path, _ModuleValue]) -> _ModuleValue:
     if path in cache:
         return cache[path]
-    from pyflow.language.source_compat import parse_python_source
+    from pyflow.language.modules.workspace import parse_source_cached, read_python_source
 
-    tree = parse_python_source(path.read_text(encoding="utf-8"), filename=str(path))
+    tree = parse_source_cached(read_python_source(path), filename=str(path))
     module = _ModuleValue(path, {}, {}, {}, loading=True)
     cache[path] = module
     for statement in tree.body:
@@ -191,33 +191,6 @@ _SUMMARY_MODULES = {
     "urllib.parse",
     "zlib",
 }
-
-
-def _contains_yield(function: FunctionNode) -> bool:
-    """Return whether this function body itself yields values."""
-
-    class _Finder(ast.NodeVisitor):
-        found = False
-
-        def visit_Yield(self, node: ast.Yield) -> None:  # noqa: N802
-            self.found = True
-
-        def visit_YieldFrom(self, node: ast.YieldFrom) -> None:  # noqa: N802
-            self.found = True
-
-        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:  # noqa: N802
-            return
-
-        def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:  # noqa: N802
-            return
-
-        def visit_Lambda(self, node: ast.Lambda) -> None:  # noqa: N802
-            return
-
-    finder = _Finder()
-    for statement in function.body:
-        finder.visit(statement)
-    return finder.found
 
 
 def _static_literal(node: ast.expr, bindings: dict[str, Any] | None = None) -> Any:

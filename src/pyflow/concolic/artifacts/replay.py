@@ -214,14 +214,9 @@ def _resolve_runtime_entry(module: Any, entry: str):
 
 def _module_identity(path: Path, index: int) -> tuple[str, Path]:
     """Return an import identity that preserves package-relative imports."""
-    package_parts: list[str] = []
-    parent = path.parent
-    while (parent / "__init__.py").is_file():
-        package_parts.append(parent.name)
-        parent = parent.parent
-    package_parts.reverse()
-    if package_parts:
-        if path.name != "__init__.py":
-            package_parts.append(path.stem)
-        return ".".join(package_parts), parent
+    if (path.parent / "__init__.py").is_file():
+        from pyflow.frontend.resolution import infer_module_identity, infer_regular_package_root
+
+        module_name, _ = infer_module_identity(path)
+        return module_name, infer_regular_package_root(path)
     return f"_pyflow_concolic_replay_{index}", path.parent

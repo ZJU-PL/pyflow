@@ -7,7 +7,16 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
+
+from pyflow.frontend.file_selection import discover_python_files
+from pyflow.language.modules.project_resolution import collect_import_aliases
+from pyflow.language.modules.workspace import (
+    DEFAULT_IGNORED_DIRS,
+    parse_source_cached,
+    read_python_source,
+)
+from pyflow.language.source_compat import dotted_name_from_expr, qualify_dotted_name
 
 from ..core.modules import _SUMMARY_MODULES
 
@@ -102,17 +111,27 @@ def discover_operations(root: str | Path) -> OperationCatalog:
     """
 
     corpus_root = Path(root).resolve()
-    files = (corpus_root,) if corpus_root.is_file() else tuple(_source_files(corpus_root))
+    files = (
+        (corpus_root,)
+        if corpus_root.is_file()
+        else tuple(
+            discover_python_files(
+                corpus_root,
+                recursive=True,
+                include=("*.py", "*.pyi"),
+                suffixes=(".py", ".pyi"),
+                exclude=DEFAULT_IGNORED_DIRS,
+            )
+        )
+    )
     counts: Counter[tuple[str, OperationSupport]] = Counter()
     locations: dict[tuple[str, OperationSupport], set[str]] = defaultdict(set)
     for path in files:
-        from pyflow.language.source_compat import parse_python_source
-
         try:
-            tree = parse_python_source(path.read_text(encoding="utf-8"), filename=str(path))
+            tree = parse_source_cached(read_python_source(path), filename=str(path))
         except (OSError, SyntaxError, UnicodeError):
             continue
-        aliases = _import_aliases(tree)
+        aliases = collect_import_aliases(tree, filename=path, descend_into_scopes=False)
         local_names = {
             statement.name
             for statement in tree.body
@@ -137,32 +156,11 @@ def discover_operations(root: str | Path) -> OperationCatalog:
     return OperationCatalog(corpus_root, operations)
 
 
-def _source_files(root: Path) -> Iterable[Path]:
-    for suffix in ("*.py", "*.pyi"):
-        for path in root.rglob(suffix):
-            if not any(part in {".git", ".venv", "venv", "__pycache__"} for part in path.parts):
-                yield path
-
-
-def _import_aliases(tree: ast.Module) -> dict[str, str]:
-    aliases: dict[str, str] = {}
-    for statement in tree.body:
-        if isinstance(statement, ast.Import):
-            for alias in statement.names:
-                aliases[alias.asname or alias.name.split(".")[0]] = alias.name
-        elif isinstance(statement, ast.ImportFrom) and statement.module:
-            for alias in statement.names:
-                aliases[alias.asname or alias.name] = f"{statement.module}.{alias.name}"
-    return aliases
-
-
 def _resolved_name(node: ast.expr, aliases: dict[str, str]) -> str | None:
-    if isinstance(node, ast.Name):
-        return aliases.get(node.id, node.id)
-    if isinstance(node, ast.Attribute):
-        prefix = _resolved_name(node.value, aliases)
-        return f"{prefix}.{node.attr}" if prefix else node.attr
-    return None
+    raw = dotted_name_from_expr(node)
+    if raw is not None:
+        return qualify_dotted_name(raw, aliases)
+    return dotted_name_from_expr(node, allow_partial_attribute=True)
 
 
 def _support_for(name: str, local_names: set[str]) -> OperationSupport:

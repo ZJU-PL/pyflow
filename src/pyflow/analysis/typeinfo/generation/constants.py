@@ -325,16 +325,17 @@ def collect_static_constants(
     path = Path(project_path).resolve()
 
     def _parse_file(module_path: Path) -> None:
-        with module_path.open(mode="r", encoding="utf-8") as module_file:
-            try:
-                tree = ast.parse(module_file.read())
-                collector.visit(tree)
-            except Exception as exception:  # noqa: BLE001
-                logger.warning(
-                    "Could not collect constants from %s. Skipping constant collection (%s).",
-                    module_path,
-                    exception,
-                )
+        from pyflow.language.modules.workspace import parse_source_cached, read_python_source
+
+        try:
+            tree = parse_source_cached(read_python_source(module_path), filename=str(module_path))
+            collector.visit(tree)
+        except Exception as exception:  # noqa: BLE001
+            logger.warning(
+                "Could not collect constants from %s. Skipping constant collection (%s).",
+                module_path,
+                exception,
+            )
 
     # Check all modules discovered via packages
     for module in _find_modules_with_constants(project_path):

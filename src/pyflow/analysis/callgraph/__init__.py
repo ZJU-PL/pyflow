@@ -2,7 +2,7 @@
 Call graph extraction for Python code.
 
 This package provides call graph analysis with multiple algorithm options:
-- ast_based: Fast, lightweight AST-based analysis
+- ast_based: Fast, lightweight lexical analysis lowered from canonical IR
 - pycg: More sophisticated analysis using PyCG (if available)
 - constraint_based: Value-flow solver with optional context-sensitive mode
 

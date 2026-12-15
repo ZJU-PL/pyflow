@@ -71,7 +71,8 @@ def extract_module_source_metadata(
 @lru_cache(maxsize=256)
 def _load_cached_source_metadata(path: str, modified_ns: int) -> SourceModuleMetadata:
     del modified_ns
-    from pyflow.language.source_compat import parse_python_source, read_python_source
+    from pyflow.frontend.source import read_python_source
+    from pyflow.language.source_compat import parse_python_source
 
     tree = parse_python_source(read_python_source(path), filename=path)
     return extract_module_source_metadata(tree, filename=path)

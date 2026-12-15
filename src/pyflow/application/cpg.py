@@ -7,7 +7,6 @@ Supports single-file and directory-level construction with import resolution.
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from time import monotonic
 from typing import Any, Dict, Optional, Sequence
@@ -15,6 +14,8 @@ from typing import Any, Dict, Optional, Sequence
 from pyflow.application import context
 from pyflow.analysis.callgraph.callgraph import CallGraph
 from pyflow.frontend.extractor import Extractor
+from pyflow.frontend.file_selection import discover_python_files
+from pyflow.frontend.source import read_python_source
 from pyflow.ir.cfg import transform as cfg_transform
 from pyflow.ir.pdg import construct_pdg
 from pyflow.ir.cpg.graph import CodePropertyGraph
@@ -40,40 +41,6 @@ SECURITY_CPG_EXCLUDE_DIRS = DEFAULT_CPG_EXCLUDE_DIRS + (
     "third_party",
     "vendor",
 )
-
-
-def _discover_python_files(
-    root: Path,
-    *,
-    recursive: bool,
-    excluded: frozenset[str],
-    deadline: float | None,
-) -> list[Path]:
-    """Discover Python files while pruning excluded directory subtrees."""
-
-    files: list[Path] = []
-    if not recursive:
-        try:
-            entries = sorted(root.iterdir(), key=lambda path: path.name)
-        except OSError:
-            return files
-        for path in entries:
-            if deadline is not None and monotonic() >= deadline:
-                break
-            if path.is_file() and path.suffix == ".py":
-                files.append(path)
-        return files
-
-    for current, dirnames, filenames in os.walk(root):
-        if deadline is not None and monotonic() >= deadline:
-            break
-        dirnames[:] = sorted(name for name in dirnames if name not in excluded)
-        for filename in sorted(filenames):
-            if deadline is not None and monotonic() >= deadline:
-                return files
-            if filename.endswith(".py"):
-                files.append(Path(current, filename))
-    return files
 
 
 def build_cpg_from_directory(
@@ -111,17 +78,12 @@ def build_cpg_from_directory(
         A unified CPG spanning all discovered files.
     """
     root = Path(directory).resolve()
-    excluded = frozenset(exclude_dirs)
-    files = _discover_python_files(
+    files = discover_python_files(
         root,
         recursive=recursive,
-        excluded=excluded,
+        exclude=(*exclude_dirs, *exclude_paths),
         deadline=deadline,
     )
-    if exclude_paths:
-        from pyflow.frontend.file_selection import path_is_excluded
-
-        files = [path for path in files if not path_is_excluded(path, exclude_paths, root)]
     if not files:
         return CodePropertyGraph()
 
@@ -130,7 +92,12 @@ def build_cpg_from_directory(
         if deadline is not None and monotonic() >= deadline:
             break
         try:
-            sources[str(f)] = f.read_text(encoding="utf-8", errors="replace")
+            sources[str(f)] = read_python_source(f)
+        except (UnicodeError, SyntaxError):
+            try:
+                sources[str(f)] = f.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
         except OSError:
             continue
     if not sources:

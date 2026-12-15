@@ -204,6 +204,39 @@ class TestProjectResolution(unittest.TestCase):
 
             self.assertEqual(imports, ["ns_pkg", "ns_pkg.child"])
 
+    def test_shared_syntax_inspection_and_setup_py_helpers(self):
+        from pyflow.frontend.resolution import (
+            collect_bound_variable_names,
+            collect_setup_py_syntax,
+            has_executable_module_body,
+            inspect_module_syntax,
+        )
+
+        star_summary = inspect_module_syntax(
+            "from pkg import *\nif __name__ == '__main__':\n    pass\n"
+        )
+        self.assertTrue(star_summary.has_star_imports)
+        self.assertTrue(star_summary.has_main_guard)
+        self.assertTrue(star_summary.has_executable_body)
+
+        self.assertFalse(has_executable_module_body("   \n"))
+        self.assertFalse(has_executable_module_body('"""Package docstring only."""\n'))
+        self.assertTrue(has_executable_module_body("x = 1\n"))
+        self.assertTrue(has_executable_module_body("def broken(:\n"))
+
+        bound = collect_bound_variable_names(
+            "import os\nfrom a import b as c\ndef f(p): return p\n"
+        )
+        self.assertTrue({"os", "c", "f", "p"} <= bound)
+
+        setup_tree = ast.parse(
+            "import setuptools\nNAME = 'demo'\ndef build(): return 1\nsetuptools.setup(name=NAME)\n"
+        )
+        setup_syntax = collect_setup_py_syntax(setup_tree)
+        self.assertIn("NAME", setup_syntax.latest_assignments)
+        self.assertIn("build", setup_syntax.functions)
+        self.assertEqual(len(setup_syntax.setup_calls), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

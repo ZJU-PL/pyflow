@@ -36,6 +36,12 @@ def test_flat_compatibility_modules_are_not_present():
         "pyflow.frontend.stub_manager",
         "pyflow.frontend.resolution.imports",
         "pyflow.frontend.resolution.project",
+        "pyflow.language.modules._scope_graph",
+        "pyflow.language.modules.ast_helper",
+        "pyflow.language.modules.module_definitions",
+        "pyflow.language.modules.project_handler",
+        "pyflow.language.modules.transform",
+        "pyflow.language.modules.util",
         "pyflow.analysis.ir_utils",
         "pyflow.analysis.typeinfo.resolution.stubs",
     )

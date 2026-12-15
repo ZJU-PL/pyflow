@@ -10,6 +10,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from pyflow.frontend.resolution import collect_setup_py_syntax, inspect_module_syntax
+from pyflow.frontend.source import parse_source_cached, read_python_source
+
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -216,33 +219,16 @@ def _entries_from_setup_py(project_root: Path, bases: list[Path]) -> list[EntryC
     if not setup_py.is_file():
         return []
 
-    import warnings
-
     try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", SyntaxWarning)
-            tree = ast.parse(setup_py.read_text(encoding="utf-8", errors="replace"))
-    except (OSError, SyntaxError):
+        tree = parse_source_cached(read_python_source(setup_py), filename=str(setup_py))
+    except (OSError, UnicodeError, SyntaxError, ValueError):
         return []
 
-    assigned_exprs: dict[str, list[ast.AST]] = {}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Name):
-                    assigned_exprs.setdefault(target.id, []).append(node.value)
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value:
-            assigned_exprs.setdefault(node.target.id, []).append(node.value)
+    setup_syntax = collect_setup_py_syntax(tree)
+    assigned_exprs = setup_syntax.all_assignments
 
     candidates: list[EntryCandidate] = []
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        is_setup_call = (isinstance(node.func, ast.Name) and node.func.id == "setup") or (
-            isinstance(node.func, ast.Attribute) and node.func.attr == "setup"
-        )
-        if not is_setup_call:
-            continue
+    for node in setup_syntax.setup_calls:
         for keyword in node.keywords:
             if keyword.arg != "entry_points":
                 continue
@@ -343,41 +329,22 @@ def _discover_entry_files(
         if not _is_application_package_root(path.relative_to(root)):
             continue
         try:
-            source = path.read_text(encoding="utf-8", errors="replace")
-            if "__main__" not in source:
-                continue
-            tree = ast.parse(source)
-        except (OSError, SyntaxError):
+            source = read_python_source(path)
+        except (OSError, UnicodeError):
             continue
-        for node in tree.body:
-            if not isinstance(node, ast.If) or not isinstance(node.test, ast.Compare):
-                continue
-            condition = node.test
-            if len(condition.ops) != 1 or not isinstance(condition.ops[0], ast.Eq):
-                continue
-            left, right = condition.left, condition.comparators[0]
-            if (
-                isinstance(left, ast.Name)
-                and left.id == "__name__"
-                and isinstance(right, ast.Constant)
-                and right.value == "__main__"
-            ) or (
-                isinstance(right, ast.Name)
-                and right.id == "__name__"
-                and isinstance(left, ast.Constant)
-                and left.value == "__main__"
-            ):
-                if in_base:
-                    guarded.append(EntryCandidate(path.relative_to(root), "__name__ guard"))
-                else:
-                    nested_scripts.append(
-                        EntryCandidate(
-                            path.relative_to(root),
-                            "nested script __name__ guard",
-                            auto_select=False,
-                        )
+        if "__main__" not in source:
+            continue
+        if inspect_module_syntax(source, path).has_main_guard:
+            if in_base:
+                guarded.append(EntryCandidate(path.relative_to(root), "__name__ guard"))
+            else:
+                nested_scripts.append(
+                    EntryCandidate(
+                        path.relative_to(root),
+                        "nested script __name__ guard",
+                        auto_select=False,
                     )
-                break
+                )
     if guarded:
         return guarded
     # Retain legacy filename conventions only as weak fallback evidence.

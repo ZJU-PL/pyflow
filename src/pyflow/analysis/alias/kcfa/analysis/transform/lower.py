@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import ast
 from typing import Any
 
 from pyflow.analysis.alias.kcfa.analysis.analysis import AnalysisConfig
 from pyflow.analysis.alias.kcfa.analysis.transform.transform import Transform
+from pyflow.analysis.alias.kcfa.ir import IRModule
 from pyflow.frontend.canonical.lower import prepare_module_lowering
 from pyflow.ir.canonical import IRScopeGraph, ImportModule
 
@@ -28,10 +28,10 @@ class Lower(Transform):
             if callable(getattr(module, "get_ast", None))
             else getattr(module, "stmt", None)
         )
-        if not isinstance(tree, ast.Module):
+        if tree is None:
             tree = getattr(module, "ast", None)
-        if not isinstance(tree, ast.Module):
-            tree = ast.Module(body=[], type_ignores=[])
+        if tree is None:
+            tree = IRModule.empty(module.get_qualname()).get_ast()
         world = World()
         world_cfg = getattr(world, "config", None)
         analyze_all = any(

@@ -117,35 +117,33 @@ def test_test_scenarios_do_not_break_on_cfg_cycles():
     assert all(s.path_description for s in scenarios)
 
 
-def test_function_test_profile_prefers_source_complexity(tmp_path):
-    source = """
-def f(x):
-    if x > 0:
-        return 1
-    elif x == 0:
-        return 0
-    return -1
-"""
-    source_path = tmp_path / "sample.py"
-    source_path.write_text(source, encoding="utf-8")
+def test_function_test_profile_computes_complexity_from_cfg_without_reading_source(tmp_path):
+    # Even if a missing or mismatched source file is referenced by origin metadata,
+    # test profile complexity must come cleanly from the CFG structure without reparsing source.
+    missing_source = tmp_path / "does_not_exist.py"
 
     entry = DummyBlock(1)
-    tail = DummyBlock(2)
-    entry.next = tail
+    first_branch = DummyBlock(2)
+    second_branch = DummyBlock(3)
+    merge = DummyBlock(4)
+    entry.next = {"true": first_branch, "false": second_branch, "error": merge}
+    first_branch.next = {"true": merge, "false": DummyBlock(5)}
+    second_branch.next = {"normal": merge}
+    merge.next = {}
 
     cfg = SimpleNamespace(entryTerminal=entry)
-    code = DummyCode("f", str(source_path), 2)
+    code = DummyCode("f", str(missing_source), 2)
     catalog = IRCatalog()
     procedure = catalog.register_code(
         code,
         module="sample",
         qualname="f",
-        anchor=SourceAnchor(str(source_path), 2, 0),
+        anchor=SourceAnchor(str(missing_source), 2, 0),
     )
     catalog.register_node(
         procedure.code_id,
         code,
-        origin=SourceOrigin(SourceSpan(str(source_path), 2, 0)),
+        origin=SourceOrigin(SourceSpan(str(missing_source), 2, 0)),
     )
     context = QueryContext(
         compiler=object(),
@@ -164,6 +162,8 @@ def f(x):
 
     profile = queries.get_function_test_profile("f")
     assert profile.complexity == 3
+    assert profile.has_branches is True
+    assert profile.has_loops is False
 
 
 def test_function_test_profile_falls_back_to_cfg_complexity():
@@ -193,6 +193,53 @@ def test_function_test_profile_falls_back_to_cfg_complexity():
 
     profile = queries.get_function_test_profile("f")
     assert profile.complexity == 2
+
+
+def test_function_test_profile_distinguishes_diamond_from_loop_and_follows_linear_next():
+    diamond_entry = DummyBlock(1)
+    left = DummyBlock(2)
+    right = DummyBlock(3)
+    join = DummyBlock(4)
+    tail = DummyBlock(5)
+    diamond_entry.next = left  # single non-dict next should still be traversed
+    left.next = {"true": right, "false": join}
+    right.next = {"normal": tail}
+    join.next = {"normal": tail}
+    tail.next = {}
+
+    diamond_cfg = SimpleNamespace(entryTerminal=diamond_entry)
+    code = DummyCode("diamond", "/nonexistent.py", 1)
+    context = QueryContext(
+        compiler=object(),
+        program=SimpleNamespace(liveCode=[code], interface=None),
+    )
+    queries = _TestGenerationQueries(
+        context=context,
+        graph_engine=None,
+        call_graph_queries=SimpleNamespace(get_callees=lambda _: [], get_callers=lambda _: []),
+        control_flow_queries=SimpleNamespace(get_cfg=lambda _: diamond_cfg),
+        data_flow_queries=SimpleNamespace(get_ipa_function_summaries=lambda *_: []),
+    )
+    diamond_profile = queries.get_function_test_profile("diamond")
+    assert diamond_profile.has_branches is True
+    assert diamond_profile.has_loops is False
+    assert diamond_profile.complexity == 2
+
+    loop_entry = DummyBlock(10)
+    header = DummyBlock(11)
+    body = DummyBlock(12)
+    exit_block = DummyBlock(13)
+    loop_entry.next = header
+    header.next = {"body": body, "exit": exit_block}
+    body.next = header
+    exit_block.next = {}
+
+    loop_cfg = SimpleNamespace(entryTerminal=loop_entry)
+    queries.control_flow = SimpleNamespace(get_cfg=lambda _: loop_cfg)
+    loop_profile = queries.get_function_test_profile("diamond")
+    assert loop_profile.has_branches is True
+    assert loop_profile.has_loops is True
+    assert loop_profile.complexity == 2
 
 
 def test_callgraph_uses_disambiguated_node_ids():

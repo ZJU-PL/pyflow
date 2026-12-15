@@ -22,6 +22,8 @@ import re
 import warnings
 from typing import TYPE_CHECKING
 
+from pyflow.language.modules.workspace import parse_expr_cached
+
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
@@ -108,11 +110,10 @@ def _expand_typestr(type_str: str) -> Iterator[str]:
     # Set literal: infer type from element kind
     if type_str.startswith("{"):
         try:
-            tree = ast.parse(type_str, mode="eval")
-        except SyntaxError:
+            node = parse_expr_cached(type_str)
+        except (SyntaxError, ValueError, RecursionError):
             yield type_str
             return
-        node = tree.body
         if isinstance(node, ast.Set):
             for elt in node.elts:
                 if isinstance(elt, ast.Constant):

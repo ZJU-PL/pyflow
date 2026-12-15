@@ -1,8 +1,6 @@
 """Manage lowered lexical scopes and the project's module import graph."""
 
-import ast
 import os
-import tokenize
 from typing import Set, List, Dict, Tuple, Any, Optional, FrozenSet
 
 from .namespace import Namespace
@@ -148,20 +146,11 @@ class ScopeManager:
             self.file2mod[filename] = existing
             return existing
         if os.path.isdir(filename):
-            m_ast = ast.Module(body=[], type_ignores=[])
-            mod = IRModule(ns.to_str(), m_ast, ns.get_name(), filename)
-            self.scopes.add(mod)
-            self.names2scope[mod.get_qualname()] = mod
-            self.file2mod[filename] = mod
-            return mod
-        if not os.path.isfile(filename):
+            mod = IRModule.empty(ns.to_str(), name=ns.get_name(), filename=filename)
+        elif os.path.isfile(filename):
+            mod = IRModule.load_module(ns.get_name(), filename, qualname=ns.to_str())
+        else:
             return None
-        from pyflow.frontend.source import read_python_source
-        from pyflow.language.source_compat import parse_python_source
-
-        source_text = read_python_source(filename)
-        m_ast = parse_python_source(source_text, filename)
-        mod = IRModule(ns.to_str(), m_ast, ns.get_name(), filename)
         self.scopes.add(mod)
         self.names2scope[mod.get_qualname()] = mod
         self.file2mod[filename] = mod

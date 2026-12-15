@@ -8,7 +8,8 @@ import ast
 from importlib.machinery import PathFinder
 from pathlib import Path
 
-from pyflow.frontend.source import read_python_source
+from pyflow.frontend.resolution import collect_import_aliases
+from pyflow.frontend.source import parse_source_cached, read_python_source
 
 REQUEST_STATE = "starlette.requests.HTTPConnection.state"
 APPLICATION_STATE = "starlette.applications.Starlette.state"
@@ -90,35 +91,14 @@ class FrameworkModels:
                 source = self.sources.get(str(path))
                 if source is None:
                     source = read_python_source(path)
-                from pyflow.language.source_compat import parse_python_source
-
-                tree = parse_python_source(source, filename=str(path))
-                imports = {}
-                for node in ast.walk(tree):
-                    if isinstance(node, ast.Import):
-                        for alias in node.names:
-                            imports[alias.asname or alias.name.split(".")[0]] = (
-                                alias.name if alias.asname else alias.name.split(".")[0]
-                            )
-                    elif isinstance(node, ast.ImportFrom):
-                        module = node.module or ""
-                        if node.level:
-                            package = (
-                                name
-                                if Path(path).name == "__init__.py"
-                                else name.rpartition(".")[0]
-                            )
-                            parts = package.split(".")
-                            module = ".".join(
-                                [
-                                    *parts[: len(parts) - node.level + 1],
-                                    *([module] if module else []),
-                                ]
-                            )
-                        for alias in node.names:
-                            imports[alias.asname or alias.name] = f"{module}.{alias.name}".strip(
-                                "."
-                            )
+                tree = parse_source_cached(source, filename=str(path))
+                imports = collect_import_aliases(
+                    tree,
+                    filename=path,
+                    skip_star=False,
+                    module_name=name,
+                    is_package=(Path(path).name == "__init__.py"),
+                )
                 result = Path(path), source, tree, imports
             except (OSError, SyntaxError, UnicodeError, RecursionError):
                 pass

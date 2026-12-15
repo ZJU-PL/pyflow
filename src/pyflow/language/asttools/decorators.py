@@ -11,6 +11,8 @@ from __future__ import annotations
 import ast
 from typing import Iterable, Optional
 
+from pyflow.language.source_compat import dotted_name_from_expr
+
 __all__ = [
     "extract_decorator_name",
     "has_decorator",
@@ -62,10 +64,4 @@ def extract_decorator_name(expr: ast.expr) -> Optional[str]:
         The extracted name string, or ``None`` if the expression does not
         correspond to a simple name or dotted name.
     """
-    if isinstance(expr, ast.Name):
-        return expr.id
-    if isinstance(expr, ast.Attribute):
-        if isinstance(expr.value, ast.Name):
-            return f"{expr.value.id}.{expr.attr}"
-        return expr.attr
-    return None
+    return dotted_name_from_expr(expr)

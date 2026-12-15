@@ -5,7 +5,7 @@ This module provides call graph analysis for Python code with multiple algorithm
 ## Available Algorithms
 
 - **constraint_based**: Interprocedural abstract-value propagation (default when available)
-- **ast_based**: Fast, lightweight AST-based analysis using Python's `ast` module
+- **ast_based**: Fast, lightweight lexical call graph lowered from canonical `IRScopeGraph`
 - **pycg**: More sophisticated analysis using the PyCG library (if available)
 
 ## Module Structure
@@ -30,7 +30,7 @@ callgraph/
 │   ├── _state.py        # Scope/context joins, widening, and field/container state
 │   ├── _call_targets.py # Target invocation, MRO, dynamic summaries, builtins
 │   └── DESIGN_NOTE.md   # Algorithm design and tradeoffs
-├── ast_based.py         # AST-based algorithm
+├── ast_based.py         # Lightweight lexical call graph on canonical IR
 ├── pycg_based.py        # Optional upstream PyCG adapter
 ├── publication.py       # Shared IRCatalog call-target fact publisher
 ├── formats.py           # Text, DOT, legacy JSON, and unified JSON renderers

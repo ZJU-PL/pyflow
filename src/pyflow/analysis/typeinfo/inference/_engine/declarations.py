@@ -27,6 +27,7 @@ from pyflow.analysis.typeinfo.inference._engine.state import (
     _expression_name,
 )
 from pyflow.analysis.typeinfo.inference.domain import AbstractTypeValue
+from pyflow.language.asttools.visitors import contains_yield
 from pyflow.analysis.typeinfo.resolution.annotations import (
     BuiltinTypeLookup,
     TypeLookup,
@@ -415,7 +416,7 @@ class DeclarationInference(InferenceComponent):
                     if isinstance(statement, ast.Nonlocal)
                     for name in statement.names
                 }
-                info.is_generator_source = self.engine._function_rules._contains_yield(node)
+                info.is_generator_source = contains_yield(node)
                 if node.returns is not None and isinstance(node.returns, ast.Subscript):
                     guard_callee = self.engine._value_rules._qualified_callee_name(
                         node.returns.value

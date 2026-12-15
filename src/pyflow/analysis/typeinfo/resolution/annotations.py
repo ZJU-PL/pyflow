@@ -205,10 +205,11 @@ _FINAL_CLASSVAR_NAMES = frozenset(
 )
 
 
-@functools.lru_cache(maxsize=8192)
 def _parse_annotation_expr(annotation: str) -> ast.expr | None:
+    from pyflow.language.modules.workspace import parse_expr_cached
+
     try:
-        return ast.parse(annotation, mode="eval").body
+        return parse_expr_cached(annotation)
     except (SyntaxError, ValueError, RecursionError):
         return None
 

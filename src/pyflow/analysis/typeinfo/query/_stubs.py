@@ -20,6 +20,7 @@ from pyflow.analysis.typeinfo.query.models import (
     TypeFact,
 )
 from pyflow.analysis.typeinfo.resolution.annotations import BuiltinTypeLookup
+from pyflow.language.modules.workspace import parse_expr_cached
 from pyflow.language.modules.type_stubs import (
     StubAliasInfo,
     StubClassInfo,
@@ -271,8 +272,8 @@ class _StubCollectionMixin:
         imports: dict[str, str],
     ) -> ProperType | None:
         try:
-            node = ast.parse(expression, mode="eval").body
-        except (SyntaxError, ValueError):
+            node = parse_expr_cached(expression)
+        except (SyntaxError, ValueError, RecursionError):
             return None
         return self._resolve_stub_expression_node(module_name, node, imports)
 

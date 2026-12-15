@@ -7,7 +7,6 @@ CDG, DDG, and GIR forms for specific functions in Python code.
 
 import sys
 import os
-import fnmatch
 import json
 from contextlib import redirect_stdout
 from copy import copy
@@ -18,6 +17,7 @@ from pyflow.application.context import CompilerContext
 from pyflow.application.program import Program
 from pyflow.application.pipeline import Pipeline
 from pyflow.frontend.extractor import Extractor, extract_program
+from pyflow.frontend.file_selection import discover_python_files
 from pyflow.frontend.interface_builder import (
     InterfaceBuildOptions,
     build_interface_from_paths,
@@ -644,27 +644,12 @@ def dump_ddg(
 
 def find_python_files(directory, args):
     """Find Python files in a directory based on include/exclude patterns."""
-
-    def should_include(file_path):
-        if file_path.suffix != ".py":
-            return False
-        filename = file_path.name
-        include_match = any(fnmatch.fnmatch(filename, pattern) for pattern in args.include)
-        exclude_match = any(fnmatch.fnmatch(filename, pattern) for pattern in args.exclude)
-        return include_match and not exclude_match
-
-    if args.recursive:
-        files = []
-        for root, dirs, filenames in os.walk(directory):
-            dirs[:] = [
-                d for d in dirs if not any(fnmatch.fnmatch(d, pattern) for pattern in args.exclude)
-            ]
-            files.extend(Path(root) / f for f in filenames if should_include(Path(root) / f))
-        return sorted(files)
-    else:
-        return sorted(
-            item for item in directory.iterdir() if item.is_file() and should_include(item)
-        )
+    return discover_python_files(
+        directory,
+        recursive=args.recursive,
+        include=args.include,
+        exclude=args.exclude,
+    )
 
 
 def run_ir_dump(input_path: Path, args):

@@ -22,6 +22,10 @@ from packaging.utils import (
 )
 from packaging.version import InvalidVersion, Version
 
+from pyflow.frontend.resolution import collect_import_aliases, collect_setup_py_syntax
+from pyflow.frontend.source import parse_source_cached
+from pyflow.language.modules.imports import base_name_from_expr
+
 from .input_safety import read_text as _read_text
 from .input_safety import redacted_url as _redacted_url
 from .input_safety import contains_credentials as _contains_credentials
@@ -2723,10 +2727,8 @@ def _components_from_setup_py(
     text = _read_text(path, findings, limits, "setup.py")
     if text is None:
         return []
-    from pyflow.language.source_compat import parse_python_source
-
     try:
-        tree = parse_python_source(text, filename=str(path))
+        tree = parse_source_cached(text, filename=str(path))
     except (SyntaxError, ValueError) as exc:
         findings.append(
             SupplyChainFinding(
@@ -2744,19 +2746,11 @@ def _components_from_setup_py(
 
     _audit_setup_behavior(path, tree, findings)
     components: list[dict[str, Any]] = []
-    env: dict[str, ast.AST] = {}
-    funcs: dict[str, ast.AST] = {}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Name):
-                    env[target.id] = node.value
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            funcs[node.name] = node
+    setup_syntax = collect_setup_py_syntax(tree)
+    env = setup_syntax.latest_assignments
+    funcs = setup_syntax.functions
 
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call) or _call_name(node.func).split(".")[-1] != "setup":
-            continue
+    for node in setup_syntax.setup_calls:
         keywords = {keyword.arg: keyword for keyword in node.keywords if keyword.arg}
 
         root: dict[str, Any] | None = None
@@ -2960,14 +2954,7 @@ def _audit_setup_behavior(
     tree: ast.AST,
     findings: list[SupplyChainFinding],
 ) -> None:
-    aliases: dict[str, str] = {}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                aliases[alias.asname or alias.name] = alias.name
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            for alias in node.names:
-                aliases[alias.asname or alias.name] = f"{node.module}.{alias.name}"
+    aliases = collect_import_aliases(tree, dotted_unaliased_imports=True, descend_into_scopes=True)
 
     dangerous = {
         "os.system": "executes a shell command",
@@ -3159,12 +3146,7 @@ def _executed_setup_calls(tree: ast.AST) -> list[ast.Call]:
 
 
 def _call_name(node: ast.AST) -> str:
-    if isinstance(node, ast.Name):
-        return node.id
-    if isinstance(node, ast.Attribute):
-        prefix = _call_name(node.value)
-        return f"{prefix}.{node.attr}" if prefix else node.attr
-    return ""
+    return base_name_from_expr(node) or ""
 
 
 def _looks_like_template(text: str) -> bool:

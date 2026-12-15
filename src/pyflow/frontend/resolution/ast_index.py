@@ -7,6 +7,8 @@ import inspect
 from dataclasses import dataclass
 from typing import Any, Iterable, Optional
 
+from pyflow.language.source_compat import dotted_name_from_expr
+
 
 @dataclass(frozen=True)
 class FakeCode:
@@ -70,18 +72,9 @@ def extract_decorator_names(node: ast.AST) -> list[str]:
     decorators: list[str] = []
     for decorator in getattr(node, "decorator_list", ()) or ():
         expression = decorator.func if isinstance(decorator, ast.Call) else decorator
-        if isinstance(expression, ast.Name):
-            decorators.append(expression.id)
-            continue
-        if isinstance(expression, ast.Attribute):
-            parts: list[str] = []
-            current: ast.AST = expression
-            while isinstance(current, ast.Attribute):
-                parts.append(current.attr)
-                current = current.value
-            if isinstance(current, ast.Name):
-                parts.append(current.id)
-            decorators.append(".".join(reversed(parts)))
+        name = dotted_name_from_expr(expression, allow_partial_attribute=True)
+        if name is not None:
+            decorators.append(name)
     return decorators
 
 

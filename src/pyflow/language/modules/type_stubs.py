@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 
+from .imports import literal_string_list
 from .project_resolution import ProjectContext, is_within_path
 
 # ---------------------------------------------------------------------------
@@ -769,9 +770,12 @@ def parse_stub_file(
     python_version: tuple[int, int] | None = None,
 ) -> StubInfo:
     """Parse a ``.pyi`` stub file and extract type information."""
+    from .workspace import read_python_source
+
     return parse_stub_source(
-        Path(path).read_text(encoding="utf-8"),
+        read_python_source(path),
         python_version=python_version,
+        filename=str(path),
     )
 
 
@@ -779,13 +783,16 @@ def parse_stub_source(
     source: str,
     *,
     python_version: tuple[int, int] | None = None,
+    filename: str = "<stub>",
 ) -> StubInfo:
     """Parse ``.pyi`` source text and extract type information.
 
     ``python_version`` selects the branch of ``if sys.version_info``
     declarations.  It defaults to the interpreter running PyFlow.
     """
-    tree = ast.parse(source)
+    from .workspace import parse_source_cached
+
+    tree = parse_source_cached(source, filename=filename)
     info = StubInfo()
     version = python_version or (sys.version_info.major, sys.version_info.minor)
     visitor = _StubVisitor(info, version)
@@ -882,7 +889,7 @@ class _StubVisitor(ast.NodeVisitor):
 
         for target in targets:
             if target.id == "__all__":
-                names = _literal_string_list(value)
+                names = literal_string_list(value, allow_set=False)
                 if names is not None:
                     self._saw_all = True
                     self._exports = list(dict.fromkeys(names))
@@ -912,7 +919,7 @@ class _StubVisitor(ast.NodeVisitor):
         annotation = _expr_to_str(node.annotation)
         if name == "__all__":
             if node.value is not None:
-                names = _literal_string_list(node.value)
+                names = literal_string_list(node.value, allow_set=False)
                 if names is not None:
                     self._saw_all = True
                     self._exports = list(dict.fromkeys(names))
@@ -935,7 +942,7 @@ class _StubVisitor(ast.NodeVisitor):
             and node.target.id == "__all__"
             and isinstance(node.op, ast.Add)
         ):
-            names = _literal_string_list(node.value)
+            names = literal_string_list(node.value, allow_set=False)
             if names is not None:
                 self._saw_all = True
                 self._exports = list(dict.fromkeys([*self._exports, *names]))
@@ -1131,18 +1138,6 @@ def _constant_string(node: ast.expr | None) -> str | None:
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return node.value
     return None
-
-
-def _literal_string_list(node: ast.expr | None) -> list[str] | None:
-    if not isinstance(node, (ast.List, ast.Tuple)):
-        return None
-    values: list[str] = []
-    for element in node.elts:
-        value = _constant_string(element)
-        if value is None:
-            return None
-        values.append(value)
-    return values
 
 
 def _is_type_alias_annotation(annotation: str) -> bool:

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import ast
 import sys
 from contextlib import redirect_stdout
 from io import StringIO
@@ -19,6 +18,13 @@ from pyflow.cli.analysis_budget import (
     analysis_time_budget,
     positive_seconds,
 )
+from pyflow.frontend.file_selection import discover_python_files
+from pyflow.frontend.resolution import (
+    collect_bound_variable_names,
+    infer_regular_package_root,
+)
+from pyflow.frontend.source import read_python_source
+from pyflow.language.modules import DEFAULT_IGNORED_DIRS
 
 
 def _non_negative_int(value: str) -> int:
@@ -142,37 +148,19 @@ def add_alias_parser(subparsers):
 
 
 def _discover_python_files(input_path: Path, recursive: bool) -> list[Path]:
-    if input_path.is_file():
-        return [input_path]
-    if input_path.is_dir():
-        pattern = "**/*.py" if recursive else "*.py"
-        return sorted(p for p in input_path.glob(pattern) if p.is_file())
-    raise FileNotFoundError(f"Path not found: {input_path}")
+    if not input_path.exists():
+        raise FileNotFoundError(f"Path not found: {input_path}")
+    return discover_python_files(
+        input_path,
+        recursive=recursive,
+        exclude=(*DEFAULT_IGNORED_DIRS, ".*"),
+    )
 
 
 def _convert_functions(source: str, filename: str) -> dict[str, object]:
-    from pyflow.frontend.conversion.ast import ASTConverter
-    from pyflow.language.source_compat import parse_python_source
+    from pyflow.frontend.conversion.ast import convert_source_functions
 
-    tree = parse_python_source(source, filename=filename)
-    converter = ASTConverter(verbose=False)
-    result: dict[str, object] = {}
-
-    for node in ast.walk(tree):
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
-        try:
-            func_def = converter._convert_function_def(node)
-        except Exception:
-            continue
-        if func_def is None:
-            continue
-        code = getattr(func_def, "code", None)
-        if code is None:
-            continue
-        result[code.name] = code
-
-    return result
+    return convert_source_functions(source, filename)
 
 
 # ---------------------------------------------------------------------------
@@ -259,16 +247,9 @@ def _collect_param_names(code) -> list[str]:
 
 
 def _analyze_file_flow_sensitive(filepath: Path, verbose: bool) -> None:
-    from pyflow.frontend.source import read_python_source
-    from pyflow.language.source_compat import parse_python_source
-
     source = read_python_source(filepath)
     codes = _convert_functions(source, str(filepath))
-    source_names = {
-        node.id
-        for node in ast.walk(parse_python_source(source, filename=str(filepath)))
-        if isinstance(node, ast.Name)
-    }
+    source_names = collect_bound_variable_names(source, filepath)
 
     if not codes:
         print(f"  (no functions found to analyze)")
@@ -347,7 +328,7 @@ def _to_json_entry_flow_sensitive(entry, graph) -> dict:
 
 
 def _analyze_file_flow_sensitive_json(filepath: Path) -> dict:
-    source = filepath.read_text()
+    source = read_python_source(filepath)
     codes = _convert_functions(source, str(filepath))
     functions: dict[str, object] = {}
 
@@ -385,10 +366,7 @@ def _resolve_project_root(project_root: Path | None) -> Path | None:
     """
     if project_root is None:
         return None
-    root = project_root.resolve()
-    while (root / "__init__.py").is_file() and root.parent != root:
-        root = root.parent
-    return root
+    return infer_regular_package_root(project_root.resolve())
 
 
 def _analyze_file_kcfa(
@@ -403,7 +381,7 @@ def _analyze_file_kcfa(
     max_points_to_size: int | None = None,
     include_stubs: bool = False,
 ) -> None:
-    source = filepath.read_text()
+    source = read_python_source(filepath)
 
     print(f"# {filepath}  [engine: kcfa, k={k}]")
     print()
@@ -469,34 +447,8 @@ def _analyze_file_kcfa(
 
 
 def _collect_variable_names(source: str) -> set[str]:
-    """Collect every name the source can bind.
-
-    Only ``ast.Name`` nodes used to be collected, which silently omitted
-    imported names (``from x import y``), functions, classes, parameters and
-    exception variables from the report even though their bindings exist.
-    """
-    from pyflow.language.source_compat import parse_python_source
-
-    names: set[str] = set()
-    for node in ast.walk(parse_python_source(source)):
-        if isinstance(node, ast.Name):
-            names.add(node.id)
-        elif isinstance(node, ast.alias):
-            # ``import a.b`` binds ``a``; ``import a.b as c`` binds ``c``.
-            names.add(node.asname or node.name.split(".")[0])
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            names.add(node.name)
-        elif isinstance(node, ast.arg):
-            names.add(node.arg)
-        elif isinstance(node, ast.ExceptHandler) and node.name:
-            names.add(node.name)
-        elif isinstance(node, (ast.Global, ast.Nonlocal)):
-            names.update(node.names)
-        elif isinstance(node, ast.MatchAs) and node.name:
-            names.add(node.name)
-        elif isinstance(node, ast.MatchStar) and node.name:
-            names.add(node.name)
-    return names
+    """Collect every name the source can bind."""
+    return collect_bound_variable_names(source)
 
 
 def _analyze_file_kcfa_json(
@@ -510,7 +462,7 @@ def _analyze_file_kcfa_json(
     max_points_to_size: int | None = None,
     include_stubs: bool = False,
 ) -> dict:
-    source = filepath.read_text()
+    source = read_python_source(filepath)
     result_data: dict = {
         "file": str(filepath),
         "engine": "kcfa",

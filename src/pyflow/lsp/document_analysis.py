@@ -6,6 +6,8 @@ from functools import lru_cache
 from types import SimpleNamespace
 
 from pyflow.analysis.typeinfo import InferenceOptions, StaticTypeInferenceEngine
+from pyflow.frontend.resolution import inspect_module_syntax
+from pyflow.frontend.source import parse_source_cached
 from .workspace import SourceRange, _byte_col_to_char, offset_to_lsp_character, uri_to_path
 
 
@@ -63,22 +65,6 @@ def security_diagnostics(path, module, text):
         max_summary_rounds=8,
     )
     return detector.analyze(session)
-
-
-def _type_ignore_lines(text):
-    """Return zero-based line numbers carrying a ``# type: ignore`` comment."""
-    import io
-    import re
-    import tokenize
-
-    ignored = set()
-    try:
-        for token in tokenize.generate_tokens(io.StringIO(text).readline):
-            if token.type == tokenize.COMMENT and re.search(r"#\s*type:\s*ignore\b", token.string):
-                ignored.add(token.start[0] - 1)
-    except (tokenize.TokenError, IndentationError):
-        pass
-    return ignored
 
 
 def _comment_suppressions(text):
@@ -246,11 +232,9 @@ def document_diagnostics(index, uri, *, include_security=False):
         return []
     path = uri_to_path(uri)
     module = index.module_for_uri(uri) or "__document__"
-    from pyflow.language.source_compat import parse_python_source
-
     try:
-        tree = parse_python_source(text, path)
-    except SyntaxError:
+        tree = parse_source_cached(text, filename=path)
+    except (SyntaxError, ValueError):
         return []
     type_ignored, undef_ignored = _comment_suppressions(text)
 
@@ -318,10 +302,7 @@ def document_diagnostics(index, uri, *, include_security=False):
                 "message": f"Document type analysis could not finish: {error}",
             }
         )
-    wildcard_imports = any(
-        isinstance(node, ast.ImportFrom) and any(alias.name == "*" for alias in node.names)
-        for node in ast.walk(tree)
-    )
+    wildcard_imports = inspect_module_syntax(text, path).has_star_imports
     known = set(dir(builtins)) | {
         "__file__",
         "__name__",

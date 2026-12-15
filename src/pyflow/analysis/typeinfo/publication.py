@@ -8,7 +8,6 @@ CallGraph, IFDS, and Alias analysis without coupling those engines to
 
 from __future__ import annotations
 
-import ast as py_stdlib_ast
 import os
 from collections import defaultdict
 from pathlib import Path
@@ -413,7 +412,7 @@ def _index_call_expressions(
     exact: dict[tuple[int, int, int, int], AbstractTypeValue] = {}
     by_start: dict[tuple[int, int], list[tuple[SourceSpan, AbstractTypeValue]]] = defaultdict(list)
     for span, value in mod_result.expressions.items():
-        if mod_result.expression_kinds.get(span) is not py_stdlib_ast.Call:
+        if not mod_result.is_call_expression(span):
             continue
         key = (
             span.lineno,

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import time
-import tokenize
 from collections import defaultdict, deque
 from typing import Dict, Iterable, Mapping, Optional, Set, Tuple
 
@@ -18,6 +17,7 @@ from pyflow.ir.canonical import ImportModule
 from pyflow.language.modules.workspace import (
     discover_source_roots as _shared_discover_source_roots,
     parse_source_cached,
+    read_python_source,
 )
 
 from .model import (
@@ -309,8 +309,7 @@ class _ModuleAnalysisMixin:
                     self.module_aliases[imported] = existing_mod
                     continue
                 try:
-                    with tokenize.open(imported_path) as handle:
-                        src = handle.read()
+                    src = read_python_source(imported_path)
                 except (OSError, UnicodeError, SyntaxError) as exc:
                     self.diagnostics.append(f"Skipped {normalized_path}: {exc}")
                     continue

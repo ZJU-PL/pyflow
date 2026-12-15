@@ -1,12 +1,9 @@
 """Task-oriented test generation queries built on analysis facts."""
 
-import ast
 from collections import deque
-from pathlib import Path
 from typing import Any, Dict, List, Union
 
 from pyflow.model.errors import TemporaryLimitation
-from pyflow.language.asttools import mccabe_complexity
 
 from .._models import FunctionTestProfile, TestScenario
 from ..context import QueryContext
@@ -38,7 +35,6 @@ class TestGenerationQueries:
         callers = self.call_graph.get_callers(function)
         cfg = self.control_flow.get_cfg(function)
         has_branches, has_loops, complexity = self._analyze_cfg_structure(cfg)
-        complexity = self._source_complexity(code) or complexity
         signature_info = self._extract_signature_info(code)
 
         return FunctionTestProfile(
@@ -87,89 +83,54 @@ class TestGenerationQueries:
         has_loops = False
         complexity = 1
 
-        visited = set()
-        queue = deque([cfg.entryTerminal])
+        entry = getattr(cfg, "entryTerminal", None)
+        if entry is None:
+            return has_branches, has_loops, complexity
 
-        while queue:
-            block = queue.popleft()
-            if block in visited:
-                has_loops = True
-                continue
-            visited.add(block)
+        # Use iterative 3-color DFS (0=unvisited, 1=visiting, 2=finished) so
+        # real back-edges set has_loops without mistaking CFG diamonds for loops.
+        state: Dict[Any, int] = {}
+        stack: List[tuple[Any, int, List[Any]]] = []
 
-            if hasattr(block, "next") and isinstance(block.next, dict):
-                num_exits = len(block.next)
+        def _push(block: Any) -> None:
+            nonlocal has_branches, complexity
+            if block is None or state.get(block, 0) != 0:
+                return
+            state[block] = 1
+            nxt = getattr(block, "next", None)
+            if isinstance(nxt, dict):
+                control_exits = [
+                    target
+                    for exit_name, target in nxt.items()
+                    if target is not None and exit_name not in {"fail", "error"}
+                ]
+                num_exits = len(control_exits)
                 if num_exits > 1:
                     has_branches = True
                     complexity += num_exits - 1
+                targets = [target for target in nxt.values() if target is not None]
+            elif nxt is not None:
+                targets = [nxt]
+            else:
+                targets = []
+            stack.append((block, 0, targets))
 
-                for target in block.next.values():
-                    if target not in visited:
-                        queue.append(target)
+        _push(entry)
+        while stack:
+            block, idx, targets = stack[-1]
+            if idx < len(targets):
+                stack[-1] = (block, idx + 1, targets)
+                target = targets[idx]
+                target_state = state.get(target, 0)
+                if target_state == 1:
+                    has_loops = True
+                elif target_state == 0:
+                    _push(target)
+            else:
+                state[block] = 2
+                stack.pop()
 
         return has_branches, has_loops, complexity
-
-    def _source_complexity(self, code) -> int | None:
-        location = self._source_location(code)
-        if location is None:
-            return None
-
-        filename, lineno = location
-        from pyflow.language.source_compat import parse_python_source
-
-        try:
-            source = Path(filename).read_text(encoding="utf-8")
-            tree = parse_python_source(source, filename=filename)
-        except (OSError, SyntaxError, ValueError):
-            return None
-
-        function_node = self._find_source_function_node(tree, code, lineno)
-        if function_node is None:
-            return None
-        return mccabe_complexity(function_node)
-
-    def _source_location(self, code) -> tuple[str, int | None] | None:
-        filename, lineno = self.context._origin_location(code)
-        if filename:
-            return str(filename), self._coerce_lineno(lineno)
-        return None
-
-    @staticmethod
-    def _coerce_lineno(lineno) -> int | None:
-        try:
-            value = int(lineno)
-        except (TypeError, ValueError):
-            return None
-        return value if value > 0 else None
-
-    def _find_source_function_node(self, tree: ast.AST, code, lineno: int | None):
-        name = self.context.code_name(code) if hasattr(self.context, "code_name") else None
-        if name is None:
-            name = getattr(code, "name", None)
-        short_name = str(name).rsplit(".", 1)[-1] if name else None
-
-        candidates = [
-            node
-            for node in ast.walk(tree)
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-        ]
-
-        if lineno is not None:
-            line_matches = [
-                node
-                for node in candidates
-                if getattr(node, "lineno", None) == lineno
-                and (short_name is None or node.name == short_name)
-            ]
-            if line_matches:
-                return line_matches[0]
-
-        if short_name is not None:
-            name_matches = [node for node in candidates if node.name == short_name]
-            if len(name_matches) == 1:
-                return name_matches[0]
-
-        return None
 
     def _extract_signature_info(self, code) -> Dict[str, Any]:
         info = {"signature": None, "parameters": [], "return_type": None}

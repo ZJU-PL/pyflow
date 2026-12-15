@@ -1,6 +1,5 @@
 """Represent module namespaces and resolve imports to source or stub files."""
 
-import ast
 import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -9,23 +8,26 @@ from pyflow.frontend.resolution import (
     bundled_kcfa_stdlib_root,
     is_bundled_stub_path as _shared_is_bundled_stub_path,
 )
+from pyflow.language.modules.module_graph import resolve_relative_module
+from pyflow.language.modules.project_resolution import remove_python_path_suffix
 from pyflow.analysis.alias.kcfa.utils.common import (
     builtin_module_names,
     is_src_file,
 )
 
 
+def _strip_module_path(path: str | Path) -> Path:
+    module_path = remove_python_path_suffix(Path(path))
+    if module_path.name == "__init__":
+        return module_path.parent
+    return module_path
+
+
 def get_root(path: str, names: List[str]) -> str:
     """Remove a module namespace suffix from ``path`` to recover its root."""
     prev_num = len(names)
     path_obj = Path(path)
-    if path_obj.name == "__init__.py":
-        module_path = path_obj.parent
-    elif path_obj.suffix == ".py":
-        module_path = path_obj.with_suffix("")
-    else:
-        module_path = path_obj
-    parts = module_path.parts
+    parts = _strip_module_path(path_obj).parts
     root_parts = parts[:-prev_num] if prev_num <= len(parts) else parts
     if not root_parts:
         return path_obj.anchor if path_obj.is_absolute() else ""
@@ -63,20 +65,11 @@ class Namespace:
     @classmethod
     def from_path(cls, filename: str) -> "Namespace":
         path_obj = Path(filename)
-        if path_obj.name == "__init__.py":
-            module_path = path_obj.parent
-        elif path_obj.suffix == ".py":
-            module_path = path_obj.with_suffix("")
-        else:
-            module_path = path_obj
-        parts = [p for p in module_path.parts if p and p != "."]
+        parts = [p for p in _strip_module_path(path_obj).parts if p and p != "."]
         if parts and parts[0] == os.sep:
             parts = parts[1:]
         if not parts:
-            if path_obj.stem:
-                parts = [path_obj.stem]
-            else:
-                parts = ["__main__"]
+            parts = [path_obj.stem or "__main__"]
         return cls.build(parts)
 
     def to_str(self):
@@ -107,21 +100,24 @@ class Namespace:
         if level < 0 or len(self.names) < level:
             raise ValueError(f"relative import level {level} is outside package {self.to_str()!r}")
 
+        imported_module = ".".join(part for part in names if part)
+        if level == 0:
+            if not imported_module:
+                return self
+            return self.build([*self.names, *imported_module.split(".")])
+
         # ``from . import name`` has an empty module part.  The package is
         # still determined by ``level``, so step out of the importing module.
-        if len(names) == 1 and names[0] == "":
-            if level <= 0:
-                return self
-            if len(self.names) <= level:
-                raise ValueError(
-                    f"relative import level {level} is outside package {self.to_str()!r}"
-                )
-            return self.build(self.names[:-level])
+        if len(names) == 1 and names[0] == "" and len(self.names) <= level:
+            raise ValueError(f"relative import level {level} is outside package {self.to_str()!r}")
 
-        if level > 0:
-            return self.build(self.names[:-level] + names)
-        else:
-            return self.build(self.names + names)
+        resolved = resolve_relative_module(
+            self.to_str(),
+            imported_module or None,
+            level,
+            is_package=False,
+        )
+        return self.from_str(resolved)
 
     def next_ns(self, names: List[str]) -> "Namespace":
         return self.build(self.names + names)
@@ -248,16 +244,47 @@ class NamespaceManager:
             return False
         return False
 
+    @classmethod
+    def _resolve_module_file_on_root(cls, rootpath: str, ns: Namespace) -> Optional[str]:
+        file_path = ns.to_filepath(rootpath=rootpath)
+        if os.path.isfile(file_path) and cls._has_exact_case_path(
+            rootpath, [*ns.names[:-1], f"{ns.names[-1]}.py"]
+        ):
+            return file_path
+        return None
+
+    @classmethod
+    def _resolve_package_init_on_root(cls, rootpath: str, ns: Namespace) -> Optional[str]:
+        dir_path = ns.to_dirpath(rootpath=rootpath)
+        if os.path.isfile(dir_path) and cls._has_exact_case_path(
+            rootpath, [*ns.names, "__init__.py"]
+        ):
+            return dir_path
+        return None
+
+    @classmethod
+    def _resolve_ns_on_root(
+        cls,
+        rootpath: str,
+        ns: Namespace,
+        *,
+        allow_pep420: bool,
+    ) -> Optional[str]:
+        matched = cls._resolve_module_file_on_root(rootpath, ns)
+        if matched is not None:
+            return matched
+        matched = cls._resolve_package_init_on_root(rootpath, ns)
+        if matched is not None:
+            return matched
+        if allow_pep420 and cls._is_pep420_package_dir(rootpath, ns.names):
+            return os.path.join(rootpath, *ns.names)
+        return None
+
     def find_ns_in_path(self, paths: List[str], ns: Namespace) -> Optional[str]:
-        file_parts = [*ns.names[:-1], f"{ns.names[-1]}.py"]
-        dir_parts = [*ns.names, "__init__.py"]
         for path in paths:
-            file_path = ns.to_filepath(rootpath=path)
-            if os.path.isfile(file_path) and self._has_exact_case_path(path, file_parts):
-                return self._cache_ns_path(ns, file_path)
-            dir_path = ns.to_dirpath(rootpath=path)
-            if os.path.isfile(dir_path) and self._has_exact_case_path(path, dir_parts):
-                return self._cache_ns_path(ns, dir_path)
+            matched = self._resolve_ns_on_root(path, ns, allow_pep420=False)
+            if matched is not None:
+                return self._cache_ns_path(ns, matched)
         for path in paths:
             if self._is_pep420_package_dir(path, ns.names):
                 return self._cache_ns_path(ns, os.path.join(path, *ns.names))
@@ -272,18 +299,7 @@ class NamespaceManager:
     def _find_stub_in_root(cls, stub_root: Path, ns: Namespace) -> Optional[str]:
         if not stub_root.exists():
             return None
-        root_str = str(stub_root)
-        file_path = ns.to_filepath(rootpath=root_str)
-        if os.path.isfile(file_path) and cls._has_exact_case_path(
-            root_str, [*ns.names[:-1], f"{ns.names[-1]}.py"]
-        ):
-            return file_path
-        dir_path = ns.to_dirpath(rootpath=root_str)
-        if os.path.isfile(dir_path) and cls._has_exact_case_path(
-            root_str, [*ns.names, "__init__.py"]
-        ):
-            return dir_path
-        return None
+        return cls._resolve_ns_on_root(str(stub_root), ns, allow_pep420=False)
 
     def _find_mock_path(self, ns: Namespace) -> Optional[str]:
         if not self.mock_libs:
@@ -402,61 +418,33 @@ class NamespaceManager:
             if rel_ns is None:
                 if name:
                     succ_rel_ns = Namespace.build([name])
-                    succ_file = succ_rel_ns.to_filepath(root_path)
-                    if os.path.isfile(succ_file) and self._has_exact_case_path(
-                        root_path, [f"{name}.py"]
-                    ):
-                        return succ_rel_ns, self._cache_ns_path(succ_rel_ns, succ_file)
-                    succ_init = succ_rel_ns.to_dirpath(root_path)
-                    if os.path.isfile(succ_init) and self._has_exact_case_path(
-                        root_path, [name, "__init__.py"]
-                    ):
-                        return succ_rel_ns, self._cache_ns_path(succ_rel_ns, succ_init)
-                    if self._is_pep420_package_dir(root_path, [name]):
-                        return succ_rel_ns, self._cache_ns_path(
-                            succ_rel_ns, os.path.join(root_path, name)
-                        )
+                    matched = self._resolve_ns_on_root(root_path, succ_rel_ns, allow_pep420=True)
+                    if matched is not None:
+                        return succ_rel_ns, self._cache_ns_path(succ_rel_ns, matched)
                 return None
         else:
             if cur_path.endswith("__init__.py") or os.path.isdir(cur_path):
                 level -= 1
             rel_ns = cur_ns.relative_ns(module.split("."), level)
             root_path = get_root(cur_path, cur_ns.names)
-        rel_ns_file = rel_ns.to_filepath(root_path)
-        if os.path.isfile(rel_ns_file) and self._has_exact_case_path(
-            root_path, [*rel_ns.names[:-1], f"{rel_ns.names[-1]}.py"]
-        ):
+        rel_ns_file = self._resolve_module_file_on_root(root_path, rel_ns)
+        if rel_ns_file is not None:
             return rel_ns, self._cache_ns_path(rel_ns, rel_ns_file)
 
-        rel_ns_dir_init = rel_ns.to_dirpath(root_path)
-        rel_ns_dir = os.path.dirname(rel_ns_dir_init)
-        has_rel_init = os.path.isfile(rel_ns_dir_init) and self._has_exact_case_path(
-            root_path, [*rel_ns.names, "__init__.py"]
-        )
+        rel_ns_dir_init = self._resolve_package_init_on_root(root_path, rel_ns)
+        rel_ns_dir = os.path.join(root_path, *rel_ns.names)
         has_rel_pep420 = self._is_pep420_package_dir(root_path, rel_ns.names)
-        if has_rel_init or (name and (has_rel_pep420 or os.path.isdir(rel_ns_dir))):
-            succ_rel_ns = rel_ns.next_ns([name])
-            succ_file = succ_rel_ns.to_filepath(root_path)
-            if os.path.isfile(succ_file) and self._has_exact_case_path(
-                root_path, [*succ_rel_ns.names[:-1], f"{succ_rel_ns.names[-1]}.py"]
-            ):
-                return succ_rel_ns, self._cache_ns_path(succ_rel_ns, succ_file)
+        if rel_ns_dir_init is not None or (name and (has_rel_pep420 or os.path.isdir(rel_ns_dir))):
+            if name:
+                succ_rel_ns = rel_ns.next_ns([name])
+                matched = self._resolve_ns_on_root(root_path, succ_rel_ns, allow_pep420=True)
+                if matched is not None:
+                    return succ_rel_ns, self._cache_ns_path(succ_rel_ns, matched)
 
-            succ_init = succ_rel_ns.to_dirpath(root_path)
-            if os.path.isfile(succ_init) and self._has_exact_case_path(
-                root_path, [*succ_rel_ns.names, "__init__.py"]
-            ):
-                return succ_rel_ns, self._cache_ns_path(succ_rel_ns, succ_init)
-
-            if self._is_pep420_package_dir(root_path, succ_rel_ns.names):
-                return succ_rel_ns, self._cache_ns_path(
-                    succ_rel_ns, os.path.join(root_path, *succ_rel_ns.names)
-                )
-
-            if has_rel_init:
+            if rel_ns_dir_init is not None:
                 return rel_ns, self._cache_ns_path(rel_ns, rel_ns_dir_init)
             if has_rel_pep420:
-                return rel_ns, self._cache_ns_path(rel_ns, os.path.join(root_path, *rel_ns.names))
+                return rel_ns, self._cache_ns_path(rel_ns, rel_ns_dir)
 
         return None
 
@@ -466,32 +454,24 @@ class NamespaceManager:
 
         Args:
             cur_ns: Current namespace
-            ir: Import statement (``ImportModule`` or legacy ``IRImport``)
+            ir: Canonical ``ImportModule`` instruction
 
         Returns:
             Tuple[Namespace, str]: Namespace and path of the imported module
         """
-        stmt = getattr(ir, "stmt", None)
-        is_plain_import = (
-            isinstance(stmt, ast.Import)
-            if stmt is not None
-            else (getattr(ir, "module", None) is None and int(getattr(ir, "level", 0) or 0) == 0)
-        )
-        if is_plain_import:
+        mod_name = getattr(ir, "module", None)
+        level = int(getattr(ir, "level", 0) or 0)
+        if mod_name is None and level == 0:
             return self.resolve_import(ir.name)
-        is_from_import = isinstance(stmt, ast.ImportFrom) or stmt is None
-        if is_from_import:
-            mod_name = getattr(ir, "module", None) or ""
-            level = int(getattr(ir, "level", 0) or 0)
-            if level == 0:
-                return self.resolve_importfrom(mod_name, ir.name)
-            try:
-                return self.resolve_rel_importfrom(cur_ns, mod_name, ir.name, level)
-            except ValueError:
-                # Relative import climbs above the import root; leave the
-                # module unresolved so the pipeline can report it.
-                return None
-        return None
+        target_mod = mod_name or ""
+        if level == 0:
+            return self.resolve_importfrom(target_mod, ir.name)
+        try:
+            return self.resolve_rel_importfrom(cur_ns, target_mod, ir.name, level)
+        except ValueError:
+            # Relative import climbs above the import root; leave the
+            # module unresolved so the pipeline can report it.
+            return None
 
     def is_bundled_stub_path(self, filepath: str) -> bool:
         """Return True when ``filepath`` belongs to bundled stdlib or framework stubs."""

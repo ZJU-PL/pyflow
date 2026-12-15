@@ -5,21 +5,18 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 import json
-import os
 import sys
-import tokenize
 from dataclasses import asdict
 from pathlib import Path
 from typing import Mapping, Sequence
 
 from pyflow.analysis.typeinfo import TypeInfoService
-from pyflow.language.modules.project_resolution import (
+from pyflow.frontend.resolution import (
     ProjectContext,
-    default_import_root as _default_root,
+    iter_importable_modules,
 )
-from pyflow.language.modules.workspace import DEFAULT_IGNORED_DIRS
-
-_IGNORED_DIRECTORIES = DEFAULT_IGNORED_DIRS
+from pyflow.frontend.source import read_python_source
+from pyflow.language.modules.project_resolution import default_import_root as _default_root
 
 
 def add_typeinfo_parser(subparsers) -> argparse.ArgumentParser:
@@ -90,30 +87,6 @@ def add_typeinfo_parser(subparsers) -> argparse.ArgumentParser:
     return parser
 
 
-def _iter_project_modules(context: ProjectContext, root: Path) -> list[tuple[str, Path]]:
-    """Return import-qualified Python modules under *root* in stable order."""
-    modules: list[tuple[str, Path]] = []
-    for current, directories, filenames in os.walk(root):
-        directories[:] = sorted(
-            name
-            for name in directories
-            if name not in _IGNORED_DIRECTORIES and not name.startswith(".")
-        )
-        for filename in sorted(filenames):
-            if not filename.endswith(".py") or filename.startswith("."):
-                continue
-            path = Path(current, filename)
-            module_name = context.module_name_from_path(path, allow_absolute_fallback=False)
-            if not module_name:
-                continue
-            if module_name == "main" and path.stem != "main":
-                continue
-            if not all(part.isidentifier() for part in module_name.split(".")):
-                continue
-            modules.append((module_name, path))
-    return modules
-
-
 def _select_modules(
     args,
     context: ProjectContext,
@@ -131,7 +104,7 @@ def _select_modules(
             raise ValueError(f"module {args.module!r} was not found under {input_path}")
         return [(args.module, Path(resolution.path) if resolution.path else None)]
 
-    modules = _iter_project_modules(context, input_path)
+    modules = iter_importable_modules(context, input_path)
     if args.max_modules is not None:
         modules = modules[: max(0, args.max_modules)]
     if not modules:
@@ -141,8 +114,7 @@ def _select_modules(
 
 def _collect(service: TypeInfoService, module_name: str, path: Path | None) -> None:
     if path is not None and path.is_file():
-        with tokenize.open(path) as handle:
-            source = handle.read()
+        source = read_python_source(path)
         service.collect_module(
             module_name,
             source=source,

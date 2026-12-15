@@ -146,6 +146,10 @@ class ModuleInferenceResult:
             symbol = self.symbols.get(f"{self.module_name}.{name}")
         return None if symbol is None else symbol.value
 
+    def is_call_expression(self, span: SourceSpan) -> bool:
+        """Return True when *span* was recorded for a call expression."""
+        return self.expression_kinds.get(span) is ast.Call
+
     def expression_type(
         self,
         lineno: int,

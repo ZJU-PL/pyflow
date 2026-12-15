@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import ast
-import tokenize
 from functools import lru_cache
 from pathlib import Path
+
+from pyflow.language.modules.workspace import read_python_source
 
 from pyflow.analysis.typeinfo.core.typesystem import (
     ANY,
@@ -212,9 +213,8 @@ class _SourceCollectionMixin:
             try:
                 if stub_path in self.project_context.source_files:
                     return self.project_context.source_files[stub_path], stub_path
-                with tokenize.open(stub_path) as stub_file:
-                    return stub_file.read(), stub_path
-            except OSError:
+                return read_python_source(stub_path), stub_path
+            except (OSError, UnicodeError, SyntaxError):
                 pass
 
         if self._is_stdlib_source(path):
@@ -224,9 +224,8 @@ class _SourceCollectionMixin:
         if path in self.project_context.source_files:
             return self.project_context.source_files[path], path
         try:
-            with tokenize.open(path) as source_file:
-                return source_file.read(), path
-        except OSError:
+            return read_python_source(path), path
+        except (OSError, UnicodeError, SyntaxError):
             return None, path
 
     @staticmethod

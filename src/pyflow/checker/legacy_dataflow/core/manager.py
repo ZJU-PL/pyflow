@@ -7,10 +7,10 @@ interface so it can use the shared formatters (text, JSON, SARIF).
 
 from __future__ import annotations
 
-import tokenize
-
 from typing import List, Optional
 from pathlib import Path
+
+from pyflow.language.modules.workspace import read_python_source
 
 from ...common import constants as b_constants
 from ...common.metrics import Metrics
@@ -86,8 +86,7 @@ class LegacyDataflowManager:
             paths, config.recursive, tuple(config.include), tuple(config.exclude)
         ):
             try:
-                with tokenize.open(path_obj) as f:
-                    lines = f.readlines()
+                lines = read_python_source(path_obj).splitlines(keepends=True)
                 self.metrics.begin(str(path_obj))
                 self.metrics.count_locs(lines)
             except (OSError, UnicodeError, SyntaxError):

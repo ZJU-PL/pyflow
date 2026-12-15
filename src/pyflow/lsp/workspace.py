@@ -19,8 +19,9 @@ from pathlib import Path
 from typing import Iterable, Optional
 from urllib.parse import unquote, urlparse
 
+from pyflow.frontend.resolution import dotted_name_from_expr
 from pyflow.language.modules.project_resolution import ModuleIdentityResolver
-from pyflow.frontend.source import read_python_source
+from pyflow.frontend.source import parse_expr_cached, parse_source_cached, read_python_source
 
 _IDENTIFIER = re.compile(r"[^\W\d]\w*")
 
@@ -1052,11 +1053,9 @@ class SourceIndex:
         return self.module_identity.module_name_from_path(path) or Path(path).stem
 
     def _index_file(self, path: str, source: str) -> None:
-        from pyflow.language.source_compat import parse_python_source
-
         try:
-            tree = parse_python_source(source, filename=path)
-        except (SyntaxError, RecursionError):
+            tree = parse_source_cached(source, filename=path)
+        except (SyntaxError, ValueError, RecursionError):
             return
         module = self._module_name(path)
         self._modules[path] = module
@@ -1555,11 +1554,9 @@ class SourceIndex:
         }
         text = self.text_for_uri(uri) or ""
         lines = text.splitlines()
-        from pyflow.language.source_compat import parse_python_source
-
         try:
-            tree = parse_python_source(text)
-        except (SyntaxError, RecursionError):
+            tree = parse_source_cached(text, filename=uri_to_path(uri))
+        except (SyntaxError, ValueError, RecursionError):
             tree = None
         for node in ast.walk(tree) if tree is not None else ():
             if not isinstance(node, (ast.Name, ast.Attribute)):
@@ -1691,14 +1688,12 @@ class SourceIndex:
         return repr(new_name) if source_range in self._string_literal_ranges else new_name
 
     def diagnostics_for_uri(self, uri: str) -> list[dict[str, object]]:
-        from pyflow.language.source_compat import parse_python_source
-
         text = self.text_for_uri(uri)
         if text is None:
             return []
         try:
-            parse_python_source(text, filename=uri_to_path(uri))
-        except (SyntaxError, RecursionError) as error:
+            parse_source_cached(text, filename=uri_to_path(uri))
+        except (SyntaxError, ValueError, RecursionError) as error:
             line = max((getattr(error, "lineno", 1) or 1) - 1, 0)
             character = max((getattr(error, "offset", 1) or 1) - 1, 0)
             return [
@@ -2058,8 +2053,8 @@ class _IndexVisitor(ast.NodeVisitor):
     def _annotation_target(self, node):
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             try:
-                node = ast.parse(node.value, mode="eval").body
-            except SyntaxError:
+                node = parse_expr_cached(node.value)
+            except (SyntaxError, ValueError, RecursionError):
                 return ("unknown",)
         if isinstance(node, (ast.Name, ast.Attribute)):
             qualified = self._qualified_expression_name(node)
@@ -2076,11 +2071,7 @@ class _IndexVisitor(ast.NodeVisitor):
                 (self._annotation_target(node.left), self._annotation_target(node.right)),
             )
         if isinstance(node, ast.Subscript):
-            name = _call_name(node.value) or ""
-            head, separator, tail = name.partition(".")
-            qualified = self.index._import_targets.get(self._resolve(head), head) + (
-                separator + tail if separator else ""
-            )
+            qualified = self._qualified_expression_name(node.value)
             if qualified in {"type", "builtins.type", "typing.Type", "typing_extensions.Type"}:
                 argument = (
                     node.slice.elts[0]
@@ -2089,8 +2080,8 @@ class _IndexVisitor(ast.NodeVisitor):
                 )
                 if isinstance(argument, ast.Constant) and isinstance(argument.value, str):
                     try:
-                        argument = ast.parse(argument.value, mode="eval").body
-                    except SyntaxError:
+                        argument = parse_expr_cached(argument.value)
+                    except (SyntaxError, ValueError, RecursionError):
                         return ("unknown",)
                 if isinstance(argument, (ast.Name, ast.Attribute)):
                     if (
@@ -2497,16 +2488,12 @@ class _IndexVisitor(ast.NodeVisitor):
             )
         from .signatures import parameters
 
-        decorators = []
-        for decorator in node.decorator_list:
-            name = (
-                _call_name(decorator.func if isinstance(decorator, ast.Call) else decorator) or ""
+        decorators = [
+            self._qualified_expression_name(
+                decorator.func if isinstance(decorator, ast.Call) else decorator
             )
-            head, separator, tail = name.partition(".")
-            decorators.append(
-                self.index._import_targets.get(self._resolve(head), head)
-                + (separator + tail if separator else "")
-            )
+            for decorator in node.decorator_list
+        ]
         symbol = replace(
             symbol,
             overload=bool({"typing.overload", "typing_extensions.overload"} & set(decorators)),
@@ -2527,10 +2514,7 @@ class _IndexVisitor(ast.NodeVisitor):
         ]
         for decorator in node.decorator_list:
             expression = decorator.func if isinstance(decorator, ast.Call) else decorator
-            name = _call_name(expression) or ""
-            head, separator, rest = name.partition(".")
-            imported = self.index._import_targets.get(self._resolve(head), head)
-            if imported + (separator + rest if separator else "") == "pytest.fixture":
+            if self._qualified_expression_name(expression) == "pytest.fixture":
                 fixture_name = node.name
                 for keyword in decorator.keywords if isinstance(decorator, ast.Call) else ():
                     if (
@@ -2662,7 +2646,7 @@ class _IndexVisitor(ast.NodeVisitor):
         if not isinstance(value, str) or "\n" in value:
             return
         try:
-            expression = ast.parse(value, mode="eval").body
+            expression = parse_expr_cached(value)
         except (SyntaxError, ValueError, RecursionError):
             return
         segment = self._source_segment(node)
@@ -2862,7 +2846,7 @@ class _IndexVisitor(ast.NodeVisitor):
             self._pop_type_parameters(node)
 
     def _qualified_expression_name(self, node):
-        name = _call_name(node) or ""
+        name = dotted_name_from_expr(node, allow_partial_attribute=True) or ""
         head, separator, tail = name.partition(".")
         return self.index._import_targets.get(self._resolve(head), head) + (
             separator + tail if separator else ""
@@ -3270,7 +3254,7 @@ class _IndexVisitor(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_Call(self, node: ast.Call) -> None:
-        callee = _call_name(node.func)
+        callee = dotted_name_from_expr(node.func, allow_partial_attribute=True)
         if callee:
             self.index._call_targets[self._range(node.func)] = self._target(node.func)
             if self._target(node)[0] == "super":
@@ -3479,15 +3463,6 @@ class _ScopeBindingCollector(ast.NodeVisitor):
             self.visit(node.value)
         else:
             self.visit(node.elt)
-
-
-def _call_name(node: ast.AST) -> Optional[str]:
-    if isinstance(node, ast.Name):
-        return node.id
-    if isinstance(node, ast.Attribute):
-        prefix = _call_name(node.value)
-        return f"{prefix}.{node.attr}" if prefix else node.attr
-    return None
 
 
 def _deduplicate_ranges(ranges: Iterable[SourceRange]) -> list[SourceRange]:

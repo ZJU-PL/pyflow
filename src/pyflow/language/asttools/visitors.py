@@ -50,6 +50,9 @@ class YieldVisitor(ast.NodeVisitor):
     def visit_ClassDef(self, node: ast.ClassDef) -> None:  # noqa: N802
         pass
 
+    def visit_Lambda(self, node: ast.Lambda) -> None:  # noqa: N802
+        pass
+
 
 class ReturnVisitor(ast.NodeVisitor):
     """Visitor that detects ``return`` statements.
@@ -76,6 +79,9 @@ class ReturnVisitor(ast.NodeVisitor):
     def visit_ClassDef(self, node: ast.ClassDef) -> None:  # noqa: N802
         pass
 
+    def visit_Lambda(self, node: ast.Lambda) -> None:  # noqa: N802
+        pass
+
 
 class AssertVisitor(ast.NodeVisitor):
     """Visitor that detects ``assert`` statements.
@@ -98,6 +104,9 @@ class AssertVisitor(ast.NodeVisitor):
     def visit_ClassDef(self, node: ast.ClassDef) -> None:  # noqa: N802
         pass
 
+    def visit_Lambda(self, node: ast.Lambda) -> None:  # noqa: N802
+        pass
+
 
 # ---- High-level convenience helpers ---------------------------------------
 
@@ -111,7 +120,7 @@ _SKIP_YIELD_LEAVES = (
     ast.cmpop,
     ast.boolop,
 )
-_NESTED_SCOPE_NODES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+_NESTED_SCOPE_NODES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
 
 
 def contains_yield(node: ast.AST) -> bool:

@@ -11,7 +11,6 @@ NOTE: This extractor is intentionally source/AST-based (no bytecode decompilatio
     It is designed to be conservative and side-effect free.
 """
 
-import tokenize
 import ast
 import gc
 import os
@@ -26,6 +25,7 @@ from pyflow.application.context import CompilerContext
 from pyflow.language.python.program import Object
 from pyflow.language.python.program import ImaginaryObject, AbstractObject
 from pyflow.language.python import ast as pyflow_ast
+from pyflow.frontend.source import read_python_source
 from pyflow.language.source_compat import parse_python_source
 from pyflow.language.modules.imports import (
     base_name_from_expr as _base_name_from_expr,
@@ -226,8 +226,7 @@ class Extractor:
         """
         diagnostic_start = len(self.diagnostics)
         try:
-            with tokenize.open(filename) as f:
-                source = f.read()
+            source = read_python_source(filename)
         except FileNotFoundError as e:
             if self.verbose:
                 print(f"File not found: {filename}")

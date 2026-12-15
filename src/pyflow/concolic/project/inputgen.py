@@ -6,6 +6,9 @@ import ast
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 
+from pyflow.language.modules.workspace import parse_expr_cached
+from pyflow.language.source_compat import dotted_name_from_expr
+
 from .catalog import FunctionTarget, ParameterTarget
 
 InputFactory = Callable[[FunctionTarget, ParameterTarget, int], Any]
@@ -58,8 +61,8 @@ def _annotation_value(parameter: ParameterTarget, complexity: int) -> Any:
     if annotation is None or annotation in {"Any", "typing.Any", "object"}:
         return _tiered_int(complexity)
     try:
-        node = ast.parse(annotation, mode="eval").body
-    except SyntaxError as error:
+        node = parse_expr_cached(annotation)
+    except (SyntaxError, ValueError, RecursionError) as error:
         raise ValueError(f"invalid annotation {annotation!r}") from error
     value = _value_for_node(node, complexity)
     if value is _UNSUPPORTED:
@@ -73,8 +76,8 @@ _UNSUPPORTED = object()
 def _value_for_node(node: ast.expr, complexity: int) -> Any:
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         try:
-            nested = ast.parse(node.value, mode="eval").body
-        except SyntaxError:
+            nested = parse_expr_cached(node.value)
+        except (SyntaxError, ValueError, RecursionError):
             return _UNSUPPORTED
         return _value_for_node(nested, complexity)
     name = _annotation_name(node)
@@ -166,16 +169,13 @@ def _tiered_int(complexity: int) -> int:
 
 
 def _annotation_name(node: ast.expr) -> str | None:
-    if isinstance(node, ast.Name):
-        return node.id
-    if isinstance(node, ast.Attribute):
-        prefix = _annotation_name(node.value)
-        return f"{prefix}.{node.attr}" if prefix else node.attr
-    if isinstance(node, ast.Constant) and node.value is None:
-        return "None"
-    if isinstance(node, ast.Constant) and node.value is Ellipsis:
-        return "Ellipsis"
-    return None
+    if isinstance(node, ast.Constant):
+        if node.value is None:
+            return "None"
+        if node.value is Ellipsis:
+            return "Ellipsis"
+        return None
+    return dotted_name_from_expr(node, allow_partial_attribute=True)
 
 
 def _flatten_union(node: ast.expr) -> list[ast.expr]:

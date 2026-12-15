@@ -1,8 +1,9 @@
-"""Small, semantics-preserving source repairs shared by analysis frontends."""
+"""Small, semantics-preserving syntax and AST name helpers shared across frontends."""
 
 from __future__ import annotations
 
 import ast
+from collections.abc import Mapping
 import io
 import re
 import tokenize
@@ -115,4 +116,53 @@ def parse_python_source(source: str | bytes, filename: str = "<unknown>") -> ast
             return ast.parse(normalized, filename)
 
 
-__all__ = ["normalize_legacy_python_syntax", "parse_python_source"]
+def dotted_name_from_expr(
+    node: ast.AST,
+    *,
+    allow_subscript: bool = False,
+    allow_partial_attribute: bool = False,
+) -> str | None:
+    """Return a dotted identifier path from a simple AST expression.
+
+    When *allow_subscript* is true, top-level ``ast.Subscript`` nodes unwrap to
+    their base expression (e.g. ``Generic[T]`` -> ``"Generic"``).  When
+    *allow_partial_attribute* is true, attribute chains rooted at non-name
+    expressions (e.g. ``expr().attr``) return the trailing attribute path
+    instead of ``None``.
+    """
+    current: ast.AST = node
+    if allow_subscript:
+        while isinstance(current, ast.Subscript):
+            current = current.value
+    if isinstance(current, ast.Name):
+        return current.id
+    if isinstance(current, ast.Attribute):
+        parts: list[str] = []
+        while isinstance(current, ast.Attribute):
+            parts.append(current.attr)
+            current = current.value
+        if isinstance(current, ast.Name):
+            parts.append(current.id)
+            return ".".join(reversed(parts))
+        if allow_partial_attribute and parts:
+            return ".".join(reversed(parts))
+    return None
+
+
+def qualify_dotted_name(name: str, aliases: Mapping[str, str] | None) -> str:
+    """Resolve the leading module or symbol component of *name* via *aliases*."""
+    if not aliases or not name:
+        return name
+    head, sep, tail = name.partition(".")
+    mapped = aliases.get(head)
+    if not mapped:
+        return name
+    return f"{mapped}{sep}{tail}" if sep else mapped
+
+
+__all__ = [
+    "dotted_name_from_expr",
+    "normalize_legacy_python_syntax",
+    "parse_python_source",
+    "qualify_dotted_name",
+]

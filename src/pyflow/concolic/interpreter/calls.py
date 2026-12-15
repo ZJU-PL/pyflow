@@ -63,7 +63,9 @@ from ..core.runtime import (
     _URLParseValue,
 )
 
-from ..core.modules import _contains_yield, _import_local_module
+from pyflow.language.asttools.visitors import contains_yield
+
+from ..core.modules import _import_local_module
 from ..core.support import _concrete
 
 
@@ -88,7 +90,7 @@ class _CallMixin:
         current_instance: _InstanceValue | None = None,
     ) -> Any:
         bound = self._bind_arguments(function, args, keywords or {})
-        if _contains_yield(function) or isinstance(function, ast.AsyncFunctionDef):
+        if contains_yield(function) or isinstance(function, ast.AsyncFunctionDef):
             return self._make_resumable_frame(
                 function,
                 bound,
@@ -163,7 +165,7 @@ class _CallMixin:
                 self._closure_env = previous_closure_env
         bound = self._bind_arguments(value.definition, args, keywords)
         environment = {**value.closure, **bound}
-        if _contains_yield(value.definition) or isinstance(value.definition, ast.AsyncFunctionDef):
+        if contains_yield(value.definition) or isinstance(value.definition, ast.AsyncFunctionDef):
             return self._make_resumable_frame(
                 value.definition,
                 environment,

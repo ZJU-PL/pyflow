@@ -18,7 +18,8 @@ import os
 from pathlib import Path
 import threading
 import tokenize
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Generic, NamedTuple, TypeVar
+import warnings
 
 from pyflow.language.environment import AnalysisEnvironment
 from pyflow.language.modules.project_resolution import ProjectContext, default_import_root
@@ -52,9 +53,77 @@ DEFAULT_IGNORED_DIRS: frozenset[str] = frozenset(
 
 _STMT_CONTAINER_ATTRS = ("body", "orelse", "finalbody")
 
+_AstT = TypeVar("_AstT", bound=ast.AST)
 _GLOBAL_AST_CACHE_MAX = 2048
-_GLOBAL_AST_CACHE: OrderedDict[tuple[bytes, int, str], ast.Module] = OrderedDict()
-_GLOBAL_AST_CACHE_LOCK = threading.RLock()
+_GLOBAL_EXPR_CACHE_MAX = 4096
+
+
+class _CacheInfo(NamedTuple):
+    hits: int
+    misses: int
+    maxsize: int
+    currsize: int
+
+
+class _DigestAstCache(Generic[_AstT]):
+    """Thread-safe bounded LRU cache keyed by BLAKE2b digest, length, and filename."""
+
+    def __init__(self, maxsize: int) -> None:
+        self._maxsize = maxsize
+        self._entries: OrderedDict[tuple[bytes, int, str], _AstT] = OrderedDict()
+        self._lock = threading.RLock()
+        self._hits = 0
+        self._misses = 0
+
+    def get_or_parse(
+        self,
+        source: str,
+        filename: str,
+        parser: Callable[[str, str], _AstT],
+    ) -> _AstT:
+        digest = hashlib.blake2b(
+            source.encode("utf-8", errors="surrogatepass"),
+            digest_size=16,
+        ).digest()
+        key = (digest, len(source), filename)
+        with self._lock:
+            cached = self._entries.get(key)
+            if cached is not None:
+                self._entries.move_to_end(key)
+                self._hits += 1
+                return cached
+        parsed = parser(source, filename)
+        with self._lock:
+            existing = self._entries.get(key)
+            if existing is not None:
+                self._entries.move_to_end(key)
+                self._hits += 1
+                return existing
+            self._misses += 1
+            self._entries[key] = parsed
+            self._entries.move_to_end(key)
+            while len(self._entries) > self._maxsize:
+                self._entries.popitem(last=False)
+            return parsed
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._hits = 0
+            self._misses = 0
+
+    def info(self) -> _CacheInfo:
+        with self._lock:
+            return _CacheInfo(
+                self._hits,
+                self._misses,
+                self._maxsize,
+                len(self._entries),
+            )
+
+
+_GLOBAL_AST_CACHE: _DigestAstCache[ast.Module] = _DigestAstCache(_GLOBAL_AST_CACHE_MAX)
+_GLOBAL_EXPR_CACHE: _DigestAstCache[ast.expr] = _DigestAstCache(_GLOBAL_EXPR_CACHE_MAX)
 
 
 def read_python_source(path: str | Path) -> str:
@@ -78,29 +147,32 @@ def parse_source_cached(source: str, filename: str = "<string>") -> ast.Module:
     strings are never pinned in global memory.  Callers MUST treat the returned
     ``ast.Module`` as read-only.
     """
-    digest = hashlib.blake2b(
-        source.encode("utf-8", errors="surrogatepass"),
-        digest_size=16,
-    ).digest()
-    key = (digest, len(source), filename)
-    with _GLOBAL_AST_CACHE_LOCK:
-        cached = _GLOBAL_AST_CACHE.get(key)
-        if cached is not None:
-            _GLOBAL_AST_CACHE.move_to_end(key)
-            return cached
-    tree = parse_python_source(source, filename=filename)
-    with _GLOBAL_AST_CACHE_LOCK:
-        _GLOBAL_AST_CACHE[key] = tree
-        _GLOBAL_AST_CACHE.move_to_end(key)
-        while len(_GLOBAL_AST_CACHE) > _GLOBAL_AST_CACHE_MAX:
-            _GLOBAL_AST_CACHE.popitem(last=False)
-    return tree
+    return _GLOBAL_AST_CACHE.get_or_parse(source, filename, parse_python_source)
+
+
+def _parse_python_expr(source: str, filename: str) -> ast.expr:
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", SyntaxWarning)
+        return ast.parse(source, filename=filename, mode="eval").body
+
+
+def parse_expr_cached(source: str, filename: str = "<expr>") -> ast.expr:
+    """Parse a Python expression using a bounded digest-keyed process LRU cache.
+
+    Keys by ``(blake2b_16_digest, len(source), filename)``.  Callers MUST treat
+    the returned ``ast.expr`` as read-only.
+    """
+    return _GLOBAL_EXPR_CACHE.get_or_parse(source, filename, _parse_python_expr)
+
+
+parse_expr_cached.cache_clear = _GLOBAL_EXPR_CACHE.clear  # type: ignore[attr-defined]
+parse_expr_cached.cache_info = _GLOBAL_EXPR_CACHE.info  # type: ignore[attr-defined]
 
 
 def clear_global_ast_cache() -> None:
-    """Clear the process-wide read-only AST cache."""
-    with _GLOBAL_AST_CACHE_LOCK:
-        _GLOBAL_AST_CACHE.clear()
+    """Clear the process-wide read-only AST caches."""
+    _GLOBAL_AST_CACHE.clear()
+    _GLOBAL_EXPR_CACHE.clear()
 
 
 def iter_all_import_nodes(tree: ast.Module) -> Iterator[ast.Import | ast.ImportFrom]:
@@ -437,33 +509,14 @@ class Workspace:
         follow_symlinks: bool = False,
     ) -> list[Path]:
         """Discover ``.py`` files under :attr:`root` in deterministic sorted order."""
-        ignored = frozenset(ignored_dirs)
-        if self.root.is_file():
-            return [self.root] if self.root.suffix == ".py" else []
+        from pyflow.frontend.file_selection import discover_python_files
 
-        files: list[Path] = []
-        ancestor_reals: dict[str, frozenset[str]] = {}
-        for current, directories, filenames in os.walk(self.root, followlinks=follow_symlinks):
-            if follow_symlinks:
-                parent = os.path.dirname(current)
-                chain = ancestor_reals.get(parent, frozenset())
-                real = os.path.realpath(current)
-                if real in chain:
-                    directories[:] = []
-                    continue
-                ancestor_reals[current] = chain | {real}
-            directories[:] = (
-                sorted(
-                    name for name in directories if name not in ignored and not name.startswith(".")
-                )
-                if recursive
-                else []
-            )
-            for filename in sorted(filenames):
-                if not filename.endswith(".py") or filename.startswith("."):
-                    continue
-                files.append(Path(current, filename))
-        return files
+        return discover_python_files(
+            self.root,
+            recursive=recursive,
+            exclude=(*ignored_dirs, ".*"),
+            follow_symlinks=follow_symlinks,
+        )
 
     def iter_modules(
         self,
@@ -473,25 +526,12 @@ class Workspace:
         require_valid_identifiers: bool = True,
     ) -> list[tuple[str, Path]]:
         """Return ``(module_name, path)`` pairs for importable Python modules."""
-        modules: list[tuple[str, Path]] = []
-        seen_names: set[str] = set()
-        for path in self.discover_files(recursive=recursive, ignored_dirs=ignored_dirs):
-            module_name = self.project_context.module_name_from_path(
-                path, allow_absolute_fallback=False
-            )
-            if not module_name:
-                continue
-            if module_name == "main" and path.stem != "main":
-                continue
-            if require_valid_identifiers and not all(
-                part.isidentifier() for part in module_name.split(".")
-            ):
-                continue
-            if module_name in seen_names:
-                continue
-            seen_names.add(module_name)
-            modules.append((module_name, path))
-        return modules
+        return iter_importable_modules(
+            self.project_context,
+            self.root,
+            paths=self.discover_files(recursive=recursive, ignored_dirs=ignored_dirs),
+            require_valid_identifiers=require_valid_identifiers,
+        )
 
     def load_sources(
         self,
@@ -539,6 +579,45 @@ class Workspace:
         return self._module_graph
 
 
+def iter_importable_modules(
+    context: ProjectContext,
+    root: Path,
+    *,
+    paths: Iterable[Path] | None = None,
+    ignored_dirs: Iterable[str] = DEFAULT_IGNORED_DIRS,
+    require_valid_identifiers: bool = True,
+) -> list[tuple[str, Path]]:
+    """Return deterministic ``(module_name, path)`` pairs for importable Python modules."""
+    if paths is None:
+        from pyflow.frontend.file_selection import discover_python_files
+
+        target_paths: Iterable[Path] = discover_python_files(
+            root,
+            recursive=True,
+            exclude=(*ignored_dirs, ".*"),
+        )
+    else:
+        target_paths = paths
+
+    modules: list[tuple[str, Path]] = []
+    seen_names: set[str] = set()
+    for path in target_paths:
+        module_name = context.module_name_from_path(path, allow_absolute_fallback=False)
+        if not module_name:
+            continue
+        if module_name == "main" and path.stem != "main":
+            continue
+        if require_valid_identifiers and not all(
+            part.isidentifier() for part in module_name.split(".")
+        ):
+            continue
+        if module_name in seen_names:
+            continue
+        seen_names.add(module_name)
+        modules.append((module_name, path))
+    return modules
+
+
 __all__ = [
     "DEFAULT_IGNORED_DIRS",
     "SourceRecord",
@@ -548,6 +627,8 @@ __all__ = [
     "content_hash_text",
     "discover_source_roots",
     "iter_all_import_nodes",
+    "iter_importable_modules",
+    "parse_expr_cached",
     "parse_source_cached",
     "read_python_source",
 ]

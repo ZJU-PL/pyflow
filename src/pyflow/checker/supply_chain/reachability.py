@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
-import ast
-import os
 from pathlib import Path
 from typing import Iterable, Iterator, Mapping
 
 from packaging.utils import canonicalize_name
 
-from pyflow.language.source_compat import parse_python_source
+from pyflow.frontend.file_selection import discover_python_files
+from pyflow.frontend.resolution import imported_top_level_names
+from pyflow.frontend.source import read_python_source
+from pyflow.language.modules import DEFAULT_IGNORED_DIRS
 
 from .input_safety import load_json_file
 from .models import SupplyChainFinding, SupplyChainScan
@@ -100,7 +101,15 @@ def analyze_reachability(
         try:
             if source.stat().st_size > max_file_size:
                 continue
-            tree = parse_python_source(source.read_bytes(), filename=str(source))
+            source_text = read_python_source(source)
+            imports.update(
+                imported_top_level_names(
+                    source_text,
+                    source,
+                    include_dynamic=True,
+                    raise_on_error=True,
+                )
+            )
         except (OSError, UnicodeError, SyntaxError, ValueError) as exc:
             findings.append(
                 SupplyChainFinding(
@@ -112,26 +121,6 @@ def analyze_reachability(
                 )
             )
             continue
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                imports.update(alias.name.split(".", 1)[0] for alias in node.names)
-            elif (
-                isinstance(node, ast.ImportFrom) and node.module and getattr(node, "level", 0) == 0
-            ):
-                imports.add(node.module.split(".", 1)[0])
-            elif isinstance(node, ast.Call):
-                func = node.func
-                func_name = ""
-                if isinstance(func, ast.Name):
-                    func_name = func.id
-                elif isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
-                    func_name = f"{func.value.id}.{func.attr}"
-                if func_name in ("importlib.import_module", "__import__") and node.args:
-                    arg = node.args[0]
-                    if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
-                        target = arg.value.split(".", 1)[0]
-                        if target:
-                            imports.add(target)
 
     modules_by_distribution: dict[str, set[str]] = {}
     for distribution, modules in (import_map or {}).items():
@@ -181,23 +170,11 @@ def load_import_map(path: Path) -> dict[str, list[str]]:
 
 
 def _python_files(roots: Iterable[str | Path]) -> Iterator[Path]:
-    ignored = {".git", ".venv", "venv", "node_modules", "__pycache__", "build", "dist"}
+    exclude = (*DEFAULT_IGNORED_DIRS, ".*")
     for value in roots:
-        path = Path(value)
-        if path.is_symlink():
-            continue
-        if path.is_file() and path.suffix == ".py":
-            yield path
-        elif path.is_dir():
-            for dirpath, dirnames, filenames in os.walk(path, followlinks=False):
-                dirnames[:] = sorted(
-                    d
-                    for d in dirnames
-                    if d not in ignored and not os.path.islink(os.path.join(dirpath, d))
-                )
-                for filename in sorted(filenames):
-                    if not filename.endswith(".py"):
-                        continue
-                    child_str = os.path.join(dirpath, filename)
-                    if not os.path.islink(child_str):
-                        yield Path(child_str)
+        yield from discover_python_files(
+            Path(value),
+            recursive=True,
+            exclude=exclude,
+            skip_symlinks=True,
+        )

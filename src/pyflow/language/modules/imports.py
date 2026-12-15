@@ -12,9 +12,12 @@ import os
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from typing import Optional
 
+from pyflow.language.source_compat import dotted_name_from_expr, qualify_dotted_name
+
 
 def infer_analysis_root(paths: Iterable[str]) -> Optional[str]:
     """Infer the common import root for a collection of source paths."""
+    from .project_resolution import infer_regular_package_root
 
     resolved_roots: list[str] = []
     for path in paths:
@@ -22,16 +25,9 @@ def infer_analysis_root(paths: Iterable[str]) -> Optional[str]:
             continue
 
         absolute = os.path.realpath(path)
-        current = absolute if os.path.isdir(absolute) else os.path.dirname(absolute)
-        if not current:
-            continue
-
-        while os.path.isfile(os.path.join(current, "__init__.py")):
-            parent = os.path.dirname(current)
-            if not parent or parent == current:
-                break
-            current = parent
-        resolved_roots.append(current)
+        current = infer_regular_package_root(absolute)
+        if current:
+            resolved_roots.append(str(current))
 
     if not resolved_roots:
         return None
@@ -43,21 +39,7 @@ def infer_analysis_root(paths: Iterable[str]) -> Optional[str]:
 
 def base_name_from_expr(node: ast.AST) -> Optional[str]:
     """Return a dotted base/decorator name from a simple AST expression."""
-
-    if isinstance(node, ast.Subscript):
-        return base_name_from_expr(node.value)
-    if isinstance(node, ast.Name):
-        return node.id
-    if isinstance(node, ast.Attribute):
-        parts: list[str] = []
-        current: ast.AST = node
-        while isinstance(current, ast.Attribute):
-            parts.append(current.attr)
-            current = current.value
-        if isinstance(current, ast.Name):
-            parts.append(current.id)
-            return ".".join(reversed(parts))
-    return None
+    return dotted_name_from_expr(node, allow_subscript=True)
 
 
 def iter_import_nodes_in_scope(
@@ -79,10 +61,13 @@ def iter_import_nodes_in_scope(
     yield from iter_active_imports(nodes, env, include_nested=False)
 
 
-def literal_string_list(node: ast.AST) -> Optional[list[str]]:
-    """Read a statically declared list, tuple, or set of strings."""
+def literal_string_list(node: ast.AST, *, allow_set: bool = True) -> Optional[list[str]]:
+    """Read a statically declared list, tuple, or optional set of strings."""
 
-    if not isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+    container_types: tuple[type[ast.AST], ...] = (
+        (ast.List, ast.Tuple, ast.Set) if allow_set else (ast.List, ast.Tuple)
+    )
+    if not isinstance(node, container_types):
         return None
     values: list[str] = []
     for element in node.elts:
@@ -127,7 +112,9 @@ __all__ = [
     "base_name_from_expr",
     "build_module_source_map",
     "discover_module_exports",
+    "dotted_name_from_expr",
     "infer_analysis_root",
     "iter_import_nodes_in_scope",
     "literal_string_list",
+    "qualify_dotted_name",
 ]

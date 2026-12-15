@@ -1,14 +1,8 @@
-"""Tests for analysis/callgraph/ast_based.py - AST-based call graph extraction."""
+"""Tests for analysis/callgraph/ast_based.py canonical lexical call graph extraction."""
 
 import unittest
-import ast
 
-from pyflow.analysis.callgraph.ast_based import (
-    extract_call_graph,
-    _analyze_function_calls,
-    _analyze_module_calls,
-    _analyze_call_node,
-)
+from pyflow.analysis.callgraph.ast_based import analyze_file, extract_call_graph
 from pyflow.analysis.callgraph.callgraph import CallGraph
 
 
@@ -101,82 +95,48 @@ class TestCallGraph(unittest.TestCase):
         self.assertIn("func", callees)
 
 
-class TestAnalyzeFunctionCalls(unittest.TestCase):
-    """Test cases for _analyze_function_calls function."""
+class TestCanonicalLexicalCallGraphDetails(unittest.TestCase):
+    """Behavioral coverage replacing legacy AST-node helper tests."""
 
-    def test_analyze_function_calls(self):
-        """Test that function calls are detected within functions."""
-        source = """
-def caller():
-    callee()
-
-def callee():
+    def test_module_and_unknown_calls(self):
+        graph = extract_call_graph("""
+def foo():
     pass
-"""
-        tree = ast.parse(source)
-        graph = CallGraph()
-        function_names = {"caller", "callee", "main"}
 
-        for node in ast.walk(tree):
-            if isinstance(node, ast.FunctionDef) and node.name == "caller":
-                _analyze_function_calls(node, "caller", function_names, graph)
-
-        # Uses qualified name since "caller" != "main"
-        callees = graph.get().get("main.caller", set())
-        self.assertIn("callee", callees)
-
-
-class TestAnalyzeModuleCalls(unittest.TestCase):
-    """Test cases for _analyze_module_calls function."""
-
-    def test_analyze_module_calls(self):
-        """Test that module-level calls are detected."""
-        source = """
 foo()
-"""
-        tree = ast.parse(source)
-        graph = CallGraph()
-        function_names = {"main", "foo"}
+unknown_func()
+""").get()
+        self.assertEqual(graph.get("main", set()), {"main.foo"})
 
-        # Set parent references
-        for child in ast.walk(tree):
-            child._parent = tree
+    def test_constructor_with_init_and_closure_alias(self):
+        graph = extract_call_graph("""
+class Widget:
+    def __init__(self):
+        pass
 
-        _analyze_module_calls(tree, "main", function_names, graph)
+def outer():
+    def target():
+        pass
+    alias = target
+    def inner():
+        alias()
+    inner()
+    Widget()
+""").get()
+        self.assertIn("main.outer.inner", graph.get("main.outer", set()))
+        self.assertIn("main.Widget.__init__", graph.get("main.outer", set()))
+        self.assertIn("main.outer.target", graph.get("main.outer.inner", set()))
 
-        callees = graph.get().get("main", set())
-        self.assertIn("foo", callees)
+    def test_analyze_file_json_output(self):
+        import json
+        import tempfile
+        from pathlib import Path
 
-
-class TestAnalyzeCallNode(unittest.TestCase):
-    """Test cases for _analyze_call_node function."""
-
-    def test_direct_call(self):
-        """Test detection of direct function calls."""
-        source = "func()"
-        tree = ast.parse(source)
-        graph = CallGraph()
-        function_names = {"main", "func"}
-
-        call_node = tree.body[0].value  # The Call node
-        _analyze_call_node(call_node, "main", function_names, graph)
-
-        callees = graph.get().get("main", set())
-        self.assertIn("func", callees)
-
-    def test_unknown_function(self):
-        """Test that calls to unknown functions are handled."""
-        source = "unknown_func()"
-        tree = ast.parse(source)
-        graph = CallGraph()
-        function_names = {"main"}  # unknown_func not in here
-
-        call_node = tree.body[0].value
-        _analyze_call_node(call_node, "main", function_names, graph)
-
-        # No edge should be added for unknown function
-        callees = graph.get().get("main", set())
-        self.assertEqual(callees, set())
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "demo.py"
+            src.write_text("def a(): pass\ndef b(): a()\n", encoding="utf-8")
+            payload = json.loads(analyze_file(str(src), format="json"))
+        self.assertIn("demo.a", payload.get("demo.b", []))
 
 
 if __name__ == "__main__":

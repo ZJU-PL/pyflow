@@ -15,9 +15,10 @@ from __future__ import annotations
 
 import ast
 import time
-import tokenize
 from dataclasses import dataclass, field, replace
 from typing import Callable, Iterable
+
+from pyflow.language.modules.workspace import read_python_source
 
 from pyflow.analysis.typeinfo.core.typesystem import (
     AnyType,
@@ -366,8 +367,7 @@ class StaticTypeInferenceEngine:
         source = self.project_context.source_files.get(path)
         if source is None:
             try:
-                with tokenize.open(path) as source_file:
-                    source = source_file.read()
+                source = read_python_source(path)
             except OSError as exc:
                 return ModuleInferenceResult(
                     module_name=module_name,

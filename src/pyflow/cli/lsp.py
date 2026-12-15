@@ -49,15 +49,6 @@ _CALLGRAPH_QUERY_FLAGS = {
     "get_callees",
 }
 
-_IGNORED_DIRECTORY_NAMES = {
-    "site-packages",
-    "node_modules",
-    "build",
-    "dist",
-    "__pycache__",
-    "venv",
-}
-
 
 def _compute_required_passes(args) -> list[str]:
     """Return the minimal pass targets needed for the requested queries."""
@@ -72,7 +63,9 @@ def _compute_required_passes(args) -> list[str]:
 
 def _source_query_index(input_path: Path) -> SourceIndex:
     """Build the lightweight AST index used by source-only queries."""
+    from pyflow.frontend.file_selection import discover_python_files
     from pyflow.frontend.source import read_python_source
+    from pyflow.language.modules import DEFAULT_IGNORED_DIRS
     from pyflow.language.modules.project_resolution import default_import_root as _default_root
 
     if input_path.is_file():
@@ -80,13 +73,10 @@ def _source_query_index(input_path: Path) -> SourceIndex:
         python_files = [input_path]
     else:
         root = input_path
-        python_files = sorted(
-            path
-            for path in root.rglob("*.py")
-            if not any(
-                part.startswith(".") or part in _IGNORED_DIRECTORY_NAMES
-                for part in path.relative_to(root).parts
-            )
+        python_files = discover_python_files(
+            root,
+            recursive=True,
+            exclude=(*DEFAULT_IGNORED_DIRS, ".*"),
         )
     root = _default_root(root / "__init__.py")
     source_files: dict[str, str] = {}
@@ -104,17 +94,12 @@ def _dispatch_source_query(index: SourceIndex, args) -> object:
         path for path, shard in index._file_indices.items() if getattr(shard, "syntax_stale", False)
     )
     if stale:
-        import ast
-
-        from pyflow.language.source_compat import normalize_legacy_python_syntax
+        from pyflow.frontend.source import parse_source_cached
 
         single_file = len(index.source_files) == 1
         for path in stale:
             try:
-                ast.parse(
-                    normalize_legacy_python_syntax(index.source_files[path]),
-                    filename=path,
-                )
+                parse_source_cached(index.source_files[path], filename=path)
             except (SyntaxError, ValueError, RecursionError) as exc:
                 label = "Error" if single_file else "Warning"
                 print(f"{label}: Could not parse {path}: {exc}", file=sys.stderr)

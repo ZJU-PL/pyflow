@@ -4,7 +4,6 @@ CLI functionality for call graph analysis.
 
 import json
 import sys
-import tokenize
 from contextlib import redirect_stdout
 from pathlib import Path
 
@@ -20,6 +19,7 @@ from pyflow.frontend.entry_discovery import (
     discover_entry_files,
     resolve_entry_file,
 )
+from pyflow.frontend.source import parse_source_cached, read_python_source
 
 
 def _validate_algorithm_options(args) -> bool:
@@ -159,8 +159,7 @@ def _analyze_file(
                 file=sys.stderr,
             )
             return 1
-        with tokenize.open(file_path) as handle:
-            source = handle.read()
+        source = read_python_source(file_path)
         as_graph = _run_analyzer(
             extract_value_flow_graph_constraint,
             source_code=source,
@@ -476,8 +475,6 @@ def _empty_project_result(args, diagnostics, reason):
 
 
 def _analyze_project_sources(root, args):
-    import ast
-    from pyflow.language.source_compat import normalize_legacy_python_syntax
     from pyflow.frontend.file_selection import discover_python_files, SECURITY_DEFAULT_EXCLUDES
     from pyflow.analysis.callgraph.formats import generate_text_output, generate_adjacency_json
 
@@ -502,8 +499,7 @@ def _analyze_project_sources(root, args):
     diagnostics = []
     for path in files:
         try:
-            with tokenize.open(path) as handle:
-                sources[str(path.resolve())] = handle.read()
+            sources[str(path.resolve())] = read_python_source(path)
         except (OSError, UnicodeError, SyntaxError) as exc:
             diagnostic = f"Skipped {path}: {exc}"
             diagnostics.append(diagnostic)
@@ -515,8 +511,8 @@ def _analyze_project_sources(root, args):
     candidates = [str(entry.resolve())] if args.entry else list(sources)
     for path in candidates:
         try:
-            ast.parse(normalize_legacy_python_syntax(sources[path]), filename=path)
-        except SyntaxError as exc:
+            parse_source_cached(sources[path], filename=path)
+        except (SyntaxError, ValueError) as exc:
             diagnostic = f"Skipped {path}: {exc}"
             diagnostics.append(diagnostic)
             print(diagnostic, file=sys.stderr)

@@ -196,25 +196,222 @@ def collect_import_aliases(
     return aliases
 
 
-def imported_top_level_names(
+@dataclass(frozen=True)
+class ModuleSyntaxSummary:
+    """Single-pass static import and call summary extracted from parsed source."""
+
+    imported_top_levels: frozenset[str] = frozenset()
+    dynamic_imported_top_levels: frozenset[str] = frozenset()
+    has_relative_imports: bool = False
+    has_star_imports: bool = False
+    has_main_guard: bool = False
+    has_executable_body: bool = True
+    has_calls: bool = False
+    call_targets: frozenset[str] = frozenset()
+    parsed: bool = True
+
+
+@dataclass(frozen=True)
+class SetupPySyntax:
+    """Static assignment, function, and ``setup(...)`` call index for ``setup.py``."""
+
+    latest_assignments: Dict[str, ast.AST]
+    all_assignments: Dict[str, list[ast.AST]]
+    functions: Dict[str, ast.AST]
+    setup_calls: Tuple[ast.Call, ...]
+
+
+def _is_main_guard_if(node: ast.stmt) -> bool:
+    if not isinstance(node, ast.If) or not isinstance(node.test, ast.Compare):
+        return False
+    condition = node.test
+    if len(condition.ops) != 1 or not isinstance(condition.ops[0], ast.Eq):
+        return False
+    left, right = condition.left, condition.comparators[0]
+    return (
+        isinstance(left, ast.Name)
+        and left.id == "__name__"
+        and isinstance(right, ast.Constant)
+        and right.value == "__main__"
+    ) or (
+        isinstance(right, ast.Name)
+        and right.id == "__name__"
+        and isinstance(left, ast.Constant)
+        and left.value == "__main__"
+    )
+
+
+def _tree_has_executable_body(tree: ast.Module) -> bool:
+    if not tree.body:
+        return False
+    if (
+        len(tree.body) == 1
+        and isinstance(tree.body[0], ast.Expr)
+        and isinstance(tree.body[0].value, ast.Constant)
+        and isinstance(tree.body[0].value.value, str)
+    ):
+        return False
+    return True
+
+
+def inspect_module_syntax(
+    source: str,
+    entry: str | os.PathLike[str] | None = None,
+    *,
+    raise_on_error: bool = False,
+) -> ModuleSyntaxSummary:
+    """Summarize imports and call expressions in ``source`` using the shared AST cache."""
+    from .workspace import parse_source_cached
+
+    filename = str(entry) if entry is not None else "<string>"
+    try:
+        tree = parse_source_cached(source, filename=filename)
+    except (SyntaxError, UnicodeError, ValueError):
+        if raise_on_error:
+            raise
+        return ModuleSyntaxSummary(parsed=False)
+
+    imported: set[str] = set()
+    dynamic_imported: set[str] = set()
+    has_relative_imports = False
+    has_star_imports = False
+    has_calls = False
+    call_targets: set[str] = set()
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name.split(".", 1)[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            if any(alias.name == "*" for alias in node.names):
+                has_star_imports = True
+            level = int(node.level or 0)
+            if level > 0:
+                has_relative_imports = True
+            elif node.module:
+                imported.add(node.module.split(".", 1)[0])
+        elif isinstance(node, ast.Call):
+            has_calls = True
+            func = node.func
+            func_name = ""
+            if isinstance(func, ast.Name):
+                func_name = func.id
+            elif isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+                func_name = f"{func.value.id}.{func.attr}"
+            if func_name in ("importlib.import_module", "__import__") and node.args:
+                arg = node.args[0]
+                if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                    target = arg.value.split(".", 1)[0]
+                    if target:
+                        dynamic_imported.add(target)
+            try:
+                call_targets.add(ast.unparse(func))
+            except Exception:
+                pass
+
+    return ModuleSyntaxSummary(
+        imported_top_levels=frozenset(imported),
+        dynamic_imported_top_levels=frozenset(dynamic_imported),
+        has_relative_imports=has_relative_imports,
+        has_star_imports=has_star_imports,
+        has_main_guard=any(_is_main_guard_if(stmt) for stmt in tree.body),
+        has_executable_body=_tree_has_executable_body(tree),
+        has_calls=has_calls,
+        call_targets=frozenset(call_targets),
+        parsed=True,
+    )
+
+
+def has_executable_module_body(
+    source: str,
+    entry: str | os.PathLike[str] | None = None,
+) -> bool:
+    """Return True when ``source`` is non-empty and not a docstring-only module."""
+    if not source.strip():
+        return False
+    summary = inspect_module_syntax(source, entry)
+    if not summary.parsed:
+        return True
+    return summary.has_executable_body
+
+
+def collect_bound_variable_names(
     source: str,
     entry: str | os.PathLike[str] | None = None,
 ) -> Set[str]:
-    """Return top-level module names referenced by absolute imports in ``source``."""
-    from pyflow.language.source_compat import parse_python_source
+    """Collect bound and referenced identifier names from ``source`` via the shared AST cache."""
+    from .workspace import parse_source_cached
 
-    try:
-        tree = parse_python_source(source, filename=str(entry) if entry is not None else "<string>")
-    except (SyntaxError, UnicodeError, ValueError):
-        return set()
+    filename = str(entry) if entry is not None else "<string>"
+    tree = parse_source_cached(source, filename=filename)
     names: Set[str] = set()
     for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                names.add(alias.name.split(".", 1)[0])
-        elif isinstance(node, ast.ImportFrom) and (node.level or 0) == 0 and node.module:
-            names.add(node.module.split(".", 1)[0])
+        if isinstance(node, ast.Name):
+            names.add(node.id)
+        elif isinstance(node, ast.alias):
+            # ``import a.b`` binds ``a``; ``import a.b as c`` binds ``c``.
+            names.add(node.asname or node.name.split(".", 1)[0])
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+        elif isinstance(node, ast.arg):
+            names.add(node.arg)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            names.add(node.name)
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            names.update(node.names)
+        elif isinstance(node, ast.MatchAs) and node.name:
+            names.add(node.name)
+        elif isinstance(node, ast.MatchStar) and node.name:
+            names.add(node.name)
     return names
+
+
+def collect_setup_py_syntax(tree: ast.AST) -> SetupPySyntax:
+    """Collect simple variable assignments, function defs, and ``setup(...)`` calls."""
+    from .imports import base_name_from_expr
+
+    latest: Dict[str, ast.AST] = {}
+    all_assigned: Dict[str, list[ast.AST]] = {}
+    functions: Dict[str, ast.AST] = {}
+    setup_calls: list[ast.Call] = []
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    latest[target.id] = node.value
+                    all_assigned.setdefault(target.id, []).append(node.value)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value:
+            latest[node.target.id] = node.value
+            all_assigned.setdefault(node.target.id, []).append(node.value)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            functions[node.name] = node
+        elif isinstance(node, ast.Call):
+            callee = base_name_from_expr(node.func)
+            if callee and callee.split(".")[-1] == "setup":
+                setup_calls.append(node)
+
+    return SetupPySyntax(
+        latest_assignments=latest,
+        all_assignments=all_assigned,
+        functions=functions,
+        setup_calls=tuple(setup_calls),
+    )
+
+
+def imported_top_level_names(
+    source: str,
+    entry: str | os.PathLike[str] | None = None,
+    *,
+    include_dynamic: bool = False,
+    raise_on_error: bool = False,
+) -> Set[str]:
+    """Return top-level module names referenced by absolute imports in ``source``."""
+    summary = inspect_module_syntax(source, entry, raise_on_error=raise_on_error)
+    if not summary.parsed:
+        return set()
+    if include_dynamic:
+        return set(summary.imported_top_levels | summary.dynamic_imported_top_levels)
+    return set(summary.imported_top_levels)
 
 
 def entry_has_relative_imports(
@@ -222,15 +419,7 @@ def entry_has_relative_imports(
     entry: str | os.PathLike[str] | None = None,
 ) -> bool:
     """Return True when ``source`` contains package-relative imports."""
-    from pyflow.language.source_compat import parse_python_source
-
-    try:
-        tree = parse_python_source(source, filename=str(entry) if entry is not None else "<string>")
-    except (SyntaxError, UnicodeError, ValueError):
-        return False
-    return any(
-        isinstance(node, ast.ImportFrom) and (node.level or 0) > 0 for node in ast.walk(tree)
-    )
+    return inspect_module_syntax(source, entry).has_relative_imports
 
 
 def discover_monorepo_library_paths(base_project: Path, *, max_depth: int = 4) -> Tuple[Path, ...]:

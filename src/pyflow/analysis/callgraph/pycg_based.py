@@ -83,12 +83,12 @@ def extract_call_graph_pycg(
         cleanup_files: List[str] = []
 
         if snippet_main_path:
-            package_root = (
-                Path(project_root).resolve() if project_root else Path(snippet_main_path).parent
-            )
-            if project_root is None:
-                while (package_root / "__init__.py").is_file():
-                    package_root = package_root.parent
+            if project_root:
+                package_root = Path(project_root).resolve()
+            else:
+                from pyflow.frontend.resolution import infer_regular_package_root
+
+                package_root = infer_regular_package_root(snippet_main_path)
             package_dir = str(package_root)
             # Imported modules are discovered from this entry. Seeding every
             # file eagerly turns a single-file request into a repository scan.

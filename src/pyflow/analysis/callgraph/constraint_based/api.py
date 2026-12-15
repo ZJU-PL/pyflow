@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import inspect
 import os
-import tokenize
 from typing import Dict, List, Mapping, Optional
+
+from pyflow.language.modules.workspace import read_python_source
 
 from ..callgraph import CallGraph
 from ..formats import CallGraphOutput, generate_text_output
@@ -136,8 +137,7 @@ def analyze_file_constraint(
 ) -> str:
     """Analyze a Python file and render text or a JSON adjacency map."""
     try:
-        with tokenize.open(filepath) as handle:
-            source = handle.read()
+        source = read_python_source(filepath)
         graph = extract_call_graph_constraint(
             source_code=source,
             source_path=filepath,

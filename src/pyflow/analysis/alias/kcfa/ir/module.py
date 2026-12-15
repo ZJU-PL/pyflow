@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-import tokenize
 from ast import Module
 from typing import Optional
+
+from pyflow.frontend.source import read_python_source
+from pyflow.language.source_compat import parse_python_source
 
 __all__ = ["IRModule"]
 
@@ -51,12 +53,22 @@ class IRModule:
         return self.get_name()
 
     @classmethod
-    def load_module(cls, name: str, filename: str, content: Optional[str] = None) -> "IRModule":
+    def empty(cls, qualname: str, name: str = "", filename: Optional[str] = None) -> "IRModule":
+        """Construct an empty module descriptor without reading source."""
+        return cls(qualname, Module(body=[], type_ignores=[]), name=name, filename=filename)
+
+    @classmethod
+    def load_module(
+        cls,
+        name: str,
+        filename: str,
+        content: Optional[str] = None,
+        *,
+        qualname: Optional[str] = None,
+    ) -> "IRModule":
         """Parse raw source and wrap it in an ``IRModule``."""
         if content is None:
-            with tokenize.open(filename) as f:
-                content = f.read()
-        from pyflow.language.source_compat import parse_python_source
-
+            content = read_python_source(filename)
         mod_ast = parse_python_source(content, filename)
-        return cls(name, mod_ast, name=name, filename=filename)
+        mod_qualname = name if qualname is None else qualname
+        return cls(mod_qualname, mod_ast, name=name, filename=filename)

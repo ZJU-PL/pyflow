@@ -5,11 +5,9 @@ from __future__ import annotations
 import ast
 from dataclasses import replace
 import hashlib
-import os
 import time
 
 import networkx as nx
-import tokenize
 from pathlib import Path
 from typing import Iterable
 
@@ -42,8 +40,9 @@ from pyflow.analysis.typeinfo.resolution.typeshed_resolver import (
     resolve_typeshed_declared_return,
     resolve_typeshed_symbol,
 )
+from pyflow.frontend.file_selection import discover_python_files
 from pyflow.language.modules.project_resolution import ProjectContext
-from pyflow.language.modules.workspace import DEFAULT_IGNORED_DIRS
+from pyflow.language.modules.workspace import DEFAULT_IGNORED_DIRS, read_python_source
 
 _MISSING = object()
 
@@ -387,29 +386,22 @@ class ProjectTypeInferenceEngine:
                     paths[module_name] = ""
                     discovered_imports[module_name] = []
                     for namespace_path in resolution.namespace_paths:
-                        for current, directories, filenames in os.walk(namespace_path):
-                            if deadline is not None and time.monotonic() >= deadline:
-                                time_limited = True
-                                break
-                            directories[:] = sorted(
-                                name
-                                for name in directories
-                                if name not in self._IGNORED_NAMESPACE_DIRS
-                                and not name.startswith(".")
-                            )
-                            for filename in sorted(filenames):
-                                if not filename.endswith(".py") or filename.startswith("."):
-                                    continue
-                                child = Path(current, filename)
-                                child_name = self.project_context.module_name_from_path(child)
-                                if (
-                                    child_name
-                                    and child_name not in sources
-                                    and child_name not in pending_set
-                                ):
-                                    pending.append(child_name)
-                                    pending_set.add(child_name)
-                        if time_limited:
+                        for child in discover_python_files(
+                            Path(namespace_path),
+                            recursive=True,
+                            exclude=(*self._IGNORED_NAMESPACE_DIRS, ".*"),
+                            deadline=deadline,
+                        ):
+                            child_name = self.project_context.module_name_from_path(child)
+                            if (
+                                child_name
+                                and child_name not in sources
+                                and child_name not in pending_set
+                            ):
+                                pending.append(child_name)
+                                pending_set.add(child_name)
+                        if deadline is not None and time.monotonic() >= deadline:
+                            time_limited = True
                             break
                     continue
                 diagnostics.append(
@@ -432,8 +424,7 @@ class ProjectTypeInferenceEngine:
             source = self.project_context.source_files.get(path)
             if source is None:
                 try:
-                    with tokenize.open(path) as source_file:
-                        source = source_file.read()
+                    source = read_python_source(path)
                 except (OSError, UnicodeError, SyntaxError) as exc:
                     diagnostics.append(
                         InferenceDiagnostic(

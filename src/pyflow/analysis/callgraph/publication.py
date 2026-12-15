@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-from pyflow.frontend.source import read_python_source
-
-import ast as py_stdlib_ast
 from collections import defaultdict
 from dataclasses import dataclass
 import os
@@ -12,9 +9,10 @@ from pathlib import Path
 from typing import Iterable, Mapping
 
 from pyflow.analysis.astcollector import getOps
+from pyflow.frontend.source import read_python_source
 from pyflow.ir.core import CallTarget, Capabilities, ContextualKey, FactResult
+from pyflow.language.modules.workspace import parse_source_cached
 from pyflow.language.python import ast
-from pyflow.language.source_compat import normalize_legacy_python_syntax
 
 from .constraint_based import AnalysisOptions, ConstraintCallGraphBuilder
 
@@ -160,8 +158,8 @@ def analyze_constraint_callgraph_edges(
 
     def _try_parse_source(path: Path) -> str | None:
         try:
-            text = normalize_legacy_python_syntax(read_python_source(path))
-            py_stdlib_ast.parse(text, filename=str(path))
+            text = read_python_source(path)
+            parse_source_cached(text, filename=str(path))
             return text
         except (OSError, UnicodeError, SyntaxError, ValueError):
             return None

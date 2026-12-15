@@ -232,20 +232,6 @@ class FunctionInference(InferenceComponent):
             )
         return value
 
-    @staticmethod
-    def _contains_yield(node: ast.AST) -> bool:
-        stack: list[tuple[ast.AST, bool]] = [(node, True)]
-        while stack:
-            child, root = stack.pop()
-            if not root and isinstance(
-                child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
-            ):
-                continue
-            if isinstance(child, (ast.Yield, ast.YieldFrom)):
-                return True
-            stack.extend((item, False) for item in ast.iter_child_nodes(child))
-        return False
-
     def _interface_stub(self, function):
         node = function.node
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):

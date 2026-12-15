@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import ast
 import json
 import sys
-import tokenize
 from argparse import ArgumentTypeError
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -17,8 +15,9 @@ from pyflow.checker.capability import (
 )
 from pyflow.frontend.entry_discovery import resolve_entry_file
 from pyflow.frontend.resolution import (
-    entry_has_relative_imports,
-    imported_top_level_names,
+    ModuleSyntaxSummary,
+    infer_regular_package_root,
+    inspect_module_syntax,
     resolve_project_roots,
 )
 from pyflow.frontend.source import read_python_source
@@ -42,23 +41,46 @@ def import_depth(value: str) -> int:
     return depth
 
 
-def _has_relative_import(path: Path) -> bool:
-    """Return True when a file uses package-relative imports."""
+def _inspect_source_file(
+    path: Path,
+    cache: dict[Path, ModuleSyntaxSummary] | None = None,
+) -> ModuleSyntaxSummary:
+    """Read and summarize a source file once per inspection batch."""
+    if cache is not None and path in cache:
+        return cache[path]
     try:
         source = read_python_source(path)
     except (OSError, UnicodeError):
-        return False
-    return entry_has_relative_imports(source, path)
+        summary = ModuleSyntaxSummary(parsed=False)
+    else:
+        summary = inspect_module_syntax(source, path)
+    if cache is not None:
+        cache[path] = summary
+    return summary
 
 
-def _has_registry_call(path: Path, registry) -> bool:
-    """Return True when an AST call matches a capability registry path/name."""
-    from pyflow.language.source_compat import parse_python_source
+def _capability_module_roots(registry) -> set[str]:
+    return {pattern.access_path.split(".", 1)[0] for pattern in registry.patterns}
 
-    try:
-        with tokenize.open(path) as handle:
-            tree = parse_python_source(handle.read(), filename=str(path))
-    except (OSError, SyntaxError, UnicodeError):
+
+def _has_relative_import(
+    path: Path,
+    *,
+    cache: dict[Path, ModuleSyntaxSummary] | None = None,
+) -> bool:
+    """Return True when a file uses package-relative imports."""
+    return _inspect_source_file(path, cache).has_relative_imports
+
+
+def _has_registry_call(
+    path: Path,
+    registry,
+    *,
+    cache: dict[Path, ModuleSyntaxSummary] | None = None,
+) -> bool:
+    """Return True when a call target matches a capability registry path/name."""
+    summary = _inspect_source_file(path, cache)
+    if not summary.parsed or not summary.call_targets:
         return False
     names: set[str] = {
         "open",
@@ -98,20 +120,11 @@ def _has_registry_call(path: Path, registry) -> bool:
         if last == "*" or not last or last in generic:
             continue
         names.add(last)
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        try:
-            rendered = ast.unparse(node.func)
-        except Exception:
-            continue
+    from pyflow.checker.capability.model import CapabilityOperation
+
+    for rendered in summary.call_targets:
         terminal = rendered.rsplit(".", 1)[-1]
-        if registry.match(
-            rendered,
-            __import__(
-                "pyflow.checker.capability.model", fromlist=["CapabilityOperation"]
-            ).CapabilityOperation.CALL,
-        ):
+        if registry.match(rendered, CapabilityOperation.CALL):
             return True
         if any(
             terminal.startswith(name[:-1]) if name.endswith("*") else terminal == name
@@ -121,66 +134,46 @@ def _has_registry_call(path: Path, registry) -> bool:
     return False
 
 
-def _has_capability_module_import(path: Path, registry) -> bool:
+def _has_capability_module_import(
+    path: Path,
+    registry,
+    *,
+    cache: dict[Path, ModuleSyntaxSummary] | None = None,
+) -> bool:
     """Return True when a file imports a top-level capability registry module."""
-    from pyflow.language.source_compat import parse_python_source
-
-    try:
-        with tokenize.open(path) as handle:
-            tree = parse_python_source(handle.read(), filename=str(path))
-    except (OSError, SyntaxError, UnicodeError):
+    summary = _inspect_source_file(path, cache)
+    if not summary.parsed:
         return False
-    roots = {pattern.access_path.split(".", 1)[0] for pattern in registry.patterns}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            names = [alias.name for alias in node.names]
-        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-            names = [node.module]
-        else:
-            continue
-        if any(name.split(".", 1)[0] in roots for name in names):
-            return True
-    return False
+    return bool(summary.imported_top_levels & _capability_module_roots(registry))
 
 
-def _is_safe_reexport_only(path: Path, registry) -> bool:
+def _is_safe_reexport_only(
+    path: Path,
+    registry,
+    *,
+    cache: dict[Path, ModuleSyntaxSummary] | None = None,
+) -> bool:
     """True for modules with no calls and no capability-module imports."""
-    from pyflow.language.source_compat import parse_python_source
-
-    try:
-        with tokenize.open(path) as handle:
-            tree = parse_python_source(handle.read(), filename=str(path))
-    except (OSError, SyntaxError, UnicodeError):
+    summary = _inspect_source_file(path, cache)
+    if not summary.parsed or summary.has_calls or summary.has_relative_imports:
         return False
-    capability_roots = {pattern.access_path.split(".", 1)[0] for pattern in registry.patterns}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call):
-            return False
-        if isinstance(node, ast.Import):
-            names = [alias.name for alias in node.names]
-        elif isinstance(node, ast.ImportFrom):
-            if node.level:
-                return False
-            names = [node.module] if node.module else []
-        else:
-            continue
-        for name in names:
-            if name and name.split(".", 1)[0] in capability_roots:
-                return False
-    return True
+    return not (summary.imported_top_levels & _capability_module_roots(registry))
 
 
-def _has_local_import(path: Path, search_roots: tuple[Path, ...]) -> bool:
+def _has_local_import(
+    path: Path,
+    search_roots: tuple[Path, ...],
+    *,
+    cache: dict[Path, ModuleSyntaxSummary] | None = None,
+) -> bool:
     """Return True when a file imports a module living under ``search_roots``."""
-    try:
-        source = read_python_source(path)
-    except (OSError, UnicodeError):
+    summary = _inspect_source_file(path, cache)
+    if not summary.parsed:
         return False
-    names = imported_top_level_names(source, path)
     return any(
         (root / name).is_dir() or (root / f"{name}.py").is_file()
         for root in search_roots
-        for name in names
+        for name in summary.imported_top_levels
     )
 
 
@@ -300,6 +293,7 @@ def add_capabilities_parser(subparsers) -> None:
 
 def run_capabilities(args) -> int:
     target = Path(args.input_path).resolve()
+    syntax_cache: dict[Path, ModuleSyntaxSummary] = {}
     import_level = getattr(args, "import_depth", None)
     if import_level is None:
         # Scope auditing makes whole-program analysis from every file
@@ -308,7 +302,7 @@ def run_capabilities(args) -> int:
         # traditional whole-program default.
         if getattr(args, "recursive", False):
             import_level = 0
-        elif target.is_file() and not _has_relative_import(target):
+        elif target.is_file() and not _has_relative_import(target, cache=syntax_cache):
             # Absolute-import scripts are audited quickly by their own scopes;
             # package-relative files still need the project import graph.
             import_level = 0
@@ -365,12 +359,10 @@ def run_capabilities(args) -> int:
             for candidate in candidates:
                 print(f"  {candidate.path} [{candidate.source}]", file=sys.stderr)
             return 2
-        project_root = target
         # ``capabilities pkg/`` must use the import root of a package, not
         # the package directory itself: otherwise ``from . import sibling``
         # cannot resolve and the whole scan silently degrades.
-        while (project_root / "__init__.py").is_file():
-            project_root = project_root.parent
+        project_root = infer_regular_package_root(target)
     elif target.is_file() and target.suffix == ".py":
         entry = target
         entries = [entry]
@@ -411,9 +403,9 @@ def run_capabilities(args) -> int:
                     fast_unmarked = (
                         target.is_file()
                         and not getattr(args, "include_imports", False)
-                        and not _has_relative_import(entry)
-                        and not _has_registry_call(entry, registry)
-                        and not _has_capability_module_import(entry, registry)
+                        and not _has_relative_import(entry, cache=syntax_cache)
+                        and not _has_registry_call(entry, registry, cache=syntax_cache)
+                        and not _has_capability_module_import(entry, registry, cache=syntax_cache)
                     )
                     if fast_unmarked:
                         # Large class-heavy modules with no registry-relevant
@@ -435,9 +427,12 @@ def run_capabilities(args) -> int:
                         and not fast_unmarked
                         and entry_import_level == 0
                         and not analyzed.findings
-                        and _has_local_import(entry, (project_root, *project_libs))
+                        and _has_local_import(
+                            entry, (project_root, *project_libs), cache=syntax_cache
+                        )
                         and (
-                            entry.stat().st_size <= 64 * 1024 or _has_registry_call(entry, registry)
+                            entry.stat().st_size <= 64 * 1024
+                            or _has_registry_call(entry, registry, cache=syntax_cache)
                         )
                     ):
                         # Fast entry-only audit found nothing, but the file

@@ -375,7 +375,11 @@ def test_http_entry_functions_skips_parsing_non_framework_files():
             "    return 'ok'\n"
         ),
     }
-    with patch("pyflow.frontend.frameworks.ast.parse", wraps=ast.parse) as spy:
+    from pyflow.frontend.source import parse_source_cached
+    from pyflow.language.modules.workspace import clear_global_ast_cache
+
+    clear_global_ast_cache()
+    with patch("pyflow.frontend.frameworks.parse_source_cached", wraps=parse_source_cached) as spy:
         entries = http_entry_functions(sources)
     assert entries == {("web.py", "ping")}
     assert spy.call_count == 1

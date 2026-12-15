@@ -11,7 +11,6 @@ Dispatches to one of four engine backends:
 
 from __future__ import annotations
 
-import ast
 import json
 import logging
 import sys
@@ -29,6 +28,8 @@ from pyflow.checker.ast_rules.core.config import SecurityConfig
 from pyflow.checker.common import constants as b_constants
 from pyflow.checker.legacy_dataflow import BugFinderConfig, LegacyDataflowManager
 from pyflow.frontend.entry_discovery import discover_entry_files, resolve_entry_file
+from pyflow.frontend.resolution import has_executable_module_body
+from pyflow.frontend.source import parse_source_cached, read_python_source
 from .reporting import _output_results
 from .filters import filter_report, load_baseline, has_failing_findings, rule_ids
 from pyflow.frontend.file_selection import SECURITY_DEFAULT_EXCLUDES, exclusion_patterns
@@ -395,27 +396,10 @@ def _run_ifds_entries(targets: List[str], args, reports) -> Dict[str, Any]:
 def _has_executable_module_body(path: Path) -> bool:
     """Return True if *path* contains at least one non-docstring AST statement."""
     try:
-        source = path.read_text(encoding="utf-8", errors="ignore")
-    except OSError:
+        source = read_python_source(path)
+    except (OSError, UnicodeError):
         return False
-    if not source.strip():
-        return False
-    try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", SyntaxWarning)
-            tree = ast.parse(source, filename=str(path))
-    except SyntaxError:
-        return True
-    if not tree.body:
-        return False
-    if (
-        len(tree.body) == 1
-        and isinstance(tree.body[0], ast.Expr)
-        and isinstance(tree.body[0].value, ast.Constant)
-        and isinstance(tree.body[0].value.value, str)
-    ):
-        return False
-    return True
+    return has_executable_module_body(source, path)
 
 
 def _resolve_ifds_entry_files(targets, entry, *, recursive=False) -> tuple[Path, ...]:
@@ -815,15 +799,9 @@ def _run_cpg_targets(targets: List[str], args, report) -> Dict[str, Any]:
             message = f"No analyzable functions found in {target}"
             if path.is_file():
                 try:
-                    from pyflow.frontend.source import read_python_source
-                    from pyflow.language.source_compat import normalize_legacy_python_syntax
-
                     source = read_python_source(path)
-                    ast.parse(
-                        normalize_legacy_python_syntax(source),
-                        filename=str(target),
-                    )
-                except (SyntaxError, ValueError) as error:
+                    parse_source_cached(source, filename=str(target))
+                except (OSError, UnicodeError, SyntaxError, ValueError) as error:
                     message = f"Could not parse {target}: {error}"
             diagnostics.append(
                 {

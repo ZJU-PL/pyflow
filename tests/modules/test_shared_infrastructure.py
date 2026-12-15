@@ -711,3 +711,88 @@ def test_summary_cache_persistence_invalidation_and_integrations(tmp_path: Path)
         assert persisted is not None
         assert persisted["schema_version"] == TYPE_SUMMARY_SCHEMA_VERSION
         assert persisted["symbols"]["demo.leaf.ANSWER"]["type"] == "int"
+
+
+def test_shared_expression_cache_dotted_names_and_file_discovery(tmp_path: Path):
+    import ast
+    import os
+    from pyflow.frontend.file_selection import discover_python_files
+    from pyflow.frontend.resolution import ProjectContext, iter_importable_modules
+    from pyflow.frontend.source import parse_expr_cached
+    from pyflow.frontend.source_metadata import load_source_metadata
+    from pyflow.language.modules.imports import (
+        base_name_from_expr,
+        dotted_name_from_expr,
+        qualify_dotted_name,
+    )
+    from pyflow.language.modules.workspace import clear_global_ast_cache
+
+    clear_global_ast_cache()
+    expr1 = parse_expr_cached("pkg.Mod[int]")
+    expr2 = parse_expr_cached("pkg.Mod[int]")
+    assert expr1 is expr2
+    assert parse_expr_cached.cache_info().hits >= 1
+    assert clear_global_ast_cache() is None
+    assert parse_expr_cached.cache_info().currsize == 0
+
+    assert dotted_name_from_expr(expr1) is None
+    assert base_name_from_expr(expr1) == "pkg.Mod"
+    assert dotted_name_from_expr(ast.parse("a().b.c", mode="eval").body) is None
+    assert (
+        dotted_name_from_expr(
+            ast.parse("a().b.c", mode="eval").body,
+            allow_partial_attribute=True,
+        )
+        == "b.c"
+    )
+    assert qualify_dotted_name("t.List", {"t": "typing"}) == "typing.List"
+    assert qualify_dotted_name("plain", {"t": "typing"}) == "plain"
+
+    root = tmp_path / "repo"
+    pkg = root / "pkg"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    mod_file = pkg / "mod.py"
+    mod_file.write_text("VALUE = 1\n", encoding="utf-8")
+    other_file = pkg / "other.py"
+    other_file.write_text("OTHER = 2\n", encoding="utf-8")
+    stub_file = pkg / "mod.pyi"
+    stub_file.write_text("VALUE: int\n", encoding="utf-8")
+    link_file = pkg / "linked.py"
+    try:
+        os.symlink(mod_file, link_file)
+    except OSError:
+        link_file = None
+
+    assert [p.name for p in discover_python_files(root, recursive=True, include=("mod*",))] == [
+        "mod.py"
+    ]
+    if link_file is not None:
+        names = {p.name for p in discover_python_files(root, recursive=True, skip_symlinks=True)}
+        assert "linked.py" not in names
+
+    modules = iter_importable_modules(ProjectContext(root), pkg)
+    assert ("pkg", pkg / "__init__.py") in modules
+    assert ("pkg.mod", mod_file) in modules
+
+    meta = load_source_metadata(mod_file)
+    assert meta is not None
+    assert str(mod_file) in meta.filename
+
+    # Multi-suffix discovery & nested-lambda yield/decorator helpers.
+    stub_hits = discover_python_files(
+        root,
+        recursive=True,
+        include=("*.pyi",),
+        suffixes=(".pyi",),
+    )
+    assert [p.name for p in stub_hits] == ["mod.pyi"]
+
+    from pyflow.language.asttools.decorators import extract_decorator_name
+    from pyflow.language.asttools.visitors import contains_yield
+
+    dec_mod = ast.parse("@app.router.get\ndef f():\n    return lambda: (yield 1)\n")
+    fn = dec_mod.body[0]
+    assert extract_decorator_name(fn.decorator_list[0]) == "app.router.get"
+    assert contains_yield(fn) is False
+    assert contains_yield(ast.parse("lambda: (yield 1)", mode="eval").body) is True

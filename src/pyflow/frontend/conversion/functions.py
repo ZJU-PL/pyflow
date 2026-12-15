@@ -10,6 +10,7 @@ import inspect
 import textwrap
 from typing import Any, Iterable, Optional
 
+from pyflow.language.asttools.visitors import contains_yield
 from pyflow.language.python import ast as pyflow_ast
 from pyflow.language.python.annotations import CodeAnnotation
 from pyflow.language.python.default_markers import MISSING_DEFAULT
@@ -312,7 +313,7 @@ class FunctionExtractor:
         origin = [f"converted_function({func_name})"]
         if isinstance(func_node, python_ast.AsyncFunctionDef):
             origin.append("converted_async_function")
-        if self._contains_yield(func_node):
+        if contains_yield(func_node):
             origin.append("converted_generator")
         try:
             if func is not None and hasattr(func, "__code__") and func.__code__ is not None:
@@ -327,27 +328,6 @@ class FunctionExtractor:
         code.annotation = self._make_code_annotation(origin)
 
         return code
-
-    @staticmethod
-    def _contains_yield(func_node: python_ast.AST) -> bool:
-        """Return whether *func_node* yields, without recursing per AST level.
-
-        Nested functions and lambdas are separate scopes and are skipped.
-        """
-        stack = [func_node]
-        while stack:
-            node = stack.pop()
-            if isinstance(node, (python_ast.Yield, python_ast.YieldFrom)):
-                return True
-            if isinstance(node, python_ast.Lambda):
-                continue
-            if (
-                isinstance(node, (python_ast.FunctionDef, python_ast.AsyncFunctionDef))
-                and node is not func_node
-            ):
-                continue
-            stack.extend(python_ast.iter_child_nodes(node))
-        return False
 
     def _convert_body(
         self, body_nodes: Iterable[python_ast.AST], filename: Optional[str]

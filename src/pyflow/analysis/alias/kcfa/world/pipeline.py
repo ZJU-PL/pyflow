@@ -7,6 +7,7 @@ required IR and CFG passes, and dispatches analysis drivers in dependency order.
 
 from pyflow.analysis.alias.kcfa.ir import IRModule
 from pyflow.analysis.alias.kcfa.analysis import AnalysisDriver
+from pyflow.language.modules.workspace import read_python_source
 from .world import World
 from .config import Config
 from .scope_manager import ModuleGraph
@@ -275,7 +276,12 @@ class Pipeline:
             if not init_file.is_file():
                 continue
             try:
-                text = init_file.read_text(encoding="utf-8", errors="ignore")
+                text = read_python_source(init_file)
+            except (UnicodeError, SyntaxError):
+                try:
+                    text = init_file.read_text(encoding="utf-8", errors="ignore")
+                except OSError:
+                    continue
             except OSError:
                 continue
             if "pkgutil" in text and "extend_path" in text:

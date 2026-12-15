@@ -6,21 +6,14 @@ import ast
 from collections.abc import Iterable
 import warnings
 
+from pyflow.frontend.resolution import collect_import_aliases
+from pyflow.frontend.source import parse_source_cached
 from pyflow.language.modules.imports import base_name_from_expr
-from pyflow.language.modules.workspace import iter_all_import_nodes
 from pyflow.model.library_models import LibraryModelRegistry, default_library_models
 
 
 def _import_aliases(tree: ast.Module) -> dict[str, str]:
-    aliases: dict[str, str] = {}
-    for node in iter_all_import_nodes(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                aliases[alias.asname or alias.name.split(".")[0]] = alias.name
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            for alias in node.names:
-                aliases[alias.asname or alias.name] = f"{node.module}.{alias.name}"
-    return aliases
+    return collect_import_aliases(tree, descend_into_scopes=True)
 
 
 def _resolve_factory_name(expr, aliases):
@@ -61,8 +54,8 @@ def framework_entry_functions(
             if all_hints and not any(hint in source for hint in all_hints):
                 continue
             try:
-                tree = ast.parse(source)
-            except SyntaxError:
+                tree = parse_source_cached(source, filename=filename)
+            except (SyntaxError, ValueError):
                 continue
             aliases = _import_aliases(tree)
 

@@ -141,9 +141,21 @@ assert not any(name.startswith((
 def test_canonical_ir_subsystems_do_not_depend_on_cpython_ast_or_extractor():
     violations = set()
     legacy_core = SOURCE / "checker" / "legacy_dataflow"
-    kcfa_pointer = SOURCE / "analysis" / "alias" / "kcfa" / "analysis" / "pointer" / "kcfa"
-    for package_root in (SOURCE / "analysis" / "taint_policy", legacy_core, kcfa_pointer):
-        for path in package_root.rglob("*.py"):
+    kcfa_root = SOURCE / "analysis" / "alias" / "kcfa"
+    roots = (
+        SOURCE / "analysis" / "taint_policy",
+        legacy_core,
+        kcfa_root / "analysis",
+        kcfa_root / "world",
+        SOURCE / "analysis" / "callgraph",
+        SOURCE / "analysis" / "typeinfo" / "publication.py",
+        SOURCE / "api" / "queries",
+        SOURCE / "checker" / "supply_chain" / "reachability.py",
+        SOURCE / "cli" / "capabilities.py",
+    )
+    for root in roots:
+        paths = [root] if root.is_file() else root.rglob("*.py")
+        for path in paths:
             relative = path.relative_to(SOURCE)
             if relative.parts[:4] == ("checker", "legacy_dataflow", "frontend", "canonical"):
                 continue
@@ -158,4 +170,14 @@ def test_canonical_ir_subsystems_do_not_depend_on_cpython_ast_or_extractor():
                     ("ast.", "pyflow.frontend.extractor")
                 ):
                     violations.add(f"{relative}:{line} imports {dependency}")
+    assert not violations, "\n".join(sorted(violations))
+
+
+def test_cli_package_does_not_depend_on_cpython_ast():
+    violations = set()
+    for path in (SOURCE / "cli").rglob("*.py"):
+        relative = path.relative_to(SOURCE)
+        for line, dependency in _imports(path):
+            if dependency == "ast" or dependency.startswith("ast."):
+                violations.add(f"{relative}:{line} imports {dependency}")
     assert not violations, "\n".join(sorted(violations))

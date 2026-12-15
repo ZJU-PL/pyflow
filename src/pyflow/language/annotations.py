@@ -12,8 +12,10 @@ from __future__ import annotations
 import ast
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
-from functools import lru_cache
 from typing import Union
+
+from pyflow.language.modules.workspace import parse_expr_cached
+from pyflow.language.source_compat import dotted_name_from_expr, qualify_dotted_name
 
 _WRAPPER_FORMS = frozenset(
     {
@@ -115,26 +117,6 @@ _NONE_ANNOTATION = NoneAnnotation()
 _ELLIPSIS_ANNOTATION = EllipsisAnnotation()
 
 
-def _dotted_name(expr: ast.AST) -> str | None:
-    if isinstance(expr, ast.Name):
-        return expr.id
-    if isinstance(expr, ast.Attribute):
-        base = _dotted_name(expr.value)
-        if base:
-            return f"{base}.{expr.attr}"
-    return None
-
-
-def _qualify_name(name: str, aliases: Mapping[str, str] | None) -> str:
-    if not aliases:
-        return name
-    head, sep, tail = name.partition(".")
-    mapped = aliases.get(head)
-    if not mapped:
-        return name
-    return f"{mapped}{sep}{tail}" if sep else mapped
-
-
 def _canonical_special_form(name: str) -> str:
     for prefix in _TYPING_PREFIXES:
         if name.startswith(prefix):
@@ -180,13 +162,11 @@ def _extract_literal_constant(node: ast.AST) -> tuple[bool, object]:
     return False, None
 
 
-@lru_cache(maxsize=2048)
 def _parse_eval_expression(text: str) -> ast.expr | None:
     try:
-        parsed = ast.parse(text.strip(), mode="eval")
-    except SyntaxError:
+        return parse_expr_cached(text.strip())
+    except (SyntaxError, ValueError, RecursionError):
         return None
-    return parsed.body
 
 
 def parse_annotation_ast(
@@ -225,12 +205,12 @@ def parse_annotation_ast(
         return UnpackedAnnotation(inner) if inner is not None else None
 
     if isinstance(expr, (ast.Name, ast.Attribute)):
-        raw_name = _dotted_name(expr)
+        raw_name = dotted_name_from_expr(expr)
         if not raw_name:
             return UnknownAnnotation(ast.unparse(expr))
         if raw_name == "None":
             return _NONE_ANNOTATION
-        qualified = _qualify_name(raw_name, aliases)
+        qualified = qualify_dotted_name(raw_name, aliases)
         short = _canonical_special_form(qualified)
         if short in {"type", "Type"} and qualified in {
             "type",
@@ -243,10 +223,10 @@ def parse_annotation_ast(
         return NameAnnotation(qualified)
 
     if isinstance(expr, ast.Subscript):
-        raw_base = _dotted_name(expr.value)
+        raw_base = dotted_name_from_expr(expr.value)
         if not raw_base:
             return UnknownAnnotation(ast.unparse(expr))
-        qualified_base = _qualify_name(raw_base, aliases)
+        qualified_base = qualify_dotted_name(raw_base, aliases)
         short_base = _canonical_special_form(qualified_base)
         raw_args = _slice_items(expr.slice)
 

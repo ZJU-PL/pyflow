@@ -40,9 +40,9 @@ from pyflow.analysis.typeinfo.resolution.format_strings import (
     str_format_fields,
 )
 from pyflow.analysis.typeinfo.resolution.typing_syntax import substitute_type_vars
+from pyflow.frontend.canonical.scope_binder import bind_module_scopes
 from pyflow.frontend.conversion.ast import ASTConverter
 from pyflow.frontend.frameworks import http_entry_functions
-from pyflow.language.modules._scope_graph import ScopeGraph
 from pyflow.language.modules.project_resolution import ProjectContext
 from pyflow.language.python import ast as pyflow_ast
 
@@ -422,13 +422,14 @@ def test_http_entry_functions_detects_factories_annassign_branches_and_typed_par
 
 
 def test_scope_graph_tracks_async_function_definitions() -> None:
-    """ScopeGraph should track async def declarations and their inner scopes."""
+    """Canonical scope binder should track async def declarations and their inner locals."""
     tree = python_ast.parse(textwrap.dedent("""
             async def fetch(url):
                 data = url
                 return data
             """))
-    sg = ScopeGraph().build(tree)
-    assert "fetch" in sg.declarations["Mod"]
-    assert "fetch" in sg.declarations
-    assert "data" in sg.declarations["fetch"]
+    bound = bind_module_scopes(tree, qualname="Mod")
+    assert "fetch" in bound.locals
+    fetch_scope = next(sub for sub in bound.children if sub.name == "fetch")
+    assert "url" in fetch_scope.arg_names
+    assert "data" in fetch_scope.locals

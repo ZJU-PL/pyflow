@@ -117,18 +117,18 @@ def test_resolve_forward_reference_uses_cache_and_handles_invalid_inputs():
     """resolve_forward_reference delegates to cached parser and never crashes on bad inputs."""
     from pyflow.analysis.typeinfo.resolution.annotations import (
         BuiltinTypeLookup,
-        _parse_annotation_expr,
         resolve_forward_reference,
     )
+    from pyflow.language.modules.workspace import parse_expr_cached
 
     lookup = BuiltinTypeLookup()
-    _parse_annotation_expr.cache_clear()
+    parse_expr_cached.cache_clear()
     resolved = resolve_forward_reference("list[int]", lookup)
     assert resolved is not None
-    info1 = _parse_annotation_expr.cache_info()
+    info1 = parse_expr_cached.cache_info()
     resolved2 = resolve_forward_reference("list[int]", lookup)
     assert resolved2 is not None
-    info2 = _parse_annotation_expr.cache_info()
+    info2 = parse_expr_cached.cache_info()
     assert info2.hits > info1.hits
 
     assert resolve_forward_reference("", lookup) is None

@@ -26,6 +26,7 @@ from pyflow.analysis.typeinfo.inference._engine.component import InferenceCompon
 from pyflow.analysis.typeinfo.inference._engine.state import _FunctionInfo, _Outcome
 from pyflow.analysis.typeinfo.inference.domain import AbstractTypeValue, join_all
 from pyflow.analysis.typeinfo.resolution.annotations import BuiltinTypeLookup
+from pyflow.language.modules.workspace import parse_expr_cached
 
 
 class FlowInference(InferenceComponent):
@@ -1519,8 +1520,8 @@ class FlowInference(InferenceComponent):
         if cached is not None:
             return cached
         try:
-            expression = ast.parse(key, mode="eval")
-        except SyntaxError:
+            expression = parse_expr_cached(key)
+        except (SyntaxError, ValueError, RecursionError):
             names: frozenset[str] = frozenset()
         else:
             names = frozenset(

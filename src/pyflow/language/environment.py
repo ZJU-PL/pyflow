@@ -17,6 +17,8 @@ from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from typing import Any
 
+from pyflow.language.source_compat import dotted_name_from_expr, qualify_dotted_name
+
 _TYPE_CHECKING_QUALIFIED = frozenset(
     {
         "TYPE_CHECKING",
@@ -81,27 +83,11 @@ class AnalysisEnvironment:
         return hashlib.blake2b(raw.encode("utf-8"), digest_size=16).hexdigest()
 
 
-def _dotted_name(node: ast.AST) -> str | None:
-    if isinstance(node, ast.Name):
-        return node.id
-    if isinstance(node, ast.Attribute):
-        base = _dotted_name(node.value)
-        if base:
-            return f"{base}.{node.attr}"
-    return None
-
-
 def _resolve_dotted(node: ast.AST, aliases: Mapping[str, str] | None) -> str | None:
-    name = _dotted_name(node)
+    name = dotted_name_from_expr(node)
     if not name:
         return None
-    if not aliases:
-        return name
-    head, sep, tail = name.partition(".")
-    mapped = aliases.get(head)
-    if not mapped:
-        return name
-    return f"{mapped}{sep}{tail}" if sep else mapped
+    return qualify_dotted_name(name, aliases)
 
 
 def _eval_static_value(

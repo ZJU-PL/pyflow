@@ -3136,3 +3136,26 @@ class ASTConverter:
             for child in python_ast.iter_child_nodes(current):
                 stack.append((child, shadowed))
         return sorted(loaded - bound)
+
+
+def convert_source_functions(source: str, filename: str) -> Dict[str, object]:
+    """Convert all function definitions in *source* to PyFlow AST ``Code`` objects."""
+    from pyflow.frontend.source import parse_source_cached
+
+    tree = parse_source_cached(source, filename=filename)
+    converter = ASTConverter(verbose=False)
+    result: Dict[str, object] = {}
+    for node in python_ast.walk(tree):
+        if not isinstance(node, (python_ast.FunctionDef, python_ast.AsyncFunctionDef)):
+            continue
+        try:
+            func_def = converter._convert_function_def(node)
+        except Exception:
+            continue
+        if func_def is None:
+            continue
+        code = getattr(func_def, "code", None)
+        if code is None:
+            continue
+        result[code.name] = code
+    return result

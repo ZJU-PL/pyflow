@@ -29,7 +29,6 @@ This approach follows established patterns in static analysis literature for
 handling the "missing dependencies" problem in a principled manner.
 """
 
-import tokenize
 import ast as python_ast
 import builtins
 import inspect
@@ -41,7 +40,7 @@ from pathlib import Path
 from typing import Dict, List, Any, Optional, Tuple, Set, cast
 from enum import Enum
 
-from pyflow.language.source_compat import normalize_legacy_python_syntax
+from pyflow.frontend.source import parse_source_cached, read_python_source
 
 from pyflow.language.modules.type_stubs import (
     ResolvedStub,
@@ -575,22 +574,16 @@ class DependencyResolver:
                     self._class_proxy_registry.pop(qualified_name, None)
         return self._index_ast_module(source, file_path, resolve_proxies=True)
 
-    def _parse_ast(self, source: str) -> python_ast.AST:
+    def _parse_ast(self, source: str, filename: str = "<string>") -> python_ast.AST:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", SyntaxWarning)
-            try:
-                return python_ast.parse(source)
-            except SyntaxError:
-                normalized = normalize_legacy_python_syntax(source)
-                if normalized == source:
-                    raise
-                return python_ast.parse(normalized)
+            return parse_source_cached(source, filename=filename)
 
     def _index_ast_module(
         self, source: str, file_path: str, *, resolve_proxies: bool
     ) -> Dict[str, Any]:
         try:
-            tree = self._parse_ast(source)
+            tree = self._parse_ast(source, filename=file_path)
             module_name = self._get_module_name_from_path(file_path)
             self._record_import_edges(tree, module_name, file_path)
             imports = self._extract_import_map(tree, module_name, file_path=file_path)
@@ -1319,7 +1312,7 @@ class DependencyResolver:
 
     def _build_stub_modules(self, source: str, file_path: str) -> Dict[str, types.ModuleType]:
         try:
-            tree = python_ast.parse(source)
+            tree = self._parse_ast(source, filename=file_path)
         except Exception:
             self._record_diagnostic(
                 "import_scan", file_path, "failed to parse source for stub modules"
@@ -1414,7 +1407,7 @@ class DependencyResolver:
             Set of module names that are imported
         """
         try:
-            tree = python_ast.parse(source)
+            tree = self._parse_ast(source)
             imports = set()
 
             for node in _iter_import_nodes_in_scope(getattr(tree, "body", ()) or ()):
@@ -1435,7 +1428,7 @@ class DependencyResolver:
             Dict mapping module names to list of (imported_name, alias) tuples
         """
         try:
-            tree = python_ast.parse(source)
+            tree = self._parse_ast(source)
             imports: Dict[str, List[Tuple[str, Optional[str]]]] = {}
 
             for node in _iter_import_nodes_in_scope(getattr(tree, "body", ()) or ()):
@@ -1487,8 +1480,7 @@ class DependencyResolver:
     def _load_source(self, file_path: str) -> str:
         if file_path in self.source_files:
             return self.source_files[file_path]
-        with tokenize.open(file_path) as f:
-            return f.read()
+        return read_python_source(file_path)
 
     def get_import_graph(self) -> Dict[str, List[str]]:
         """Get a deterministic snapshot of the import graph."""
