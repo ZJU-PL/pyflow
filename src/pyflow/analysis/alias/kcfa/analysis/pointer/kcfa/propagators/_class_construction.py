@@ -6,7 +6,7 @@ import ast
 import logging
 from typing import Any, TYPE_CHECKING
 
-from pyflow.analysis.alias.kcfa.ir.canonical import (
+from pyflow.ir.canonical import (
     AllocSequence,
     AssignConst,
     ContainerKind,

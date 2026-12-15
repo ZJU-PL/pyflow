@@ -7,7 +7,7 @@ import logging
 from itertools import product
 from typing import Any, Optional, TYPE_CHECKING
 
-from pyflow.analysis.alias.kcfa.ir.canonical import (
+from pyflow.ir.canonical import (
     ConstOperand,
     IRScopeGraph,
     Reg,

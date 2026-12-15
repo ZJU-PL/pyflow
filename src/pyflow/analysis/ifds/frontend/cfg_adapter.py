@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import ast as source_ast
 from functools import cached_property
-from pyflow.frontend.source import read_python_source
 from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Callable, Dict, Iterable, Mapping, Sequence
@@ -474,88 +472,29 @@ class CFGSupergraphAdapter:
 
     @cached_property
     def _source_call_bindings(self):
-        from pyflow.analysis.taint_policy.call_types import (
-            ast_factory_return_types,
-            ast_receiver_bindings,
-        )
+        from pyflow.ir.core.source_metadata import load_source_metadata
 
-        trees = {}
+        metadata_by_file: dict[str | None, object | None] = {}
         bindings = {}
-        factory_returns = {}
-
-        def imports(scope):
-            result = {}
-
-            def visit(node):
-                if node is not scope and isinstance(
-                    node,
-                    (
-                        source_ast.FunctionDef,
-                        source_ast.AsyncFunctionDef,
-                        source_ast.ClassDef,
-                        source_ast.Lambda,
-                    ),
-                ):
-                    return
-                if isinstance(node, source_ast.Import):
-                    for alias in node.names:
-                        result[alias.asname or alias.name.split(".")[0]] = (
-                            alias.name if alias.asname else alias.name.split(".")[0]
-                        )
-                elif isinstance(node, source_ast.ImportFrom) and node.module:
-                    for alias in node.names:
-                        result[alias.asname or alias.name] = f"{node.module}.{alias.name}"
-                for child in source_ast.iter_child_nodes(node):
-                    visit(child)
-
-            visit(scope)
-            return result
-
-        file_imports_cache: dict[str | None, dict[str, str]] = {}
-        file_funcs_by_line: dict[str | None, dict[int, source_ast.AST]] = {}
-        file_module_bindings: dict[str | None, dict[str, str]] = {}
-
         for procedure in self.cfgs:
             filename = self._procedure_filename(procedure)
-            if filename not in trees:
-                try:
-                    from pyflow.language.source_compat import parse_python_source
-
-                    trees[filename] = (
-                        parse_python_source(read_python_source(filename), filename=str(filename))
-                        if filename
-                        else None
-                    )
-                except (OSError, UnicodeError, SyntaxError):
-                    trees[filename] = None
-                tree_loaded = trees[filename]
-                if tree_loaded is not None:
-                    base_aliases = imports(tree_loaded)
-                    file_imports_cache[filename] = base_aliases
-                    factory_returns[filename] = ast_factory_return_types(tree_loaded, base_aliases)
-                    by_line: dict[int, source_ast.AST] = {}
-                    for node in source_ast.walk(tree_loaded):
-                        if isinstance(node, (source_ast.FunctionDef, source_ast.AsyncFunctionDef)):
-                            by_line.setdefault(node.lineno, node)
-                    file_funcs_by_line[filename] = by_line
-                    file_module_bindings[filename] = ast_receiver_bindings(
-                        tree_loaded, dict(base_aliases), factory_returns[filename]
-                    )
-            tree = trees[filename]
-            if tree is None:
+            catalog = self.catalog_by_procedure[procedure]
+            if filename not in metadata_by_file:
+                metadata = catalog.source_metadata_for(filename) if filename else None
+                if metadata is None and filename:
+                    metadata = load_source_metadata(filename)
+                    if metadata is not None:
+                        catalog.register_source_metadata(metadata)
+                metadata_by_file[filename] = metadata
+            metadata = metadata_by_file[filename]
+            if metadata is None:
                 bindings[procedure] = {}
                 continue
-            catalog = self.catalog_by_procedure[procedure]
             identity = catalog.procedure(procedure.code).code_id
-            scope = file_funcs_by_line[filename].get(identity.anchor.line, tree)
-            if scope is tree:
-                bindings[procedure] = dict(file_module_bindings[filename])
-            else:
-                aliases = dict(file_imports_cache[filename])
-                aliases.update(imports(scope))
-                bindings[procedure] = ast_receiver_bindings(
-                    scope, aliases, factory_returns[filename]
-                )
+            bindings[procedure] = metadata.receiver_bindings_for_line(
+                identity.anchor.line,
+                qualname=identity.qualname,
+            )
         # ImportFrom lowering introduces a temporary module receiver. Its
         # spelling is an IR implementation detail, never a library identity.
         temporary_modules = {}

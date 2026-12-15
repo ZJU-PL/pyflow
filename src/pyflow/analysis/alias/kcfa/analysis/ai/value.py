@@ -8,7 +8,7 @@ import math
 from dataclasses import dataclass, field
 
 from pyflow.analysis.alias.kcfa.utils.common import Singleton
-from pyflow.analysis.alias.kcfa.ir.canonical import IRScopeGraph, Reg
+from pyflow.ir.canonical import IRScopeGraph, Reg
 from pyflow.analysis.alias.kcfa.ir.ir_statements import IRFunc, IRClass, IRModule
 
 

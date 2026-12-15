@@ -9,7 +9,7 @@ from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.constraints import (
 from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.heap_model import FieldKind
 from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.translator import IRTranslator
 from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.object import AllocKind
-from pyflow.analysis.alias.kcfa.ir.canonical import (
+from pyflow.ir.canonical import (
     AllocDict,
     AllocSequence,
     BasicBlock,
@@ -21,7 +21,7 @@ from pyflow.analysis.alias.kcfa.ir.canonical import (
     Reg,
     ScopeLexicalInfo,
 )
-from pyflow.analysis.alias.kcfa.ir.source_span import SourceSpan
+from pyflow.ir.canonical.source_span import SourceSpan
 
 
 def _named_scope():

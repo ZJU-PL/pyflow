@@ -3,7 +3,7 @@
 import pytest
 
 from pyflow.ir.ddg import construct_ddg, DDGConstructionOptions
-from pyflow.ir.dataflow import graph as df
+from pyflow.ir.ddg import graph as df
 
 from tests.ir.cfg.test_reported_semantics import lower
 from tests.ir.ddg.test_construction_and_dump import _memory_edges_by_line

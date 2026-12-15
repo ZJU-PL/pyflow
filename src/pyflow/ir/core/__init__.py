@@ -37,6 +37,13 @@ from .index import (
     rebuild_program_ir,
 )
 from .semantics import CallSite, ControlEffects, IRSemantics, OperationSemantics
+from .source_metadata import (
+    SourceModuleMetadata,
+    SourceScope,
+    extract_module_source_metadata,
+    load_source_metadata,
+    source_metadata_keys,
+)
 from .source import (
     SourceMap,
     SourceOrigin,
@@ -101,8 +108,13 @@ __all__ = [
     "ScopeId",
     "SourceAnchor",
     "SourceMap",
+    "SourceModuleMetadata",
     "SourceOrigin",
+    "SourceScope",
     "SourceSpan",
+    "extract_module_source_metadata",
+    "load_source_metadata",
+    "source_metadata_keys",
     "StorageLocation",
     "SubscriptStorage",
     "SummaryStorage",

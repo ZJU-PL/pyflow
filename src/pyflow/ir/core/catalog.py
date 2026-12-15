@@ -89,6 +89,8 @@ class IRCatalog:
         self._edges: dict[EdgeId, tuple[BlockId, BlockId]] = {}
         self._edges_by_code: dict[CodeId, dict[EdgeId, tuple[BlockId, BlockId]]] = {}
         self._next_block: dict[CodeId, int] = {}
+        self._source_metadata: dict[str, object] = {}
+        self._source_metadata_aliases: dict[str, str] = {}
 
     def _build_semantics(self, codes=None) -> None:
         from .build_semantics import build_semantics
@@ -575,3 +577,43 @@ class IRCatalog:
                 continue
             self._contexts[context_id] = context
             self._context_ids[(context_id.code, _identity(context))] = context_id
+
+    def register_source_metadata(self, metadata) -> None:
+        """Store parsed source metadata keyed by canonical path variants."""
+        from .source_metadata import source_metadata_keys
+
+        filename = getattr(metadata, "filename", "") or ""
+        if not filename:
+            return
+        self._source_metadata[filename] = metadata
+        for key in source_metadata_keys(filename):
+            self._source_metadata_aliases[key] = filename
+
+    def source_metadata_for(self, filename: str | None):
+        """Return cached source metadata for ``filename`` if previously extracted."""
+        if not filename:
+            return None
+        direct = self._source_metadata.get(filename)
+        if direct is not None:
+            return direct
+        alias = self._source_metadata_aliases.get(filename)
+        if alias is not None:
+            return self._source_metadata.get(alias)
+        from .source_metadata import source_metadata_keys
+
+        for key in source_metadata_keys(filename):
+            alias = self._source_metadata_aliases.get(key)
+            if alias is not None:
+                return self._source_metadata.get(alias)
+        return None
+
+    def source_metadata_entries(self) -> tuple[object, ...]:
+        """Return all registered source metadata records."""
+        return tuple(self._source_metadata.values())
+
+    def import_source_metadata_from(self, other: "IRCatalog | None") -> None:
+        """Copy parsed source metadata records from another catalog."""
+        if other is None:
+            return
+        for metadata in other.source_metadata_entries():
+            self.register_source_metadata(metadata)

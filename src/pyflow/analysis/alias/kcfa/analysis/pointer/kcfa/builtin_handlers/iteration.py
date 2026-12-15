@@ -519,7 +519,7 @@ class _IterationBuiltinsMixin:
 
     def _is_for_loop_next_probe(self, scope, call: "CallConstraint") -> bool:
         """Recognise the synthetic next/default comparison guarding a for body."""
-        from pyflow.analysis.alias.kcfa.ir.canonical import (
+        from pyflow.ir.canonical import (
             Branch as CanonBranch,
             Call as CanonCall,
             CompareOp as CanonCompareOp,

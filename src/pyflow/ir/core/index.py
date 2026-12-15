@@ -481,6 +481,7 @@ def rebuild_program_ir(
             )
     revision = previous.revision.next() if previous is not None else None
     program.ir = IRCatalog(revision) if revision is not None else IRCatalog()
+    program.ir.import_source_metadata_from(previous)
     catalog = index_program(program, module=module, filename=filename)
     from .build_semantics import build_semantics
     from .source import TransformationFrame
@@ -594,6 +595,8 @@ def ensure_codes_indexed(codes: Iterable[ast.Code], *, rebuild_semantics: bool =
             return catalog
 
     catalog = IRCatalog()
+    for existing in catalogs:
+        catalog.import_source_metadata_from(existing)
     seen_codes = set()
     for code in ordered_codes:
         index_code(

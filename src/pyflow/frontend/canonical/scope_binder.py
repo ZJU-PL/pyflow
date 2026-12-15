@@ -6,8 +6,7 @@ import ast
 from dataclasses import dataclass, field
 from typing import Dict, FrozenSet, List, Literal, Optional, Sequence, Set, Tuple
 
-from pyflow.analysis.alias.kcfa.ir.canonical import ClassFieldSpec, ScopeLexicalInfo
-from pyflow.analysis.alias.kcfa.ir.source_span import SourceSpan
+from pyflow.ir.canonical import ClassFieldSpec, ScopeLexicalInfo, SourceSpan
 
 _DYNAMIC_EXEC_NAMES: FrozenSet[str] = frozenset({"exec", "eval", "locals", "globals", "vars"})
 
@@ -411,6 +410,7 @@ class BoundScope:
     has_star_import: bool = False
     subscope_mutated_globals: Set[str] = field(default_factory=set)
     subscope_read_globals: Set[str] = field(default_factory=set)
+    implicit_globals: Set[str] = field(default_factory=set)
     write_counts: Dict[str, int] = field(default_factory=dict)
     is_dataclass: bool = False
     is_namedtuple: bool = False
@@ -456,6 +456,7 @@ class BoundScope:
             free_vars=frozenset(self.free_vars),
             definitely_declared_names=frozenset(self.definitely_declared_names),
             single_write_globals=self.single_write_globals(),
+            implicit_globals=frozenset(self.implicit_globals),
             has_dynamic_exec=self.has_dynamic_exec,
         )
 
@@ -1203,6 +1204,7 @@ class _ScopeBinder:
                             mid.free_vars.add(name)
                 elif not is_nonlocal:
                     root.subscope_read_globals.add(name)
+                    scope.implicit_globals.add(name)
             root.subscope_read_globals.update(scope.globals)
             # Propagate nested child's already-resolved free variables upwards if not locally bound here.
             for name in list(scope.free_vars):

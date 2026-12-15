@@ -128,22 +128,31 @@ Key components:
 - **Edge**: Control flow transfer between blocks
 - **DominanceInfo**: Dominator tree and dominance frontiers
 
-Data Flow IR
-------------
+Canonical SSA IR
+----------------
 
-Represents data flow information for analysis:
+Represents Python scopes as AST-free three-address basic-block SSA graphs for
+pointer, callgraph, capability, and AST-dataflow analyses:
 
 .. code-block:: python
 
-   from pyflow.ir.dataflow.convert import CodeToDataflow
+   from pyflow.frontend.canonical import lower_function_to_graph
 
-   converter = CodeToDataflow(code)
+   ir_graph = lower_function_to_graph(func_def, filename="input.py")
 
 Key components:
 
-- **Lattice**: Abstract domain for values
-- **TransferFunction**: How values flow through instructions
-- **WorklistAlgorithm**: Iterative fixed-point computation
+- **IRScopeGraph / BasicBlock**: Immutable scope graphs with explicit registers
+  (``Reg``) and exception edges
+- **Flow-sensitive or non-SSA lowering**: Toggleable via ``flow_sensitive_ssa``
+- **CanonicalLoweringSession**: Lazily lowers individual functions on demand
+
+Shared IR Catalog & Source Metadata
+-----------------------------------
+
+Maintains deterministic code/node/symbol identities and parsed-once per-module
+metadata (``SourceModuleMetadata``) across ``Extractor``, ``CFG``, ``DDG``,
+``PDG``, ``CPG``, and ``IFDS`` via ``pyflow.ir.core.IRCatalog``.
 
 Store Graph
 -----------

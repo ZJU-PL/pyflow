@@ -212,17 +212,23 @@ class RelationSet(set, RelationTable):
             return (), False
         if mark_hydrated:
             self._hydrated.update(delta)
-        added: List[Any] = []
-        for item in delta:
-            if item in self:
-                continue
-            set.add(self, item)
+        if not self:
+            set.update(self, delta)
+            added = tuple(self)
+            if added:
+                if self._track_history:
+                    self._ordered.extend(added)
+                self._bump_epoch()
+            return added, bool(added)
+        diff = (delta if isinstance(delta, (set, frozenset)) else set(delta)) - self
+        if diff:
+            set.update(self, diff)
+            added = tuple(diff)
             if self._track_history:
-                self._ordered.append(item)
-            added.append(item)
-        if added:
+                self._ordered.extend(added)
             self._bump_epoch()
-        return tuple(added), bool(added)
+            return added, True
+        return (), False
 
 
 class RelationMap(dict, RelationTable):
@@ -361,9 +367,51 @@ class RelationMap(dict, RelationTable):
     def hydrate(self, delta: Any, *, mark_hydrated: bool = False) -> Tuple[Dict[Any, Any], bool]:
         if not delta:
             return {}, False
-        changed_map: Dict[Any, Any] = {}
         hydrated = self._hydrated
         merge_fn = self._merge_fn
+        if self._value_filter is None and self._diff_fn is None:
+            if not self or self.keys().isdisjoint(delta):
+                dict.update(self, delta)
+                if mark_hydrated:
+                    if not hydrated or merge_fn is None:
+                        hydrated.update(delta)
+                    else:
+                        for key, value in delta.items():
+                            prev_h = hydrated.get(key)
+                            if prev_h is not None:
+                                hydrated[key], _ = merge_fn(prev_h, value)
+                            else:
+                                hydrated[key] = value
+                if self._track_history:
+                    self._history_keys.extend(delta.keys())
+                self._bump_epoch()
+                return dict(delta), True
+            changed_map: Dict[Any, Any] = {}
+            track_history = self._track_history
+            history_keys = self._history_keys
+            dict_setitem = dict.__setitem__
+            dict_contains = dict.__contains__
+            any_new_disjoint = False
+            for key, value in delta.items():
+                if mark_hydrated:
+                    if merge_fn is not None and key in hydrated:
+                        hydrated[key], _ = merge_fn(hydrated[key], value)
+                    else:
+                        hydrated[key] = value
+                if not dict_contains(self, key):
+                    dict_setitem(self, key, value)
+                    changed_map[key] = value
+                    if track_history:
+                        history_keys.append(key)
+                    any_new_disjoint = True
+                else:
+                    new_val, changed = self._put_internal(key, value, external=True)
+                    if changed:
+                        changed_map[key] = new_val
+            if any_new_disjoint:
+                self._bump_epoch()
+            return changed_map, bool(changed_map)
+        changed_map = {}
         for key, value in delta.items():
             if mark_hydrated:
                 if merge_fn is not None and key in hydrated:
@@ -574,6 +622,10 @@ class RelationMultiMap(dict, RelationTable):
             return {}, False
         added_map: Dict[Any, Any] = {}
         hydrated = self._hydrated
+        ordered = self.ordered
+        track_history = self._track_history
+        history_extend = self._history.extend if track_history else None
+        dict_get = dict.get
         for key, values in delta.items():
             if not values:
                 continue
@@ -583,21 +635,45 @@ class RelationMultiMap(dict, RelationTable):
                     hydrated[key] = set(values)
                 else:
                     h_bucket.update(values)
-            bucket = self[key]
-            newly_added: List[Any] = []
-            for val in values:
-                if val not in bucket:
-                    if self.ordered:
-                        bucket._seen.add(val)
-                        bucket._items.append(val)
-                    else:
-                        set.add(bucket, val)
-                    if self._track_history:
-                        self._history.append((key, val))
-                    newly_added.append(val)
-            if newly_added:
-                self._bump_epoch()
-                added_map[key] = tuple(newly_added) if self.ordered else frozenset(newly_added)
+            bucket = dict_get(self, key)
+            if bucket is None:
+                bucket = self[key]
+                if ordered:
+                    vals = list(dict.fromkeys(values))
+                    bucket._seen.update(vals)
+                    bucket._items.extend(vals)
+                    if history_extend is not None:
+                        history_extend((key, v) for v in vals)
+                    added_map[key] = tuple(vals)
+                else:
+                    set.update(bucket, values)
+                    if history_extend is not None:
+                        history_extend((key, v) for v in bucket)
+                    added_map[key] = frozenset(bucket)
+                continue
+            if ordered:
+                newly_added: List[Any] = []
+                b_seen = bucket._seen
+                b_items = bucket._items
+                for val in values:
+                    if val not in b_seen:
+                        b_seen.add(val)
+                        b_items.append(val)
+                        newly_added.append(val)
+                if newly_added:
+                    if history_extend is not None:
+                        history_extend((key, v) for v in newly_added)
+                    added_map[key] = tuple(newly_added)
+            else:
+                new_vals = values if isinstance(values, (set, frozenset)) else set(values)
+                diff = new_vals - bucket
+                if diff:
+                    set.update(bucket, diff)
+                    if history_extend is not None:
+                        history_extend((key, v) for v in diff)
+                    added_map[key] = diff if isinstance(diff, frozenset) else frozenset(diff)
+        if added_map:
+            self._bump_epoch()
         return added_map, bool(added_map)
 
 
@@ -686,19 +762,27 @@ class RelationSeq(list, RelationTable):
             return (), False
         if mark_hydrated and self.dedup:
             self._hydrated_seen.update(delta)
-        added: List[Any] = []
-        dedup = self.dedup
+        if not self.dedup:
+            added = tuple(delta)
+            if added:
+                list.extend(self, added)
+                self._bump_epoch()
+            return added, bool(added)
         seen = self._seen
-        for item in delta:
-            if dedup:
-                if item in seen:
-                    continue
-                seen.add(item)
-            list.append(self, item)
-            added.append(item)
-        if added:
+        if not seen:
+            added = tuple(dict.fromkeys(delta))
+            if added:
+                seen.update(added)
+                list.extend(self, added)
+                self._bump_epoch()
+            return added, bool(added)
+        added_list = [item for item in delta if item not in seen and not seen.add(item)]
+        if added_list:
+            added = tuple(added_list)
+            list.extend(self, added)
             self._bump_epoch()
-        return tuple(added), bool(added)
+            return added, True
+        return (), False
 
 
 class PointsToRelation(RelationTable):

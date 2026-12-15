@@ -30,6 +30,8 @@ class CodePropertyGraph(_GraphAssemblyMixin, _GraphMetadataMixin, _GraphQueryMix
         "_node_meta",
         "_lambda_nodes",
         "_construction_diagnostics",
+        "_source_metadata",
+        "_source_metadata_aliases",
     )
 
     def __init__(self) -> None:
@@ -52,6 +54,46 @@ class CodePropertyGraph(_GraphAssemblyMixin, _GraphMetadataMixin, _GraphQueryMix
         # Stable AST/PDG identities survive node-ID promotion and rebuilds.
         self._lambda_nodes: Dict[Tuple[ProgramDependenceGraph, Any], PDGNode] = {}
         self._construction_diagnostics: List[Dict[str, Any]] = []
+        self._source_metadata: Dict[str, Any] = {}
+        self._source_metadata_aliases: Dict[str, str] = {}
+
+    def register_source_metadata(self, metadata: Any) -> None:
+        """Attach parsed module source metadata keyed by canonical path variants."""
+        from pyflow.ir.core.source_metadata import source_metadata_keys
+
+        filename = getattr(metadata, "filename", "") or ""
+        if not filename:
+            return
+        self._source_metadata[filename] = metadata
+        for key in source_metadata_keys(filename):
+            self._source_metadata_aliases[key] = filename
+
+    def import_source_metadata_from(self, catalog: Any) -> None:
+        """Copy parsed source metadata from an ``IRCatalog`` (if present)."""
+        if catalog is None:
+            return
+        entries = getattr(catalog, "source_metadata_entries", None)
+        if entries is None:
+            return
+        for metadata in entries():
+            self.register_source_metadata(metadata)
+
+    def _source_metadata_for(self, filename: str, code: Any = None) -> Any:
+        from pyflow.ir.core.source_metadata import source_metadata_keys
+
+        if filename:
+            direct = self._source_metadata.get(filename)
+            if direct is not None:
+                return direct
+            for key in source_metadata_keys(filename):
+                alias = self._source_metadata_aliases.get(key)
+                if alias is not None:
+                    return self._source_metadata.get(alias)
+        catalog = getattr(code, "ir_catalog", None)
+        lookup = getattr(catalog, "source_metadata_for", None)
+        if lookup is not None and filename:
+            return lookup(filename)
+        return None
 
     def add_function(self, name: str, pdg: ProgramDependenceGraph) -> None:
         """Register a function-level PDG.

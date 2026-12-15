@@ -8,12 +8,12 @@ framework. Python >=3.10; install development dependencies with
 
 Code lives in `src/pyflow`; tests live in `tests`.
 
-- `ir`, `language`: intermediate representations and Python language support.
-- `analysis`: CFG, call graph, IFDS, IPA, CPA, shape, and lifetime analysis.
+- `ir`, `language`: intermediate representations (`ir.canonical` SSA scope graphs, `ir.cfg`/`ddg`/`pdg`/`cpg`, `ir.core`, `ir.storegraph`) and Python language/module resolution support.
+- `analysis`: CFG, call graph, IFDS, IPA, CPA, k-CFA, shape, and lifetime analysis.
 - `application`: program context, pass manager, and pipelines.
 - `api`: entrypoint declarations and semantic queries.
-- `frontend`: source extraction, dependency resolution, and object loading.
-- `checker`: pattern-based and semantic security analysis.
+- `frontend`: `frontend.canonical` lazy SSA lowering, classic source extraction/conversion, dependency resolution, and object loading.
+- `checker`: pattern-based, capability, `ast_dataflow`, `cpg`, and `ifds` security analysis.
 - `cli`: command-line entrypoints.
 
 ## Validation
@@ -25,8 +25,8 @@ subsystems. Add regression tests for bug fixes and document user-visible changes
 | --- | --- |
 | API queries | `pytest -q tests/api/test_query_api_regressions.py`, then `pytest tests/api` |
 | CLI | `pytest tests/cli` |
-| IFDS/dataflow | `pytest tests/ifds tests/cli/test_dataflow.py` |
-| Frontend/modules | `pytest tests/frontend tests/modules` |
+| IFDS/dataflow | `pytest tests/analysis/ifds tests/checker/ifds tests/cli/test_dataflow.py` |
+| Frontend/modules | `pytest tests/frontend tests/modules tests/language` |
 | Optimization | `pytest tests/optimization` |
 | Security checkers | `pytest tests/checker` |
 

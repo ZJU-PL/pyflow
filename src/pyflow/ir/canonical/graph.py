@@ -241,6 +241,7 @@ class ScopeLexicalInfo:
     free_vars: FrozenSet[str] = frozenset()
     definitely_declared_names: FrozenSet[str] = frozenset()
     single_write_globals: FrozenSet[str] = frozenset()
+    implicit_globals: FrozenSet[str] = frozenset()
     has_dynamic_exec: bool = False
 
 
@@ -664,6 +665,7 @@ class IRScopeGraph:
     class_meta: Optional[ClassMetadata] = None
     subscopes: Tuple["IRScopeGraph", ...] = ()
     exit_live_regs: Tuple[Reg, ...] = ()
+    deferred: bool = False
 
     def __str__(self) -> str:
         kind = self.lexical.kind
@@ -900,6 +902,21 @@ def verify_scope_graph(graph: IRScopeGraph, *, recursive: bool = True) -> Tuple[
     """Validate structural, AST-freedom, CFG closure, and SSA invariants."""
     violations: list[str] = []
     label = graph.qualname
+
+    if graph.deferred:
+        if graph.lexical.kind != "function":
+            violations.append(f"{label}: only function scopes may be deferred")
+        if graph.blocks:
+            violations.append(f"{label}: deferred stub must have empty blocks")
+        if graph.exception_edges:
+            violations.append(f"{label}: deferred stub must have empty exception_edges")
+        if graph.subscopes:
+            violations.append(f"{label}: deferred stub must have empty subscopes")
+        if _contains_ast_instance(graph.lexical):
+            violations.append(f"{label}: deferred lexical embeds ast.AST node")
+        if _contains_ast_instance(graph.func_meta):
+            violations.append(f"{label}: deferred func_meta embeds ast.AST node")
+        return tuple(violations)
 
     if not graph.blocks:
         violations.append(f"{label}: empty blocks tuple")

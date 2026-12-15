@@ -6,7 +6,7 @@ import ast
 import logging
 from typing import Any, Optional, Set, TYPE_CHECKING
 
-from pyflow.analysis.alias.kcfa.ir.canonical import IRScopeGraph, ImportModule, Reg, StorageKind
+from pyflow.ir.canonical import IRScopeGraph, ImportModule, Reg, StorageKind
 from pyflow.analysis.alias.kcfa.ir.ir_statements import (
     IRAssign,
     IRClass,

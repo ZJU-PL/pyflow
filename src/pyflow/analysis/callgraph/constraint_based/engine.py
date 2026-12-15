@@ -29,8 +29,7 @@ from typing import (
 )
 
 from ..callgraph import CallGraph
-from pyflow.language.modules.type_stubs import StubResolver
-from pyflow.language.modules.project_resolution import ProjectContext
+from pyflow.frontend.resolution import ProjectContext, StubResolver, infer_regular_package_root
 from .model import (
     AbstractValue,
     AnalysisOptions,
@@ -116,14 +115,9 @@ class ConstraintCallGraphBuilder(
         self.options = options or AnalysisOptions()
         self.additional_sources = dict(additional_sources or {})
         self.project_root = project_root or (
-            self._infer_project_root(self.entry_path) if self.entry_path else os.getcwd()
+            str(infer_regular_package_root(self.entry_path)) if self.entry_path else os.getcwd()
         )
-        import_root = self.project_root
-        while os.path.isfile(os.path.join(import_root, "__init__.py")):
-            parent = os.path.dirname(import_root)
-            if parent == import_root:
-                break
-            import_root = parent
+        import_root = str(infer_regular_package_root(self.project_root))
         self._source_trees: Dict[str, ast.Module | SyntaxError] = {}
         source_roots = self._discover_source_roots(import_root)
         self.project_context = ProjectContext(
@@ -388,16 +382,6 @@ class ConstraintCallGraphBuilder(
                     matched.append(candidate)
                     break
         return matched
-
-    def _infer_project_root(self, entry_path: str) -> str:
-        """Pick an import root above any package directories containing the entry."""
-        current = os.path.dirname(entry_path)
-        while os.path.isfile(os.path.join(current, "__init__.py")):
-            parent = os.path.dirname(current)
-            if parent == current:
-                break
-            current = parent
-        return current
 
     def _infer_entry_module_import_name(self, entry_path: str) -> str:
         """Infer the import-qualified module name for the entry file."""

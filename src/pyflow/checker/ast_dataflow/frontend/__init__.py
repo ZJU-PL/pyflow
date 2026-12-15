@@ -1,17 +1,13 @@
-"""Frontends feeding the formal AST dataflow solver."""
+"""Frontends feeding the formal canonical-IR dataflow solver."""
 
-from .ast_cfg import (
-    ASTCFGBuilder,
-    ASTCFGNode,
-    ASTControlFlowGraph,
-    ASTNodeKind,
+from .canonical import (
+    CanonicalCFGBuilder,
+    CanonicalProcedureGraph,
     find_function,
 )
 
 __all__ = [
-    "ASTCFGBuilder",
-    "ASTCFGNode",
-    "ASTControlFlowGraph",
-    "ASTNodeKind",
+    "CanonicalCFGBuilder",
+    "CanonicalProcedureGraph",
     "find_function",
 ]

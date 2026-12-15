@@ -18,7 +18,7 @@ from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.variable import (
     VariableFactory,
     VariableKind,
 )
-from pyflow.analysis.alias.kcfa.ir.canonical import (
+from pyflow.ir.canonical import (
     BasicBlock,
     Exit,
     IRScopeGraph,

@@ -6,7 +6,7 @@ import ast
 import logging
 from typing import TYPE_CHECKING, Any, List, Optional, Set, Tuple
 
-from pyflow.analysis.alias.kcfa.ir.canonical import IRScopeGraph
+from pyflow.ir.canonical import IRScopeGraph
 
 from ..builtin_types import BUILTIN_EXCEPTION_NAMES
 from ..constraints import (

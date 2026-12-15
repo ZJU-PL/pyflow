@@ -5,7 +5,7 @@ from __future__ import annotations
 import ast
 import pytest
 
-from pyflow.analysis.alias.kcfa.ir.canonical import (
+from pyflow.ir.canonical import (
     AllocDict,
     AllocSequence,
     AssignConst,
@@ -42,7 +42,7 @@ from pyflow.analysis.alias.kcfa.ir.canonical import (
     assert_valid_scope_graph,
     verify_scope_graph,
 )
-from pyflow.analysis.alias.kcfa.ir.source_span import SourceSpan
+from pyflow.ir.canonical.source_span import SourceSpan
 
 
 def test_const_operand_preserves_bool_int_identity():

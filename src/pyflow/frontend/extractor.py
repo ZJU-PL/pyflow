@@ -286,6 +286,8 @@ class Extractor:
                 try:
                     file_program = self.extract_from_source(source, filename, reset_telemetry=False)
                     # Add extracted functions to combined program
+                    if getattr(file_program, "ir", None) is not None:
+                        combined_program.ir.import_source_metadata_from(file_program.ir)
                     if hasattr(file_program, "liveCode") and file_program.liveCode:
                         if (
                             not hasattr(combined_program, "liveCode")
@@ -320,6 +322,20 @@ class Extractor:
 
         module_name = self._get_module_name(filename)
         self._current_file_path = filename  # Store for relative import resolution
+
+        from pyflow.ir.core.source_metadata import extract_module_source_metadata
+
+        is_package = bool(
+            filename and os.path.basename(filename) in ("__init__.py", "__init__.pyi")
+        )
+        program.ir.register_source_metadata(
+            extract_module_source_metadata(
+                tree,
+                filename=filename,
+                module_name=module_name,
+                is_package=is_package,
+            )
+        )
 
         self._extract_imports(tree, module_name, filename=filename)
         _module_code, definitions = self.function_extractor.extract_module_body(
@@ -874,6 +890,7 @@ def extract_program(compiler: CompilerContext, program: Program) -> None:
         program.cross_module_resolver = extracted_program.cross_module_resolver
         program.frontend_telemetry = extracted_program.frontend_telemetry
         program.frontend_diagnostics = extracted_program.frontend_diagnostics
+        program.ir.import_source_metadata_from(getattr(extracted_program, "ir", None))
 
         # Add extracted functions to program's liveCode
         if hasattr(extracted_program, "liveCode") and extracted_program.liveCode:
@@ -898,6 +915,7 @@ def extract_program(compiler: CompilerContext, program: Program) -> None:
             program.cross_module_resolver = extracted_program.cross_module_resolver
             program.frontend_telemetry = extracted_program.frontend_telemetry
             program.frontend_diagnostics = extracted_program.frontend_diagnostics
+            program.ir.import_source_metadata_from(getattr(extracted_program, "ir", None))
             if extracted_program.liveCode:
                 program.liveCode.update(extracted_program.liveCode)
         if compiler.console:

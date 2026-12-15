@@ -13,7 +13,7 @@ A PDG is a directed graph that combines:
 This implementation is designed to work directly from PyFlow's CFG while
 reusing PyFlow's other graph analyses:
 - control dependences come from the CDG built over the CFG
-- data dependences come from the DDG built over dataflow IR and projected back
+- data dependences come from the DDG built directly over the CFG and projected back
   onto PDG statement/condition nodes
 - a narrow AST def-use fallback remains for statement forms that the current
   DDG does not model directly

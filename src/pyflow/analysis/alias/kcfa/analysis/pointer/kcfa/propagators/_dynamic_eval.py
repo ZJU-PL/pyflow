@@ -7,7 +7,7 @@ import logging
 from itertools import product
 from typing import List, Optional, Set, Tuple, TYPE_CHECKING
 
-from pyflow.analysis.alias.kcfa.ir.canonical import (
+from pyflow.ir.canonical import (
     AllocSequence,
     ConstOperand,
     ContainerKind,
@@ -548,7 +548,7 @@ class _DynamicEvalMixin:
                         else:
                             parsed_statements = ast.parse(source_text, mode="exec").body
 
-                        from pyflow.analysis.alias.kcfa.analysis.transform.lower import (
+                        from pyflow.frontend.canonical.lower import (
                             lower_statements_to_graph,
                         )
 

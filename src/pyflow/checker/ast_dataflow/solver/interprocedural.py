@@ -16,10 +16,12 @@ from pyflow.analysis.entrypoints import (
     select_entry_points,
 )
 from pyflow.analysis.taint_policy import TaintPolicy
+from pyflow.frontend.resolution import collect_import_aliases
 from pyflow.language.source_compat import parse_python_source
 
 from pyflow.checker.common.taint import AnalysisUncertainty, PrecisionLevel, TaintFact
-from ..frontend import find_function
+from pyflow.ir.canonical import Call, IRScopeGraph, LoadAttr, Reg
+from ..frontend import CanonicalCFGBuilder, CanonicalProcedureGraph, find_function
 from ..modeling import CallShapeContractRegistry, SanitizerContractRegistry
 from ..semantics.events import TaintSinkEvent
 from pyflow.checker.common.taint.refinement import RefinementProvider
@@ -79,7 +81,8 @@ class ASTInterproceduralAnalyzer:
             mode=EntryPointMode.INFERRED_ROOTS
         ),
     ) -> ASTInterproceduralResult:
-        functions: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+        functions: dict[str, ast.FunctionDef | ast.AsyncFunctionDef | ast.Module] = {}
+        built_cfgs: dict[str, CanonicalProcedureGraph] = {}
         import_aliases: dict[str, Mapping[str, str]] = {}
         diagnostics: set[AnalysisUncertainty] = set()
         file_sources = {
@@ -102,7 +105,11 @@ class ASTInterproceduralAnalyzer:
                         alias_tree = parse_python_source(stream.read(), filename)
             except (OSError, SyntaxError, UnicodeError, RecursionError):
                 alias_tree = None
-            result = self._import_aliases(alias_tree) if alias_tree is not None else None
+            result = (
+                self._import_aliases(alias_tree, filename=filename)
+                if alias_tree is not None
+                else None
+            )
             file_import_aliases[filename] = result
             return result
 
@@ -125,24 +132,21 @@ class ASTInterproceduralAnalyzer:
                 continue
             lexical_name = name.rsplit("::", 1)[-1]
             if lexical_name == "<module>":
-                function = ast.FunctionDef(
-                    name="<module>",
-                    args=ast.arguments(
-                        posonlyargs=[], args=[], kwonlyargs=[], kw_defaults=[], defaults=[]
-                    ),
-                    body=tree.body,
-                    decorator_list=[],
-                )
-                ast.fix_missing_locations(function)
+                function: ast.FunctionDef | ast.AsyncFunctionDef | ast.Module | None = tree
                 if filename and filename not in file_import_aliases:
-                    file_import_aliases[filename] = self._import_aliases(tree)
+                    file_import_aliases[filename] = self._import_aliases(tree, filename=filename)
             else:
                 function = find_function(tree, lexical_name)
             if function is not None:
                 functions[name] = function
+                built_cfgs[name] = CanonicalCFGBuilder(name).build(
+                    function, filename=filename or "<unknown>"
+                )
                 file_aliases = _aliases_for_file(filename) if filename else None
                 import_aliases[name] = (
-                    file_aliases if file_aliases is not None else self._import_aliases(tree)
+                    file_aliases
+                    if file_aliases is not None
+                    else self._import_aliases(tree, filename=filename)
                 )
 
         # Index by file and module suffix once. A per-caller search across
@@ -178,6 +182,8 @@ class ASTInterproceduralAnalyzer:
                 for lexical, targets in definitions_by_module.get(imported, {}).items():
                     if len(targets) == 1:
                         aliases[f"{imported}.{lexical}"] = targets[0]
+                        if alias != imported:
+                            aliases[f"{alias}.{lexical}"] = targets[0]
                 module, separator, lexical = imported.rpartition(".")
                 targets = (
                     definitions_by_module.get(module, {}).get(lexical, ()) if separator else ()
@@ -187,9 +193,12 @@ class ASTInterproceduralAnalyzer:
             import_aliases[caller] = aliases
             resolved_imports[cache_key] = aliases
 
+        parameters_by_fn = {
+            name: self._parameter_names(built_cfgs[name].ir_graph) for name in functions
+        }
         summaries = {
-            name: ProcedureTaintSummary(name, parameters=self._parameter_names(function))
-            for name, function in functions.items()
+            name: ProcedureTaintSummary(name, parameters=parameters_by_fn[name])
+            for name in functions
         }
         # Precompute caller->callee dependencies once so subsequent rounds only
         # re-analyze callers whose callees' summaries actually changed.
@@ -200,14 +209,9 @@ class ASTInterproceduralAnalyzer:
         summary_short_index: dict[str, tuple[str, ...]] = {
             short: tuple(names) for short, names in by_short.items()
         }
-        for caller_name, fn_node in functions.items():
+        for caller_name in functions:
             aliases = import_aliases.get(caller_name, {})
-            for node in ast.walk(fn_node):
-                if not isinstance(node, ast.Call):
-                    continue
-                raw = self._dotted_name(node.func)
-                if not raw:
-                    continue
+            for raw in self._called_names(built_cfgs[caller_name].ir_graph):
                 head, sep, tail = raw.partition(".")
                 resolved = aliases.get(head, head) + (sep + tail if sep else "")
                 resolved = aliases.get(resolved, resolved)
@@ -217,17 +221,12 @@ class ASTInterproceduralAnalyzer:
                 for target in by_short.get(leaf, ()):
                     callers_by_callee[target].add(caller_name)
 
-        from pyflow.analysis.taint_policy.call_types import ast_receiver_bindings
-        from ..frontend import ASTCFGBuilder
+        from pyflow.analysis.taint_policy.call_types import canonical_receiver_bindings
 
         analyses: dict[str, ASTFunctionAnalysisResult] = {}
         universe = self._taint_kind_universe()
         known_functions_set = frozenset(functions)
-        built_cfgs: dict[str, object] = {}
         resolved_receiver_aliases: dict[str, Mapping[str, str]] = {}
-        parameters_by_fn = {
-            name: self._parameter_names(function) for name, function in functions.items()
-        }
         rounds = 0
         dirty: list[str] = list(functions.keys())
         changed = bool(dirty)
@@ -239,13 +238,16 @@ class ASTInterproceduralAnalyzer:
                 function = functions[name]
                 parameters = parameters_by_fn[name]
                 entry = {parameter: universe for parameter in parameters}
-                built_cfg = built_cfgs.get(name)
-                if built_cfg is None:
-                    built_cfg = ASTCFGBuilder(name).build(function)
-                    built_cfgs[name] = built_cfg
+                built_cfg = built_cfgs[name]
                 resolved_aliases = resolved_receiver_aliases.get(name)
                 if resolved_aliases is None:
-                    resolved_aliases = ast_receiver_bindings(function, import_aliases.get(name, {}))
+                    resolved_aliases = (
+                        dict(import_aliases.get(name, {}))
+                        if built_cfg.ir_graph.lexical.kind == "module"
+                        else canonical_receiver_bindings(
+                            built_cfg.ir_graph, import_aliases.get(name, {})
+                        )
+                    )
                     resolved_receiver_aliases[name] = resolved_aliases
                 analysis = analyze_ast_function(
                     function,
@@ -288,7 +290,7 @@ class ASTInterproceduralAnalyzer:
             )
         ordered_diagnostics = tuple(sorted(diagnostics, key=repr))
         entries, reachable = self._entry_and_reachable_functions(
-            functions,
+            built_cfgs,
             entry_functions,
             filenames=filenames or {},
             entry_point_options=entry_point_options,
@@ -311,20 +313,8 @@ class ASTInterproceduralAnalyzer:
         )
 
     @staticmethod
-    def _import_aliases(tree: ast.AST) -> dict[str, str]:
-        aliases: dict[str, str] = {}
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for imported in node.names:
-                    local = imported.asname or imported.name.split(".", 1)[0]
-                    aliases[local] = imported.name if imported.asname else local
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                for imported in node.names:
-                    if imported.name == "*":
-                        continue
-                    local = imported.asname or imported.name
-                    aliases[local] = f"{node.module}.{imported.name}"
-        return aliases
+    def _import_aliases(tree: ast.AST, *, filename: str | None = None) -> dict[str, str]:
+        return collect_import_aliases(tree, filename)
 
     def _summarize(
         self,
@@ -441,9 +431,13 @@ class ASTInterproceduralAnalyzer:
 
     @staticmethod
     def _normal_exit_state(analysis: ASTFunctionAnalysisResult):
+        if (
+            analysis.normal_exit is not None
+            and analysis.normal_exit in analysis.cfg_result.in_states
+        ):
+            return analysis.cfg_result.in_states[analysis.normal_exit]
         for node, state in analysis.cfg_result.in_states.items():
-            kind = getattr(node, "kind", None)
-            if getattr(kind, "value", None) == "exit":
+            if getattr(node, "block_id", None) == -1:
                 return state
         return None
 
@@ -481,37 +475,34 @@ class ASTInterproceduralAnalyzer:
         return frozenset(kinds or {"untrusted"})
 
     @staticmethod
-    def _parameter_names(
-        function: ast.FunctionDef | ast.AsyncFunctionDef,
-    ) -> tuple[str, ...]:
-        arguments = function.args
-        return tuple(
-            argument.arg
-            for argument in (
-                *arguments.posonlyargs,
-                *arguments.args,
-                *arguments.kwonlyargs,
-                *((arguments.vararg,) if arguments.vararg is not None else ()),
-                *((arguments.kwarg,) if arguments.kwarg is not None else ()),
-            )
-        )
+    def _parameter_names(ir_graph: IRScopeGraph) -> tuple[str, ...]:
+        meta = ir_graph.func_meta
+        if meta is None:
+            return ()
+        return tuple(param.name for param in meta.params)
 
     @staticmethod
-    def _dotted_name(expr: ast.AST) -> str | None:
-        parts: list[str] = []
-        current = expr
-        while isinstance(current, ast.Attribute):
-            parts.append(current.attr)
-            current = current.value
-        if isinstance(current, ast.Name):
-            parts.append(current.id)
-            parts.reverse()
-            return ".".join(parts)
-        return None
+    def _called_names(ir_graph: IRScopeGraph) -> list[str]:
+        names: list[str] = []
+        reg_names: dict[str, str] = {}
+        for blk in ir_graph.blocks:
+            reg_names.clear()
+            for ins in blk.instrs:
+                if isinstance(ins, LoadAttr):
+                    base = (
+                        reg_names.get(ins.base.name, ins.base.name)
+                        if isinstance(ins.base, Reg)
+                        else ""
+                    )
+                    reg_names[ins.target.name] = f"{base}.{ins.attr}" if base else ins.attr
+                elif isinstance(ins, Call):
+                    if isinstance(ins.callee, Reg):
+                        names.append(reg_names.get(ins.callee.name, ins.callee.name))
+        return names
 
     @staticmethod
     def _entry_and_reachable_functions(
-        functions: Mapping[str, ast.FunctionDef | ast.AsyncFunctionDef],
+        built_cfgs: Mapping[str, CanonicalProcedureGraph],
         entries: tuple[str, ...],
         *,
         filenames: Mapping[str, str],
@@ -519,24 +510,17 @@ class ASTInterproceduralAnalyzer:
         import_aliases: Mapping[str, Mapping[str, str]],
     ) -> tuple[frozenset[str], frozenset[str]]:
         by_short: dict[str, list[str]] = {}
-        for name in functions:
+        for name in built_cfgs:
             by_short.setdefault(name.rsplit("::", 1)[-1].rsplit(".", 1)[-1], []).append(name)
-        calls: dict[str, set[str]] = {name: set() for name in functions}
-        for caller, function in functions.items():
-            for node in ast.walk(function):
-                if not isinstance(node, ast.Call):
-                    continue
-                if not isinstance(node.func, (ast.Name, ast.Attribute)):
-                    continue
-                raw = ASTInterproceduralAnalyzer._dotted_name(node.func)
-                if raw is None:
-                    raw = ast.unparse(node.func)
-                aliases = import_aliases.get(caller, {})
+        calls: dict[str, set[str]] = {name: set() for name in built_cfgs}
+        for caller, built_cfg in built_cfgs.items():
+            aliases = import_aliases.get(caller, {})
+            for raw in ASTInterproceduralAnalyzer._called_names(built_cfg.ir_graph):
                 head, separator, tail = raw.partition(".")
                 raw = aliases.get(head, head) + (separator + tail if separator else "")
                 raw = aliases.get(raw, raw)
                 candidates = (
-                    (raw,) if raw in functions else by_short.get(raw.rsplit(".", 1)[-1], ())
+                    (raw,) if raw in built_cfgs else by_short.get(raw.rsplit(".", 1)[-1], ())
                 )
                 if len(candidates) != 1:
                     continue
@@ -546,7 +530,7 @@ class ASTInterproceduralAnalyzer:
         declared = {
             candidate
             for entry in entries
-            for candidate in functions
+            for candidate in built_cfgs
             if candidate == entry or candidate.rsplit("::", 1)[-1].rsplit(".", 1)[-1] == entry
         }
         descriptors = (
@@ -557,7 +541,7 @@ class ASTInterproceduralAnalyzer:
                 callees=frozenset(calls[name]),
                 declared=name in declared,
             )
-            for name in functions
+            for name in built_cfgs
         )
         roots = {
             selected.identity for selected in select_entry_points(descriptors, entry_point_options)

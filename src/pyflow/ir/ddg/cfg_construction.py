@@ -1,9 +1,9 @@
 """Dependences over CFG program points, including back-edges and cleanup paths.
 
-The legacy dataflow graph remains an acyclic value summary. Source-backed DDGs
-use this projection of the CFG instead; source positions are display metadata,
-never execution order. Local definitions kill previous bindings. Heap writes
-are weak updates because a storage identity may summarize aliased objects.
+Source-backed DDGs project CFGs directly onto operation and slot nodes; source
+positions are display metadata, never execution order. Local definitions kill
+previous bindings. Heap writes are weak updates because a storage identity may
+summarize aliased objects.
 """
 
 from collections import defaultdict, deque
@@ -14,7 +14,7 @@ from pyflow.ir.cfg.dump import _ssa_repr
 from pyflow.ir.core import ensure_code_indexed, index_cfg
 from pyflow.ir.core.build_semantics import _definition_references, _explicit_storage
 from pyflow.ir.core.storage import LocalStorage, UnknownStorage
-from pyflow.ir.dataflow import graph as df
+from . import graph as df
 from pyflow.language.python import ast
 from .intrinsics import has_bounded_effects
 

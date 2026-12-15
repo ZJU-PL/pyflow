@@ -8,9 +8,9 @@ import unittest
 
 from pyflow.application.context import CompilerContext
 from pyflow.frontend.extractor import Extractor
+from pyflow.ir.cfg import transform as cfg_transform
 from pyflow.ir.core.source import syntax_source_span
-from pyflow.ir.dataflow import convert
-from pyflow.ir.dataflow import graph as df
+from pyflow.ir.ddg import graph as df
 from pyflow.ir.ddg import (
     construct_ddg,
     DDGConstructor,
@@ -296,8 +296,8 @@ class TestDDGConstructionRegression(unittest.TestCase):
         dataflow = FakeDataflow(entry)
         constructor = DDGConstructor()
 
-        first = constructor.construct_from_dataflow(dataflow)
-        second = constructor.construct_from_dataflow(dataflow)
+        first = constructor.construct_from_graph(dataflow)
+        second = constructor.construct_from_graph(dataflow)
 
         self.assertIsNot(first, second)
         self.assertEqual(first.stats(), second.stats())
@@ -309,7 +309,7 @@ def _lower_ddg(source: str, function: str = "f") -> DataDependenceGraph:
     compiler.extractor = Extractor(compiler, verbose=False)
     program = compiler.extractor.extract_from_source(source, filename="<ddg-test>")
     code = next(code for code in program.liveCode if code.codeName() == function)
-    return construct_ddg(convert.evaluateCode(compiler, code))
+    return construct_ddg(cfg_transform.evaluate(compiler, code))
 
 
 def _memory_edges_by_line(ddg: DataDependenceGraph):
@@ -371,19 +371,44 @@ class TestLoweredMemoryDependencies(unittest.TestCase):
         self.assertLess(large_time, 10.0)
 
 
-class TestSplitOptimize(unittest.TestCase):
-    def test_optimize_clears_removed_output_definition(self):
-        split = df.Split(None)
-        value = df.LocalNode(None, ())
-        output = df.LocalNode(None, ())
-        split.read = value
-        output.defn = split
-        split.modifies = [output]
+class TestCFGDDGMutationRegressions(unittest.TestCase):
+    def test_attribute_and_subscript_modifications(self):
+        source = """def mutate(obj, d, key, val):
+    obj.field = val
+    d[key] = val
+    assert val is not None
+    del d[key]
+    del obj.field
+    del val
+    return d
+"""
+        ddg = _lower_ddg(source, function="mutate")
+        self.assertIsNotNone(ddg)
+        self.assertGreater(len(ddg.nodes), 0)
 
-        split.optimize()
+    def test_slice_mutations(self):
+        source = """def mutate_slices(items, val):
+    items[0:2] = val
+    del items[0:1]
+    return items
+"""
+        ddg = _lower_ddg(source, function="mutate_slices")
+        self.assertIsNotNone(ddg)
+        self.assertGreater(len(ddg.nodes), 0)
 
-        self.assertIsNone(output.defn)
-        self.assertIs(output.canonical(), output)
+    def test_scope_declarations_and_type_alias(self):
+        import sys
+
+        if sys.version_info < (3, 12):
+            self.skipTest("PEP 695 type alias syntax requires Python 3.12")
+        source = """def declarations(x):
+    global g
+    nonlocal n
+    type T = int
+    return x
+"""
+        ddg = _lower_ddg(source, function="declarations")
+        self.assertIsNotNone(ddg)
 
 
 class TestDDGDumpRegression(unittest.TestCase):

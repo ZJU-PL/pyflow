@@ -1,7 +1,7 @@
 """Shared registry of project-wide services and analysis state."""
 
 from contextvars import ContextVar
-from typing import List, Dict, Optional, Tuple, TYPE_CHECKING
+from typing import Any, List, Dict, Optional, Tuple, TYPE_CHECKING
 from pyflow.analysis.alias.kcfa.ir import IRModule, IRScope, IRImport
 
 if TYPE_CHECKING:
@@ -25,6 +25,8 @@ class World:
     class_hierarchy: "ClassHierarchy"
     import_manager: "ImportManager"
     module2ns: Dict[IRModule, "Namespace"]
+    module_depths: Dict[IRModule, int]
+    pipeline: Any
     truncated_imports: List[Tuple[IRModule, IRImport, int]]
     unresolved_imports: List[Tuple[IRModule, IRImport]]
 
@@ -62,6 +64,8 @@ class World:
         self.import_manager = ImportManager()
 
         self.module2ns = {}
+        self.module_depths = {}
+        self.pipeline = None
         self.truncated_imports = []
         self.unresolved_imports = []
 

@@ -1,8 +1,8 @@
 """
 Tests for Program Dependence Graph (PDG) construction and querying.
 
-These tests cover DDG-backed PDG construction and shared semantic facts used
-when raw dataflow IR lowering is unavailable.
+These tests cover DDG-backed PDG construction and shared semantic fallback
+when full DDG construction fails.
 """
 
 import unittest

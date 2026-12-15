@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from typing import List, Optional, Tuple
 
-from pyflow.analysis.alias.kcfa.ir.canonical import (
+from pyflow.ir.canonical import (
     AllocDict,
     AllocSequence,
     AllocSlice,
@@ -28,7 +28,7 @@ from pyflow.analysis.alias.kcfa.ir.canonical import (
     WrapExceptionGroup,
     Yield,
 )
-from pyflow.analysis.alias.kcfa.ir.frame_slots import (
+from pyflow.ir.canonical.frame_slots import (
     CAUGHT_EXCEPT_SENTINEL,
     CAUGHT_EXC_VAR,
     GENERATOR_VAR,

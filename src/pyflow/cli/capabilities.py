@@ -16,6 +16,12 @@ from pyflow.checker.capability import (
     default_capability_registry,
 )
 from pyflow.frontend.entry_discovery import resolve_entry_file
+from pyflow.frontend.resolution import (
+    entry_has_relative_imports,
+    imported_top_level_names,
+    resolve_project_roots,
+)
+from pyflow.frontend.source import read_python_source
 from pyflow.checker.formatters.capability import capability_sarif
 from pyflow.cli.analysis_budget import (
     AnalysisBudgetExceeded,
@@ -38,66 +44,11 @@ def import_depth(value: str) -> int:
 
 def _has_relative_import(path: Path) -> bool:
     """Return True when a file uses package-relative imports."""
-    from pyflow.language.source_compat import parse_python_source
-
     try:
-        with tokenize.open(path) as handle:
-            tree = parse_python_source(handle.read(), filename=str(path))
-    except (OSError, SyntaxError, UnicodeError):
+        source = read_python_source(path)
+    except (OSError, UnicodeError):
         return False
-    return any(isinstance(node, ast.ImportFrom) and node.level > 0 for node in ast.walk(tree))
-
-
-def _project_root_for_file(path: Path) -> Path:
-    """Find the import root for a source file.
-
-    For ``pkg/sub/module.py`` the import root is the parent of ``pkg`` rather
-    than the file's immediate directory.  Otherwise relative imports such as
-    ``from ..sibling import name`` cannot be resolved when the CLI is invoked
-    on a single file inside a package.
-
-    PEP 420 namespace packages have no ``__init__.py``, so the walk above stops
-    too early (``pkg/mod.py`` -> root ``pkg/``, where ``import pkg.util`` cannot
-    resolve) and the analysis silently lost cross-module facts.  When that
-    happens, use the file's absolute imports to pick the shallowest ancestor
-    under which they resolve.
-    """
-    root = path.parent
-    while (root / "__init__.py").is_file():
-        root = root.parent
-    names = _absolute_import_roots(path)
-    if not names:
-        return root
-    best, best_score = root, _resolved_import_count(root, names)
-    candidate = root.parent
-    for _ in range(4):
-        if candidate == candidate.parent:
-            break
-        score = _resolved_import_count(candidate, names)
-        if score > best_score:
-            best, best_score = candidate, score
-        candidate = candidate.parent
-    return best
-
-
-def _absolute_import_roots(path: Path) -> set[str]:
-    """Return top-level names of absolute imports in ``path``."""
-    from pyflow.language.source_compat import parse_python_source
-
-    try:
-        tree = parse_python_source(
-            path.read_text(encoding="utf-8", errors="replace"), filename=str(path)
-        )
-    except (OSError, SyntaxError, UnicodeError):
-        return set()
-    names: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                names.add(alias.name.split(".", 1)[0])
-        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-            names.add(node.module.split(".", 1)[0])
-    return names
+    return entry_has_relative_imports(source, path)
 
 
 def _has_registry_call(path: Path, registry) -> bool:
@@ -219,17 +170,18 @@ def _is_safe_reexport_only(path: Path, registry) -> bool:
     return True
 
 
-def _has_local_absolute_import(path: Path, root: Path) -> bool:
-    """Return True when a file imports a module living under ``root``."""
+def _has_local_import(path: Path, search_roots: tuple[Path, ...]) -> bool:
+    """Return True when a file imports a module living under ``search_roots``."""
+    try:
+        source = read_python_source(path)
+    except (OSError, UnicodeError):
+        return False
+    names = imported_top_level_names(source, path)
     return any(
         (root / name).is_dir() or (root / f"{name}.py").is_file()
-        for name in _absolute_import_roots(path)
+        for root in search_roots
+        for name in names
     )
-
-
-def _resolved_import_count(root: Path, names: set[str]) -> int:
-    """Count imported top-level names that exist as a package or module."""
-    return sum(1 for name in names if (root / name).is_dir() or (root / f"{name}.py").is_file())
 
 
 def add_capabilities_parser(subparsers) -> None:
@@ -371,6 +323,7 @@ def run_capabilities(args) -> int:
     max_seconds = getattr(args, "max_seconds", None)
     if max_seconds is None:
         max_seconds = 60.0 if (target.is_dir() and getattr(args, "recursive", False)) else 120.0
+    project_libs: tuple[Path, ...] = ()
     if target.is_dir():
         if getattr(args, "recursive", False) and getattr(args, "entry", None):
             print(
@@ -421,7 +374,7 @@ def run_capabilities(args) -> int:
     elif target.is_file() and target.suffix == ".py":
         entry = target
         entries = [entry]
-        project_root = _project_root_for_file(target)
+        project_root, project_libs = resolve_project_roots(target)
     else:
         print(f"Error: expected a Python file or project directory: {target}", file=sys.stderr)
         return 2
@@ -472,6 +425,7 @@ def run_capabilities(args) -> int:
                     analyzed = analysis.analyze_project(
                         entry,
                         project_path=project_root,
+                        library_paths=project_libs,
                         import_level=entry_import_level,
                         analyze_all_scopes=entry_scope_audit,
                         max_iterations=entry_max_iterations,
@@ -481,7 +435,7 @@ def run_capabilities(args) -> int:
                         and not fast_unmarked
                         and entry_import_level == 0
                         and not analyzed.findings
-                        and _has_local_absolute_import(entry, project_root)
+                        and _has_local_import(entry, (project_root, *project_libs))
                         and (
                             entry.stat().st_size <= 64 * 1024 or _has_registry_call(entry, registry)
                         )
@@ -491,7 +445,10 @@ def run_capabilities(args) -> int:
                         # once rather than leaving a false-negative report.
                         fallback_depth = -1 if getattr(args, "include_imports", False) else 1
                         analyzed = analysis.analyze_project(
-                            entry, project_path=project_root, import_level=fallback_depth
+                            entry,
+                            project_path=project_root,
+                            library_paths=project_libs,
+                            import_level=fallback_depth,
                         )
                 except (
                     OSError,

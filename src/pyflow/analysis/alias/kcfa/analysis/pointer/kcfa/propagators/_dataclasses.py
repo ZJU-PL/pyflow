@@ -6,7 +6,7 @@ import ast
 import logging
 from typing import Any, Dict, Optional, Set, Tuple, TYPE_CHECKING
 
-from pyflow.analysis.alias.kcfa.ir.canonical import (
+from pyflow.ir.canonical import (
     AssignConst,
     Call as CanonCall,
     ConstOperand,

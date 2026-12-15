@@ -336,9 +336,9 @@ dyn_loaded = h.missing_name
 
 
 def test_fstring_format_spec_lowering_preserves_parts():
-    from pyflow.analysis.alias.kcfa.analysis.transform.lower import lower_module_to_graph
-    from pyflow.analysis.alias.kcfa.analysis.transform.verify import assert_canonical_ir
-    from pyflow.analysis.alias.kcfa.ir.canonical import FormatString, Reg
+    from pyflow.frontend.canonical.lower import lower_module_to_graph
+    from pyflow.frontend.canonical.verify import assert_canonical_ir
+    from pyflow.ir.canonical import FormatString, Reg
 
     module_ast = ast.parse(
         "def fmt(value, width, prec):\n"

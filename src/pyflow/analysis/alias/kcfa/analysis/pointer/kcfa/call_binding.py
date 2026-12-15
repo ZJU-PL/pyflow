@@ -92,16 +92,18 @@ def _constant_name_value(state, source_var, name: str):
     scope_stmt = source_var.scope.stmt
     ast_cache = getattr(state, "_ast_constant_assigns", None)
     scope_graph = (
-        scope_stmt if hasattr(scope_stmt, "blocks") and hasattr(scope_stmt, "lexical") else None
+        state.scope_manager.get_ir(scope_stmt, "canonical_ir")
+        if hasattr(state, "scope_manager") and state.scope_manager is not None
+        else None
     )
-    if scope_graph is None and hasattr(state, "scope_manager") and state.scope_manager is not None:
-        scope_graph = state.scope_manager.get_ir(scope_stmt, "canonical_ir")
+    if scope_graph is None and hasattr(scope_stmt, "blocks") and hasattr(scope_stmt, "lexical"):
+        scope_graph = scope_stmt
     if ast_cache is not None:
         scope_map = ast_cache.get(scope_stmt)
         if scope_map is None:
             scope_map = {}
             if scope_graph is not None:
-                from pyflow.analysis.alias.kcfa.ir.canonical import (
+                from pyflow.ir.canonical import (
                     AssignConst,
                     ConstOperand,
                     Copy,
@@ -127,7 +129,7 @@ def _constant_name_value(state, source_var, name: str):
             ast_cache[scope_stmt] = scope_map
         return scope_map.get(name)
     if scope_graph is not None:
-        from pyflow.analysis.alias.kcfa.ir.canonical import AssignConst, Copy
+        from pyflow.ir.canonical import AssignConst, Copy
 
         const_regs = {}
         for _, ins in scope_graph.iter_instrs():

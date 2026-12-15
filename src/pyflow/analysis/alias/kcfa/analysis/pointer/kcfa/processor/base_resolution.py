@@ -24,7 +24,7 @@ from ..type_ref import TypeRef
 from ..unknown_tracker import UnknownKind
 from ..variable import Variable, VariableKind
 from ..builtin_types import BUILTIN_EXCEPTION_NAMES
-from pyflow.analysis.alias.kcfa.ir.canonical import AllocSequence, ContainerKind
+from pyflow.ir.canonical import AllocSequence, ContainerKind
 from pyflow.analysis.alias.kcfa.ir.ir_statements import IRAssign
 
 if TYPE_CHECKING:

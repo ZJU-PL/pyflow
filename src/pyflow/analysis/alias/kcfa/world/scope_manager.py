@@ -25,18 +25,21 @@ class ModuleGraph:
         self.succ_module_index = {}
         self.succ_module_by_spec = {}
 
+    def ensure_node(self, node: IRModule) -> None:
+        """Register ``node`` in the graph without clearing existing edges."""
+        if node not in self.preds:
+            self.preds[node] = []
+            self.succs[node] = []
+            self.nodes.add(node)
+
     def add_edge(self, src: IRModule, stmt, tgt: IRModule):
         """Record that import ``stmt`` in ``src`` resolves to ``tgt``."""
-        if src not in self.preds:
-            self.preds[src] = []
-            self.succs[src] = []
-            self.nodes.add(src)
-        if tgt not in self.preds:
-            self.preds[tgt] = []
-            self.succs[tgt] = []
-            self.nodes.add(tgt)
-        self.preds[tgt].append(src)
-        self.succs[src].append(tgt)
+        self.ensure_node(src)
+        self.ensure_node(tgt)
+        if src not in self.preds[tgt]:
+            self.preds[tgt].append(src)
+        if tgt not in self.succs[src]:
+            self.succs[src].append(tgt)
         self.succ_module_index[(src, stmt)] = tgt
         spec_key = (
             src,
@@ -48,9 +51,7 @@ class ModuleGraph:
 
     def add_node(self, node: IRModule):
         """Add an isolated module node."""
-        self.nodes.add(node)
-        self.preds[node] = []
-        self.succs[node] = []
+        self.ensure_node(node)
 
     def preds_of(self, node: IRModule):
         return self.preds[node]

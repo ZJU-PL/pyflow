@@ -17,13 +17,15 @@ from __future__ import annotations
 
 import ast
 import operator
+import os
 import sys
 from collections import namedtuple
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 
-from .project_resolution import ProjectContext
+from .project_resolution import ProjectContext, is_within_path
 
 # ---------------------------------------------------------------------------
 # Path information tuple
@@ -50,6 +52,86 @@ def default_typeshed_roots() -> list[Path]:
     """
     root = Path(__file__).resolve().parents[2] / "stubs" / "typeshed"
     return [root] if (root / "stdlib").is_dir() else []
+
+
+def bundled_kcfa_stdlib_root() -> Path:
+    """Return the bundled executable Python stdlib stubs used by k-CFA."""
+    return Path(__file__).resolve().parents[2] / "analysis" / "alias" / "kcfa" / "stubs" / "stdlib"
+
+
+@lru_cache(maxsize=1)
+def _default_stdlib_roots() -> tuple[str, ...]:
+    import os as _os_mod
+
+    roots = [os.path.realpath(os.path.dirname(_os_mod.__file__))]
+    for typeshed_root in default_typeshed_roots():
+        stdlib_stub_dir = typeshed_root / "stdlib"
+        if stdlib_stub_dir.is_dir():
+            roots.append(os.path.realpath(str(stdlib_stub_dir)))
+    kcfa_stubs = bundled_kcfa_stdlib_root()
+    if kcfa_stubs.is_dir():
+        roots.append(os.path.realpath(str(kcfa_stubs)))
+    return tuple(dict.fromkeys(roots))
+
+
+def stdlib_roots(extra_roots: Sequence[str | Path] = ()) -> tuple[str, ...]:
+    """Return canonical roots for interpreter stdlib, typeshed stdlib, and optional stubs."""
+    base = list(_default_stdlib_roots())
+    for root in extra_roots:
+        resolved = os.path.realpath(str(root))
+        if resolved not in base:
+            base.append(resolved)
+    return tuple(base)
+
+
+def is_stdlib_module_name(module_name: str) -> bool:
+    """Return True when ``module_name`` belongs to Python stdlib, builtins, or ``_typeshed``."""
+    if not module_name:
+        return False
+    root = module_name.split(".", 1)[0]
+    if root == "_typeshed":
+        return True
+    if root in getattr(sys, "stdlib_module_names", frozenset()):
+        return True
+    return root in getattr(sys, "builtin_module_names", ())
+
+
+def is_stdlib_path(path: str | Path, *, extra_roots: Sequence[str | Path] = ()) -> bool:
+    """Return True when ``path`` resides in interpreter stdlib or bundled stdlib stubs."""
+    real_path = os.path.realpath(str(path))
+    for root in stdlib_roots(extra_roots):
+        if not is_within_path(real_path, root, real_root=root):
+            continue
+        rel_parts = os.path.relpath(real_path, root).split(os.sep)
+        if any(part in {"site-packages", "dist-packages"} for part in rel_parts):
+            continue
+        return True
+    return False
+
+
+def is_bundled_stub_path(
+    filepath: str | Path,
+    *,
+    stub_roots: Sequence[str | Path] = (),
+) -> bool:
+    """Return True when ``filepath`` resides inside any configured bundled stub root."""
+    if not filepath:
+        return False
+    if os.path.basename(str(filepath)).startswith("__builtin__."):
+        return True
+    try:
+        resolved = Path(filepath).resolve()
+    except OSError:
+        return False
+    roots = list(stub_roots) if stub_roots else [bundled_kcfa_stdlib_root()]
+    for root in roots:
+        try:
+            resolved_root = Path(root).resolve()
+        except OSError:
+            continue
+        if resolved == resolved_root or resolved_root in resolved.parents:
+            return True
+    return False
 
 
 # ---------------------------------------------------------------------------

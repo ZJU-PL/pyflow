@@ -16,10 +16,19 @@ The Frontend module (`src/pyflow/frontend/`) bridges Python source code and PyFl
 - **Object Management**: Managing Python objects and representations
 - **Intrinsic Models**: Providing IR models for built-in interpreter operations
 
-The implementation is grouped by responsibility:
+The implementation is grouped into two intentional lowering stacks plus shared
+module/dependency resolution:
 
-- ``pyflow.frontend.conversion`` converts source AST into PyFlow IR.
-- ``pyflow.frontend.resolution`` coordinates dependency and hierarchy resolution.
+- ``pyflow.frontend.canonical`` lowers CPython ASTs lazily into
+  :class:`~pyflow.ir.canonical.IRScopeGraph` SSA graphs for k-CFA pointer
+  analysis, constraint call graphs, capability checks, and AST-dataflow taint.
+- ``pyflow.frontend.extractor`` and ``pyflow.frontend.conversion`` lower
+  Python sources into compiler AST ``Code`` objects and ``IRCatalog`` entries
+  (with parsed-once ``SourceModuleMetadata``) for ``cfg``/``ddg``/``pdg``/``cpg``,
+  ``ifds``, and optimization passes.
+- ``pyflow.frontend.resolution`` and ``pyflow.language.modules`` coordinate
+  project discovery, import/dependency resolution, class hierarchies, and
+  type stubs.
 - ``pyflow.frontend.runtime`` manages object representations and intrinsic models.
 - ``pyflow.frontend.interface_builder`` discovers analysis entry points from paths.
 

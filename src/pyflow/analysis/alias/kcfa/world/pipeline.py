@@ -46,6 +46,12 @@ class Pipeline:
         self.analysis_manager.build(self.config.get_analysis_list())
         self.analysis_manager.set_time_count(self.config.time_count)
         self.world.analysis_manager = self.analysis_manager
+        self.world.pipeline = self
+        self._lowered_modules = set()
+        self._scheduled_modules = set()
+        self._scheduled_by_name = {}
+        self._truncated_recorded = set()
+        self._unresolved_recorded = set()
         self.build_scope_graph(self.config.filename)
 
     def get_world(self):
@@ -56,79 +62,177 @@ class Pipeline:
         """Run the prerequisite single-pass lowering once for ``module``."""
         self.analysis_manager.analysis("lower", module)
 
+    def _record_truncated(self, mod: IRModule, stmt, depth: int) -> None:
+        key = (mod, stmt)
+        if key not in self._truncated_recorded:
+            self._truncated_recorded.add(key)
+            World().truncated_imports.append((mod, stmt, depth))
+
+    def _record_unresolved(self, mod: IRModule, stmt) -> None:
+        key = (mod, stmt)
+        if key not in self._unresolved_recorded:
+            self._unresolved_recorded.add(key)
+            World().unresolved_imports.append((mod, stmt))
+
+    def _lookup_existing_module(self, mod_ns_name: str, mod_path: str) -> IRModule | None:
+        world = World()
+        candidate = (
+            self._scheduled_by_name.get(mod_ns_name)
+            or world.scope_manager.file2mod.get(mod_path)
+            or world.scope_manager.get_module(mod_ns_name)
+        )
+        return candidate if isinstance(candidate, IRModule) else None
+
+    def _expand_queue(self, g: ModuleGraph, q: deque, *, top_level_only: bool) -> None:
+        world = World()
+        import_ir_key = "top_level_imports" if top_level_only else "imports"
+        while q:
+            ns, mod, level = q.popleft()
+            module_name = mod.get_qualname()
+            if module_name in self._lowered_modules:
+                continue
+            self._lowered_modules.add(module_name)
+            self._scheduled_by_name.setdefault(module_name, mod)
+            world.module2ns.setdefault(mod, ns)
+            world.module_depths.setdefault(mod, level)
+
+            self._lower_module(mod)
+            imports = world.scope_manager.get_ir(mod, import_ir_key)
+            if imports is None:
+                imports = world.scope_manager.get_ir(mod, "imports") or ()
+            in_stub_mod = world.namespace_manager.is_bundled_stub_path(mod.get_filename())
+
+            for stmt in imports:
+                get_import = world.namespace_manager.get_import(ns, stmt)
+                if get_import is None:
+                    if self._is_project_internal_import(stmt, mod):
+                        self._record_unresolved(mod, stmt)
+                    continue
+                mod_ns, mod_path = get_import
+                mod_ns_name = mod_ns.to_str()
+                target_is_stub = world.namespace_manager.is_bundled_stub_path(mod_path)
+                within_depth = (
+                    self.config.import_level < 0
+                    or level < self.config.import_level
+                    or (self.config.import_level != 0 and in_stub_mod and target_is_stub)
+                )
+                existing_mod = self._lookup_existing_module(mod_ns_name, mod_path)
+                if not within_depth and existing_mod is None:
+                    self._record_truncated(mod, stmt, level + 1)
+                    continue
+                new_mod = existing_mod
+                if new_mod is None:
+                    try:
+                        new_mod = world.scope_manager.add_module(mod_ns, mod_path)
+                    except (SyntaxError, UnicodeDecodeError, OSError):
+                        if self._is_project_internal_import(stmt, mod):
+                            self._record_unresolved(mod, stmt)
+                        continue
+                if new_mod is None:
+                    continue
+                world.module2ns.setdefault(new_mod, mod_ns)
+                world.module_depths.setdefault(new_mod, level + 1)
+                g.add_edge(mod, stmt, new_mod)
+                new_name = new_mod.get_qualname()
+                self._scheduled_by_name.setdefault(new_name, new_mod)
+                if (
+                    new_name not in self._lowered_modules
+                    and new_name not in self._scheduled_modules
+                ):
+                    self._scheduled_modules.add(new_name)
+                    q.append((mod_ns, new_mod, level + 1))
+                world.import_manager.set_import(mod, stmt, new_mod)
+
+    def resolve_static_import(self, caller_mod: IRModule, stmt) -> IRModule | None:
+        """Resolve and lower a static import on demand in lazy mode."""
+        world = World()
+        g = world.scope_manager.get_module_graph()
+        existing = g.get_succ_module(caller_mod, stmt)
+        if existing is not None and world.scope_manager.check_analysis_done(
+            existing, "canonical_ir"
+        ):
+            return existing
+        if not self.config.lazy_ir_construction or self.config.import_level == 0:
+            return None
+        caller_ns = world.module2ns.get(caller_mod)
+        if caller_ns is None:
+            caller_ns = world.namespace_manager.get_module(caller_mod.get_filename())
+            world.module2ns[caller_mod] = caller_ns
+        resolved = world.namespace_manager.get_import(caller_ns, stmt)
+        if resolved is None:
+            if self._is_project_internal_import(stmt, caller_mod):
+                self._record_unresolved(caller_mod, stmt)
+            return None
+        mod_ns, mod_path = resolved
+        mod_ns_name = mod_ns.to_str()
+        caller_depth = world.module_depths.get(caller_mod, 0)
+        in_stub_mod = world.namespace_manager.is_bundled_stub_path(caller_mod.get_filename())
+        target_is_stub = world.namespace_manager.is_bundled_stub_path(mod_path)
+        within_depth = (
+            self.config.import_level < 0
+            or caller_depth < self.config.import_level
+            or (self.config.import_level != 0 and in_stub_mod and target_is_stub)
+        )
+        existing_mod = self._lookup_existing_module(mod_ns_name, mod_path)
+        if not within_depth and existing_mod is None:
+            self._record_truncated(caller_mod, stmt, caller_depth + 1)
+            return None
+        new_mod = existing_mod
+        if new_mod is None:
+            try:
+                new_mod = world.scope_manager.add_module(mod_ns, mod_path)
+            except (SyntaxError, UnicodeDecodeError, OSError):
+                if self._is_project_internal_import(stmt, caller_mod):
+                    self._record_unresolved(caller_mod, stmt)
+                return None
+        if new_mod is None:
+            return None
+        target_depth = world.module_depths.setdefault(new_mod, caller_depth + 1)
+        world.module2ns.setdefault(new_mod, mod_ns)
+        g.add_edge(caller_mod, stmt, new_mod)
+        world.import_manager.set_import(caller_mod, stmt, new_mod)
+        new_name = new_mod.get_qualname()
+        self._scheduled_by_name.setdefault(new_name, new_mod)
+        expand_q: deque = deque()
+        if new_name not in self._lowered_modules:
+            if new_name not in self._scheduled_modules:
+                self._scheduled_modules.add(new_name)
+            expand_q.append((mod_ns, new_mod, target_depth))
+        if expand_q:
+            self._expand_queue(g, expand_q, top_level_only=True)
+        return new_mod
+
     def build_scope_graph(self, entry_path: str):
         """Discover modules and run prerequisite lowering passes.
 
-        Lazy mode lowers only the entry module. Otherwise imports are followed
-        transitively up to the configured import depth.
+        Lazy mode lowers only the entry module and resolves reachable imports
+        on demand. Otherwise imports are followed transitively up to the
+        configured import depth.
         """
-        entry_ns = World().namespace_manager.set_entry_module(entry_path, self.config.project_path)
-        entry_mod = World().scope_manager.add_module(entry_ns, entry_path)
-        World().entry_module = entry_mod
-        q = deque([(entry_ns, entry_mod, 0)])
+        world = World()
+        entry_ns = world.namespace_manager.set_entry_module(entry_path, self.config.project_path)
+        entry_mod = world.scope_manager.add_module(entry_ns, entry_path)
+        world.entry_module = entry_mod
+        world.module2ns[entry_mod] = entry_ns
+        world.module_depths[entry_mod] = 0
         g = ModuleGraph()
-        g.add_node(entry_mod)
-        lowered_modules = set()
-        scheduled_modules = {entry_mod.get_qualname()}
+        g.ensure_node(entry_mod)
+        entry_name = entry_mod.get_qualname()
+        self._scheduled_modules.add(entry_name)
+        self._scheduled_by_name[entry_name] = entry_mod
+        q = deque([(entry_ns, entry_mod, 0)])
 
-        # Lazy IR construction: only process entry module, skip imports
         if self.config.lazy_ir_construction:
-            # Only process the entry module
-            _, mod, _ = q.pop()
-            lowered_modules.add(mod.get_qualname())
-            # Run transformations only on entry module
-            self._lower_module(mod)
-            # Preserve skipped imports as native summaries without resolving
-            # or parsing their source modules.
-            imports = World().scope_manager.get_ir(mod, "imports")
-            for stmt in imports:
-                World().truncated_imports.append((mod, stmt, 1))
-
-        else:
-            # Original behavior: process all imports transitively
-            while q:
-                ns, mod, level = q.popleft()
-
-                module_name = mod.get_qualname()
-                if module_name in lowered_modules:
-                    continue
-                lowered_modules.add(module_name)
-
-                # Preprocess module
-                self._lower_module(mod)
-                # self.analysis_manager.analysis("ssa", mod)
-                imports = World().scope_manager.get_ir(mod, "imports")
-
-                should_traverse = self.config.import_level < 0 or level < self.config.import_level
-                if not should_traverse:
-                    World().truncated_imports.extend((mod, stmt, level + 1) for stmt in imports)
-                    continue
-
+            self._lowered_modules.add(entry_name)
+            self._lower_module(entry_mod)
+            world.scope_manager.set_module_graph(g)
+            if self.config.import_level == 0:
+                imports = world.scope_manager.get_ir(entry_mod, "imports") or ()
                 for stmt in imports:
-                    get_import = World().namespace_manager.get_import(ns, stmt)
-                    if get_import is not None:
-                        mod_ns, mod_path = get_import
-
-                        try:
-                            new_mod = World().scope_manager.add_module(mod_ns, mod_path)
-                        except (SyntaxError, UnicodeError, OSError):
-                            if self._is_project_internal_import(stmt):
-                                World().unresolved_imports.append((mod, stmt))
-                            continue
-                        if new_mod is None:
-                            continue
-
-                        g.add_edge(mod, stmt, new_mod)
-                        new_name = new_mod.get_qualname()
-                        if new_name not in lowered_modules and new_name not in scheduled_modules:
-                            scheduled_modules.add(new_name)
-                            q.append((mod_ns, new_mod, level + 1))
-                        World().import_manager.set_import(mod, stmt, new_mod)
-                    elif self._is_project_internal_import(stmt, mod):
-                        # A relative or project-local import that does not
-                        # resolve is a real gap, not an external dependency.
-                        World().unresolved_imports.append((mod, stmt))
-        World().scope_manager.set_module_graph(g)
+                    self._record_truncated(entry_mod, stmt, 1)
+        else:
+            self._expand_queue(g, q, top_level_only=False)
+            world.scope_manager.set_module_graph(g)
 
     _NATIVE_MODULE_SUFFIXES = (
         ".so",

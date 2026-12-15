@@ -2,7 +2,7 @@ from typing import Dict, Set, List, Optional, Tuple, Any, Union, DefaultDict
 import ast
 from collections import deque, defaultdict
 
-from pyflow.analysis.alias.kcfa.ir.canonical import (
+from pyflow.ir.canonical import (
     Branch as CanonicalBranch,
     IRScopeGraph,
     Jump as CanonicalJump,

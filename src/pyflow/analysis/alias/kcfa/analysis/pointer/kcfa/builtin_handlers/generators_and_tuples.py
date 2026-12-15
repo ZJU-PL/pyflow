@@ -40,7 +40,7 @@ from ..processor.calls.frame_channels import (
 )
 from ..stable_key import stable_token
 from ..variable import Variable, VariableKind
-from pyflow.analysis.alias.kcfa.ir.canonical import AllocSequence, ConstOperand, ContainerKind
+from pyflow.ir.canonical import AllocSequence, ConstOperand, ContainerKind
 from pyflow.analysis.alias.kcfa.ir.ir_statements import IRCall
 
 if TYPE_CHECKING:

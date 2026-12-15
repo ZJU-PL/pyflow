@@ -2,13 +2,8 @@
 
 from __future__ import annotations
 
-from pyflow.frontend.source import read_python_source
-
 from typing import Any, Dict
 import json
-import ast
-from functools import lru_cache
-from pathlib import Path
 from pyflow.checker.common.reporting import code_name, result_status, statistics_to_dict
 from pyflow.util.cwe import default_cwe_for_rule_id, default_cwe_suggestion, normalize_cwe
 
@@ -97,40 +92,24 @@ def normalized_taint_findings(result) -> tuple[AnalysisFinding, ...]:
     return tuple(sorted(findings, key=_finding_key))
 
 
-@lru_cache(maxsize=256)
-def _source_scopes(path: str, modified: int):
-    from pyflow.language.source_compat import parse_python_source
-
-    tree = parse_python_source(read_python_source(path), filename=path)
-    scopes = []
-
-    def visit(node, parents=()):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            parents = (*parents, node.name)
-            if not isinstance(node, ast.ClassDef):
-                scopes.append((node.lineno, node.end_lineno, ".".join(parents)))
-        for child in ast.iter_child_nodes(node):
-            visit(child, parents)
-
-    visit(tree)
-    return scopes
-
-
 def _source_procedure(adapter, node):
     """Use the source owner after helper bodies have been inlined into a module."""
     name = _procedure_name(node)
     span = source_span_for_node(adapter, node)
     if span is None:
         return name
-    try:
-        candidates = [
-            (end - start, qualified)
-            for start, end, qualified in _source_scopes(span.uri, Path(span.uri).stat().st_mtime_ns)
-            if start <= span.start_line <= end
-        ]
-    except (OSError, ValueError, SyntaxError, UnicodeError):
+    catalog_map = getattr(adapter, "catalog_by_procedure", None)
+    catalog = catalog_map.get(getattr(node, "procedure", None)) if catalog_map else None
+    metadata = catalog.source_metadata_for(span.uri) if catalog is not None else None
+    if metadata is None:
+        from pyflow.ir.core.source_metadata import load_source_metadata
+
+        metadata = load_source_metadata(span.uri)
+        if metadata is not None and catalog is not None:
+            catalog.register_source_metadata(metadata)
+    if metadata is None:
         return name
-    return min(candidates)[1] if candidates else name
+    return metadata.enclosing_scope(span.start_line) or name
 
 
 def taint_finding_key(finding):

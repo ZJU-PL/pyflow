@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 from dataclasses import replace
 from functools import lru_cache
 from pathlib import Path
@@ -29,7 +28,7 @@ from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.events import (
 from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.heap_model import (
     FieldKind,
 )
-from pyflow.analysis.alias.kcfa.ir.canonical import (
+from pyflow.ir.canonical import (
     AllocDict,
     AllocSequence,
     ContainerKind,
@@ -732,7 +731,7 @@ class DefensiveCapabilityAnalysis:
         return None
 
     @staticmethod
-    def _is_named_container_site(obj, name: str, canonical_type: type, ast_type: type) -> bool:
+    def _is_named_container_site(obj, name: str, canonical_type: type) -> bool:
         stmt = getattr(getattr(obj, "alloc_site", None), "stmt", None)
         if isinstance(stmt, canonical_type):
             target = getattr(stmt, "target", None)
@@ -740,24 +739,22 @@ class DefensiveCapabilityAnalysis:
                 if canonical_type is AllocSequence:
                     return stmt.kind == ContainerKind.LIST
                 return True
-        target = getattr(stmt, "lval", None)
-        value = getattr(stmt, "rval", None)
-        return isinstance(target, ast.Name) and target.id == name and isinstance(value, ast_type)
+        return False
 
     @classmethod
     def _is_environ_dict(cls, obj) -> bool:
         """Recognise the private dictionary binding used by the bundled os stub."""
-        return cls._is_named_container_site(obj, "_pyflow_os_environ", AllocDict, ast.Dict)
+        return cls._is_named_container_site(obj, "_pyflow_os_environ", AllocDict)
 
     @classmethod
     def _is_argv_list(cls, obj) -> bool:
         """Recognise the private argv list binding used by the bundled sys stub."""
-        return cls._is_named_container_site(obj, "_pyflow_sys_argv", AllocSequence, ast.List)
+        return cls._is_named_container_site(obj, "_pyflow_sys_argv", AllocSequence)
 
     @classmethod
     def _is_sys_path_list(cls, obj) -> bool:
         """Recognise the private path list binding used by the bundled sys stub."""
-        return cls._is_named_container_site(obj, "_pyflow_sys_path", AllocSequence, ast.List)
+        return cls._is_named_container_site(obj, "_pyflow_sys_path", AllocSequence)
 
     def _event_operation_path(
         self,

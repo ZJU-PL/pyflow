@@ -467,43 +467,24 @@ class _GraphAssemblyMixin:
         import_cache: Dict[str, tuple[set[str], set[str]]] = {}
         class_bases: Dict[str, tuple[str, ...]] = {}
         path_by_function: Dict[str, str] = {}
+        from pyflow.ir.core.source_metadata import load_source_metadata
+
         for function_name, function_pdg in self._pdgs.items():
             span = syntax_source_span(function_pdg.cfg.code)
             path = str(span.path) if span is not None and span.path else ""
             path_by_function[function_name] = path
             if not path or path in import_cache:
                 continue
-            try:
-                import ast as _ast
-                from pyflow.language.source_compat import parse_python_source
-
-                with open(path, "r", encoding="utf-8", errors="replace") as source_file:
-                    module_ast = parse_python_source(source_file.read(), filename=path)
-            except (OSError, SyntaxError, ValueError):
+            metadata = self._source_metadata_for(path, function_pdg.cfg.code)
+            if metadata is None:
+                metadata = load_source_metadata(path)
+                if metadata is not None:
+                    self.register_source_metadata(metadata)
+            if metadata is None:
                 import_cache[path] = (set(), set())
                 continue
-            imported_modules: set[str] = set()
-            imported_names: set[str] = set()
-            for statement in module_ast.body:
-                if isinstance(statement, _ast.Import):
-                    for alias in statement.names:
-                        imported_modules.add(alias.asname or alias.name.split(".")[0])
-                elif isinstance(statement, _ast.ImportFrom):
-                    if statement.module:
-                        imported_modules.add(statement.module)
-                    imported_names.update(
-                        alias.asname or alias.name for alias in statement.names if alias.name != "*"
-                    )
-            import_cache[path] = (imported_modules, imported_names)
-            for class_node in (n for n in _ast.walk(module_ast) if isinstance(n, _ast.ClassDef)):
-                class_bases[class_node.name] = tuple(
-                    (
-                        base.id
-                        if isinstance(base, _ast.Name)
-                        else base.attr if isinstance(base, _ast.Attribute) else ""
-                    )
-                    for base in class_node.bases
-                )
+            import_cache[path] = (set(metadata.imported_modules), set(metadata.imported_names))
+            class_bases.update(metadata.class_bases)
 
         # In-memory/source-string CPGs have no readable source path. Recover
         # class inheritance from the module PDG's already-converted AST too.

@@ -14,7 +14,7 @@ from dataclasses import replace
 import logging
 from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Set, Tuple, TYPE_CHECKING
 
-from pyflow.analysis.alias.kcfa.ir.canonical import (
+from pyflow.ir.canonical import (
     Await as CanonicalAwait,
     IRScopeGraph,
     Raise as CanonicalRaise,
@@ -185,6 +185,12 @@ def compute_closed_function_summary(
         return unclosed
 
     if isinstance(func_ir, IRScopeGraph):
+        if func_ir.deferred and scope_manager is not None:
+            resolved_ir = scope_manager.get_ir(func_ir, "canonical_ir")
+            if isinstance(resolved_ir, IRScopeGraph) and not resolved_ir.deferred:
+                func_ir = resolved_ir
+            else:
+                return unclosed
         if func_ir.subscopes or func_ir.is_generator:
             return unclosed
         for blk in func_ir.blocks:

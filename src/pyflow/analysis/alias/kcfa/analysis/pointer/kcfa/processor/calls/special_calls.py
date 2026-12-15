@@ -6,7 +6,7 @@ import logging
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, TYPE_CHECKING
 
-from pyflow.analysis.alias.kcfa.ir.canonical import IRScopeGraph
+from pyflow.ir.canonical import IRScopeGraph
 from pyflow.analysis.alias.kcfa.ir.ir_statements import IRFunc
 
 from .frame_channels import AWAIT_RESULT_FIELD, is_suspendable_object

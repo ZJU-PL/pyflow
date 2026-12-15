@@ -1,25 +1,115 @@
-"""
-Data Dependence Graph (DDG) data structures.
+"""Data Dependence Graph (DDG) data structures.
 
 This module defines the core data structures for representing Data Dependence
-Graphs. The DDG is built from dataflow IR graphs and represents data dependencies
-between operations.
-
-**Node Types:**
-- **Op nodes**: Represent operations from dataflow IR (e.g., GenericOp, Merge, Split)
-- **Slot nodes**: Represent storage locations (e.g., LocalNode, FieldNode)
-
-**Edge Types:**
-- **def-use**: Operation defines a slot, another operation uses it
-- **memory**: Memory dependencies (RAW, WAR, and WAW hazards)
-
-**Graph Structure:**
-The DDG maintains bidirectional edges (edges_in, edges_out) for efficient
-traversal in both directions. Nodes are indexed by their dataflow IR counterparts
-for efficient lookup.
+Graphs (``DDGNode``, ``DDGEdge``, ``DataDependenceGraph``) along with the
+lightweight IR operation/slot descriptors used when projecting CFGs and
+explicit slot graphs into DDGs.
 """
 
 from typing import Any, Dict, List, Set
+
+
+class OpNode:
+    """Base descriptor for an operation node wrapped by a ``DDGNode``."""
+
+    __slots__ = ()
+
+    def __init__(self, _hyperblock: Any = None):
+        pass
+
+    def forward(self):
+        return ()
+
+    def reverse(self):
+        return ()
+
+
+class Entry(OpNode):
+    """Function entry operation anchor."""
+
+    __slots__ = ()
+
+    def __init__(self, _hyperblock: Any = None):
+        pass
+
+    def __repr__(self) -> str:
+        return "entry()"
+
+
+class Exit(OpNode):
+    """Function exit operation anchor."""
+
+    __slots__ = ()
+
+    def __init__(self, _hyperblock: Any = None):
+        pass
+
+    def __repr__(self) -> str:
+        return "exit()"
+
+
+class GenericOp(OpNode):
+    """Operation node wrapping an underlying AST/CFG operation."""
+
+    __slots__ = ("op",)
+
+    def __init__(self, _hyperblock: Any = None, op: Any = None):
+        self.op = op if op is not None else _hyperblock
+
+    def __repr__(self) -> str:
+        return f"op({self.op!r})"
+
+
+class SlotNode:
+    """Base descriptor for a storage slot wrapped by a ``DDGNode``."""
+
+    __slots__ = ()
+
+    def __init__(self, _hyperblock: Any = None):
+        pass
+
+    def forward(self):
+        return ()
+
+    def reverse(self):
+        return ()
+
+
+class ExistingNode(SlotNode):
+    """Slot node for pre-existing constant or external objects."""
+
+    __slots__ = ("name", "ref")
+
+    def __init__(self, name: Any, ref: Any = None):
+        self.name = name
+        self.ref = ref
+
+    def __repr__(self) -> str:
+        return f"exist({self.name!r})"
+
+
+class LocalNode(SlotNode):
+    """Slot node representing one or more local symbol occurrences."""
+
+    __slots__ = ("names",)
+
+    def __init__(self, _hyperblock: Any = None, names: Any = ()):
+        self.names = names
+
+    def __repr__(self) -> str:
+        return "lcl(" + ", ".join(repr(name) for name in self.names) + ")"
+
+
+class FieldNode(SlotNode):
+    """Slot node representing an abstract heap/attribute/subscript storage key."""
+
+    __slots__ = ("name",)
+
+    def __init__(self, _hyperblock: Any = None, name: Any = None):
+        self.name = name
+
+    def __repr__(self) -> str:
+        return f"field({self.name!r})"
 
 
 class DDGEdge(object):
@@ -91,12 +181,12 @@ class DDGNode(object):
     """
     Represents a node in the Data Dependence Graph.
 
-    A DDG node wraps a dataflow IR node (either an OpNode or SlotNode) and
+    A DDG node wraps a DDG IR descriptor (either an OpNode or SlotNode) and
     tracks its data dependencies through incoming and outgoing edges.
 
     **Node Categories:**
-    - "op": Operation node (wraps dataflow IR OpNode)
-    - "slot": Slot node (wraps dataflow IR SlotNode)
+    - "op": Operation node (wraps OpNode)
+    - "slot": Slot node (wraps SlotNode)
     - "phi": Phi node (for SSA form, not currently used)
 
     **Dependency Tracking:**
@@ -109,7 +199,7 @@ class DDGNode(object):
 
     Attributes:
         node_id: Unique identifier for this DDG node
-        ir_node: The underlying dataflow IR node (OpNode or SlotNode)
+        ir_node: The underlying OpNode or SlotNode descriptor
         category: Node category ("op", "slot", "phi")
         edges_in: Set of incoming edges (dependencies)
         edges_out: Set of outgoing edges (dependents)
@@ -136,12 +226,12 @@ class DDGNode(object):
 
         Args:
             node_id: Unique identifier
-            ir_node: The underlying dataflow IR node
+            ir_node: The underlying OpNode or SlotNode descriptor
             category: Node category ("op", "slot", or "phi")
         """
         self.node_id = node_id
         self.semantic_id = semantic_id
-        self.ir_node = ir_node  # dataflow IR.OpNode, SlotNode, or SSA Phi/Local
+        self.ir_node = ir_node  # OpNode, SlotNode, or SSA Phi/Local
         self.category = category  # "op", "slot", "phi"
         self.edges_in: Set[DDGEdge] = set()
         self.edges_out: Set[DDGEdge] = set()
@@ -184,13 +274,13 @@ class DataDependenceGraph(object):
     Main Data Dependence Graph class.
 
     This class represents a complete Data Dependence Graph constructed from
-    a dataflow IR graph. It maintains mappings from dataflow IR nodes to DDG nodes
-    and provides methods to query and manipulate the graph.
+    a CFG or explicit op/slot graph. It maintains mappings from IR descriptors
+    to DDG nodes and provides methods to query and manipulate the graph.
 
     **Node Management:**
     The graph maintains separate mappings for operation nodes and slot nodes,
-    allowing efficient lookup by dataflow IR node. Nodes are created on-demand
-    and cached to ensure each dataflow IR node has a unique DDG node.
+    allowing efficient lookup by descriptor. Nodes are created on-demand
+    and cached to ensure each descriptor has a unique DDG node.
 
     **Edge Management:**
     Provides convenience methods for adding common edge types:
@@ -203,8 +293,8 @@ class DataDependenceGraph(object):
     Attributes:
         nodes: List of all DDG nodes
         _id: Counter for generating unique node IDs
-        op_node_map: Mapping from dataflow IR OpNode to DDGNode
-        slot_node_map: Mapping from dataflow IR SlotNode to DDGNode
+        op_node_map: Mapping from OpNode descriptor to DDGNode
+        slot_node_map: Mapping from SlotNode descriptor to DDGNode
     """
 
     __slots__ = (
@@ -272,13 +362,13 @@ class DataDependenceGraph(object):
 
     def get_or_create_op_node(self, ir_op: Any) -> DDGNode:
         """
-        Get or create a DDG node for a dataflow IR operation.
+        Get or create a DDG node for an operation descriptor.
 
         If a node already exists for this operation, returns it.
         Otherwise, creates a new node and caches it.
 
         Args:
-            ir_op: DataflowIR OpNode
+            ir_op: OpNode descriptor
 
         Returns:
             DDGNode for the operation
@@ -297,13 +387,13 @@ class DataDependenceGraph(object):
 
     def get_or_create_slot_node(self, ir_slot: Any) -> DDGNode:
         """
-        Get or create a DDG node for a dataflow IR slot.
+        Get or create a DDG node for a slot descriptor.
 
         If a node already exists for this slot, returns it.
         Otherwise, creates a new node and caches it.
 
         Args:
-            ir_slot: DataflowIR SlotNode
+            ir_slot: SlotNode descriptor
 
         Returns:
             DDGNode for the slot

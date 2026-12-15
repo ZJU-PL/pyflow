@@ -18,16 +18,16 @@ from pyflow.analysis.alias.kcfa.analysis.dataflow import (
     ReachingDefinitionAnalysis,
 )
 from pyflow.analysis.alias.kcfa.analysis.dataflow.solver import WorklistSolver
-from pyflow.analysis.alias.kcfa.analysis.transform.lower import (
+from pyflow.frontend.canonical.lower import (
     lower_module_to_graph,
     lower_statements_to_graph,
 )
-from pyflow.analysis.alias.kcfa.analysis.transform.scope_binder import bind_module_scopes
-from pyflow.analysis.alias.kcfa.analysis.transform.verify import (
+from pyflow.frontend.canonical.scope_binder import bind_module_scopes
+from pyflow.frontend.canonical.verify import (
     assert_canonical_ir,
     verify_canonical_ir,
 )
-from pyflow.analysis.alias.kcfa.ir.canonical import (
+from pyflow.ir.canonical import (
     Branch,
     Call,
     ExceptionEdge,
@@ -355,7 +355,7 @@ def test_ai_and_dataflow_operate_directly_on_canonical_scope_graph() -> None:
 
 
 def test_pipeline_populates_canonical_ir_in_scope_manager(tmp_path) -> None:
-    from pyflow.analysis.alias.kcfa.ir.canonical import ImportModule
+    from pyflow.ir.canonical import ImportModule
 
     entry = tmp_path / "mod.py"
     entry.write_text(
@@ -386,3 +386,74 @@ def test_pipeline_populates_canonical_ir_in_scope_manager(tmp_path) -> None:
     assert isinstance(imports[0], ImportModule) and imports[0].name == "os"
     for retired in ("three address form", "ir", "block cfg", "cfg", "closure"):
         assert pipeline.world.scope_manager.get_ir(mod, retired) is None
+
+
+def test_lazy_per_function_lowering_defers_uncalled_scopes_until_demanded(tmp_path) -> None:
+    import ast
+    from pyflow.analysis.alias.kcfa.bridge import PointerAnalysis
+    from pyflow.frontend.canonical.lower import (
+        lower_function_to_graph,
+        prepare_module_lowering,
+    )
+
+    source = (
+        "GLOBAL_VAL = 1\n"
+        "def called_fn(x):\n"
+        "    if x:\n"
+        "        return x\n"
+        "    return GLOBAL_VAL\n"
+        "\n"
+        "def uncalled_fn(y):\n"
+        "    fns = [lambda z: item for item in y]\n"
+        "    return fns\n"
+        "\n"
+        "out = called_fn(42)\n"
+    )
+    tree = ast.parse(source)
+    session = prepare_module_lowering(
+        tree,
+        qualname="demo",
+        filename="demo.py",
+        lazy_functions=True,
+    )
+    assert_canonical_ir(session.module_graph, recursive=True)
+    called_stub = next(s for s in session.module_graph.subscopes if s.name == "called_fn")
+    uncalled_stub = next(s for s in session.module_graph.subscopes if s.name == "uncalled_fn")
+    assert called_stub.deferred is True and called_stub.blocks == ()
+    assert uncalled_stub.deferred is True and uncalled_stub.blocks == ()
+    assert set(session.pending_qualnames()) == {"demo.called_fn", "demo.uncalled_fn"}
+
+    materialized_uncalled = session.materialize("demo.uncalled_fn")
+    assert materialized_uncalled is not None and not materialized_uncalled.deferred
+    assert materialized_uncalled.blocks
+    assert_canonical_ir(materialized_uncalled, recursive=True)
+    assert any(
+        sub.deferred is True and sub.name == "<lambda>" for sub in materialized_uncalled.subscopes
+    )
+    lam_q = next(sub.qualname for sub in materialized_uncalled.subscopes if sub.name == "<lambda>")
+    lam_mat = session.materialize(lam_q)
+    assert lam_mat is not None and not lam_mat.deferred
+    assert_canonical_ir(lam_mat, recursive=True)
+
+    fn_node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "called_fn")
+    single = lower_function_to_graph(
+        fn_node,
+        qualname="demo.py::called_fn",
+        module_tree=tree,
+        filename="demo.py",
+        flow_sensitive_ssa=False,
+    )
+    assert single.qualname == "demo.py::called_fn"
+    assert not single.deferred and single.blocks
+    assert_canonical_ir(single, recursive=True)
+
+    entry = tmp_path / "demo.py"
+    entry.write_text(source, encoding="utf-8")
+    result = PointerAnalysis.from_project(entry, lazy_ir_construction=True).run()
+    assert result.complete
+    assert any("42" in str(obj) for obj in result.points_to("out"))
+    mod = result._state.scope_manager.get_module("demo")
+    lowering_session = result._state.scope_manager.get_ir(mod, "lowering_session")
+    assert lowering_session is not None
+    assert "demo.called_fn" not in lowering_session.pending_qualnames()
+    assert "demo.uncalled_fn" in lowering_session.pending_qualnames()

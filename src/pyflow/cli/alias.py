@@ -78,10 +78,10 @@ def add_alias_parser(subparsers):
     parser.add_argument(
         "--import-depth",
         type=_import_depth,
-        default=1,
+        default=-1,
         help=(
             "Maximum transitive import depth for kcfa "
-            "(default: 1; 0 analyzes only the entry module, -1 means unlimited)"
+            "(default: -1 for unlimited demand-driven resolution; 0 analyzes only the entry module)"
         ),
     )
     parser.add_argument(
@@ -414,12 +414,14 @@ def _analyze_file_kcfa(
             solver_options["max_iterations"] = max_iterations
         if max_points_to_size is not None:
             solver_options["max_points_to_size"] = max_points_to_size
+        resolved_depth = import_depth if import_depth is not None else -1
         analysis = PointerAnalysis.from_project(
             filepath,
             project_path=project_root,
             k=k,
-            max_import_depth=import_depth if import_depth is not None else -1,
+            max_import_depth=resolved_depth,
             analyze_all_scopes=analyze_all_scopes,
+            lazy_ir_construction=(resolved_depth != 0 and not analyze_all_scopes),
             **solver_options,
         )
         result = analysis.run()
@@ -522,12 +524,14 @@ def _analyze_file_kcfa_json(
             solver_options["max_iterations"] = max_iterations
         if max_points_to_size is not None:
             solver_options["max_points_to_size"] = max_points_to_size
+        resolved_depth = import_depth if import_depth is not None else -1
         analysis = PointerAnalysis.from_project(
             filepath,
             project_path=project_root,
             k=k,
-            max_import_depth=import_depth if import_depth is not None else -1,
+            max_import_depth=resolved_depth,
             analyze_all_scopes=analyze_all_scopes,
+            lazy_ir_construction=(resolved_depth != 0 and not analyze_all_scopes),
             **solver_options,
         )
         result = analysis.run()

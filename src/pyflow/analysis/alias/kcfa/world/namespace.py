@@ -5,6 +5,10 @@ import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from pyflow.frontend.resolution import (
+    bundled_kcfa_stdlib_root,
+    is_bundled_stub_path as _shared_is_bundled_stub_path,
+)
 from pyflow.analysis.alias.kcfa.utils.common import (
     builtin_module_names,
     is_src_file,
@@ -168,9 +172,8 @@ class NamespaceManager:
         self.resolved_paths = {}
         self.mock_libs = mock_libs
         self.prefer_mock_libs = prefer_mock_libs
-        stubs_root = Path(__file__).resolve().parents[1] / "stubs"
-        self.mock_root = stubs_root / "stdlib"
-        default_frameworks_root = stubs_root / "frameworks"
+        self.mock_root = bundled_kcfa_stdlib_root()
+        default_frameworks_root = self.mock_root.parent / "frameworks"
         configured_roots = [Path(root) for root in (framework_stub_roots or ())]
         if default_frameworks_root not in configured_roots:
             configured_roots.append(default_frameworks_root)
@@ -486,3 +489,11 @@ class NamespaceManager:
                 # module unresolved so the pipeline can report it.
                 return None
         return None
+
+    def is_bundled_stub_path(self, filepath: str) -> bool:
+        """Return True when ``filepath`` belongs to bundled stdlib or framework stubs."""
+        roots: List[Path] = []
+        if hasattr(self, "mock_root") and self.mock_root is not None:
+            roots.append(self.mock_root)
+        roots.extend(getattr(self, "framework_stub_roots", ()) or ())
+        return _shared_is_bundled_stub_path(filepath, stub_roots=roots)

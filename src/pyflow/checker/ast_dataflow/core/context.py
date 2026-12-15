@@ -12,6 +12,7 @@ from pyflow.application.context import CompilerContext
 from pyflow.application.program import Program
 from pyflow.api.queries import QueryComponents, create_query_components
 from pyflow.frontend.extractor import Extractor, extract_program
+from pyflow.frontend.resolution import collect_import_aliases
 from pyflow.frontend.source import read_python_source
 from pyflow.language.source_compat import parse_python_source
 from pyflow.checker.common.diagnostics import CheckerDiagnostic
@@ -167,15 +168,12 @@ class AnalysisSession:
                 continue
 
             # Track imports
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Import):
-                    for alias in node.names:
-                        file_imports[filename][alias.asname or alias.name] = alias.name
-                elif isinstance(node, ast.ImportFrom):
-                    if node.module:
-                        for alias in node.names:
-                            imported = f"{node.module}.{alias.name}"
-                            file_imports[filename][alias.asname or alias.name] = imported
+            file_imports[filename] = collect_import_aliases(
+                tree,
+                filename,
+                dotted_unaliased_imports=True,
+                skip_star=False,
+            )
 
             # Preserve lexical qualification. Security reports and call-graph
             # targets distinguish ``Class.method`` and nested functions, while

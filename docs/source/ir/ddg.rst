@@ -78,7 +78,7 @@ Module Structure
 
 - ``graph.py`` — Core data structures (``DDGNode``, ``DDGEdge``,
   ``DataDependenceGraph``)
-- ``construction.py`` — CFG and raw-dataflow DDG entrypoints
+- ``construction.py`` — CFG and explicit op/slot graph DDG entrypoints
 - ``cfg_construction.py`` — Cyclic CFG def-use and memory dependences
 - ``dump.py`` — Visualization and serialization
 
@@ -90,13 +90,12 @@ Module Structure
    cfg = transform.evaluate(compiler, code)
    ddg: DataDependenceGraph = construct_ddg(cfg)
 
-``construct_ddg(dataflow_graph)`` also accepts the result of the source dataflow
-converter, which carries a ``control_flow`` snapshot for this purpose. Raw
-client-built dataflow graphs without that snapshot retain their supplied
-value/operation topology and cannot recover missing control-flow back-edges.
+``DDGConstructor().construct_from_graph(graph)`` also accepts explicit
+operation/slot graphs built directly using the node descriptors in
+``pyflow.ir.ddg.graph``.
 
 See Also
 --------
 
-- :doc:`dataflow` — The data flow IR that DDGs are built from
+- :doc:`cfg` — Control Flow Graph that source-backed DDGs project
 - :doc:`pdg` — Program Dependence Graph (combines CDG + DDG)

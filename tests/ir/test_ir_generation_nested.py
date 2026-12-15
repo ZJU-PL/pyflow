@@ -9,9 +9,9 @@ from pathlib import Path
 from pyflow.application.context import CompilerContext
 from pyflow.application.cpg import build_cpg
 from pyflow.frontend.extractor import Extractor
+from pyflow.ir.cfg import transform as cfg_transform
 from pyflow.ir.cpg import CPGEdgeKind
 from pyflow.ir.core.source import syntax_source_span
-from pyflow.ir.dataflow import convert
 from pyflow.ir.ddg import construct_ddg
 from pyflow.ir.ddg.dump import DDGDumper
 
@@ -26,7 +26,7 @@ def _extract(source: str, filename: str = "<nested-test>"):
 def _lower_ddg(source: str, function: str):
     compiler, program = _extract(source)
     code = next(code for code in program.liveCode if code.codeName() == function)
-    return construct_ddg(convert.evaluateCode(compiler, code))
+    return construct_ddg(cfg_transform.evaluate(compiler, code))
 
 
 def _edges_with_lines(ddg):

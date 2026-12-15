@@ -235,3 +235,83 @@ def test_text_and_json_reports_qualify_scopes_and_filter_stubs_by_default(tmp_pa
     assert "sample.Beta::__init__" in report["scoped_variables"]
     assert not any(key.startswith("typing.") for key in report["scoped_variables"])
     assert "s" in report["variables"]
+
+
+def test_cli_completes_advanced_oop_fixture_by_default(capsys):
+    from pathlib import Path
+
+    fixture = Path(__file__).resolve().parents[1] / "fixtures/analysis_inputs/advanced_oop.py"
+    args = _args(fixture, "--engine", "kcfa", "--json")
+    assert alias.run_alias_analysis(str(fixture), args) == 0
+
+    report = json.loads(capsys.readouterr().out)[0]
+    assert report["complete"] is True
+    assert report["stop_reason"] == "fixpoint"
+    assert report["incomplete_reason"] is None
+    assert any("Callable" in item for item in report["variables"]["Callable"]["points_to"])
+
+
+def test_cli_resolves_multi_hop_project_imports_without_lowering_dead_functions(tmp_path, capsys):
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "c.py").write_text(
+        "class LeafObj:\n    pass\ndef build_leaf():\n    return LeafObj()\n",
+        encoding="utf-8",
+    )
+    (pkg / "b.py").write_text(
+        "from pkg.c import build_leaf\ndef relay():\n    return build_leaf()\n",
+        encoding="utf-8",
+    )
+    (pkg / "a.py").write_text(
+        "from pkg.b import relay\n"
+        "def entry_helper():\n"
+        "    return relay()\n"
+        "def dead_unused():\n"
+        "    import nonexistent_dead_dep\n"
+        "    return nonexistent_dead_dep\n",
+        encoding="utf-8",
+    )
+    main = tmp_path / "main.py"
+    main.write_text("from pkg.a import entry_helper\nout = entry_helper()\n", encoding="utf-8")
+
+    args = _args(main, "--engine", "kcfa", "--json")
+    assert alias.run_alias_analysis(str(main), args) == 0
+
+    report = json.loads(capsys.readouterr().out)[0]
+    assert report["complete"] is True
+    assert report["incomplete_reason"] is None
+    assert any("pkg.c.LeafObj" in item for item in report["variables"]["out"]["points_to"])
+
+
+def test_cli_explicit_import_depth_one_keeps_stdlib_complete_and_truncates_project_hop2(
+    tmp_path, capsys
+):
+    (tmp_path / "hop2.py").write_text("def make():\n    return [1]\n", encoding="utf-8")
+    (tmp_path / "hop1.py").write_text(
+        "from hop2 import make\ndef wrap():\n    return make()\n", encoding="utf-8"
+    )
+    (tmp_path / "entry.py").write_text(
+        "from typing import Any, Callable\n"
+        "from hop1 import wrap\n"
+        "class Box:\n"
+        "    def __init__(self, fn: Callable[[Any], bool]):\n"
+        "        self.fn = fn\n"
+        "b = Box(lambda x: True)\n"
+        "out = wrap()\n",
+        encoding="utf-8",
+    )
+
+    args = _args(tmp_path / "entry.py", "--engine", "kcfa", "--import-depth", "1", "--json")
+    assert alias.run_alias_analysis(str(tmp_path / "entry.py"), args) == 0
+
+    report = json.loads(capsys.readouterr().out)[0]
+    assert report["complete"] is False
+    kinds = {reason["kind"] for reason in report["incomplete_reasons"]}
+    assert "import_depth" in kinds
+    entry_native = [
+        reason
+        for reason in report["incomplete_reasons"]
+        if reason["kind"] == "native_effect" and reason.get("scope") in ("entry", "entry.Box")
+    ]
+    assert not entry_native

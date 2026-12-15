@@ -5,7 +5,7 @@ from __future__ import annotations
 import ast
 from typing import Any, Dict, Optional, Set, Tuple, TYPE_CHECKING
 
-from pyflow.analysis.alias.kcfa.ir.canonical import IRScopeGraph
+from pyflow.ir.canonical import IRScopeGraph
 from pyflow.analysis.alias.kcfa.ir.ir_statements import IRAssign
 
 from ..processor import Processor

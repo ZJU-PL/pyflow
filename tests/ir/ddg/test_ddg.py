@@ -1,8 +1,8 @@
 """
 Tests for Data Dependence Graph (DDG) construction and analysis.
 
-This module tests the DDG construction from dataflow IR, including:
-- Basic DDG construction from dataflow IR
+This module tests DDG construction from CFGs, including:
+- Basic DDG construction from lowered CFGs
 - Def-use relationships
 - Memory dependencies (RAW, WAR, WAW)
 - DDG graph structure and statistics
@@ -19,7 +19,7 @@ from pyflow.application.program import Program
 from pyflow.application.pipeline import Pipeline
 from pyflow.frontend.extractor import Extractor
 from pyflow.frontend.extractor import extract_program
-from pyflow.ir.dataflow import convert
+from pyflow.ir.cfg import transform as cfg_transform
 from pyflow.ir.ddg import construct_ddg
 from pyflow.ir.ddg.graph import DataDependenceGraph, DDGNode, DDGEdge
 from pyflow.util.application.console import Console
@@ -93,8 +93,8 @@ class TestDDG(unittest.TestCase):
         """Decompile a function to CFG IR."""
         return self.compiler.extractor.convertFunction(func, ssa=False)
 
-    def build_dataflow(self, func):
-        """Build dataflow IR from a function."""
+    def build_cfg(self, func):
+        """Build CFG IR from a function."""
         if func not in self._code_cache:
             program = Program()
             program.interface.func.append((func, []))
@@ -108,12 +108,11 @@ class TestDDG(unittest.TestCase):
             )
             self._code_cache[func] = code
 
-        return convert.evaluateCode(self.compiler, self._code_cache[func])
+        return cfg_transform.evaluate(self.compiler, self._code_cache[func])
 
     def build_ddg(self, func):
         """Build DDG from a function."""
-        dataflow = self.build_dataflow(func)
-        return construct_ddg(dataflow)
+        return construct_ddg(self.build_cfg(func))
 
     def test_simple_assignment_ddg_construction(self):
         """Test DDG construction for simple assignments."""

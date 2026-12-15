@@ -13,11 +13,12 @@ import ast
 import os
 import re
 import sys
+import tempfile
 from dataclasses import dataclass
 from importlib.machinery import all_suffixes
 from itertools import chain
 from pathlib import Path
-from typing import Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set
+from typing import Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
 from .imports import iter_import_nodes_in_scope
 
@@ -49,6 +50,368 @@ def module_name_for_root(path: Path, root: Path) -> str:
     if parts and parts[-1] == "__init__":
         parts.pop()
     return ".".join(parts) or root.name
+
+
+_SOURCE_ROOT_NAMES: frozenset[str] = frozenset({"src", "lib", "libs", "python"})
+_PROJECT_MARKER_FILES: tuple[str, ...] = ("pyproject.toml", "setup.py", "setup.cfg")
+_NON_LIBRARY_DIRS: frozenset[str] = frozenset(
+    {
+        "__pycache__",
+        ".git",
+        ".hg",
+        ".svn",
+        ".venv",
+        "venv",
+        "env",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".tox",
+        "node_modules",
+        "build",
+        "dist",
+        "site-packages",
+        "dist-packages",
+        "tests",
+        "test",
+        "testing",
+        "docs",
+        "doc",
+        "examples",
+        "example",
+        "benchmarks",
+        "benchmark",
+        "notebooks",
+        "third_party",
+        "vendor",
+        "fixtures",
+        "ci",
+        "deploy",
+        "docker",
+        "scripts",
+        "tools",
+        "changelogs",
+        "licenses",
+        "rootfs",
+    }
+)
+
+
+def is_within_path(
+    path: str | os.PathLike[str],
+    root: str | os.PathLike[str],
+    *,
+    real_root: Optional[str] = None,
+) -> bool:
+    """Return True when *path* is equal to or nested inside *root*."""
+    resolved_root = real_root if real_root is not None else os.path.realpath(os.fspath(root))
+    resolved_path = os.path.realpath(os.fspath(path))
+    if resolved_path == resolved_root:
+        return True
+    prefix = resolved_root if resolved_root.endswith(os.sep) else resolved_root + os.sep
+    return resolved_path.startswith(prefix)
+
+
+def infer_regular_package_root(entry: str | os.PathLike[str]) -> Path:
+    """Walk out of contiguous regular packages containing ``entry``."""
+    entry_path = Path(entry)
+    root = entry_path if entry_path.is_dir() else entry_path.parent
+    while root.name.isidentifier() and (root / "__init__.py").is_file() and root.parent != root:
+        root = root.parent
+    return root
+
+
+def infer_module_identity(file_path: str | os.PathLike[str]) -> Tuple[str, bool]:
+    """Infer ``(module_name, is_package)`` for ``file_path`` from enclosing regular packages."""
+    path = Path(file_path)
+    is_package = path.name == "__init__.py"
+    root = infer_regular_package_root(path)
+    try:
+        rel = path.relative_to(root)
+    except ValueError:
+        rel = Path(path.name)
+    parts = list(rel.parent.parts) if is_package else [*rel.parent.parts, rel.stem]
+    return (".".join(parts), is_package)
+
+
+def _iter_scope_ast_nodes(root: ast.AST):
+    pending = [root]
+    while pending:
+        node = pending.pop()
+        yield node
+        if node is not root and isinstance(
+            node,
+            (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda),
+        ):
+            continue
+        pending.extend(reversed(list(ast.iter_child_nodes(node))))
+
+
+def collect_import_aliases(
+    tree: ast.AST,
+    filename: str | os.PathLike[str] | None = None,
+    *,
+    dotted_unaliased_imports: bool = False,
+    skip_star: bool = True,
+    module_name: str | None = None,
+    is_package: bool | None = None,
+    descend_into_scopes: bool = True,
+) -> dict[str, str]:
+    """Extract ``local_name -> imported_symbol`` mappings including relative imports."""
+    from .module_graph import resolve_relative_module
+
+    inferred_module, inferred_package = (
+        infer_module_identity(filename) if filename is not None else ("", False)
+    )
+    resolved_module = inferred_module if module_name is None else module_name
+    resolved_package = inferred_package if is_package is None else is_package
+    aliases: dict[str, str] = {}
+    nodes = ast.walk(tree) if descend_into_scopes else _iter_scope_ast_nodes(tree)
+    for node in nodes:
+        if isinstance(node, ast.Import):
+            for imported in node.names:
+                if dotted_unaliased_imports:
+                    local = imported.asname or imported.name
+                    aliases[local] = imported.name
+                else:
+                    local = imported.asname or imported.name.split(".", 1)[0]
+                    aliases[local] = imported.name if imported.asname else local
+        elif isinstance(node, ast.ImportFrom):
+            level = int(node.level or 0)
+            if level > 0 and resolved_module:
+                target_module = resolve_relative_module(
+                    resolved_module, node.module, level, is_package=resolved_package
+                )
+            else:
+                target_module = node.module or ""
+            if not target_module and level <= 0:
+                continue
+            for imported in node.names:
+                if skip_star and imported.name == "*":
+                    continue
+                local = imported.asname or imported.name
+                aliases[local] = (
+                    f"{target_module}.{imported.name}" if target_module else imported.name
+                )
+    return aliases
+
+
+def imported_top_level_names(
+    source: str,
+    entry: str | os.PathLike[str] | None = None,
+) -> Set[str]:
+    """Return top-level module names referenced by absolute imports in ``source``."""
+    from pyflow.language.source_compat import parse_python_source
+
+    try:
+        tree = parse_python_source(source, filename=str(entry) if entry is not None else "<string>")
+    except (SyntaxError, UnicodeError, ValueError):
+        return set()
+    names: Set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                names.add(alias.name.split(".", 1)[0])
+        elif isinstance(node, ast.ImportFrom) and (node.level or 0) == 0 and node.module:
+            names.add(node.module.split(".", 1)[0])
+    return names
+
+
+def entry_has_relative_imports(
+    source: str,
+    entry: str | os.PathLike[str] | None = None,
+) -> bool:
+    """Return True when ``source`` contains package-relative imports."""
+    from pyflow.language.source_compat import parse_python_source
+
+    try:
+        tree = parse_python_source(source, filename=str(entry) if entry is not None else "<string>")
+    except (SyntaxError, UnicodeError, ValueError):
+        return False
+    return any(
+        isinstance(node, ast.ImportFrom) and (node.level or 0) > 0 for node in ast.walk(tree)
+    )
+
+
+def discover_monorepo_library_paths(base_project: Path, *, max_depth: int = 4) -> Tuple[Path, ...]:
+    """Discover Python package roots inside ``base_project`` without parsing files.
+
+    Supports ``src/``, ``lib/``, ``libs/``, ``python/``, and monorepo layouts
+    while skipping test, doc, example, and virtualenv directories.
+    """
+    package_roots: List[Path] = []
+    queue: List[Tuple[Path, int]] = [(base_project, 0)]
+    while queue:
+        current, depth = queue.pop(0)
+        try:
+            dir_entries = sorted(os.scandir(current), key=lambda item: item.name)
+        except OSError:
+            continue
+        has_pkg_child = False
+        has_py_child = False
+        subdirs: List[Path] = []
+        for item in dir_entries:
+            name = item.name
+            if (
+                name.startswith(".")
+                or name.lower() in _NON_LIBRARY_DIRS
+                or name.endswith(".egg-info")
+            ):
+                continue
+            try:
+                is_dir = item.is_dir(follow_symlinks=False)
+            except OSError:
+                continue
+            if not is_dir:
+                if name.endswith(".py"):
+                    has_py_child = True
+                continue
+            child = Path(item.path)
+            if child.name.isidentifier() and (child / "__init__.py").is_file():
+                has_pkg_child = True
+                continue
+            if depth < max_depth:
+                subdirs.append(child)
+        if has_pkg_child or (
+            current != base_project
+            and current.name.lower() in _SOURCE_ROOT_NAMES
+            and (has_py_child or bool(subdirs))
+        ):
+            package_roots.append(current)
+        for child in subdirs:
+            queue.append((child, depth + 1))
+
+    def _sort_key(root: Path) -> Tuple[int, int, str]:
+        if root.name.lower() in _SOURCE_ROOT_NAMES:
+            tier = 0
+        elif root != base_project:
+            tier = 1
+        else:
+            tier = 2
+        return (tier, len(root.parts), str(root))
+
+    ordered = sorted(set(package_roots), key=_sort_key)
+    if base_project not in ordered:
+        ordered.append(base_project)
+    return tuple(ordered)
+
+
+def infer_ancestor_library_paths(
+    entry: Path,
+    inferred_root: Path,
+    entry_source: Optional[str] = None,
+) -> Tuple[Path, ...]:
+    """Discover enclosing source-root, project-marker, and PEP 420 roots when ``project_path`` is omitted."""
+    temp_root = Path(tempfile.gettempdir()).resolve()
+    home_dir = Path.home().resolve()
+    imported_roots = imported_top_level_names(entry_source, entry) if entry_source else set()
+    discovered: List[Path] = []
+    seen: Set[Path] = set()
+    scanned_marker_root = False
+
+    def _add(candidate: Path) -> None:
+        resolved = candidate.resolve()
+        if resolved not in seen and resolved.is_dir():
+            seen.add(resolved)
+            discovered.append(resolved)
+
+    current = (entry if entry.is_dir() else entry.parent).resolve()
+    inferred_resolved = inferred_root.resolve()
+    above_inferred = False
+    steps_above_inferred = 0
+    for _ in range(10):
+        if (
+            current == current.parent
+            or current == home_dir
+            or current == temp_root
+            or current in temp_root.parents
+            or current.name.startswith("pytest-")
+            or (current.parent != current and current.parent.name.startswith("pytest-of-"))
+        ):
+            break
+        if current.name.lower() in _SOURCE_ROOT_NAMES:
+            _add(current)
+        has_marker = any((current / marker).is_file() for marker in _PROJECT_MARKER_FILES)
+        has_git = (current / ".git").exists()
+        if has_marker or has_git:
+            _add(current)
+            for sub in ("src", "lib", "libs", "python"):
+                if (current / sub).is_dir():
+                    _add(current / sub)
+            if not scanned_marker_root:
+                scanned_marker_root = True
+                for lib_dir in discover_monorepo_library_paths(current):
+                    _add(lib_dir)
+            if has_git:
+                break
+        if above_inferred and steps_above_inferred <= 4 and imported_roots:
+            for top_name in imported_roots:
+                if (current / f"{top_name}.py").is_file() or (current / top_name).is_dir():
+                    _add(current)
+                    break
+        if current == inferred_resolved:
+            above_inferred = True
+        elif above_inferred:
+            steps_above_inferred += 1
+        current = current.parent
+    return tuple(discovered)
+
+
+def resolve_project_roots(
+    entry_file: str | os.PathLike[str],
+    entry_source: Optional[str] = None,
+    *,
+    project_path: str | os.PathLike[str] | None = None,
+    library_paths: Sequence[str | os.PathLike[str]] = (),
+) -> Tuple[Path, Tuple[Path, ...]]:
+    """Determine the entry import root and ordered search library paths."""
+    entry = Path(entry_file).resolve()
+    if entry_source is None and entry.is_file():
+        try:
+            from pyflow.frontend.source import read_python_source
+
+            entry_source = read_python_source(entry)
+        except (OSError, UnicodeError, ValueError):
+            entry_source = ""
+    source_text = entry_source or ""
+    inferred_root = infer_regular_package_root(entry)
+    user_libs = [Path(path).resolve() for path in library_paths]
+
+    if project_path is None:
+        resolved_home = inferred_root
+        inferred_libs = infer_ancestor_library_paths(entry, inferred_root, source_text)
+        candidates: List[Path] = [*user_libs, *inferred_libs]
+    else:
+        base_project = Path(project_path).resolve()
+        while (base_project / "__init__.py").is_file() and base_project.parent != base_project:
+            base_project = base_project.parent
+
+        if inferred_root == base_project:
+            resolved_home = base_project
+        elif entry.is_file() and inferred_root.is_relative_to(base_project):
+            in_regular_pkg = (entry.parent / "__init__.py").is_file()
+            in_source_root = inferred_root.name.lower() in _SOURCE_ROOT_NAMES
+            if (
+                in_regular_pkg
+                or in_source_root
+                or not entry_has_relative_imports(source_text, entry)
+            ):
+                resolved_home = inferred_root
+            else:
+                resolved_home = base_project
+        else:
+            resolved_home = inferred_root
+
+        discovered = discover_monorepo_library_paths(base_project)
+        candidates = [*user_libs, *discovered, base_project, inferred_root]
+
+    seen: Set[Path] = {resolved_home}
+    deduped_libs: List[Path] = []
+    for path in candidates:
+        if path not in seen:
+            seen.add(path)
+            deduped_libs.append(path)
+    return resolved_home, tuple(deduped_libs)
 
 
 def default_import_root(path: Path) -> Path:

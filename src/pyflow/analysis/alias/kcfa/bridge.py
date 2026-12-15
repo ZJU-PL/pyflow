@@ -8,17 +8,17 @@ k-CFA pointer analysis and adapts its internal solver interfaces to pyflow conve
 
 from __future__ import annotations
 
-import ast
 import logging
 import os
 import re
 import tempfile
-import tokenize
 from dataclasses import dataclass
 from enum import Enum
 from functools import lru_cache
 from pathlib import Path
 from typing import Sequence
+
+from pyflow.frontend.resolution import resolve_project_roots
 
 from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.analysis import (
     AnalysisResult,
@@ -634,6 +634,7 @@ class PointerAnalysis:
         modular_summaries: bool = True,
         summary_max_iterations: int = DEFAULT_SUMMARY_MAX_ITERATIONS,
         lazy_builtins: bool = True,
+        lazy_ir_construction: bool = False,
         framework_stub_paths: Sequence[str | Path] = (),
     ) -> None:
         """Configure an analysis over ``source`` with call-string depth ``k``.
@@ -673,6 +674,7 @@ class PointerAnalysis:
             Path(path).resolve() for path in framework_stub_paths
         )
         self._import_level = -1
+        self._lazy_ir_construction = bool(lazy_ir_construction)
 
     @classmethod
     def from_project(
@@ -697,6 +699,7 @@ class PointerAnalysis:
         modular_summaries: bool = True,
         summary_max_iterations: int = DEFAULT_SUMMARY_MAX_ITERATIONS,
         lazy_builtins: bool = True,
+        lazy_ir_construction: bool = False,
         framework_stub_paths: Sequence[str | Path] = (),
     ) -> "PointerAnalysis":
         """Configure analysis of a real project and its reachable imports.
@@ -737,205 +740,20 @@ class PointerAnalysis:
             modular_summaries=modular_summaries,
             summary_max_iterations=summary_max_iterations,
             lazy_builtins=lazy_builtins,
+            lazy_ir_construction=lazy_ir_construction,
             framework_stub_paths=framework_stub_paths,
         )
         analysis._entry_file = entry
-        resolved_project, discovered_libs = cls._resolve_project_roots(
+        resolved_project, discovered_libs = resolve_project_roots(
             entry,
             entry_source,
-            Path(project_path) if project_path is not None else None,
-            library_paths,
+            project_path=project_path,
+            library_paths=library_paths,
         )
         analysis._project_path = resolved_project
         analysis._library_paths = discovered_libs
         analysis._import_level = import_level
         return analysis
-
-    _NON_LIBRARY_DIRS = frozenset(
-        {
-            "__pycache__",
-            ".git",
-            ".hg",
-            ".svn",
-            ".venv",
-            "venv",
-            "env",
-            ".mypy_cache",
-            ".pytest_cache",
-            ".ruff_cache",
-            ".tox",
-            "node_modules",
-            "build",
-            "dist",
-            "site-packages",
-            "dist-packages",
-            "tests",
-            "test",
-            "testing",
-            "docs",
-            "doc",
-            "examples",
-            "example",
-            "benchmarks",
-            "benchmark",
-            "notebooks",
-            "third_party",
-            "vendor",
-            "fixtures",
-            "ci",
-            "deploy",
-            "docker",
-            "scripts",
-            "tools",
-            "changelogs",
-            "licenses",
-            "rootfs",
-        }
-    )
-
-    _SOURCE_ROOT_NAMES = frozenset({"src", "lib", "libs", "python"})
-
-    @staticmethod
-    def _infer_project_path(entry: Path) -> Path:
-        """Return the nearest enclosing source root for a module path.
-
-        Using only ``entry.parent`` made ``from ..sibling import name`` fail
-        whenever the entry was inside a package.  Walking out of contiguous
-        packages matches how the module would be imported by Python.
-        """
-        root = entry.parent
-        while root.name.isidentifier() and (root / "__init__.py").is_file() and root.parent != root:
-            root = root.parent
-        return root
-
-    @staticmethod
-    def _entry_has_relative_imports(entry_source: str, entry: Path) -> bool:
-        """Return True when ``entry_source`` contains relative imports."""
-        from pyflow.language.source_compat import parse_python_source
-
-        try:
-            tree = parse_python_source(entry_source, filename=str(entry))
-        except SyntaxError:
-            return False
-        return any(isinstance(node, ast.ImportFrom) and node.level > 0 for node in ast.walk(tree))
-
-    @classmethod
-    def _discover_project_library_paths(
-        cls, base_project: Path, *, max_depth: int = 4
-    ) -> list[Path]:
-        """Discover Python package roots inside ``base_project`` without parsing files.
-
-        Supports ``src/``, ``lib/``, ``python/``, and monorepo multi-package
-        layouts (e.g., ``libs/<pkg>/src`` or ``src/<pkg>/base``) while skipping
-        tests, docs, examples, and virtual environments so fixtures never shadow
-        real modules.
-        """
-        package_roots: list[Path] = []
-        queue: list[tuple[Path, int]] = [(base_project, 0)]
-        while queue:
-            current, depth = queue.pop(0)
-            try:
-                dir_entries = sorted(os.scandir(current), key=lambda item: item.name)
-            except OSError:
-                continue
-            has_pkg_child = False
-            has_py_child = False
-            subdirs: list[Path] = []
-            for item in dir_entries:
-                name = item.name
-                if (
-                    name.startswith(".")
-                    or name.lower() in cls._NON_LIBRARY_DIRS
-                    or name.endswith(".egg-info")
-                ):
-                    continue
-                try:
-                    is_dir = item.is_dir(follow_symlinks=False)
-                except OSError:
-                    continue
-                if not is_dir:
-                    if name.endswith(".py"):
-                        has_py_child = True
-                    continue
-                child = Path(item.path)
-                if child.name.isidentifier() and (child / "__init__.py").is_file():
-                    has_pkg_child = True
-                    continue
-                if depth < max_depth:
-                    subdirs.append(child)
-            if has_pkg_child or (
-                current != base_project
-                and current.name.lower() in cls._SOURCE_ROOT_NAMES
-                and (has_py_child or bool(subdirs))
-            ):
-                package_roots.append(current)
-            for child in subdirs:
-                queue.append((child, depth + 1))
-
-        def _sort_key(root: Path) -> tuple[int, int, str]:
-            if root.name.lower() in cls._SOURCE_ROOT_NAMES:
-                tier = 0
-            elif root != base_project:
-                tier = 1
-            else:
-                tier = 2
-            return (tier, len(root.parts), str(root))
-
-        ordered = sorted(set(package_roots), key=_sort_key)
-        if base_project not in ordered:
-            ordered.append(base_project)
-        return ordered
-
-    @classmethod
-    def _resolve_project_roots(
-        cls,
-        entry: Path,
-        entry_source: str,
-        project_path: Path | None,
-        library_paths: Sequence[str | Path],
-    ) -> tuple[Path, tuple[Path, ...]]:
-        """Determine the entry import root and ordered search library paths."""
-        inferred_root = cls._infer_project_path(entry)
-        user_libs = [Path(path).resolve() for path in library_paths]
-
-        if project_path is None:
-            resolved_home = inferred_root
-            candidates = user_libs
-        else:
-            base_project = project_path.resolve()
-            while (base_project / "__init__.py").is_file() and base_project.parent != base_project:
-                base_project = base_project.parent
-
-            if inferred_root == base_project:
-                resolved_home = base_project
-            elif inferred_root.is_relative_to(base_project):
-                in_regular_pkg = (entry.parent / "__init__.py").is_file()
-                in_source_root = inferred_root.name.lower() in cls._SOURCE_ROOT_NAMES
-                if (
-                    in_regular_pkg
-                    or in_source_root
-                    or not cls._entry_has_relative_imports(entry_source, entry)
-                ):
-                    resolved_home = inferred_root
-                else:
-                    # Non-regular (PEP 420) package with relative imports: anchor
-                    # the entry module under the project root so relative
-                    # package levels resolve cleanly, while keeping entry's
-                    # directory on library_paths.
-                    resolved_home = base_project
-            else:
-                resolved_home = inferred_root
-
-            discovered = cls._discover_project_library_paths(base_project)
-            candidates = [*user_libs, *discovered, base_project, inferred_root]
-
-        seen: set[Path] = {resolved_home}
-        deduped_libs: list[Path] = []
-        for path in candidates:
-            if path not in seen:
-                seen.add(path)
-                deduped_libs.append(path)
-        return resolved_home, tuple(deduped_libs)
 
     def run(self) -> PointerAnalysisResult:
         """Execute the pointer analysis and return results.
@@ -971,7 +789,7 @@ class PointerAnalysis:
                 "framework_stub_paths": [str(path) for path in self._framework_stub_paths],
                 "mock_libs": True,
                 "prefer_mock_libs": True,
-                "lazy_ir_construction": False,
+                "lazy_ir_construction": self._lazy_ir_construction,
                 "import_level": self._import_level,
                 "time_count": False,
                 "analysis": [

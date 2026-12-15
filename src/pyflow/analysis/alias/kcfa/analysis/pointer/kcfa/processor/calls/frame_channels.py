@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Optional, TYPE_CHECKING
 
-from pyflow.analysis.alias.kcfa.ir.frame_slots import (
+from pyflow.ir.canonical.frame_slots import (
     ACTIVE_EXC_VAR,
     ALL_FRAME_TEMP_SLOTS,
     AWAIT_RESULT_FIELD,

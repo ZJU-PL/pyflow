@@ -1,54 +1,24 @@
 """
 Data Dependence Graph (DDG) construction.
 
-This module provides algorithms for constructing Data Dependence Graphs from
-dataflow IR graphs. The construction process involves:
-
-1. **Indexing**: Traverse the dataflow IR graph and create DDG nodes for all
-   operations and slots reachable from entry/exit.
-
-2. **Def-Use Connection**: For each slot, connect the defining operation to the
-   slot and the slot to all using operations. This creates explicit def-use
-   chains that represent data flow.
-
-3. **Memory Dependencies**: Add conservative memory dependencies for heap
-   operations. If an operation writes to a heap slot and a later operation
-   reads or writes the same slot, add a memory edge to ensure proper ordering.
-
-**Construction Algorithm:**
-- Start from entry/exit nodes in the dataflow graph
-- Traverse forward from entry to collect all reachable nodes
-- For each slot with a definition, find all uses via forward() traversal
-- Connect def operations to slots and slots to use operations
-- For memory operations, track last writer and add dependencies
-
-**Memory Dependencies:**
-Memory dependencies are conservative (may over-approximate) because precise
-alias analysis is expensive. The algorithm tracks last writer for each heap
-slot and adds dependencies for:
-- RAW (Read After Write): Read depends on previous write
-- WAR (Write After Read): Write depends on previous read
-- WAW (Write After Write): Write depends on previous write
-
-**Input:**
-The constructor takes a dataflow IR.DataflowGraph which contains:
-- Entry/Exit operations
-- Operations (GenericOp, Merge, Split, Gate, etc.)
-- Slots (LocalNode, FieldNode, ExistingNode, NullNode)
-- Forward/reverse edges connecting operations and slots
+Constructs Data Dependence Graphs from control-flow graphs (via
+``construct_from_cfg``) or explicit operation/slot graphs (via
+``construct_from_graph``).
 """
 
 from collections import deque
 from typing import Any, Dict, List, Set, Tuple
 
-from pyflow.ir.core import ensure_code_indexed
 from pyflow.ir.cfg import graph as cfg_graph
-from pyflow.ir.core.storage import UnknownStorage
-from pyflow.ir.dataflow import graph as df
-from pyflow.ir.core.storage import AttributeStorage, GlobalStorage, LocalStorage, SubscriptStorage
-from pyflow.ir.core.symbols import SymbolKind
-from pyflow.language.python import ast as py_ast
-from .graph import DataDependenceGraph, DDGNode
+from pyflow.ir.core import ensure_code_indexed
+from pyflow.ir.core.storage import (
+    AttributeStorage,
+    GlobalStorage,
+    LocalStorage,
+    SubscriptStorage,
+    UnknownStorage,
+)
+from .graph import DataDependenceGraph, DDGNode, Entry, Exit, OpNode, SlotNode
 from .options import DDGConstructionOptions
 
 
@@ -162,78 +132,28 @@ def _memory_slot_key(
 
 
 class DDGConstructor(object):
-    """
-    Constructs Data Dependence Graphs from dataflow IR graphs.
+    """Constructs Data Dependence Graphs from CFGs or explicit op/slot graphs."""
 
-    This class implements the complete DDG construction algorithm, including
-    node indexing, def-use connection, and memory dependency analysis.
-
-    **Construction Process:**
-
-    1. Indexing: Traverse the dataflow IR graph starting from entry/exit nodes
-       and create DDG nodes for all reachable operations and slots.
-
-    2. Def-Use Connection: For each slot with a definition, find all uses
-       and connect the defining operation to using operations.
-
-    3. Memory Dependencies: Add conservative memory dependencies for heap
-       operations to ensure proper ordering (RAW, WAR, WAW).
-
-    Attributes:
-        ddg: The Data Dependence Graph being constructed
-    """
-
-    __slots__ = ("ddg", "_memory_aliases", "_parameter_symbols", "options")
+    __slots__ = ("ddg", "options")
 
     def __init__(self, options: DDGConstructionOptions = DDGConstructionOptions()):
         """Initialize a DDG constructor."""
         self.ddg = DataDependenceGraph()
-        self._memory_aliases = {}
-        self._parameter_symbols = set()
         self.options = options
 
-    def construct_from_dataflow(self, dataflow: df.DataflowGraph) -> DataDependenceGraph:
-        """
-        Construct a DDG from a dataflow IR graph.
-
-        Performs the complete construction process:
-        1. Indexes all operations and slots
-        2. Connects def-use pairs
-        3. Adds memory dependencies
-
-        Args:
-            dataflow: DataflowIR graph to build DDG from
-
-        Returns:
-            The constructed Data Dependence Graph
-        """
-        # Constructors are reusable, but each construction represents exactly
-        # one input graph.  Index the procedure before creating DDG nodes so
-        # their stable semantic identities are available; otherwise nodes are
-        # created with a fallback ``ddg.N`` id and later rebuilds disagree.
-        code = getattr(dataflow, "code", None)
-        control_flow = getattr(dataflow, "control_flow", None)
-        if control_flow is not None:
-            return self.construct_from_cfg(control_flow)
+    def construct_from_graph(self, source_graph: Any) -> DataDependenceGraph:
+        """Construct a DDG from an explicit operation/slot graph."""
+        code = getattr(source_graph, "code", None)
         if code is not None:
             try:
                 ensure_code_indexed(code)
             except (KeyError, ValueError, AttributeError):
                 pass
         self.ddg = DataDependenceGraph(code)
-        self._memory_aliases = {}
-        self._parameter_symbols = set()
 
-        # Create nodes for all ops and slots reachable from graph roots.
-        self._index_dataflow(dataflow)
-        self._index_memory_aliases(dataflow)
-
-        # Connect def-use edges for local and heap flows
+        self._index_graph(source_graph)
         self._connect_def_use()
-
-        # Memory dependencies: connect writes to subsequent reads conservatively
-        self._connect_memory_dependencies(dataflow)
-
+        self._connect_memory_dependencies()
         self._prune_unconnected_nodes()
         return self.ddg
 
@@ -247,25 +167,16 @@ class DDGConstructor(object):
             "primitive_intrinsics": self.options.assume_primitive_intrinsics,
             "distinct_parameters": self.options.assume_distinct_parameters,
         }
-        self._memory_aliases = {}
-        self._parameter_symbols = set()
         result = CFGDependences(self, cfg).construct()
         self._prune_unconnected_nodes()
         return result
 
     def _prune_unconnected_nodes(self) -> None:
-        """Drop nodes that only carried control/order information.
-
-        Predicate slots are not indexed as DDG data nodes.  A purely
-        predicate-driven Split/Gate/Merge, or an unused null/existing slot,
-        therefore has no data edge and would otherwise appear as graph noise.
-        Entry and Exit anchors are retained for empty or partially modelled
-        procedures.
-        """
+        """Drop isolated nodes, retaining Entry/Exit anchors."""
         kept = []
         removed = set()
         for node in self.ddg.nodes:
-            if node.edges_in or node.edges_out or isinstance(node.ir_node, (df.Entry, df.Exit)):
+            if node.edges_in or node.edges_out or isinstance(node.ir_node, (Entry, Exit)):
                 kept.append(node)
             else:
                 removed.add(node)
@@ -279,55 +190,23 @@ class DDGConstructor(object):
             ir: node for ir, node in self.ddg.slot_node_map.items() if node not in removed
         }
 
-    # Indexing helpers
-    def _index_op(self, op: df.OpNode) -> DDGNode:
-        """
-        Index a dataflow IR operation node.
-
-        Args:
-            op: DataflowIR OpNode to index
-
-        Returns:
-            DDGNode for the operation
-        """
+    def _index_op(self, op: OpNode) -> DDGNode:
         return self.ddg.get_or_create_op_node(op)
 
-    def _index_slot(self, slot: df.SlotNode) -> DDGNode:
-        """
-        Index a dataflow IR slot node.
-
-        Args:
-            slot: DataflowIR SlotNode to index
-
-        Returns:
-            DDGNode for the slot
-        """
+    def _index_slot(self, slot: SlotNode) -> DDGNode:
         return self.ddg.get_or_create_slot_node(slot)
 
-    def _index_dataflow(self, dataflow: df.DataflowGraph) -> None:
-        """
-        Index all operations and slots in the dataflow graph.
+    def _index_graph(self, source_graph: Any) -> None:
+        """Index all operations and slots reachable from graph roots."""
+        roots = [source_graph.entry]
+        existing = getattr(source_graph, "existing", None)
+        if isinstance(existing, dict):
+            roots.extend(existing.values())
+        for optional_attr in ("null", "exit"):
+            node = getattr(source_graph, optional_attr, None)
+            if node is not None:
+                roots.append(node)
 
-        Performs a forward traversal from every semantic graph root to collect
-        all reachable operations and slots. This includes entry/exit,
-        entry-predicate, existing values, and the null value.
-
-        **Traversal Strategy:**
-        Uses depth-first traversal starting from entry node, following
-        forward() edges to discover all reachable nodes.
-
-        Args:
-            dataflow: DataflowIR graph to index
-        """
-        roots = [dataflow.entry, *dataflow.existing.values(), dataflow.null]
-        if dataflow.entryPredicate is not None:
-            roots.append(dataflow.entryPredicate)
-        if dataflow.exit is not None:
-            roots.append(dataflow.exit)
-
-        # Walk from every graph root. Existing/null values are independent
-        # sources and may feed operations that are not discovered from entry in
-        # partially constructed or transformed dataflow graphs.
         visited = set()
         stack = list(roots)
         while stack:
@@ -336,159 +215,14 @@ class DDGConstructor(object):
                 continue
             visited.add(node)
 
-            # Index the node based on its type
-            if isinstance(node, df.OpNode):
+            if isinstance(node, OpNode):
                 self._index_op(node)
-            elif isinstance(node, df.SlotNode) and not isinstance(node, df.PredicateNode):
-                # Predicates encode control/order, not data.  CPG control
-                # edges carry that information; keeping predicate slots here
-                # turned every sequential statement into a fake data edge.
+            elif isinstance(node, SlotNode):
                 self._index_slot(node)
 
-            # Continue traversal to discover more nodes
             for nxt in node.forward():
                 if nxt not in visited:
                     stack.append(nxt)
-
-    def _index_memory_aliases(self, dataflow: df.DataflowGraph) -> None:
-        """Canonicalize local storage symbols that share one dataflow value.
-
-        Copy propagation merges ``b = a`` into the LocalNode for ``a``; the
-        FieldNode base still mentions the syntactic ``b`` symbol.  Build the
-        symbol alias map so memory dependencies use the canonical base.
-        """
-        code = getattr(dataflow, "code", None)
-        catalog = getattr(code, "ir_catalog", None)
-        if catalog is None:
-            return
-        # Copy propagation gives many LocalNodes the same merged ``names``
-        # set.  Resolving each name's symbol once per distinct set keeps this
-        # pass linear: a large module otherwise rewrites the same alias entries
-        # once for every node that shares the set.
-        symbol_cache: Dict[int, Tuple[Any, List[Any]]] = {}
-        for ir_slot in self.ddg.slot_node_map:
-            names = getattr(ir_slot, "names", None)
-            if not names:
-                continue
-            cached = symbol_cache.get(id(names))
-            if cached is not None and cached[0] is names:
-                # The alias map and parameter set are already complete for
-                # this shared name set.
-                continue
-            symbols = []
-            for name in names:
-                try:
-                    symbols.append(catalog.symbol_id(name, code))
-                except (KeyError, ValueError):
-                    continue
-            symbol_cache[id(names)] = (names, symbols)
-            if not symbols:
-                continue
-            canonical = symbols[0]
-            for symbol in symbols:
-                self._memory_aliases[symbol] = canonical
-            for symbol in symbols:
-                info = catalog.symbols.get(symbol)
-                if info is not None and info.kind is SymbolKind.PARAMETER:
-                    self._parameter_symbols.add(symbol)
-
-        self._index_ast_aliases(code, catalog)
-
-    def _index_ast_aliases(self, code, catalog) -> None:
-        """Recover must-aliases lost by tuple lowerings.
-
-        The dataflow graph keeps ``b = a`` as one LocalNode, but tuple
-        unpacking lowers to ``tmp = (a,); b = tmp[0]``.  The DDG memory pass
-        still needs to know that ``b`` denotes the same object as ``a``.
-        """
-        root = getattr(code, "ast", None)
-        if not isinstance(root, py_ast.Suite):
-            return
-
-        def symbol(local):
-            if not isinstance(local, py_ast.Local):
-                return None
-            try:
-                return catalog.symbol_id(local, code)
-            except (KeyError, ValueError):
-                return None
-
-        tuple_values = {}
-
-        def source_symbol(expr):
-            if isinstance(expr, py_ast.Local):
-                return symbol(expr)
-            if isinstance(expr, py_ast.GetGlobal):
-                name = getattr(getattr(expr, "name", None), "object", None)
-                name = getattr(name, "pyobj", None)
-                return ("global", name) if isinstance(name, str) else None
-            if isinstance(expr, py_ast.GetAttr):
-                base = source_symbol(getattr(expr, "expr", None))
-                field = getattr(getattr(expr, "name", None), "object", None)
-                field = getattr(field, "pyobj", None)
-                if base is None or not isinstance(field, str):
-                    return None
-                base_storage = (
-                    LocalStorage(base)
-                    if isinstance(base, object)
-                    and not isinstance(base, (AttributeStorage, SubscriptStorage, tuple))
-                    else base
-                )
-                return AttributeStorage(base_storage, field)
-            if isinstance(expr, py_ast.Call):
-                callee = getattr(expr, "expr", None)
-                obj = getattr(getattr(callee, "object", None), "pyobj", None)
-                args = list(getattr(expr, "args", ()) or ())
-                if obj == "interpreter_getitem" and len(args) == 2:
-                    base = args[0]
-                    index = args[1]
-                    if isinstance(base, py_ast.Local) and isinstance(index, py_ast.Existing):
-                        index_value = getattr(index.object, "pyobj", None)
-                        values = tuple_values.get(symbol(base))
-                        if (
-                            isinstance(index_value, int)
-                            and values
-                            and 0 <= index_value < len(values)
-                        ):
-                            return values[index_value]
-            return None
-
-        def source_tuple(expr):
-            if isinstance(expr, py_ast.BuildTuple):
-                values = tuple(source_symbol(arg) for arg in (expr.args or ()))
-                if values and all(value is not None for value in values):
-                    return values
-            return None
-
-        def targets_for(target):
-            if isinstance(target, py_ast.Local):
-                return [target]
-            if isinstance(target, py_ast.UnpackSequence):
-                return list(target.targets)
-            return []
-
-        def visit(suite):
-            if not isinstance(suite, py_ast.Suite):
-                return
-            for op in suite.blocks:
-                if isinstance(op, py_ast.Assign):
-                    values = source_tuple(op.expr)
-                    if len(op.lcls) == 1 and values is not None:
-                        target_symbol = symbol(op.lcls[0])
-                        if target_symbol is not None:
-                            tuple_values[target_symbol] = values
-                        continue
-                    source = source_symbol(op.expr)
-                    if source is not None:
-                        for target in op.lcls:
-                            for local in targets_for(target):
-                                target_symbol = symbol(local)
-                                if target_symbol is not None and target_symbol != source:
-                                    self._memory_aliases[target_symbol] = source
-                elif isinstance(op, py_ast.Suite):
-                    visit(op)
-
-        visit(root)
 
     def _connect_def_use(self) -> None:
         """
@@ -534,47 +268,13 @@ class DDGConstructor(object):
                 def_ddg = self.ddg.get_or_create_op_node(def_op)
                 def_ddg.add_edge_to(slot_node, "def-use", label=label)
 
-            # dataflow IR slots expose forward() which returns operations that read from them.
+            # DDG slots expose forward() returning operations that read from them.
             for user in ir_slot.forward():
                 use_ddg = self.ddg.get_or_create_op_node(user)
                 slot_node.add_edge_to(use_ddg, "def-use", label=label)
 
-    def _connect_memory_dependencies(self, dataflow: df.DataflowGraph) -> None:
-        """
-        Add conservative memory dependencies for heap operations.
-
-        This method adds memory dependence edges to ensure proper ordering
-        of heap operations. The analysis is conservative (may over-approximate)
-        because precise alias analysis is expensive.
-
-        **Memory Dependencies:**
-        - RAW (Read After Write): Read depends on previous write to same location
-        - WAR (Write After Read): Write depends on previous read from same location
-        - WAW (Write After Write): Write depends on previous write to same location
-
-        **Temporal Ordering:**
-        A forward fixed point propagates reaching writes and intervening reads
-        over the operation graph. At joins the states are unioned, retaining
-        dependencies from every feasible predecessor.
-
-        **Slot Identification:**
-        Heap slots are identified by their storage location (``FieldNode.name``
-        or the slot object for legacy dataflow nodes), not by a particular
-        value version. Operations accessing the same location are considered
-        to potentially alias.
-
-        **Pseudo reads:**
-        ``heapPsedoReads`` records the implicit read of the old value performed
-        by a store. It participates in WAR state, but it is not a true read and
-        must not create a RAW edge (a write followed by a write is WAW, not
-        RAW).
-
-        **Algorithm:**
-        1. Build operation predecessor/successor relations
-        2. Collect heap reads and writes for each operation
-        3. Compute reaching writes and reads-since-write to a fixed point
-        4. Add RAW, WAR, and WAW edges from each operation's input state
-        """
+    def _connect_memory_dependencies(self) -> None:
+        """Add conservative memory dependencies for heap operations."""
         ir_ops = list(self.ddg.op_node_map)
         op_nodes = {ir: self.ddg.get_or_create_op_node(ir) for ir in ir_ops}
         op_set = set(ir_ops)
@@ -582,10 +282,10 @@ class DDGConstructor(object):
         def operation_successors(ir_op):
             result = set()
             for child in ir_op.forward():
-                if isinstance(child, df.OpNode):
+                if isinstance(child, OpNode):
                     result.add(child)
-                elif isinstance(child, df.SlotNode):
-                    result.update(user for user in child.forward() if isinstance(user, df.OpNode))
+                elif isinstance(child, SlotNode):
+                    result.update(user for user in child.forward() if isinstance(user, OpNode))
             return result & op_set
 
         # Three distinct categories: true reads (RAW), pseudo reads (WAR),
@@ -602,8 +302,6 @@ class DDGConstructor(object):
                 {
                     _memory_slot_key(
                         slot,
-                        self._memory_aliases,
-                        self._parameter_symbols,
                         assume_distinct_parameters=self.options.assume_distinct_parameters,
                     )
                     for slot in group
@@ -739,24 +437,12 @@ class DDGConstructor(object):
 
 
 def construct_ddg(
-    dataflow: df.DataflowGraph | cfg_graph.Code,
+    target: Any,
     *,
     options: DDGConstructionOptions = DDGConstructionOptions(),
 ) -> DataDependenceGraph:
-    """
-    Convenience function to construct a DDG from a dataflow IR graph.
-
-    Creates a DDGConstructor, runs the construction algorithm, and returns
-    the resulting Data Dependence Graph.
-
-    Args:
-        dataflow: CFG, source dataflow graph with a control-flow snapshot, or
-            a client-built raw dataflow graph whose supplied topology is used.
-
-    Returns:
-        The constructed Data Dependence Graph
-    """
+    """Construct a DDG from a CFG or explicit operation/slot graph."""
     constructor = DDGConstructor(options)
-    if isinstance(dataflow, cfg_graph.Code):
-        return constructor.construct_from_cfg(dataflow)
-    return constructor.construct_from_dataflow(dataflow)
+    if isinstance(target, cfg_graph.Code):
+        return constructor.construct_from_cfg(target)
+    return constructor.construct_from_graph(target)

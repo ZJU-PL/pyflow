@@ -245,3 +245,36 @@ def test_recursive_summary_converges_to_parameter_return_dependency():
 
     assert values[SummaryPort(SummaryPortKind.RETURN)] == frozenset({"user_input"})
     assert result.status == "complete"
+
+
+def test_interprocedural_resolves_package_relative_imports(tmp_path):
+    pkg = tmp_path / "pkg"
+    sub = pkg / "sub"
+    sub.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (sub / "__init__.py").write_text("", encoding="utf-8")
+    helper = sub / "helper.py"
+    caller = sub / "handler.py"
+    helper.write_text("def clean(x):\n    return 'safe'\n", encoding="utf-8")
+    caller.write_text(
+        "from .helper import clean\n" "def handler():\n" "    eval(clean(input()))\n",
+        encoding="utf-8",
+    )
+
+    result = ASTInterproceduralAnalyzer(POLICY).analyze(
+        {
+            f"{helper}::clean": helper.read_text(encoding="utf-8"),
+            f"{caller}::handler": caller.read_text(encoding="utf-8"),
+        },
+        filenames={
+            f"{helper}::clean": str(helper),
+            f"{caller}::handler": str(caller),
+        },
+    )
+
+    events = [
+        event
+        for event in result.analyses[f"{caller}::handler"].events
+        if isinstance(event, TaintSinkEvent)
+    ]
+    assert events == []

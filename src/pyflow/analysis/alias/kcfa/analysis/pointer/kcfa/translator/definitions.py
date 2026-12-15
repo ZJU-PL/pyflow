@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
-from pyflow.analysis.alias.kcfa.ir.canonical import (
+from pyflow.ir.canonical import (
     Annotate,
     ConstOperand,
     IRScopeGraph,
@@ -449,7 +449,12 @@ class _DefinitionsTranslationMixin:
                 self._import_aliases[local] = imp_name
 
         module_scope = self._enclosing_module() or self._current_scope
-        module_ir = self.scope_manager.get_module_graph().get_succ_module(module_scope, instr)
+        module_graph = self.scope_manager.get_module_graph()
+        module_ir = module_graph.get_succ_module(module_scope, instr)
+        if module_ir is None and module_scope is not None:
+            pipeline = getattr(self.world, "pipeline", None)
+            if pipeline is not None:
+                module_ir = pipeline.resolve_static_import(module_scope, instr)
         alloc_site = AllocSite.from_ir_node(
             instr, AllocKind.NATIVE if module_ir is None else AllocKind.MODULE
         )

@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import ast
 import os
-import sys
 import time
 import tokenize
 from collections import defaultdict, deque
-from functools import lru_cache
 from typing import Dict, Iterable, Mapping, Optional, Set
 
-from pyflow.language.modules.type_stubs import default_typeshed_roots
+from pyflow.frontend.resolution import (
+    is_stdlib_module_name,
+    is_stdlib_path,
+    is_within_path,
+)
 from pyflow.language.modules.workspace import (
     discover_source_roots as _shared_discover_source_roots,
     parse_source_cached,
@@ -26,53 +28,6 @@ from .model import (
     make_func,
     make_module,
 )
-
-
-@lru_cache(maxsize=1)
-def _stdlib_roots() -> tuple[str, ...]:
-    """Return canonical roots for the interpreter stdlib and typeshed stdlib."""
-    roots = [os.path.realpath(os.path.dirname(os.__file__))]
-    for typeshed_root in default_typeshed_roots():
-        stdlib_stub_dir = typeshed_root / "stdlib"
-        if stdlib_stub_dir.is_dir():
-            roots.append(os.path.realpath(str(stdlib_stub_dir)))
-    return tuple(dict.fromkeys(roots))
-
-
-def _is_stdlib_path(path: str) -> bool:
-    """Check whether *path* lives inside the Python or typeshed standard library."""
-    real_path = os.path.realpath(path)
-    for root in _stdlib_roots():
-        try:
-            common = os.path.commonpath([real_path, root])
-        except ValueError:
-            continue
-        if common != root:
-            continue
-        rel_parts = os.path.relpath(real_path, root).split(os.sep)
-        if any(part in {"site-packages", "dist-packages"} for part in rel_parts):
-            continue
-        return True
-    return False
-
-
-def _is_stdlib_module_name(module_name: str) -> bool:
-    """Return whether *module_name* belongs to Python's stdlib or ``_typeshed``."""
-    root = module_name.split(".", 1)[0]
-    if root == "_typeshed":
-        return True
-    stdlib_names = getattr(sys, "stdlib_module_names", frozenset())
-    return root in stdlib_names
-
-
-def _is_within_path(path: str, root: str, *, real_root: Optional[str] = None) -> bool:
-    """Return whether *path* is located within *root*."""
-    resolved_root = real_root if real_root is not None else os.path.realpath(root)
-    resolved_path = os.path.realpath(path)
-    if resolved_path == resolved_root:
-        return True
-    prefix = resolved_root if resolved_root.endswith(os.sep) else resolved_root + os.sep
-    return resolved_path.startswith(prefix)
 
 
 class _ModuleAnalysisMixin:
@@ -120,9 +75,7 @@ class _ModuleAnalysisMixin:
         }
         overrides = {}
         for path, name in names.items():
-            if name.split(".")[0] not in conflicting_heads or not _is_within_path(
-                path, import_root
-            ):
+            if name.split(".")[0] not in conflicting_heads or not is_within_path(path, import_root):
                 continue
             parts = os.path.relpath(path, os.path.realpath(import_root)).split(os.sep)
             parts[-1] = os.path.splitext(parts[-1])[0]
@@ -245,13 +198,13 @@ class _ModuleAnalysisMixin:
                     if resolution is not None and resolution.path is not None
                     else None
                 )
-                is_project_local = resolved_source_path is not None and _is_within_path(
+                is_project_local = resolved_source_path is not None and is_within_path(
                     resolved_source_path, self.project_root, real_root=real_project_root
                 )
                 if self.options.skip_stdlib_modules and not is_project_local:
-                    if _is_stdlib_module_name(imported):
+                    if is_stdlib_module_name(imported):
                         continue
-                    if resolved_source_path is not None and _is_stdlib_path(resolved_source_path):
+                    if resolved_source_path is not None and is_stdlib_path(resolved_source_path):
                         continue
                 if resolved_source_path is None:
                     stub_key = (imported, script_dir)
@@ -279,10 +232,10 @@ class _ModuleAnalysisMixin:
                 if (
                     self.options.skip_stdlib_modules
                     and not is_project_local
-                    and _is_stdlib_path(str(imported_path))
+                    and is_stdlib_path(str(imported_path))
                 ):
                     continue
-                if self.options.skip_external_modules and not _is_within_path(
+                if self.options.skip_external_modules and not is_within_path(
                     str(imported_path), self.project_root, real_root=real_project_root
                 ):
                     continue

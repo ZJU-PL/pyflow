@@ -139,85 +139,8 @@ class PointerAnalysis(AnalysisDriver):
             self.solver._active_scc = {scope}
             self.solver._solving_modules = {scope}
 
-        truncated_imports = []
-        for module, stmt, depth in self.world.truncated_imports:
-            if getattr(stmt, "level", 0):
-                truncated_imports.append((module, stmt, depth))
-                continue
-            import_name = getattr(stmt, "module", None) or getattr(stmt, "name", "") or ""
-            base = import_name.split(".", 1)[0]
-            if base in sys.stdlib_module_names or base in sys.builtin_module_names:
-                # Entry-only audits still model stdlib imports through the
-                # bundled stubs; counting them as skipped made every
-                # ``--import-depth 0`` report partial even for ``import os``.
-                continue
-            from pyflow.analysis.alias.kcfa.world.namespace import Namespace
-
-            if self.world.namespace_manager._find_mock_path(Namespace.from_str(import_name)):
-                continue
-            truncated_imports.append((module, stmt, depth))
-        truncated_imports = tuple(truncated_imports)
-        if truncated_imports:
-            count = len(truncated_imports)
-            max_depth = max(depth for _, _, depth in truncated_imports)
-            message = (
-                f"skipped {count} imports beyond max_import_depth="
-                f"{self.world.config.import_level}"
-            )
-            entry_truncated = any(mod is scope for mod, _, _ in truncated_imports)
-            if entry_truncated:
-                self.solver.mark_semantic_incomplete(
-                    scopes=(ctx_scope,),
-                    kind=UnknownKind.IMPORT_DEPTH.value,
-                    message=message,
-                )
-            for mod, _, _ in truncated_imports:
-                if mod is not scope:
-                    self.solver._truncated_project_imports[mod].append(message)
-                    self.solver._semantic_complete = False
-            self.solver._unknown_tracker.record(
-                UnknownKind.IMPORT_DEPTH,
-                scope.get_qualname(),
-                message,
-                context=f"deepest skipped import level: {max_depth}",
-            )
-
-        for mod, stmt in tuple(self.world.unresolved_imports):
-            statement = getattr(stmt, "stmt", None)
-            span = getattr(stmt, "span", None)
-            line = getattr(statement, "lineno", None) or getattr(span, "lineno", 0) or 0
-            column = getattr(statement, "col_offset", None) or getattr(span, "col_offset", 0) or 0
-            location = f"{mod.get_qualname()}:{line}:{column}"
-            if statement is not None:
-                stmt_desc = str(stmt)
-            elif (
-                getattr(stmt, "module", None) is not None or int(getattr(stmt, "level", 0) or 0) > 0
-            ):
-                dots = "." * int(getattr(stmt, "level", 0) or 0)
-                mod_name = getattr(stmt, "module", None) or ""
-                alias = getattr(stmt, "asname", None)
-                sym = f"{stmt.name} as {alias}" if alias else stmt.name
-                stmt_desc = f"from {dots}{mod_name} import {sym}"
-            else:
-                alias = getattr(stmt, "asname", None)
-                sym = f"{stmt.name} as {alias}" if alias else stmt.name
-                stmt_desc = f"import {sym}"
-            message = f"unresolved project import: {stmt_desc}"
-            if mod is scope:
-                self.solver.mark_semantic_incomplete(
-                    scopes=(ctx_scope,),
-                    kind=UnknownKind.IMPORT_NOT_FOUND.value,
-                    message=message,
-                )
-            else:
-                self.solver._unresolved_project_imports[mod].append(message)
-                self.solver._semantic_complete = False
-            self.solver._unknown_tracker.record(
-                UnknownKind.IMPORT_NOT_FOUND,
-                location,
-                message,
-                context=f"imported by {mod.get_qualname()}",
-            )
+        self._recorded_truncated_gaps = set()
+        self._recorded_unresolved_gaps = set()
 
         # Generate constraints
         try:
@@ -237,6 +160,17 @@ class PointerAnalysis(AnalysisDriver):
             logger.warning(f"Error translating scope {scope.get_qualname()}: {e}")
         logger.info(f"Total constraints generated: {len(constraints)}")
 
+        if getattr(getattr(self.world, "config", None), "lazy_ir_construction", False) and getattr(
+            self.kcfa_config, "modular_summaries", True
+        ):
+            sccs, mod_to_scc = self.solver._get_module_sccs()
+            scc_idx = mod_to_scc.get(scope)
+            entry_scc = set(sccs[scc_idx]) if scc_idx is not None else {scope}
+            self.solver._active_scc = entry_scc
+            self.solver._solving_modules = set(entry_scc)
+
+        self._sync_import_gaps(scope, ctx_scope)
+
         # Add all constraints to solver
         for constraint in constraints:
             self.solver.add_constraint(ctx_scope, empty_context, constraint)
@@ -250,6 +184,7 @@ class PointerAnalysis(AnalysisDriver):
 
         # Solve to fixpoint
         self.solver.solve_to_fixpoint()
+        self._sync_import_gaps(scope, ctx_scope)
 
         # Export debug data if enabled
         if self.debug_monitor and self.kcfa_config.export_debug_data:
@@ -286,6 +221,95 @@ class PointerAnalysis(AnalysisDriver):
         logger.info("Analysis complete")
         return result
 
+    def _sync_import_gaps(self, scope, ctx_scope) -> None:
+        """Record any newly discovered truncated or unresolved project imports."""
+        from pyflow.analysis.alias.kcfa.world.namespace import Namespace
+        from pyflow.frontend.resolution import is_stdlib_module_name
+
+        truncated_imports = []
+        for module, stmt, depth in self.world.truncated_imports:
+            key = (module, stmt)
+            if key in self._recorded_truncated_gaps:
+                continue
+            self._recorded_truncated_gaps.add(key)
+            if getattr(stmt, "level", 0):
+                truncated_imports.append((module, stmt, depth))
+                continue
+            import_name = getattr(stmt, "module", None) or getattr(stmt, "name", "") or ""
+            if is_stdlib_module_name(import_name):
+                # Entry-only audits still model stdlib imports through the
+                # bundled stubs; counting them as skipped made every
+                # ``--import-depth 0`` report partial even for ``import os``.
+                continue
+            if self.world.namespace_manager._find_mock_path(Namespace.from_str(import_name)):
+                continue
+            truncated_imports.append((module, stmt, depth))
+        if truncated_imports:
+            count = len(truncated_imports)
+            max_depth = max(depth for _, _, depth in truncated_imports)
+            message = (
+                f"skipped {count} imports beyond max_import_depth="
+                f"{self.world.config.import_level}"
+            )
+            entry_truncated = any(mod is scope for mod, _, _ in truncated_imports)
+            if entry_truncated:
+                self.solver.mark_semantic_incomplete(
+                    scopes=(ctx_scope,),
+                    kind=UnknownKind.IMPORT_DEPTH.value,
+                    message=message,
+                )
+            for mod, _, _ in truncated_imports:
+                if mod is not scope:
+                    self.solver._truncated_project_imports[mod].append(message)
+                    self.solver._semantic_complete = False
+            self.solver._unknown_tracker.record(
+                UnknownKind.IMPORT_DEPTH,
+                scope.get_qualname(),
+                message,
+                context=f"deepest skipped import level: {max_depth}",
+            )
+
+        for mod, stmt in tuple(self.world.unresolved_imports):
+            key = (mod, stmt)
+            if key in self._recorded_unresolved_gaps:
+                continue
+            self._recorded_unresolved_gaps.add(key)
+            statement = getattr(stmt, "stmt", None)
+            span = getattr(stmt, "span", None)
+            line = getattr(statement, "lineno", None) or getattr(span, "lineno", 0) or 0
+            column = getattr(statement, "col_offset", None) or getattr(span, "col_offset", 0) or 0
+            location = f"{mod.get_qualname()}:{line}:{column}"
+            if statement is not None:
+                stmt_desc = str(stmt)
+            elif (
+                getattr(stmt, "module", None) is not None or int(getattr(stmt, "level", 0) or 0) > 0
+            ):
+                dots = "." * int(getattr(stmt, "level", 0) or 0)
+                mod_name = getattr(stmt, "module", None) or ""
+                alias = getattr(stmt, "asname", None)
+                sym = f"{stmt.name} as {alias}" if alias else stmt.name
+                stmt_desc = f"from {dots}{mod_name} import {sym}"
+            else:
+                alias = getattr(stmt, "asname", None)
+                sym = f"{stmt.name} as {alias}" if alias else stmt.name
+                stmt_desc = f"import {sym}"
+            message = f"unresolved project import: {stmt_desc}"
+            if mod is scope:
+                self.solver.mark_semantic_incomplete(
+                    scopes=(ctx_scope,),
+                    kind=UnknownKind.IMPORT_NOT_FOUND.value,
+                    message=message,
+                )
+            else:
+                self.solver._unresolved_project_imports[mod].append(message)
+                self.solver._semantic_complete = False
+            self.solver._unknown_tracker.record(
+                UnknownKind.IMPORT_NOT_FOUND,
+                location,
+                message,
+                context=f"imported by {mod.get_qualname()}",
+            )
+
     def _audit_project_scopes(self, entry_scope, entry_scope_ctx, empty_context) -> None:
         """Translate the entry module's function scopes as audit roots.
 
@@ -304,21 +328,18 @@ class PointerAnalysis(AnalysisDriver):
         from .context import Scope
         from pyflow.analysis.alias.kcfa.ir import IRClass, IRFunc, IRScopeGraph
 
-        canon = (
-            scope_ir
-            if isinstance(scope_ir, IRScopeGraph)
-            else self.world.scope_manager.get_ir(scope_ir, "canonical_ir")
-        )
+        canon = self.translator._get_canonical_graph(scope_ir)
         if isinstance(canon, IRScopeGraph):
             for child in canon.subscopes:
                 if child.lexical.kind == "function":
                     if child in self.translator._scope_constraints:
                         continue
+                    resolved_child = self.translator._get_canonical_graph(child) or child
                     func_scope = Scope.new(None, module_scope, empty_context, child, parent_scope)
-                    if not self._scope_has_audit_marker(child):
+                    if not self._scope_has_audit_marker(resolved_child):
                         self._seed_scope_functions(child, func_scope, module_scope, empty_context)
                         continue
-                    self._seed_annotated_parameters(func_scope, child, empty_context)
+                    self._seed_annotated_parameters(func_scope, resolved_child, empty_context)
                     if (
                         isinstance(scope_ir, IRClass)
                         or (isinstance(canon, IRScopeGraph) and canon.lexical.kind == "class")
@@ -327,7 +348,7 @@ class PointerAnalysis(AnalysisDriver):
                             scope_ir if isinstance(scope_ir, IRClass) else canon,
                             parent_scope,
                             func_scope,
-                            child,
+                            resolved_child,
                             empty_context,
                         )
                     for constraint in self.translator.translate_function(child):
@@ -496,7 +517,7 @@ class PointerAnalysis(AnalysisDriver):
             return True
         import ast
         import fnmatch
-        from pyflow.analysis.alias.kcfa.ir.canonical import (
+        from pyflow.ir.canonical import (
             Call as CanonCall,
             IRScopeGraph,
             ImportModule,
@@ -576,7 +597,7 @@ class PointerAnalysis(AnalysisDriver):
         ``pathlib.Path`` native object so their methods are still recognized.
         """
         import ast
-        from pyflow.analysis.alias.kcfa.ir.canonical import (
+        from pyflow.ir.canonical import (
             ConstOperand,
             IRScopeGraph,
             LoadAttr,

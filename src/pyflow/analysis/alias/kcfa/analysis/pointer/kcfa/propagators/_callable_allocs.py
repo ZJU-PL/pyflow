@@ -6,7 +6,7 @@ import ast
 import logging
 from typing import Any, Optional, Set, TYPE_CHECKING
 
-from pyflow.analysis.alias.kcfa.ir.canonical import IRScopeGraph, ImportModule, Reg, StorageKind
+from pyflow.ir.canonical import IRScopeGraph, ImportModule, Reg, StorageKind
 from pyflow.analysis.alias.kcfa.ir.ir_statements import IRClass, IRFunc, IRModule
 
 from ..constraints import AllocConstraint
@@ -170,8 +170,13 @@ class _CallableAllocMixin:
             self._ir_free_globals_cache = cache
         raw = cache.get(ir_func)
         if raw is None:
-            raw = frozenset(self._collect_global_slot_names(ir_func) - ir_func.get_global_vars())
-            cache[ir_func] = raw
+            if ir_func.deferred:
+                raw = frozenset(ir_func.lexical.implicit_globals - ir_func.get_global_vars())
+            else:
+                raw = frozenset(
+                    self._collect_global_slot_names(ir_func) - ir_func.get_global_vars()
+                )
+                cache[ir_func] = raw
         if not raw:
             return set()
         mod_ir = getattr(mod_scope, "stmt", None)

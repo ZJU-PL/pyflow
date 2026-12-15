@@ -6,7 +6,7 @@ import logging
 from typing import Any, Dict, Optional, Tuple, TYPE_CHECKING
 
 from pyflow.analysis.alias.kcfa.graph.call_graph import CallEdge, CallKind
-from pyflow.analysis.alias.kcfa.ir.canonical import IRScopeGraph, MakeClass, MakeFunc, Raise
+from pyflow.ir.canonical import IRScopeGraph, MakeClass, MakeFunc, Raise
 from pyflow.analysis.alias.kcfa.ir.ir_statements import IRClass, IRFunc
 
 from ..processor import Processor
@@ -428,6 +428,10 @@ class PythonCallService(
         caller_ir = getattr(caller_scope, "stmt", None)
         callee_ir = getattr(callee_scope, "stmt", None)
         scope_mgr = getattr(solver.state, "scope_manager", None)
+        if caller_ir is not None and scope_mgr is not None:
+            caller_ir = scope_mgr.get_ir(caller_ir, "canonical_ir") or caller_ir
+        if callee_ir is not None and scope_mgr is not None:
+            callee_ir = scope_mgr.get_ir(callee_ir, "canonical_ir") or callee_ir
         if caller_ir is not None:
             if isinstance(caller_ir, IRScopeGraph):
                 caller_has_catch = any(

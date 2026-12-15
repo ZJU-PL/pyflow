@@ -5,7 +5,7 @@ from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.object import (
     AllocSite,
 )
 from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.variable import Variable
-from pyflow.analysis.alias.kcfa.ir.source_span import SourceSpan
+from pyflow.ir.canonical.source_span import SourceSpan
 
 
 def test_alloc_site_requires_ir_statement(ir_stmt_factory):

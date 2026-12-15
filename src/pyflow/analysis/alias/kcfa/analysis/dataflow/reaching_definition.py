@@ -2,7 +2,7 @@ from typing import Set, Dict, Union, Any
 
 from pyflow.analysis.alias.kcfa.graph.cfg import BaseBlock, ControlFlowGraph
 from pyflow.analysis.alias.kcfa.ir import IRScope, IRStatement
-from pyflow.analysis.alias.kcfa.ir.canonical import BasicBlock, IRInstr, IRScopeGraph, Reg
+from pyflow.ir.canonical import BasicBlock, IRInstr, IRScopeGraph, Reg
 from .analysis import DataflowAnalysis
 
 

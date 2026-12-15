@@ -187,6 +187,7 @@ def _build_cpg_from_program(
     """Lower one already-extracted program into function PDGs."""
 
     cpg = CodePropertyGraph()
+    cpg.import_source_metadata_from(getattr(prog, "ir", None))
     from collections import Counter
     from pyflow.ir.core.source import syntax_source_span
 

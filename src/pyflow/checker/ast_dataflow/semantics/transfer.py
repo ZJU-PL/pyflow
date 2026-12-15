@@ -1,463 +1,212 @@
-"""Statement transfer functions and source-AST function analysis."""
+"""CFG-based formal transfer functions over canonical ``IRScopeGraph`` basic blocks."""
 
 from __future__ import annotations
 
 import ast
 from dataclasses import dataclass
-from typing import Iterable, Mapping, cast
+from typing import Iterable, Mapping
 
 from pyflow.analysis.taint_policy import TaintPolicy
-
 from pyflow.checker.common.taint import (
+    AccessSelector,
     AnalysisUncertainty,
     PrecisionLevel,
     ProvenanceOperation,
+    TaintFact,
     TaintLocation,
     TaintOrigin,
     TaintState,
 )
-from ..frontend import ASTCFGBuilder, ASTCFGNode, ASTNodeKind
+from pyflow.checker.common.taint.refinement import RefinementProvider, SyntacticRefinementProvider
+from pyflow.ir.canonical import (
+    AllocDict,
+    AllocSequence,
+    AllocSlice,
+    Annotate,
+    AssignConst,
+    Await,
+    BasicBlock,
+    BinaryOp,
+    Branch,
+    Call,
+    CompareOp,
+    ConstOperand,
+    ContainerKind,
+    Copy,
+    DeleteAttr,
+    DeleteSubscr,
+    DeleteVar,
+    Exit,
+    FormatString,
+    GuardNarrow,
+    IRInstr,
+    ImportModule,
+    Jump,
+    LoadAttr,
+    LoadSubscr,
+    MakeClass,
+    MakeFunc,
+    Operand,
+    Phi,
+    Raise,
+    Reg,
+    Return,
+    SourceSpan,
+    StorageKind,
+    StoreAttr,
+    StoreSubscr,
+    TruthCheck,
+    UnaryOp,
+    UnaryOpKind,
+    WrapExceptionGroup,
+    Yield,
+)
+from pyflow.ir.canonical.frame_slots import CAUGHT_EXC_VAR
+
+from ..frontend import CanonicalCFGBuilder, CanonicalProcedureGraph
 from ..modeling import CallShapeContractRegistry, SanitizerContractRegistry
-from .events import TaintSinkEvent
 from ..solver import (
     CFGEdge,
     CFGSolverResult,
     EdgeKind,
     FlowOutcome,
     MonotoneCFGDataflowSolver,
-    ProcedureTaintSummary,
     SolverOptions,
     TransferResult,
 )
+from ..solver.summaries import ProcedureTaintSummary
+from .events import TaintSinkEvent
 from .expressions import ExpressionContext, ExpressionResult, PythonExpressionSemantics
-from pyflow.checker.common.taint.refinement import RefinementProvider, SyntacticRefinementProvider
 
-_TRY_STAR = getattr(ast, "TryStar", None)
-
-
-def _is_try_statement(statement: ast.AST | None) -> bool:
-    return isinstance(statement, ast.Try) or (
-        _TRY_STAR is not None and isinstance(statement, _TRY_STAR)
-    )
+_UNSET = object()
 
 
 @dataclass(frozen=True)
 class ASTFunctionAnalysisResult:
     procedure: str
-    cfg_result: CFGSolverResult[ASTCFGNode]
+    cfg_result: CFGSolverResult[BasicBlock]
     diagnostics: tuple[AnalysisUncertainty, ...]
     status: str
+    normal_exit: BasicBlock | None = None
 
     @property
     def events(self) -> frozenset[object]:
         return self.cfg_result.events
 
-    @property
-    def returned(self) -> FlowOutcome | None:
-        return self.cfg_result.returned
-
 
 class PythonStatementTransfer:
+    """Dataflow transfer over canonical ``BasicBlock`` instructions and terminators."""
+
     def __init__(
         self,
         expressions: PythonExpressionSemantics,
         refinement: RefinementProvider | None = None,
+        *,
+        cross_block_temps: frozenset[str] = frozenset(),
     ) -> None:
         self.expressions = expressions
         self.refinement = refinement or SyntacticRefinementProvider()
+        self.cross_block_temps = cross_block_temps
 
-    def __call__(
-        self,
-        node: ASTCFGNode,
-        state: TaintState,
-        edges: tuple[CFGEdge[ASTCFGNode], ...],
-    ) -> TransferResult[ASTCFGNode]:
-        if node.kind in {
-            ASTNodeKind.ENTRY,
-            ASTNodeKind.EXIT,
-            ASTNodeKind.BREAK,
-            ASTNodeKind.CONTINUE,
-        }:
-            return TransferResult.identity(edges, state)
-        if node.kind is ASTNodeKind.TRY:
-            return self._try_entry(node, state, edges)
-        if node.kind is ASTNodeKind.HANDLER_DISPATCH:
-            return self._handler_dispatch(node, state, edges)
-        if node.kind is ASTNodeKind.BRANCH:
-            return self._branch(node, state, edges)
-        if node.kind is ASTNodeKind.LOOP:
-            return self._loop(node, state, edges)
-        if node.kind is ASTNodeKind.MATCH:
-            return self._match(node, state, edges)
-        if node.kind is ASTNodeKind.RETURN:
-            return self._return(node, state, edges)
-        if node.kind is ASTNodeKind.RAISE:
-            return self._raise(node, state, edges)
-        return self._statement(node, state, edges)
+    @property
+    def _procedure(self) -> str:
+        return self.expressions.context.procedure
 
-    def _branch(
-        self,
-        node: ASTCFGNode,
-        state: TaintState,
-        edges: tuple[CFGEdge[ASTCFGNode], ...],
-    ) -> TransferResult[ASTCFGNode]:
-        statement = node.syntax
-        assert isinstance(statement, ast.If)
-        evaluated = self.expressions.evaluate(statement.test, state)
-        decided = self._constant_bool(statement.test)
-        outgoing = []
-        for edge in edges:
-            if decided is True and edge.kind is EdgeKind.FALSE:
-                continue
-            if decided is False and edge.kind is EdgeKind.TRUE:
-                continue
-            outgoing.append((edge, evaluated.state))
-        return TransferResult(tuple(outgoing), events=evaluated.events)
+    @property
+    def _filename(self) -> str | None:
+        return self.expressions.context.filename
 
-    def _loop(
-        self,
-        node: ASTCFGNode,
-        state: TaintState,
-        edges: tuple[CFGEdge[ASTCFGNode], ...],
-    ) -> TransferResult[ASTCFGNode]:
-        statement = node.syntax
-        if isinstance(statement, ast.While):
-            evaluated = self.expressions.evaluate(statement.test, state)
-            decided = self._constant_bool(statement.test)
-            outgoing = []
-            for edge in edges:
-                if decided is True and edge.kind is EdgeKind.FALSE:
-                    continue
-                if decided is False and edge.kind is EdgeKind.TRUE:
-                    continue
-                outgoing.append((edge, evaluated.state))
-            return TransferResult(tuple(outgoing), events=evaluated.events)
+    def _var_location(self, reg: Reg) -> TaintLocation:
+        if reg.name == CAUGHT_EXC_VAR:
+            return TaintLocation(("exception", self._procedure))
+        if reg.storage is StorageKind.TEMPORARY:
+            return TaintLocation(("$temp", self._procedure, reg.name))
+        return TaintLocation((self._procedure, reg.name))
 
-        assert isinstance(statement, (ast.For, ast.AsyncFor))
-        evaluated = self.expressions.evaluate(statement.iter, state)
-        outgoing = []
-        for edge in edges:
-            edge_state = evaluated.state
-            if edge.kind is EdgeKind.TRUE:
-                edge_state = self._assign(statement.target, evaluated, edge_state, node)
-            outgoing.append((edge, edge_state))
-        return TransferResult(tuple(outgoing), events=evaluated.events)
-
-    def _match(
-        self,
-        node: ASTCFGNode,
-        state: TaintState,
-        edges: tuple[CFGEdge[ASTCFGNode], ...],
-    ) -> TransferResult[ASTCFGNode]:
-        statement = node.syntax
-        assert isinstance(statement, ast.Match)
-        evaluated = self.expressions.evaluate(statement.subject, state)
-        outgoing = []
-        for case, edge in zip(statement.cases, edges):
-            edge_state = evaluated.state
-            for name in self._pattern_bindings(case.pattern):
-                target = ast.Name(id=name, ctx=ast.Store())
-                target.lineno = getattr(case.pattern, "lineno", node.line or 0)
-                edge_state = self._assign(target, evaluated, edge_state, node)
-            outgoing.append((edge, edge_state))
-        uncertainty = AnalysisUncertainty(
-            code="pattern-guard-overapproximation",
-            message="Match guards and pattern feasibility are joined conservatively",
-            level=PrecisionLevel.CONSERVATIVE,
-            function=node.procedure,
-            filename=self.expressions.context.filename,
-            line=node.line,
-            operation="match",
-        )
-        outgoing = [
-            (edge, edge_state.with_uncertainty(uncertainty)) for edge, edge_state in outgoing
-        ]
-        return TransferResult(tuple(outgoing), events=evaluated.events)
-
-    def _return(
-        self,
-        node: ASTCFGNode,
-        state: TaintState,
-        edges: tuple[CFGEdge[ASTCFGNode], ...],
-    ) -> TransferResult[ASTCFGNode]:
-        statement = node.syntax
-        assert isinstance(statement, ast.Return)
-        evaluated = self.expressions.evaluate(statement.value, state)
-        exceptional = tuple(
-            (edge, state.join(evaluated.state)) for edge in edges if edge.kind is EdgeKind.EXCEPTION
-        )
-        if exceptional:
-            return TransferResult(exceptional, events=evaluated.events)
-        outgoing = tuple(
-            (edge, evaluated.state) for edge in edges if edge.kind is not EdgeKind.EXCEPTION
-        )
-        return TransferResult(
-            outgoing,
-            returned=FlowOutcome(evaluated.state, evaluated.facts),
-            events=evaluated.events,
-        )
-
-    def _raise(
-        self,
-        node: ASTCFGNode,
-        state: TaintState,
-        edges: tuple[CFGEdge[ASTCFGNode], ...],
-    ) -> TransferResult[ASTCFGNode]:
-        statement = node.syntax
-        assert isinstance(statement, ast.Raise)
-        evaluated = self.expressions.evaluate(statement.exc, state)
-        if edges:
-            exception_location = TaintLocation(("exception", node.procedure))
-            exceptional_state = evaluated.state.write(
-                exception_location,
-                evaluated.facts,
-                strong=True,
-                operation=ProvenanceOperation.RAISE,
-                filename=self.expressions.context.filename,
-                line=node.line,
-            )
-            return TransferResult(
-                tuple((edge, exceptional_state) for edge in edges),
-                events=evaluated.events,
-            )
-        return TransferResult(
-            raised=FlowOutcome(evaluated.state, evaluated.facts),
-            events=evaluated.events,
-        )
-
-    def _try_entry(
-        self,
-        node: ASTCFGNode,
-        state: TaintState,
-        edges: tuple[CFGEdge[ASTCFGNode], ...],
-    ) -> TransferResult[ASTCFGNode]:
-        statement = node.syntax
-        assert _is_try_statement(statement)
-        statement = cast(ast.Try, statement)
-        current = state
-        if statement.finalbody:
-            current = current.with_uncertainty(
-                AnalysisUncertainty(
-                    code="finally-abrupt-outcome-overapproximation",
-                    message=(
-                        "Finally runs precisely on normal/handled paths; abrupt "
-                        "return and exception payload ordering is conservative"
-                    ),
-                    level=PrecisionLevel.CONSERVATIVE,
-                    function=node.procedure,
-                    filename=self.expressions.context.filename,
-                    line=node.line,
-                    operation="try-finally",
-                )
-            )
-        return TransferResult.identity(edges, current)
-
-    def _handler_dispatch(
-        self,
-        node: ASTCFGNode,
-        state: TaintState,
-        edges: tuple[CFGEdge[ASTCFGNode], ...],
-    ) -> TransferResult[ASTCFGNode]:
-        statement = node.syntax
-        assert _is_try_statement(statement)
-        statement = cast(ast.Try, statement)
-        exception_location = TaintLocation(("exception", node.procedure))
-        exception_value = ExpressionResult(
-            state,
-            state.facts_at(exception_location),
-            exception_location,
-        )
-        outgoing = []
-        handler_edges = [edge for edge in edges if edge.kind is EdgeKind.EXCEPTION]
-        for handler, edge in zip(statement.handlers, handler_edges):
-            edge_state = state
-            if handler.name:
-                target = ast.Name(id=handler.name, ctx=ast.Store())
-                target.lineno = getattr(handler, "lineno", node.line or 0)
-                edge_state = self._assign(target, exception_value, edge_state, node)
-            outgoing.append((edge, edge_state))
-        if len(handler_edges) > len(statement.handlers):
-            outgoing.extend((edge, state) for edge in handler_edges[len(statement.handlers) :])
-        return TransferResult(tuple(outgoing))
-
-    def _statement(
-        self,
-        node: ASTCFGNode,
-        state: TaintState,
-        edges: tuple[CFGEdge[ASTCFGNode], ...],
-    ) -> TransferResult[ASTCFGNode]:
-        statement = node.syntax
-        assert isinstance(statement, ast.stmt)
-        current = state
-        events: frozenset[object] = frozenset()
-
-        if isinstance(statement, ast.Assign):
-            value = self.expressions.evaluate(statement.value, current)
-            current = value.state
-            event_set = set(value.events)
-            for target in statement.targets:
-                current = self._assign(target, value, current, node)
-                response_event = self._response_attribute_event(target, value, node)
-                if response_event is not None:
-                    event_set.add(response_event)
-            events = frozenset(event_set)
-        elif isinstance(statement, ast.AnnAssign):
-            value = self.expressions.evaluate(statement.value, current)
-            current = self._assign(statement.target, value, value.state, node)
-            event_set = set(value.events)
-            response_event = self._response_attribute_event(statement.target, value, node)
-            if response_event is not None:
-                event_set.add(response_event)
-            events = frozenset(event_set)
-        elif isinstance(statement, ast.AugAssign):
-            previous = self.expressions.evaluate(statement.target, current)
-            value = self.expressions.evaluate(statement.value, previous.state)
-            combined = ExpressionResult(
-                value.state,
-                previous.facts | value.facts,
-                events=previous.events | value.events,
-            )
-            current = self._assign(statement.target, combined, value.state, node)
-            events = combined.events
-        elif isinstance(statement, ast.Expr):
-            if isinstance(statement.value, (ast.Yield, ast.YieldFrom)):
-                value = self.expressions.evaluate(statement.value.value, current)
-                current, events = value.state, value.events
-                return TransferResult(
-                    tuple((edge, current) for edge in edges),
-                    yielded=FlowOutcome(current, value.facts),
-                    events=events,
-                )
-            value = self.expressions.evaluate(statement.value, current)
-            current, events = value.state, value.events
-        elif isinstance(statement, ast.Delete):
-            for target in statement.targets:
-                location = self.expressions.location_of(target)
-                if location is not None:
-                    current = current.kill(location)
-        elif isinstance(statement, ast.Assert):
-            value = self.expressions._evaluate_many((statement.test, statement.msg), current)
-            current, events = value.state, value.events
-        elif isinstance(statement, (ast.With, ast.AsyncWith)):
-            event_set: set[object] = set()
-            for item in statement.items:
-                value = self.expressions.evaluate(item.context_expr, current)
-                current = value.state
-                event_set.update(value.events)
-                if item.optional_vars is not None:
-                    current = self._assign(item.optional_vars, value, current, node)
-            current = current.with_uncertainty(
-                AnalysisUncertainty(
-                    code="context-manager-exit-effects",
-                    message="Context manager __exit__ effects are conservative",
-                    level=PrecisionLevel.CONSERVATIVE,
-                    function=node.procedure,
-                    filename=self.expressions.context.filename,
-                    line=node.line,
-                    operation="with",
-                )
-            )
-            events = frozenset(event_set)
-        elif isinstance(
-            statement, (ast.Import, ast.ImportFrom, ast.Pass, ast.Global, ast.Nonlocal)
-        ):
-            pass
-        elif isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            # Definitions execute decorators/default expressions, but nested
-            # bodies are separate procedures.
-            expressions: list[ast.AST] = list(statement.decorator_list)
-            if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                expressions.extend(default for default in statement.args.defaults)
-                expressions.extend(
-                    default for default in statement.args.kw_defaults if default is not None
-                )
-            value = self.expressions._evaluate_many(expressions, current)
-            current, events = value.state, value.events
-        else:
-            current = current.with_uncertainty(
-                AnalysisUncertainty(
-                    code="unsupported-statement",
-                    message=f"No precise transfer for {type(statement).__name__}",
-                    level=PrecisionLevel.UNSUPPORTED,
-                    function=node.procedure,
-                    filename=self.expressions.context.filename,
-                    line=node.line,
-                    operation=type(statement).__name__,
-                )
-            )
-
-        outgoing = []
-        for edge in edges:
-            if edge.kind is EdgeKind.EXCEPTION:
-                uncertainty = AnalysisUncertainty(
-                    code="exception-prefix-overapproximation",
-                    message="Exceptional edge joins pre- and post-statement effects",
-                    level=PrecisionLevel.CONSERVATIVE,
-                    function=node.procedure,
-                    filename=self.expressions.context.filename,
-                    line=node.line,
-                    operation=type(statement).__name__,
-                )
-                edge_state = state.join(current).with_uncertainty(uncertainty)
-            else:
-                edge_state = current
-            outgoing.append((edge, edge_state))
-        return TransferResult(tuple(outgoing), events=events)
-
-    def _response_attribute_event(
-        self, target: ast.AST, value: ExpressionResult, node: ASTCFGNode
-    ) -> TaintSinkEvent | None:
-        """Model direct writes to common framework response body fields."""
-        if not isinstance(target, ast.Attribute) or target.attr not in {"text", "body"}:
+    def _resolve_loc(
+        self, op: Operand | None, reg_locs: Mapping[str, TaintLocation]
+    ) -> TaintLocation | None:
+        if not isinstance(op, Reg):
             return None
-        receiver = target.value
-        while isinstance(receiver, ast.Attribute):
-            receiver = receiver.value
-        if not isinstance(receiver, ast.Name) or receiver.id not in {
-            "resp",
-            "response",
-        }:
-            return None
-        if not value.facts:
-            return None
-        return TaintSinkEvent(
-            node.procedure,
-            self.expressions.context.filename,
-            f"{receiver.id}.{target.attr}",
-            frozenset({"xss"}),
-            None,
-            node.line,
-            value.facts,
-        )
+        if op.storage is StorageKind.TEMPORARY and op.name in reg_locs:
+            return reg_locs[op.name]
+        return self._var_location(op)
 
-    def _assign(
+    def _eval_operand(
         self,
-        target: ast.AST,
+        op: Operand | None,
+        state: TaintState,
+        reg_locs: Mapping[str, TaintLocation],
+    ) -> ExpressionResult:
+        if op is None or isinstance(op, ConstOperand):
+            return ExpressionResult(state)
+        loc = self._resolve_loc(op, reg_locs)
+        if loc is None:
+            return ExpressionResult(state)
+        return ExpressionResult(state, state.facts_at(loc), loc)
+
+    def _eval_const(
+        self,
+        op: Operand | None,
+        reg_consts: Mapping[str, object],
+    ) -> object:
+        if isinstance(op, ConstOperand):
+            return op.value
+        if isinstance(op, Reg) and op.name in reg_consts:
+            return reg_consts[op.name]
+        return _UNSET
+
+    def _eval_const_bool(
+        self,
+        op: Operand | None,
+        reg_consts: Mapping[str, object],
+    ) -> bool | None:
+        val = self._eval_const(op, reg_consts)
+        if val is _UNSET:
+            return None
+        if isinstance(val, (bool, tuple, list, dict, set, str, bytes, int, float)):
+            return bool(val)
+        return None
+
+    def _resolve_name(
+        self,
+        op: Operand | None,
+        reg_names: Mapping[str, str],
+    ) -> str:
+        if not isinstance(op, Reg):
+            return ""
+        if op.name in reg_names:
+            return reg_names[op.name]
+        return self.expressions.context.import_aliases.get(op.name, op.name)
+
+    def _assign_reg(
+        self,
+        target: Reg,
         value: ExpressionResult,
         state: TaintState,
+        span: SourceSpan | None,
         program_point: object,
     ) -> TaintState:
-        if isinstance(target, (ast.Tuple, ast.List)):
-            current = state
-            for element in target.elts:
-                if isinstance(element, ast.Starred):
-                    element = element.value
-                current = self._assign(element, value, current, program_point)
-            return current
-        location = self.expressions.location_of(target)
-        if location is None:
-            return state.with_uncertainty(
-                AnalysisUncertainty(
-                    code="unknown-assignment-target",
-                    message=f"Cannot resolve assignment target {type(target).__name__}",
-                    level=PrecisionLevel.UNSUPPORTED,
-                    function=self.expressions.context.procedure,
-                    filename=self.expressions.context.filename,
-                    line=getattr(target, "lineno", None),
-                    operation=type(target).__name__,
+        location = state.abstract_location(self._var_location(target))
+        line = span.lineno if span is not None and span.lineno > 0 else None
+        if target.storage is StorageKind.TEMPORARY:
+            if value.location is not None:
+                return state.copy(
+                    value.location,
+                    location,
+                    strong=True,
+                    operation=ProvenanceOperation.ASSIGN,
+                    filename=self._filename,
+                    line=None,
                 )
+            return state.write(
+                location,
+                value.facts,
+                strong=True,
+                operation=ProvenanceOperation.ASSIGN,
+                filename=self._filename,
+                line=None,
             )
-        location = state.abstract_location(location)
         decision = self.refinement.update_decision(location, program_point)
         current = state
         for uncertainty in decision.uncertainties:
@@ -469,8 +218,8 @@ class PythonStatementTransfer:
                 location,
                 strong=decision.strong,
                 operation=ProvenanceOperation.ASSIGN,
-                filename=self.expressions.context.filename,
-                line=getattr(target, "lineno", None),
+                filename=self._filename,
+                line=line,
                 detail=detail,
             )
         return current.write(
@@ -478,35 +227,728 @@ class PythonStatementTransfer:
             value.facts,
             strong=decision.strong,
             operation=ProvenanceOperation.ASSIGN,
-            filename=self.expressions.context.filename,
-            line=getattr(target, "lineno", None),
+            filename=self._filename,
+            line=line,
             detail=detail,
         )
 
-    @staticmethod
-    def _constant_bool(expression: ast.AST) -> bool | None:
-        if isinstance(expression, ast.Constant) and isinstance(expression.value, bool):
-            return expression.value
-        if isinstance(expression, ast.UnaryOp) and isinstance(expression.op, ast.Not):
-            inner = PythonStatementTransfer._constant_bool(expression.operand)
-            return None if inner is None else not inner
-        return None
+    def _assign_location(
+        self,
+        location: TaintLocation,
+        value: ExpressionResult,
+        state: TaintState,
+        span: SourceSpan | None,
+        program_point: object,
+        *,
+        force_weak: bool = False,
+        detail_override: str | None = None,
+    ) -> TaintState:
+        abstracted = state.abstract_location(location)
+        decision = self.refinement.update_decision(abstracted, program_point)
+        strong = False if force_weak else decision.strong
+        line = span.lineno if span is not None and span.lineno > 0 else None
+        current = state
+        for uncertainty in decision.uncertainties:
+            current = current.with_uncertainty(uncertainty)
+        detail = detail_override or (",".join(decision.reasons) or None)
+        if value.location is not None:
+            return current.copy(
+                value.location,
+                abstracted,
+                strong=strong,
+                operation=ProvenanceOperation.ASSIGN,
+                filename=self._filename,
+                line=line,
+                detail=detail,
+            )
+        return current.write(
+            abstracted,
+            value.facts,
+            strong=strong,
+            operation=ProvenanceOperation.ASSIGN,
+            filename=self._filename,
+            line=line,
+            detail=detail,
+        )
 
-    @staticmethod
-    def _pattern_bindings(pattern: ast.pattern) -> set[str]:
-        result: set[str] = set()
-        for node in ast.walk(pattern):
-            if isinstance(node, ast.MatchAs) and node.name:
-                result.add(node.name)
-            elif isinstance(node, ast.MatchStar) and node.name:
-                result.add(node.name)
-            elif isinstance(node, ast.MatchMapping) and node.rest:
-                result.add(node.rest)
-        return result
+    def _clear_temp_metadata(
+        self,
+        name: str,
+        reg_consts: dict[str, object],
+        reg_names: dict[str, str],
+        reg_locs: dict[str, TaintLocation],
+        reg_loadattrs: dict[str, tuple[Operand, str]],
+    ) -> None:
+        reg_consts.pop(name, None)
+        reg_names.pop(name, None)
+        reg_locs.pop(name, None)
+        reg_loadattrs.pop(name, None)
+
+    def _response_attribute_event(
+        self,
+        base: Operand,
+        attr: str,
+        value: ExpressionResult,
+        span: SourceSpan | None,
+        reg_names: Mapping[str, str],
+    ) -> TaintSinkEvent | None:
+        if attr not in {"text", "body"} or not value.facts:
+            return None
+        base_name = self._resolve_name(base, reg_names)
+        root_name = base_name.split(".", 1)[0] if base_name else ""
+        if root_name not in {"resp", "response"}:
+            return None
+        line = span.lineno if span is not None and span.lineno > 0 else None
+        return TaintSinkEvent(
+            self._procedure,
+            self._filename,
+            f"{root_name}.{attr}",
+            frozenset({"xss"}),
+            None,
+            line,
+            value.facts,
+        )
+
+    def __call__(
+        self,
+        block: BasicBlock,
+        state: TaintState,
+        edges: tuple[CFGEdge[BasicBlock], ...],
+    ) -> TransferResult[BasicBlock]:
+        if block.block_id == -1:
+            return TransferResult.identity(edges, state)
+
+        current = state
+        events: set[object] = set()
+        yielded: FlowOutcome | None = None
+        exc_edges = tuple(edge for edge in edges if edge.kind is EdgeKind.EXCEPTION)
+        normal_edges = tuple(edge for edge in edges if edge.kind is not EdgeKind.EXCEPTION)
+        exc_accum_state = state if exc_edges else None
+
+        reg_consts: dict[str, object] = {}
+        reg_names: dict[str, str] = {}
+        reg_locs: dict[str, TaintLocation] = {}
+        reg_loadattrs: dict[str, tuple[Operand, str]] = {}
+
+        for index, instr in enumerate(block.instrs):
+            program_point = (block.block_id, index)
+            current, instr_yielded = self._transfer_instr(
+                instr,
+                current,
+                events,
+                program_point,
+                reg_consts=reg_consts,
+                reg_names=reg_names,
+                reg_locs=reg_locs,
+                reg_loadattrs=reg_loadattrs,
+            )
+            if instr_yielded is not None:
+                yielded = instr_yielded
+            if exc_accum_state is not None:
+                exc_accum_state = exc_accum_state.join(current)
+
+        term = block.terminator
+        if isinstance(term, Branch):
+            cond_res = self._eval_operand(term.cond, current, reg_locs)
+            events.update(cond_res.events)
+            current = cond_res.state
+            decided = self._eval_const_bool(term.cond, reg_consts)
+            outgoing: list[tuple[CFGEdge[BasicBlock], TaintState]] = []
+            for edge in normal_edges:
+                if decided is True and edge.kind is EdgeKind.FALSE:
+                    continue
+                if decided is False and edge.kind is EdgeKind.TRUE:
+                    continue
+                outgoing.append((edge, current))
+            for edge in exc_edges:
+                outgoing.append((edge, exc_accum_state or current))
+            return TransferResult(tuple(outgoing), yielded=yielded, events=frozenset(events))
+
+        if isinstance(term, Return):
+            ret_res = self._eval_operand(term.value, current, reg_locs)
+            events.update(ret_res.events)
+            current = ret_res.state
+            outgoing = [(edge, current) for edge in normal_edges]
+            for edge in exc_edges:
+                outgoing.append((edge, (exc_accum_state or current).join(current)))
+            return TransferResult(
+                tuple(outgoing),
+                returned=FlowOutcome(current, ret_res.facts),
+                yielded=yielded,
+                events=frozenset(events),
+            )
+
+        if isinstance(term, Raise):
+            exc_res = self._eval_operand(term.exc, current, reg_locs)
+            events.update(exc_res.events)
+            current = exc_res.state
+            if exc_edges:
+                exc_loc = TaintLocation(("exception", self._procedure))
+                line = term.span.lineno if term.span is not None and term.span.lineno > 0 else None
+                exc_state = current.write(
+                    exc_loc,
+                    exc_res.facts,
+                    strong=True,
+                    operation=ProvenanceOperation.RAISE,
+                    filename=self._filename,
+                    line=line,
+                )
+                if exc_accum_state is not None:
+                    exc_state = exc_accum_state.join(exc_state)
+                return TransferResult(
+                    tuple((edge, exc_state) for edge in exc_edges),
+                    yielded=yielded,
+                    events=frozenset(events),
+                )
+            return TransferResult(
+                raised=FlowOutcome(current, exc_res.facts),
+                yielded=yielded,
+                events=frozenset(events),
+            )
+
+        outgoing = [(edge, current) for edge in normal_edges]
+        for edge in exc_edges:
+            outgoing.append((edge, exc_accum_state or current))
+        return TransferResult(tuple(outgoing), yielded=yielded, events=frozenset(events))
+
+    def _transfer_instr(
+        self,
+        instr: IRInstr,
+        state: TaintState,
+        events: set[object],
+        program_point: object,
+        *,
+        reg_consts: dict[str, object],
+        reg_names: dict[str, str],
+        reg_locs: dict[str, TaintLocation],
+        reg_loadattrs: dict[str, tuple[Operand, str]],
+    ) -> tuple[TaintState, FlowOutcome | None]:
+        span = getattr(instr, "span", None)
+
+        if isinstance(instr, AssignConst):
+            target = instr.target
+            self._clear_temp_metadata(target.name, reg_consts, reg_names, reg_locs, reg_loadattrs)
+            reg_consts[target.name] = instr.value.value
+            if target.storage is not StorageKind.TEMPORARY or target.name in self.cross_block_temps:
+                state = self._assign_reg(
+                    target, ExpressionResult(state), state, span, program_point
+                )
+            return state, None
+
+        if isinstance(instr, Copy):
+            target = instr.target
+            src_res = self._eval_operand(instr.src, state, reg_locs)
+            events.update(src_res.events)
+            self._clear_temp_metadata(target.name, reg_consts, reg_names, reg_locs, reg_loadattrs)
+            if isinstance(instr.src, Reg):
+                if instr.src.name in reg_consts:
+                    reg_consts[target.name] = reg_consts[instr.src.name]
+                if instr.src.name in reg_names:
+                    reg_names[target.name] = reg_names[instr.src.name]
+                if target.storage is StorageKind.TEMPORARY:
+                    if src_res.location is not None:
+                        reg_locs[target.name] = src_res.location
+                    if instr.src.name in reg_loadattrs:
+                        reg_loadattrs[target.name] = reg_loadattrs[instr.src.name]
+            if target.storage is not StorageKind.TEMPORARY or target.name in self.cross_block_temps:
+                state = self._assign_reg(target, src_res, src_res.state, span, program_point)
+            return state, None
+
+        if isinstance(instr, LoadAttr):
+            target = instr.target
+            self._clear_temp_metadata(target.name, reg_consts, reg_names, reg_locs, reg_loadattrs)
+            base_res = self._eval_operand(instr.base, state, reg_locs)
+            events.update(base_res.events)
+            current = base_res.state
+            base_name = self._resolve_name(instr.base, reg_names)
+            full_name = f"{base_name}.{instr.attr}" if base_name else instr.attr
+            reg_names[target.name] = full_name
+            reg_loadattrs[target.name] = (instr.base, instr.attr)
+            base_loc = self._resolve_loc(instr.base, reg_locs)
+            attr_loc = (
+                base_loc.attribute(instr.attr)
+                if base_loc is not None
+                else self._var_location(target)
+            )
+            current = self.expressions.evaluate_attr_source(full_name, attr_loc, span, current)
+            if base_loc is not None:
+                reg_locs[target.name] = attr_loc
+            if target.storage is not StorageKind.TEMPORARY or target.name in self.cross_block_temps:
+                attr_res = ExpressionResult(current, current.facts_at(attr_loc), attr_loc)
+                current = self._assign_reg(target, attr_res, current, span, program_point)
+            return current, None
+
+        if isinstance(instr, StoreAttr):
+            val_res = self._eval_operand(instr.value, state, reg_locs)
+            events.update(val_res.events)
+            current = val_res.state
+            response_event = self._response_attribute_event(
+                instr.base, instr.attr, val_res, span, reg_names
+            )
+            if response_event is not None:
+                events.add(response_event)
+            base_loc = self._resolve_loc(instr.base, reg_locs)
+            if base_loc is None:
+                return self._emit_unknown_target(current, "Attribute", span), None
+            target_loc = base_loc.attribute(instr.attr)
+            return (
+                self._assign_location(target_loc, val_res, current, span, program_point),
+                None,
+            )
+
+        if isinstance(instr, LoadSubscr):
+            target = instr.target
+            self._clear_temp_metadata(target.name, reg_consts, reg_names, reg_locs, reg_loadattrs)
+            base_res = self._eval_operand(instr.base, state, reg_locs)
+            idx_res = self._eval_operand(instr.index, base_res.state, reg_locs)
+            events.update(base_res.events | idx_res.events)
+            current = idx_res.state
+            base_loc = self._resolve_loc(instr.base, reg_locs)
+            if base_loc is not None:
+                key = self._eval_const(instr.index, reg_consts)
+                if isinstance(key, int) and not isinstance(key, bool):
+                    sub_loc = base_loc.index(key)
+                elif isinstance(key, str):
+                    sub_loc = base_loc.key(key)
+                else:
+                    sub_loc = base_loc.wildcard()
+                reg_locs[target.name] = sub_loc
+                if (
+                    target.storage is not StorageKind.TEMPORARY
+                    or target.name in self.cross_block_temps
+                ):
+                    sub_res = ExpressionResult(current, current.facts_at(sub_loc), sub_loc)
+                    current = self._assign_reg(target, sub_res, current, span, program_point)
+            return current, None
+
+        if isinstance(instr, StoreSubscr):
+            val_res = self._eval_operand(instr.value, state, reg_locs)
+            idx_res = self._eval_operand(instr.index, val_res.state, reg_locs)
+            events.update(val_res.events | idx_res.events)
+            current = idx_res.state
+            base_loc = self._resolve_loc(instr.base, reg_locs)
+            if base_loc is None:
+                return self._emit_unknown_target(current, "Subscript", span), None
+            key = self._eval_const(instr.index, reg_consts)
+            if isinstance(key, int) and not isinstance(key, bool):
+                target_loc = base_loc.index(key)
+            elif isinstance(key, str):
+                target_loc = base_loc.key(key)
+            else:
+                target_loc = base_loc.wildcard()
+            return (
+                self._assign_location(target_loc, val_res, current, span, program_point),
+                None,
+            )
+
+        if isinstance(instr, Call):
+            target = instr.target
+            receiver_op: Operand | None = None
+            method_name: str | None = None
+            if isinstance(instr.callee, Reg) and instr.callee.name in reg_loadattrs:
+                receiver_op, method_name = reg_loadattrs[instr.callee.name]
+            receiver_result = (
+                self._eval_operand(receiver_op, state, reg_locs)
+                if receiver_op is not None
+                else None
+            )
+            current = receiver_result.state if receiver_result is not None else state
+            positional: list[ExpressionResult] = []
+            positional_consts: list[object] = []
+            for arg_op, _is_starred in instr.pos_args:
+                evaluated = self._eval_operand(arg_op, current, reg_locs)
+                current = evaluated.state
+                positional.append(evaluated)
+                positional_consts.append(self._eval_const(arg_op, reg_consts))
+            keywords: list[ExpressionResult] = []
+            keyword_names: list[str | None] = []
+            keyword_consts: list[object] = []
+            for kw_name, kw_op in instr.kw_args:
+                evaluated = self._eval_operand(kw_op, current, reg_locs)
+                current = evaluated.state
+                keywords.append(evaluated)
+                keyword_names.append(kw_name)
+                keyword_consts.append(self._eval_const(kw_op, reg_consts))
+
+            call_name = self._resolve_name(instr.callee, reg_names)
+            result = self.expressions.evaluate_call(
+                call_name,
+                positional,
+                positional_consts,
+                keywords,
+                keyword_names,
+                keyword_consts,
+                receiver_method_name=method_name,
+                receiver_result=receiver_result,
+                span=span,
+                state=current,
+            )
+            events.update(result.events)
+            current = result.state
+            if target is not None:
+                self._clear_temp_metadata(
+                    target.name, reg_consts, reg_names, reg_locs, reg_loadattrs
+                )
+                from pyflow.analysis.taint_policy.call_types import CALL_RETURN_TYPES
+
+                ret_type = CALL_RETURN_TYPES.get(call_name)
+                if ret_type:
+                    reg_names[target.name] = ret_type
+                if target.storage is StorageKind.TEMPORARY and result.location is not None:
+                    reg_locs[target.name] = result.location
+                if (
+                    target.storage is not StorageKind.TEMPORARY
+                    or target.name in self.cross_block_temps
+                ):
+                    current = self._assign_reg(target, result, current, span, program_point)
+            return current, None
+
+        if isinstance(instr, AllocSequence):
+            target = instr.target
+            self._clear_temp_metadata(target.name, reg_consts, reg_names, reg_locs, reg_loadattrs)
+            if not instr.elements:
+                reg_consts[target.name] = ()
+            target_loc = self._var_location(target)
+            current = state.kill(target_loc, record_guarantee=False)
+            saw_starred = False
+            for idx, (elem_op, is_starred) in enumerate(instr.elements):
+                elem_res = self._eval_operand(elem_op, current, reg_locs)
+                events.update(elem_res.events)
+                current = elem_res.state
+                if is_starred or saw_starred or instr.kind is ContainerKind.SET:
+                    saw_starred = saw_starred or is_starred
+                    child = target_loc.wildcard()
+                    strong = False
+                else:
+                    child = target_loc.index(idx)
+                    strong = True
+                if elem_res.location is not None:
+                    current = current.copy(
+                        elem_res.location, child, strong=strong, detail="sequence-literal"
+                    )
+                else:
+                    current = current.write(child, elem_res.facts, strong=strong)
+            return current, None
+
+        if isinstance(instr, AllocDict):
+            target = instr.target
+            self._clear_temp_metadata(target.name, reg_consts, reg_names, reg_locs, reg_loadattrs)
+            if not instr.entries:
+                reg_consts[target.name] = {}
+            target_loc = self._var_location(target)
+            current = state.kill(target_loc, record_guarantee=False)
+            for key_op, val_op in instr.entries:
+                if key_op is None:
+                    val_res = self._eval_operand(val_op, current, reg_locs)
+                    events.update(val_res.events)
+                    current = val_res.state
+                    if val_res.location is not None:
+                        current = current.copy(
+                            val_res.location,
+                            target_loc.wildcard(),
+                            strong=False,
+                            detail="dict-literal",
+                        )
+                    else:
+                        current = current.write(target_loc.wildcard(), val_res.facts, strong=False)
+                    continue
+                key_res = self._eval_operand(key_op, current, reg_locs)
+                current = key_res.state
+                events.update(key_res.events)
+                lit_key = self._eval_const(key_op, reg_consts)
+                if isinstance(lit_key, int) and not isinstance(lit_key, bool):
+                    child = target_loc.index(lit_key)
+                elif isinstance(lit_key, str):
+                    child = target_loc.key(lit_key)
+                else:
+                    child = target_loc.wildcard()
+                val_res = self._eval_operand(val_op, current, reg_locs)
+                current = val_res.state
+                events.update(val_res.events)
+                if val_res.location is not None:
+                    current = current.copy(
+                        val_res.location, child, strong=True, detail="dict-literal"
+                    )
+                else:
+                    current = current.write(child, val_res.facts, strong=True)
+                if key_res.facts:
+                    key_location = target_loc.select(AccessSelector.mapping_key()).wildcard()
+                    current = current.write(key_location, key_res.facts, strong=False)
+            return current, None
+
+        if isinstance(instr, AllocSlice):
+            target = instr.target
+            self._clear_temp_metadata(target.name, reg_consts, reg_names, reg_locs, reg_loadattrs)
+            current, facts = self._eval_many(
+                (instr.lower, instr.upper, instr.step), state, events, reg_locs
+            )
+            current = current.write(self._var_location(target), facts, strong=True)
+            return current, None
+
+        if isinstance(instr, BinaryOp):
+            target = instr.target
+            self._clear_temp_metadata(target.name, reg_consts, reg_names, reg_locs, reg_loadattrs)
+            current, facts = self._eval_many((instr.left, instr.right), state, events, reg_locs)
+            line = span.lineno if span is not None and span.lineno > 0 else None
+            current = current.write(
+                self._var_location(target),
+                facts,
+                strong=True,
+                operation=ProvenanceOperation.ASSIGN,
+                filename=self._filename,
+                line=None if target.storage is StorageKind.TEMPORARY else line,
+            )
+            return current, None
+
+        if isinstance(instr, UnaryOp):
+            target = instr.target
+            self._clear_temp_metadata(target.name, reg_consts, reg_names, reg_locs, reg_loadattrs)
+            val_res = self._eval_operand(instr.operand, state, reg_locs)
+            events.update(val_res.events)
+            current = val_res.state
+            if instr.op is UnaryOpKind.NOT:
+                inner_truth = self._eval_const_bool(instr.operand, reg_consts)
+                if inner_truth is not None:
+                    reg_consts[target.name] = not inner_truth
+                current = current.write(self._var_location(target), (), strong=True)
+            else:
+                current = self._assign_reg(target, val_res, current, span, program_point)
+            return current, None
+
+        if isinstance(instr, CompareOp):
+            target = instr.target
+            self._clear_temp_metadata(target.name, reg_consts, reg_names, reg_locs, reg_loadattrs)
+            current, _ = self._eval_many((instr.left, instr.right), state, events, reg_locs)
+            current = current.write(self._var_location(target), (), strong=True)
+            return current, None
+
+        if isinstance(instr, FormatString):
+            target = instr.target
+            self._clear_temp_metadata(target.name, reg_consts, reg_names, reg_locs, reg_loadattrs)
+            parts: list[Operand | None] = []
+            for part in instr.parts:
+                parts.append(part.value)
+                if part.format_spec is not None:
+                    parts.append(part.format_spec)
+            current, facts = self._eval_many(parts, state, events, reg_locs)
+            current = current.write(
+                self._var_location(target),
+                facts,
+                strong=True,
+                operation=ProvenanceOperation.ASSIGN,
+                filename=self._filename,
+                line=(
+                    None
+                    if target.storage is StorageKind.TEMPORARY
+                    else (span.lineno if span else None)
+                ),
+            )
+            return current, None
+
+        if isinstance(instr, TruthCheck):
+            target = instr.target
+            val_res = self._eval_operand(instr.value, state, reg_locs)
+            events.update(val_res.events)
+            current = val_res.state
+            if target is not None:
+                self._clear_temp_metadata(
+                    target.name, reg_consts, reg_names, reg_locs, reg_loadattrs
+                )
+                truth = self._eval_const_bool(instr.value, reg_consts)
+                if truth is not None:
+                    reg_consts[target.name] = truth
+                current = current.write(self._var_location(target), (), strong=True)
+            return current, None
+
+        if isinstance(instr, GuardNarrow):
+            target = instr.target
+            self._clear_temp_metadata(target.name, reg_consts, reg_names, reg_locs, reg_loadattrs)
+            val_res = self._eval_operand(instr.src, state, reg_locs)
+            events.update(val_res.events)
+            if isinstance(instr.src, Reg):
+                if instr.src.name in reg_consts:
+                    reg_consts[target.name] = reg_consts[instr.src.name]
+                if instr.src.name in reg_names:
+                    reg_names[target.name] = reg_names[instr.src.name]
+                if target.storage is StorageKind.TEMPORARY and val_res.location is not None:
+                    reg_locs[target.name] = val_res.location
+            if target.storage is not StorageKind.TEMPORARY or target.name in self.cross_block_temps:
+                state = self._assign_reg(target, val_res, val_res.state, span, program_point)
+            else:
+                state = val_res.state
+            return state, None
+
+        if isinstance(instr, Await):
+            val_res = self._eval_operand(instr.value, state, reg_locs)
+            events.update(val_res.events)
+            if instr.target is not None:
+                self._clear_temp_metadata(
+                    instr.target.name, reg_consts, reg_names, reg_locs, reg_loadattrs
+                )
+                return (
+                    self._assign_reg(instr.target, val_res, val_res.state, span, program_point),
+                    None,
+                )
+            return val_res.state, None
+
+        if isinstance(instr, Yield):
+            val_res = self._eval_operand(instr.value, state, reg_locs)
+            events.update(val_res.events)
+            current = val_res.state
+            if instr.target is not None:
+                self._clear_temp_metadata(
+                    instr.target.name, reg_consts, reg_names, reg_locs, reg_loadattrs
+                )
+                current = current.write(self._var_location(instr.target), (), strong=True)
+            return current, FlowOutcome(current, val_res.facts)
+
+        if isinstance(instr, DeleteVar):
+            loc = state.abstract_location(TaintLocation((self._procedure, instr.name)))
+            return state.kill(loc), None
+
+        if isinstance(instr, DeleteAttr):
+            base_loc = self._resolve_loc(instr.base, reg_locs)
+            if base_loc is not None:
+                return state.kill(base_loc.attribute(instr.attr), record_guarantee=False), None
+            return state, None
+
+        if isinstance(instr, DeleteSubscr):
+            base_loc = self._resolve_loc(instr.base, reg_locs)
+            if base_loc is not None:
+                key = self._eval_const(instr.index, reg_consts)
+                if isinstance(key, int) and not isinstance(key, bool):
+                    return state.kill(base_loc.index(key), record_guarantee=False), None
+                if isinstance(key, str):
+                    return state.kill(base_loc.key(key), record_guarantee=False), None
+                return state.kill(base_loc.wildcard(), record_guarantee=False), None
+            return state, None
+
+        if isinstance(instr, Phi):
+            target = instr.target
+            self._clear_temp_metadata(target.name, reg_consts, reg_names, reg_locs, reg_loadattrs)
+            ops = [op for _pid, op in instr.incoming]
+            current, facts = self._eval_many(ops, state, events, reg_locs)
+            current = current.write(
+                self._var_location(target),
+                facts,
+                strong=True,
+                operation=ProvenanceOperation.ASSIGN,
+                filename=self._filename,
+                line=None,
+            )
+            return current, None
+
+        if isinstance(instr, WrapExceptionGroup):
+            target = instr.target
+            self._clear_temp_metadata(target.name, reg_consts, reg_names, reg_locs, reg_loadattrs)
+            current, facts = self._eval_many((instr.exc,), state, events, reg_locs)
+            return current.write(self._var_location(target), facts, strong=True), None
+
+        if isinstance(instr, ImportModule):
+            for imp_name, asname in instr.names:
+                local_name = asname or imp_name.split(".", 1)[0]
+                if instr.module:
+                    reg_names[local_name] = f"{instr.module}.{imp_name}"
+                else:
+                    reg_names[local_name] = imp_name if asname else local_name
+            return state, None
+
+        if isinstance(instr, (MakeFunc, MakeClass, Annotate)):
+            return state, None
+
+        return (
+            state.with_uncertainty(
+                AnalysisUncertainty(
+                    code="unsupported-statement",
+                    message=f"No precise transfer for {type(instr).__name__}",
+                    level=PrecisionLevel.UNSUPPORTED,
+                    function=self._procedure,
+                    filename=self._filename,
+                    line=span.lineno if span is not None and span.lineno > 0 else None,
+                    operation=type(instr).__name__,
+                )
+            ),
+            None,
+        )
+
+    def _eval_many(
+        self,
+        operands: Iterable[Operand | None],
+        state: TaintState,
+        events: set[object],
+        reg_locs: Mapping[str, TaintLocation],
+    ) -> tuple[TaintState, frozenset[TaintFact]]:
+        current = state
+        facts: set[TaintFact] = set()
+        for op in operands:
+            res = self._eval_operand(op, current, reg_locs)
+            current = res.state
+            facts.update(res.facts)
+            events.update(res.events)
+        return current, frozenset(facts)
+
+    def _emit_unknown_target(
+        self, state: TaintState, operation: str, span: SourceSpan | None
+    ) -> TaintState:
+        return state.with_uncertainty(
+            AnalysisUncertainty(
+                code="unknown-assignment-target",
+                message=f"Cannot resolve assignment target {operation}",
+                level=PrecisionLevel.UNSUPPORTED,
+                function=self._procedure,
+                filename=self._filename,
+                line=span.lineno if span is not None and span.lineno > 0 else None,
+                operation=operation,
+            )
+        )
+
+
+def _compute_cross_block_temps(graph_blocks: Iterable[BasicBlock]) -> frozenset[str]:
+    """Identify temporary registers read in a block different from their definition."""
+    from dataclasses import fields
+
+    def_block: dict[str, int] = {}
+    used_blocks: dict[str, set[int]] = {}
+    blocks = list(graph_blocks)
+
+    def _collect_reads(val: object, bid: int) -> None:
+        if isinstance(val, Reg):
+            if val.storage is StorageKind.TEMPORARY:
+                used_blocks.setdefault(val.name, set()).add(bid)
+            return
+        if isinstance(val, (tuple, list, frozenset)):
+            for item in val:
+                _collect_reads(item, bid)
+            return
+        if hasattr(val, "__dataclass_fields__"):
+            for f in fields(val):
+                if f.name == "span":
+                    continue
+                _collect_reads(getattr(val, f.name), bid)
+
+    for blk in blocks:
+        bid = blk.block_id
+        for ins in blk.instrs:
+            tgt = None if isinstance(ins, Annotate) else getattr(ins, "target", None)
+            if isinstance(tgt, Reg) and tgt.storage is StorageKind.TEMPORARY:
+                def_block[tgt.name] = bid
+            if hasattr(ins, "__dataclass_fields__"):
+                for f in fields(ins):
+                    if f.name in {"target", "span"}:
+                        continue
+                    _collect_reads(getattr(ins, f.name), bid)
+        if blk.terminator is not None:
+            _collect_reads(blk.terminator, bid)
+
+    return frozenset(
+        name
+        for name, use_bids in used_blocks.items()
+        if def_block.get(name) is None or any(b != def_block[name] for b in use_bids)
+    )
 
 
 def analyze_ast_function(
-    function: ast.FunctionDef | ast.AsyncFunctionDef,
+    function: ast.FunctionDef | ast.AsyncFunctionDef | ast.Module,
     *,
     procedure: str,
     filename: str | None,
@@ -521,19 +963,27 @@ def analyze_ast_function(
     import_aliases: Mapping[str, str] | None = None,
     unknown_call_policy: str = "havoc",
     summary_short_index: Mapping[str, tuple[str, ...]] | None = None,
-    built_cfg=None,
+    built_cfg: CanonicalProcedureGraph | None = None,
     resolved_import_aliases: Mapping[str, str] | None = None,
 ) -> ASTFunctionAnalysisResult:
-    from pyflow.analysis.taint_policy.call_types import ast_receiver_bindings
+    """Analyze a Python function or module over canonical ``IRScopeGraph`` basic blocks."""
+    from pyflow.analysis.taint_policy.call_types import canonical_receiver_bindings
 
     known_set = (
         known_functions if isinstance(known_functions, frozenset) else frozenset(known_functions)
     )
-    resolved_aliases = (
-        resolved_import_aliases
-        if resolved_import_aliases is not None
-        else ast_receiver_bindings(function, import_aliases or {})
+    built = (
+        built_cfg
+        if built_cfg is not None
+        else CanonicalCFGBuilder(procedure).build(function, filename=filename or "<unknown>")
     )
+    if resolved_import_aliases is not None:
+        resolved_aliases = resolved_import_aliases
+    elif built.ir_graph.lexical.kind == "module":
+        resolved_aliases = dict(import_aliases or {})
+    else:
+        resolved_aliases = canonical_receiver_bindings(built.ir_graph, import_aliases or {})
+
     context = ExpressionContext(
         procedure=procedure,
         filename=filename,
@@ -547,7 +997,8 @@ def analyze_ast_function(
         summary_short_index=summary_short_index,
     )
     expressions = PythonExpressionSemantics(context)
-    transfer = PythonStatementTransfer(expressions, refinement)
+    cross_block_temps = _compute_cross_block_temps(built.ir_graph.blocks)
+    transfer = PythonStatementTransfer(expressions, refinement, cross_block_temps=cross_block_temps)
     initial = TaintState()
     if entry_taint:
         initial = initial.introduce_many(
@@ -559,8 +1010,7 @@ def analyze_ast_function(
             for name, kinds in entry_taint.items()
             for kind in kinds
         )
-    built = built_cfg if built_cfg is not None else ASTCFGBuilder(procedure).build(function)
-    cfg_result: CFGSolverResult[ASTCFGNode] = MonotoneCFGDataflowSolver[ASTCFGNode](
+    cfg_result: CFGSolverResult[BasicBlock] = MonotoneCFGDataflowSolver[BasicBlock](
         solver_options
     ).solve(built.graph, initial, transfer)
     uncertainties = set(cfg_result.diagnostics)
@@ -575,4 +1025,6 @@ def analyze_ast_function(
         if cfg_result.status != "complete" or any(item.affects_completeness for item in diagnostics)
         else "complete"
     )
-    return ASTFunctionAnalysisResult(procedure, cfg_result, diagnostics, status)
+    return ASTFunctionAnalysisResult(
+        procedure, cfg_result, diagnostics, status, normal_exit=built.normal_exit
+    )

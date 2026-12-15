@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from typing import Dict, List, Optional, Set, Union
 
-from pyflow.analysis.alias.kcfa.ir.canonical import (
+from pyflow.ir.canonical import (
     BinaryOp,
     BinaryOpKind,
     CompareOp,
@@ -22,7 +22,7 @@ from pyflow.analysis.alias.kcfa.ir.canonical import (
     UnaryOp,
     UnaryOpKind,
 )
-from pyflow.analysis.alias.kcfa.ir.frame_slots import (
+from pyflow.ir.canonical.frame_slots import (
     AWAIT_RESULT_FIELD,
     CAUGHT_EXC_VAR,
     COROUTINE_VAR,
@@ -31,7 +31,7 @@ from pyflow.analysis.alias.kcfa.ir.frame_slots import (
     RETURN_VAR,
     YIELD_FROM_RETURN_FIELD,
 )
-from pyflow.analysis.alias.kcfa.ir.source_span import SourceSpan
+from pyflow.ir.canonical.source_span import SourceSpan
 
 from ..builtin_types import BUILTIN_EXCEPTION_NAMES
 from ..constraints import (

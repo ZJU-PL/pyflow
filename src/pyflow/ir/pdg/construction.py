@@ -20,7 +20,7 @@ from pyflow.ir.cfg import graph as cfg_graph
 from pyflow.ir.cfg.verifier import verify_ssa
 from pyflow.ir.cdg import construct_cdg
 from pyflow.ir.ddg import construct_ddg, DDGConstructionOptions
-from pyflow.ir.dataflow import graph as df_graph
+from pyflow.ir.ddg.graph import Entry as DDGEntry, GenericOp as DDGGenericOp
 from pyflow.language.python import ast as py_ast
 
 from .graph import ProgramDependenceGraph, PDGNode
@@ -236,9 +236,9 @@ class PDGConstructor:
         parent_map: Dict[Any, Any],
     ) -> Optional[PDGNode]:
         ir = ddg_node.ir_node
-        if isinstance(ir, df_graph.Entry):
+        if isinstance(ir, DDGEntry):
             return pdg.entry
-        if isinstance(ir, df_graph.GenericOp):
+        if isinstance(ir, DDGGenericOp):
             resolved = self._resolve_pdg_node_for_ast(pdg, ir.op, parent_map)
             return resolved or pdg.get_cfg_anchor(getattr(ir, "cfg_block", None))
         return None
@@ -301,18 +301,11 @@ class PDGConstructor:
                 op_to_pdg[ddg_node] = pdg_node
                 backed_nodes.add(pdg_node)
 
-        def is_control_slot(node: Any) -> bool:
-            return getattr(node, "category", None) == "slot" and isinstance(
-                getattr(node, "ir_node", None), df_graph.PredicateNode
-            )
-
         for start_ddg, start_pdg in op_to_pdg.items():
             worklist: List[Tuple[Any, str]] = []
             seen: Set[Tuple[Any, str]] = set()
 
             for edge in start_ddg.edges_out:
-                if is_control_slot(edge.target):
-                    continue
                 state = (edge.target, self._ddg_edge_label(edge))
                 worklist.append(state)
                 seen.add(state)
@@ -325,11 +318,7 @@ class PDGConstructor:
                     start_pdg.add_edge_to(current_pdg, "data", label)
                     continue
 
-                if is_control_slot(current):
-                    continue
                 for edge in current.edges_out:
-                    if is_control_slot(edge.target):
-                        continue
                     next_label = label or self._ddg_edge_label(edge)
                     state = (edge.target, next_label)
                     if state in seen:

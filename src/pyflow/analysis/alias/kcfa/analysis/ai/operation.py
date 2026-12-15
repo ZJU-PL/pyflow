@@ -1,7 +1,7 @@
 from typing import Dict, Set, List, Optional, Tuple, Any, Union, DefaultDict
 import ast
 
-from pyflow.analysis.alias.kcfa.ir.canonical import (
+from pyflow.ir.canonical import (
     AllocDict,
     AllocSequence,
     AllocSlice,

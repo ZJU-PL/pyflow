@@ -7,7 +7,7 @@ import logging
 from itertools import product
 from typing import List, Optional, Set, Tuple, TYPE_CHECKING
 
-from pyflow.analysis.alias.kcfa.ir.canonical import (
+from pyflow.ir.canonical import (
     AllocSequence,
     ConstOperand,
     ContainerKind,
@@ -175,6 +175,8 @@ class _ClassInstantiationMixin:
 
         def init_may_return_none(func_ir):
             if isinstance(func_ir, IRScopeGraph):
+                if func_ir.deferred:
+                    func_ir = self.ir_translator._get_canonical_graph(func_ir) or func_ir
                 bmap = func_ir.block_map()
                 visited = set()
                 stack = [func_ir.entry_block]

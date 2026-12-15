@@ -5,7 +5,7 @@ from collections import deque
 
 from .analysis import DataflowAnalysis
 from pyflow.analysis.alias.kcfa.graph.cfg import BaseBlock
-from pyflow.analysis.alias.kcfa.ir.canonical import BasicBlock, Exit, IRScopeGraph, Raise, Return
+from pyflow.ir.canonical import BasicBlock, Exit, IRScopeGraph, Raise, Return
 
 Fact = TypeVar("Fact")
 

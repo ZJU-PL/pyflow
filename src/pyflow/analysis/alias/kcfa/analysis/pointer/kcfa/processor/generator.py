@@ -34,7 +34,7 @@ from ..heap_model import elem, attr
 from ..unknown_tracker import UnknownKind
 from ..stable_key import stable_token
 from pyflow.analysis.alias.kcfa.graph.call_graph import CallEdge, CallKind
-from pyflow.analysis.alias.kcfa.ir.canonical import IRScopeGraph
+from pyflow.ir.canonical import IRScopeGraph
 from pyflow.analysis.alias.kcfa.ir.ir_statements import IRFunc
 
 if TYPE_CHECKING:

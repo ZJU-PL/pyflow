@@ -87,12 +87,11 @@ function.  SSA names locals, phi targets, and expression-level bindings
 (walrus targets, including the temporary introduced by a chained comparison).
 Values are versioned per procedure.
 
-The DDG is built from the acyclic dataflow IR, not from the CFG: compound
-statements (including loops) become operation nodes, and loops are summarized
-as zero or one representative iteration.  As a result the DDG does **not**
-contain loop-carried dependence edges; a backward slice of an accumulator read
-inside a loop stops at the pre-loop value.  A partially unparseable input
-directory is still dumped, but the command reports how many files were skipped.
+`--dump-ddg` projects the lowered CFG directly, tracking intra- and
+cross-block reaching definitions, exceptional exits, memory hazards
+(``RAW``/``WAR``/``WAW``/``EXTERNAL``), and loop-carried dependences.  A partially
+unparseable input directory is still dumped, but the command reports how many
+files were skipped.
 
 ## Callgraph
 

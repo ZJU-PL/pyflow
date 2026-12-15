@@ -12,7 +12,7 @@ Extended to support closure/scope queries:
 import ast
 from typing import Dict, FrozenSet, List, TYPE_CHECKING, Optional, Tuple
 
-from pyflow.analysis.alias.kcfa.ir.source_span import SourceSpan
+from pyflow.ir.canonical.source_span import SourceSpan
 from .context import CallSite
 
 if TYPE_CHECKING:
@@ -220,7 +220,7 @@ class PtaQueryAdapter:
         ir_func = None
         if hasattr(scope, "stmt"):
             ir_stmt = scope.stmt
-            from pyflow.analysis.alias.kcfa.ir.canonical import IRScopeGraph
+            from pyflow.ir.canonical import IRScopeGraph
             from pyflow.analysis.alias.kcfa.ir.ir_statements import IRFunc
 
             if isinstance(ir_stmt, (IRFunc, IRScopeGraph)):
@@ -289,7 +289,7 @@ class PtaQueryAdapter:
         ir_func = None
         if hasattr(scope, "stmt"):
             ir_stmt = scope.stmt
-            from pyflow.analysis.alias.kcfa.ir.canonical import IRScopeGraph
+            from pyflow.ir.canonical import IRScopeGraph
             from pyflow.analysis.alias.kcfa.ir.ir_statements import IRFunc
 
             if isinstance(ir_stmt, (IRFunc, IRScopeGraph)):

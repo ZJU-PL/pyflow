@@ -1,13 +1,11 @@
-"""Python expression transfer semantics for the formal taint domain."""
+"""Formal canonical-IR expression and call taint semantics."""
 
 from __future__ import annotations
 
-import ast
 from dataclasses import dataclass, field
-from typing import Mapping
+from typing import Mapping, Sequence
 
 from pyflow.analysis.taint_policy import TaintPolicy, sink_behavior_is_active
-
 from pyflow.checker.common.taint import (
     AccessSelector,
     AnalysisUncertainty,
@@ -18,16 +16,26 @@ from pyflow.checker.common.taint import (
     TaintOrigin,
     TaintState,
 )
+from pyflow.ir.canonical import SourceSpan
+
 from ..modeling import CallShapeContractRegistry, SanitizerContractRegistry
-from ..solver import ProcedureTaintSummary, SummaryPort, SummaryPortKind
+from ..solver.summaries import ProcedureTaintSummary, SummaryPort, SummaryPortKind
 from .events import TaintSinkEvent
 
-_SHELL_OPTION_SUBPROCESS_CALLS = frozenset({"call", "check_call", "check_output", "popen", "run"})
 _SQL_QUERY_ARGUMENT_CALLS = frozenset({"execute", "executemany", "executescript"})
+_SHELL_OPTION_SUBPROCESS_CALLS = frozenset({"call", "check_call", "check_output", "popen", "run"})
+_UNSET = object()
+
 _TAINT_PRESERVING_PURE_CALLS = frozenset(
     {
+        "aiter",
+        "anext",
         "copy.copy",
         "copy.deepcopy",
+        "dict",
+        "iter",
+        "list",
+        "next",
         "os.path.abspath",
         "os.path.basename",
         "os.path.commonpath",
@@ -41,6 +49,8 @@ _TAINT_PRESERVING_PURE_CALLS = frozenset(
         "os.path.relpath",
         "os.path.splitext",
         "re.sub",
+        "set",
+        "tuple",
     }
 )
 _TAINT_DROPPING_PURE_CALLS = frozenset(
@@ -48,6 +58,7 @@ _TAINT_DROPPING_PURE_CALLS = frozenset(
         "all",
         "any",
         "hasattr",
+        "isinstance",
         "issubclass",
         "len",
         "os.path.exists",
@@ -73,9 +84,9 @@ class ExpressionContext:
     procedure: str
     filename: str | None
     policy: TaintPolicy
-    summaries: Mapping[str, ProcedureTaintSummary]
-    contracts: SanitizerContractRegistry
-    shape_contracts: CallShapeContractRegistry
+    summaries: Mapping[str, ProcedureTaintSummary] = field(default_factory=dict)
+    contracts: SanitizerContractRegistry = field(default_factory=SanitizerContractRegistry)
+    shape_contracts: CallShapeContractRegistry = field(default_factory=CallShapeContractRegistry)
     known_functions: frozenset[str] = frozenset()
     import_aliases: Mapping[str, str] = field(default_factory=dict)
     unknown_call_policy: str = "havoc"
@@ -85,248 +96,84 @@ class ExpressionContext:
 
 
 class PythonExpressionSemantics:
+    """Canonical-IR taint evaluation for attributes, calls, contracts, and summaries."""
+
     def __init__(self, context: ExpressionContext) -> None:
         self.context = context
         self._summary_short_index = context.summary_short_index
 
-    def evaluate(self, expression: ast.AST | None, state: TaintState) -> ExpressionResult:
-        if expression is None:
-            return ExpressionResult(state)
-        if isinstance(expression, ast.Name):
-            name_location = TaintLocation((self.context.procedure, expression.id))
-            return ExpressionResult(state, state.facts_at(name_location), name_location)
-        if isinstance(expression, ast.Constant):
-            return ExpressionResult(state)
-        if isinstance(expression, ast.Await):
-            return self.evaluate(expression.value, state)
-        if isinstance(expression, ast.NamedExpr):
-            value = self.evaluate(expression.value, state)
-            written = self._assign_target(expression.target, value, value.state)
-            return ExpressionResult(
-                written, value.facts, self.location_of(expression.target), value.events
-            )
-        if isinstance(expression, ast.Call):
-            return self._evaluate_call(expression, state)
-        if isinstance(expression, (ast.Attribute, ast.Subscript)):
-            location = self.location_of(expression)
-            base_result = self.evaluate(expression.value, state)
-            if location is None:
-                return ExpressionResult(
-                    base_result.state,
-                    base_result.facts,
-                    events=base_result.events,
-                )
-            current = base_result.state
-            if isinstance(expression, ast.Attribute):
-                name = self._call_name(expression)
-                source_kinds = self.context.policy.source_kinds_for(name)
-                for kind in source_kinds:
-                    current = current.introduce(
-                        location,
-                        {kind},
-                        TaintOrigin(
-                            kind,
-                            self.context.filename,
-                            getattr(expression, "lineno", None),
-                            getattr(expression, "col_offset", None),
-                            name,
-                        ),
-                    )
-            return ExpressionResult(
-                current,
-                current.facts_at(location),
-                location,
-                base_result.events,
-            )
-        if isinstance(expression, ast.IfExp):
-            tested = self.evaluate(expression.test, state)
-            truth = self._static_truthiness(expression.test)
-            if truth is True:
-                body = self.evaluate(expression.body, tested.state)
-                return ExpressionResult(
-                    body.state,
-                    body.facts,
-                    body.location,
-                    tested.events | body.events,
-                )
-            if truth is False:
-                alternate = self.evaluate(expression.orelse, tested.state)
-                return ExpressionResult(
-                    alternate.state,
-                    alternate.facts,
-                    alternate.location,
-                    tested.events | alternate.events,
-                )
-            body = self.evaluate(expression.body, tested.state)
-            alternate = self.evaluate(expression.orelse, tested.state)
-            return ExpressionResult(
-                body.state.join(alternate.state),
-                body.facts | alternate.facts,
-                events=tested.events | body.events | alternate.events,
-            )
-        if isinstance(expression, ast.BoolOp):
-            return self._evaluate_boolean_values(expression.values, expression.op, state)
-        if isinstance(expression, ast.BinOp):
-            return self._evaluate_many((expression.left, expression.right), state)
-        if isinstance(expression, ast.UnaryOp):
-            evaluated = self.evaluate(expression.operand, state)
-            if isinstance(expression.op, ast.Not):
-                return ExpressionResult(evaluated.state, events=evaluated.events)
-            return evaluated
-        if isinstance(expression, ast.Compare):
-            evaluated = self._evaluate_many((expression.left, *expression.comparators), state)
-            return ExpressionResult(evaluated.state, events=evaluated.events)
-        if isinstance(expression, ast.JoinedStr):
-            return self._evaluate_many(expression.values, state)
-        if isinstance(expression, ast.FormattedValue):
-            return self.evaluate(expression.value, state)
-        if isinstance(expression, ast.Starred):
-            # Expansion changes container shape, not the taint of the value.
-            return self.evaluate(expression.value, state)
-        if isinstance(expression, (ast.List, ast.Tuple, ast.Set)):
-            return self._evaluate_container_literal(expression, state)
-        if isinstance(expression, ast.Dict):
-            return self._evaluate_container_literal(expression, state)
-        if isinstance(expression, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
-            expressions: list[ast.AST] = [expression.elt]
-            for generator in expression.generators:
-                expressions.append(generator.iter)
-                expressions.extend(generator.ifs)
-            return self._evaluate_many(expressions, state)
-        if isinstance(expression, ast.DictComp):
-            expressions = [expression.key, expression.value]
-            for generator in expression.generators:
-                expressions.append(generator.iter)
-                expressions.extend(generator.ifs)
-            return self._evaluate_many(expressions, state)
-        if isinstance(expression, (ast.Yield, ast.YieldFrom)):
-            return self.evaluate(expression.value, state)
-        if isinstance(expression, ast.Lambda):
-            return ExpressionResult(state)
-
-        uncertainty = AnalysisUncertainty(
-            code="unsupported-expression",
-            message=f"No precise taint semantics for {type(expression).__name__}",
-            level=PrecisionLevel.UNSUPPORTED,
-            function=self.context.procedure,
-            filename=self.context.filename,
-            line=getattr(expression, "lineno", None),
-            operation=type(expression).__name__,
-        )
-        return ExpressionResult(state.with_uncertainty(uncertainty))
-
     @staticmethod
-    def _static_truthiness(expression: ast.AST) -> bool | None:
-        if isinstance(expression, ast.Constant):
-            return bool(expression.value)
-        if isinstance(expression, (ast.List, ast.Tuple, ast.Set)):
-            return bool(expression.elts)
-        if isinstance(expression, ast.Dict):
-            return bool(expression.keys)
-        if isinstance(expression, ast.UnaryOp) and isinstance(expression.op, ast.Not):
-            inner = PythonExpressionSemantics._static_truthiness(expression.operand)
-            return None if inner is None else not inner
-        return None
+    def _span_pos(span: SourceSpan | None) -> tuple[int | None, int | None, int | None]:
+        if span is None or span.lineno <= 0:
+            return None, None, None
+        end_col = span.end_col_offset if span.lineno == span.end_lineno else None
+        return span.lineno, span.col_offset, end_col
 
-    def _evaluate_boolean_values(
+    def evaluate_attr_source(
         self,
-        values: list[ast.expr],
-        operator: ast.boolop,
+        name: str,
+        location: TaintLocation,
+        span: SourceSpan | None,
+        state: TaintState,
+    ) -> TaintState:
+        """Introduce attribute-configured source taint at ``location``."""
+        source_kinds = self.context.policy.source_kinds_for(name)
+        if not source_kinds:
+            return state
+        line, col, _ = self._span_pos(span)
+        current = state
+        for kind in source_kinds:
+            current = current.introduce(
+                location,
+                {kind},
+                TaintOrigin(kind, self.context.filename, line, col, name),
+            )
+        return current
+
+    def evaluate_call(
+        self,
+        name: str,
+        positional: Sequence[ExpressionResult],
+        positional_consts: Sequence[object],
+        keywords: Sequence[ExpressionResult],
+        keyword_names: Sequence[str | None],
+        keyword_consts: Sequence[object],
+        *,
+        receiver_method_name: str | None,
+        receiver_result: ExpressionResult | None,
+        span: SourceSpan | None,
         state: TaintState,
     ) -> ExpressionResult:
-        current = self.evaluate(values[0], state)
-        if len(values) == 1:
-            return current
-
-        truth = self._static_truthiness(values[0])
-        short_circuits = (isinstance(operator, ast.And) and truth is False) or (
-            isinstance(operator, ast.Or) and truth is True
-        )
-        if short_circuits:
-            return current
-
-        remainder = self._evaluate_boolean_values(values[1:], operator, current.state)
-        events = current.events | remainder.events
-        must_continue = (isinstance(operator, ast.And) and truth is True) or (
-            isinstance(operator, ast.Or) and truth is False
-        )
-        if must_continue:
-            return ExpressionResult(
-                remainder.state,
-                remainder.facts,
-                remainder.location,
-                events,
-            )
-        return ExpressionResult(
-            current.state.join(remainder.state),
-            current.facts | remainder.facts,
-            events=events,
-        )
-
-    def location_of(self, expression: ast.AST) -> TaintLocation | None:
-        if isinstance(expression, ast.Name):
-            return TaintLocation((self.context.procedure, expression.id))
-        if isinstance(expression, ast.Attribute):
-            base = self.location_of(expression.value)
-            return base.attribute(expression.attr) if base is not None else None
-        if isinstance(expression, ast.Subscript):
-            base = self.location_of(expression.value)
-            if base is None:
-                return None
-            key = self._literal_selector(expression.slice)
-            if isinstance(key, int):
-                return base.index(key)
-            if key is not None:
-                return base.key(key)
-            return base.wildcard()
-        return None
-
-    def _evaluate_call(self, call: ast.Call, state: TaintState) -> ExpressionResult:
+        """Apply taint models, contracts, summaries, and sink checks for a canonical ``Call``."""
+        line, col, end_col = self._span_pos(span)
         current = state
         events: set[object] = set()
-        receiver_result: ExpressionResult | None = None
-        if isinstance(call.func, ast.Attribute):
-            receiver_result = self.evaluate(call.func.value, current)
-            current = receiver_result.state
+        if receiver_result is not None:
             events.update(receiver_result.events)
-        positional: list[ExpressionResult] = []
-        for argument in call.args:
-            evaluated = self.evaluate(argument, current)
-            current = evaluated.state
-            positional.append(evaluated)
-            events.update(evaluated.events)
-        keywords: list[ExpressionResult] = []
-        for keyword in call.keywords:
-            evaluated = self.evaluate(keyword.value, current)
-            current = evaluated.state
-            keywords.append(evaluated)
-            events.update(evaluated.events)
+        for item in (*positional, *keywords):
+            events.update(item.events)
 
-        name = self._call_name(call.func)
-        call_location = TaintLocation(
-            (
-                "call",
-                self.context.procedure,
-                getattr(call, "lineno", None),
-                getattr(call, "col_offset", None),
-            )
-        )
+        call_location = TaintLocation(("call", self.context.procedure, line, col))
         method_state, method_facts, modeled_method = self._model_builtin_method(
-            call, current, positional, keywords, receiver_result
+            receiver_method_name,
+            receiver_result,
+            positional,
+            positional_consts,
+            keywords,
+            line,
+            current,
         )
         summary_name, ambiguous_summary = self._resolve_summary_name(name)
 
         source_kinds = self.context.policy.source_kinds_for(name)
         sink_kinds = self.context.policy.sink_kinds_for(name)
         inactive_sink = bool(sink_kinds) and (
-            not self._shell_sink_is_active(call, name)
-            or not self._sink_behavior_is_active(call, name)
+            not self._shell_sink_is_active(name, keyword_names, keyword_consts)
+            or not self._sink_behavior_is_active(name, positional_consts)
         )
         if inactive_sink:
             sink_kinds = frozenset()
         if source_kinds:
-            line = getattr(call, "lineno", None)
-            col = getattr(call, "col_offset", None)
             current = current.introduce_many(
                 (
                     call_location,
@@ -342,9 +189,9 @@ class PythonExpressionSemantics:
         sanitizer_kinds = self.context.policy.sanitizer_kinds_for(name)
         contracts = self.context.contracts.for_call(name)
         shape_contracts = self.context.shape_contracts.for_call(name)
+
         if contracts:
-            original_kinds = {fact.kind for fact in all_argument_facts}
-            kinds = set(original_kinds)
+            kinds = {fact.kind for fact in all_argument_facts}
             for sanitizer_contract in contracts:
                 transformed = set(sanitizer_contract.transform.apply(kinds))
                 if sanitizer_contract.guard:
@@ -359,7 +206,7 @@ class PythonExpressionSemantics:
                             level=PrecisionLevel.CONSERVATIVE,
                             function=self.context.procedure,
                             filename=self.context.filename,
-                            line=getattr(call, "lineno", None),
+                            line=line,
                             operation=name,
                         )
                     )
@@ -373,7 +220,7 @@ class PythonExpressionSemantics:
                             level=PrecisionLevel.ASSUMED,
                             function=self.context.procedure,
                             filename=self.context.filename,
-                            line=getattr(call, "lineno", None),
+                            line=line,
                             operation=name,
                         )
                     )
@@ -388,7 +235,7 @@ class PythonExpressionSemantics:
                             level=PrecisionLevel.CONSERVATIVE,
                             function=self.context.procedure,
                             filename=self.context.filename,
-                            line=getattr(call, "lineno", None),
+                            line=line,
                             operation=name,
                         )
                     )
@@ -402,7 +249,7 @@ class PythonExpressionSemantics:
                 strong=True,
                 operation=ProvenanceOperation.SANITIZE,
                 filename=self.context.filename,
-                line=getattr(call, "lineno", None),
+                line=line,
                 detail=name,
             )
             for kind in kinds - {fact.kind for fact in retained}:
@@ -414,18 +261,19 @@ class PythonExpressionSemantics:
                 strong=True,
                 operation=ProvenanceOperation.SANITIZE,
                 filename=self.context.filename,
-                line=getattr(call, "lineno", None),
+                line=line,
                 detail=name,
             ).kill(call_location, sanitizer_kinds)
         elif source_kinds:
             pass
         elif summary_name is not None:
             current = self._apply_summary(
-                call,
                 summary_name,
                 positional,
                 keywords,
+                keyword_names,
                 call_location,
+                line,
                 current,
                 events,
                 receiver_result,
@@ -446,7 +294,7 @@ class PythonExpressionSemantics:
                                 strong=True,
                                 operation=ProvenanceOperation.CALL,
                                 filename=self.context.filename,
-                                line=getattr(call, "lineno", None),
+                                line=line,
                                 detail=name,
                             )
                         else:
@@ -459,13 +307,11 @@ class PythonExpressionSemantics:
                             level=PrecisionLevel.ASSUMED,
                             function=self.context.procedure,
                             filename=self.context.filename,
-                            line=getattr(call, "lineno", None),
+                            line=line,
                             operation=name,
                         )
                     )
         elif sink_kinds or inactive_sink:
-            # A configured sink is a modeled boundary.  A separate model may
-            # describe a tainted return; absent that model the return is safe.
             current = current.write(call_location, (), strong=True)
         elif modeled_method:
             current = method_state.write(
@@ -474,7 +320,7 @@ class PythonExpressionSemantics:
                 strong=True,
                 operation=ProvenanceOperation.CALL,
                 filename=self.context.filename,
-                line=getattr(call, "lineno", None),
+                line=line,
                 detail=name,
             )
         elif name.lower() in _TAINT_PRESERVING_PURE_CALLS:
@@ -484,7 +330,7 @@ class PythonExpressionSemantics:
                 strong=True,
                 operation=ProvenanceOperation.CALL,
                 filename=self.context.filename,
-                line=getattr(call, "lineno", None),
+                line=line,
                 detail=name,
             )
         elif name.lower() in _TAINT_DROPPING_PURE_CALLS:
@@ -496,7 +342,7 @@ class PythonExpressionSemantics:
                 strong=True,
                 operation=ProvenanceOperation.CALL,
                 filename=self.context.filename,
-                line=getattr(call, "lineno", None),
+                line=line,
                 detail=name or "<dynamic>",
             )
             if name not in self.context.known_functions:
@@ -506,7 +352,7 @@ class PythonExpressionSemantics:
                     level=PrecisionLevel.CONSERVATIVE,
                     function=self.context.procedure,
                     filename=self.context.filename,
-                    line=getattr(call, "lineno", None),
+                    line=line,
                     operation=name or "<dynamic>",
                 )
                 havoc_kinds = {
@@ -524,11 +370,14 @@ class PythonExpressionSemantics:
                     current = current.with_uncertainty(
                         AnalysisUncertainty(
                             code="unknown-call-effect",
-                            message=f"Unknown call {name or '<dynamic>'} preserves argument taint; other effects are unmodeled",
+                            message=(
+                                f"Unknown call {name or '<dynamic>'} preserves argument taint; "
+                                "other effects are unmodeled"
+                            ),
                             level=PrecisionLevel.ASSUMED,
                             function=self.context.procedure,
                             filename=self.context.filename,
-                            line=getattr(call, "lineno", None),
+                            line=line,
                             operation=name or "<dynamic>",
                         )
                     )
@@ -539,7 +388,7 @@ class PythonExpressionSemantics:
                         TaintOrigin(
                             "unknown",
                             self.context.filename,
-                            getattr(call, "lineno", None),
+                            line,
                             symbol=name or "<dynamic>",
                         ),
                         uncertainty,
@@ -549,26 +398,16 @@ class PythonExpressionSemantics:
                         AnalysisUncertainty(
                             code="ambiguous-call-target",
                             message=f"Multiple local summaries match call {name!r}",
-                            # The unknown-call branch above already havocs the
-                            # return and reachable actual arguments with every
-                            # configured source kind. Ambiguity loses
-                            # precision, but does not under-approximate taint.
                             level=PrecisionLevel.CONSERVATIVE,
                             function=self.context.procedure,
                             filename=self.context.filename,
-                            line=getattr(call, "lineno", None),
+                            line=line,
                             operation=name,
                         )
                     )
 
         if sink_kinds:
             positions = self._sink_positions_for_call(name, len(positional))
-            call_col = getattr(call, "col_offset", None)
-            call_end_col = (
-                getattr(call, "end_col_offset", None)
-                if getattr(call, "lineno", None) == getattr(call, "end_lineno", None)
-                else None
-            )
             for index, positional_result in enumerate(positional):
                 if index in positions and positional_result.facts:
                     events.add(
@@ -578,10 +417,10 @@ class PythonExpressionSemantics:
                             name,
                             sink_kinds,
                             index,
-                            getattr(call, "lineno", None),
+                            line,
                             positional_result.facts,
-                            column=call_col,
-                            end_column=call_end_col,
+                            column=col,
+                            end_column=end_col,
                         )
                     )
             for keyword_result in keywords:
@@ -593,10 +432,10 @@ class PythonExpressionSemantics:
                             name,
                             sink_kinds,
                             None,
-                            getattr(call, "lineno", None),
+                            line,
                             keyword_result.facts,
-                            column=call_col,
-                            end_column=call_end_col,
+                            column=col,
+                            end_column=end_col,
                         )
                     )
 
@@ -607,7 +446,12 @@ class PythonExpressionSemantics:
             frozenset(events),
         )
 
-    def _shell_sink_is_active(self, call: ast.Call, name: str) -> bool:
+    def _shell_sink_is_active(
+        self,
+        name: str,
+        keyword_names: Sequence[str | None],
+        keyword_consts: Sequence[object],
+    ) -> bool:
         """Distinguish shell execution from argv-based subprocess calls."""
         if self.context.policy.sink_cwe_for(name) != "CWE-78":
             return True
@@ -616,16 +460,14 @@ class PythonExpressionSemantics:
         leaf = name.rsplit(".", 1)[-1].lower()
         if leaf not in _SHELL_OPTION_SUBPROCESS_CALLS:
             return True
-        shell = next((item.value for item in call.keywords if item.arg == "shell"), None)
-        if shell is None:
-            return False
-        return not (isinstance(shell, ast.Constant) and shell.value is False)
+        for arg_name, arg_const in zip(keyword_names, keyword_consts):
+            if arg_name == "shell":
+                return not (arg_const is False)
+        return False
 
-    def _sink_behavior_is_active(self, call: ast.Call, name: str) -> bool:
+    def _sink_behavior_is_active(self, name: str, positional_consts: Sequence[object]) -> bool:
         """Evaluate the context-dependent behavior declared by the sink model."""
-        constants = tuple(
-            argument.value if isinstance(argument, ast.Constant) else None for argument in call.args
-        )
+        constants = tuple(None if val is _UNSET else val for val in positional_consts)
         return sink_behavior_is_active(self.context.policy.sink_behavior_for(name), constants)
 
     def _sink_positions_for_call(self, name: str, argument_count: int) -> frozenset[int]:
@@ -637,85 +479,18 @@ class PythonExpressionSemantics:
             return frozenset({0})
         return self.context.policy.sink_positions_for(name) or frozenset(range(argument_count))
 
-    def _evaluate_container_literal(
-        self,
-        expression: ast.List | ast.Tuple | ast.Set | ast.Dict,
-        state: TaintState,
-    ) -> ExpressionResult:
-        location = TaintLocation(
-            (
-                "literal",
-                self.context.procedure,
-                getattr(expression, "lineno", None),
-                getattr(expression, "col_offset", None),
-            )
-        )
-        current = state.kill(location, record_guarantee=False)
-        events: set[object] = set()
-
-        if isinstance(expression, ast.Dict):
-            for key_expression, value_expression in zip(expression.keys, expression.values):
-                if key_expression is None:
-                    value = self.evaluate(value_expression, current)
-                    current = value.state.write(location.wildcard(), value.facts, strong=False)
-                    events.update(value.events)
-                    continue
-                key = self.evaluate(key_expression, current)
-                current = key.state
-                events.update(key.events)
-                literal_key = self._literal_selector(key_expression)
-                child = (
-                    location.key(literal_key) if literal_key is not None else location.wildcard()
-                )
-                value = self.evaluate(value_expression, current)
-                current = value.state
-                events.update(value.events)
-                if value.location is not None:
-                    current = current.copy(
-                        value.location, child, strong=True, detail="dict-literal"
-                    )
-                else:
-                    current = current.write(child, value.facts, strong=True)
-                if key.facts:
-                    key_location = location.select(AccessSelector.mapping_key()).wildcard()
-                    current = current.write(key_location, key.facts, strong=False)
-        else:
-            for index, element in enumerate(expression.elts):
-                value = self.evaluate(element, current)
-                current = value.state
-                events.update(value.events)
-                child = (
-                    location.wildcard()
-                    if isinstance(expression, ast.Set)
-                    else location.index(index)
-                )
-                if value.location is not None:
-                    current = current.copy(
-                        value.location, child, strong=True, detail="sequence-literal"
-                    )
-                else:
-                    current = current.write(child, value.facts, strong=True)
-        return ExpressionResult(
-            current,
-            current.facts_at(location),
-            location,
-            frozenset(events),
-        )
-
     def _model_builtin_method(
         self,
-        call: ast.Call,
+        method: str | None,
+        receiver_result: ExpressionResult | None,
+        positional: Sequence[ExpressionResult],
+        positional_consts: Sequence[object],
+        keywords: Sequence[ExpressionResult],
+        line: int | None,
         state: TaintState,
-        positional: list[ExpressionResult],
-        keywords: list[ExpressionResult],
-        receiver_result: ExpressionResult | None = None,
     ) -> tuple[TaintState, frozenset[TaintFact], bool]:
-        if not isinstance(call.func, ast.Attribute):
+        if not method:
             return state, frozenset(), False
-        receiver = (receiver_result.location if receiver_result else None) or self.location_of(
-            call.func.value
-        )
-        method = call.func.attr
         if method in {
             "encode",
             "decode",
@@ -735,10 +510,16 @@ class PythonExpressionSemantics:
                 fact for value in (*positional, *keywords) for fact in value.facts
             )
             return state, facts, True
+        receiver = receiver_result.location if receiver_result else None
         if receiver is None:
             return state, frozenset(), False
         if method in {"get", "pop"}:
-            key = self._literal_selector(call.args[0]) if call.args else None
+            first_const = positional_consts[0] if positional_consts else _UNSET
+            key = (
+                first_const
+                if isinstance(first_const, (str, int)) and not isinstance(first_const, bool)
+                else None
+            )
             target = (
                 receiver.index(key)
                 if isinstance(key, int)
@@ -761,7 +542,7 @@ class PythonExpressionSemantics:
                 strong=False,
                 operation=ProvenanceOperation.WRITE,
                 filename=self.context.filename,
-                line=getattr(call, "lineno", None),
+                line=line,
                 detail=method,
             )
             return mutated, frozenset(), True
@@ -772,7 +553,7 @@ class PythonExpressionSemantics:
                 level=PrecisionLevel.CONSERVATIVE,
                 function=self.context.procedure,
                 filename=self.context.filename,
-                line=getattr(call, "lineno", None),
+                line=line,
                 operation=method,
             )
             return state.with_uncertainty(uncertainty), frozenset(), True
@@ -780,11 +561,12 @@ class PythonExpressionSemantics:
 
     def _apply_summary(
         self,
-        call: ast.Call,
         name: str,
-        positional: list[ExpressionResult],
-        keywords: list[ExpressionResult],
+        positional: Sequence[ExpressionResult],
+        keywords: Sequence[ExpressionResult],
+        keyword_names: Sequence[str | None],
         call_location: TaintLocation,
+        line: int | None,
         state: TaintState,
         events: set[object],
         receiver_result: ExpressionResult | None,
@@ -807,12 +589,12 @@ class PythonExpressionSemantics:
                 (fact.kind, fact) for fact in receiver_result.facts
             }
         parameter_indices = {parameter: index for index, parameter in enumerate(summary.parameters)}
-        for keyword, result in zip(call.keywords, keywords):
-            if keyword.arg is None or keyword.arg not in parameter_indices:
+        for kw_name, result in zip(keyword_names, keywords):
+            if kw_name is None or kw_name not in parameter_indices:
                 continue
             port = SummaryPort(
                 SummaryPortKind.PARAMETER,
-                index=parameter_indices[keyword.arg],
+                index=parameter_indices[kw_name],
             )
             inputs[port] = inputs.get(port, set()) | {(fact.kind, fact) for fact in result.facts}
         values = summary.propagate_tokens(inputs)
@@ -820,7 +602,6 @@ class PythonExpressionSemantics:
         if returned:
             returned_sources: list[TaintFact] = []
             introduced_entries: list[tuple[TaintLocation, tuple[str, ...], TaintOrigin]] = []
-            line = getattr(call, "lineno", None)
             for kind, token in returned:
                 if isinstance(token, TaintFact):
                     returned_sources.append(TaintFact(token.location, kind, token.origin))
@@ -858,7 +639,7 @@ class PythonExpressionSemantics:
                         else TaintOrigin(
                             kind,
                             self.context.filename,
-                            getattr(call, "lineno", None),
+                            line,
                             symbol=name,
                         )
                     ),
@@ -878,7 +659,7 @@ class PythonExpressionSemantics:
                         call_site=(
                             self.context.procedure,
                             self.context.filename,
-                            getattr(call, "lineno", None),
+                            line,
                             name,
                         ),
                     )
@@ -904,7 +685,7 @@ class PythonExpressionSemantics:
                         else TaintOrigin(
                             kind,
                             self.context.filename,
-                            getattr(call, "lineno", None),
+                            line,
                             symbol=name,
                         )
                     ),
@@ -917,7 +698,7 @@ class PythonExpressionSemantics:
                 strong=False,
                 operation=ProvenanceOperation.WRITE,
                 filename=self.context.filename,
-                line=getattr(call, "lineno", None),
+                line=line,
                 detail=f"summary:{name}",
             )
         for effect in summary.kills:
@@ -951,54 +732,3 @@ class PythonExpressionSemantics:
         if len(candidates) == 1:
             return candidates[0], False
         return None, len(candidates) > 1
-
-    def _evaluate_many(self, expressions, state: TaintState) -> ExpressionResult:
-        current = state
-        facts: set[TaintFact] = set()
-        events: set[object] = set()
-        for expression in expressions:
-            evaluated = self.evaluate(expression, current)
-            current = evaluated.state
-            facts.update(evaluated.facts)
-            events.update(evaluated.events)
-        return ExpressionResult(current, frozenset(facts), events=frozenset(events))
-
-    def _assign_target(
-        self, target: ast.AST, value: ExpressionResult, state: TaintState
-    ) -> TaintState:
-        location = self.location_of(target)
-        if location is None:
-            return state
-        if value.location is not None:
-            return state.copy(
-                value.location,
-                location,
-                strong=not location.selectors,
-                filename=self.context.filename,
-                line=getattr(target, "lineno", None),
-            )
-        return state.write(
-            location,
-            value.facts,
-            strong=not location.selectors,
-            filename=self.context.filename,
-            line=getattr(target, "lineno", None),
-        )
-
-    @staticmethod
-    def _literal_selector(expression: ast.AST):
-        if isinstance(expression, ast.Constant) and isinstance(expression.value, (str, int)):
-            return expression.value
-        return None
-
-    def _call_name(self, function: ast.AST) -> str:
-        from pyflow.analysis.taint_policy.call_types import CALL_RETURN_TYPES
-
-        if isinstance(function, ast.Name):
-            return self.context.import_aliases.get(function.id, function.id)
-        if isinstance(function, ast.Call):
-            return CALL_RETURN_TYPES.get(self._call_name(function.func), "")
-        if isinstance(function, ast.Attribute):
-            base = self._call_name(function.value)
-            return f"{base}.{function.attr}" if base else ""
-        return ""

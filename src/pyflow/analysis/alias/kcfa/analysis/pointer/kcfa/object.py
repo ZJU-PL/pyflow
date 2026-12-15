@@ -9,8 +9,8 @@ from enum import Enum
 import ast
 from typing import Any, Optional, Tuple, Union, Dict, TYPE_CHECKING
 
-from pyflow.analysis.alias.kcfa.ir.canonical import IRInstr, IRScopeGraph
-from pyflow.analysis.alias.kcfa.ir.source_span import SourceSpan
+from pyflow.ir.canonical import IRInstr, IRScopeGraph
+from pyflow.ir.canonical.source_span import SourceSpan
 
 if TYPE_CHECKING:
     from pyflow.analysis.alias.kcfa.ir.ir_statements import *

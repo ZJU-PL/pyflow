@@ -8,7 +8,7 @@ from ..object import AllocKind, ClassObject, MethodObject, SuperObject
 from ..points_to_set import PointsToSet
 from ..type_ref import TypeRef
 from ..variable import Variable, VariableKind
-from pyflow.analysis.alias.kcfa.ir.canonical import IRScopeGraph
+from pyflow.ir.canonical import IRScopeGraph
 from pyflow.analysis.alias.kcfa.ir.ir_statements import IRCall, IRFunc
 
 if TYPE_CHECKING:

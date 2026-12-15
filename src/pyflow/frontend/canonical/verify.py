@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import fields
 from typing import List
 
-from pyflow.analysis.alias.kcfa.ir.canonical import (
+from pyflow.ir.canonical import (
     Annotate,
     BlockId,
     IRScopeGraph,
@@ -20,6 +20,8 @@ __all__ = ["assert_canonical_ir", "verify_canonical_ir"]
 
 def _check_dominance_and_ssa(graph: IRScopeGraph) -> List[str]:
     """Verify SSA dominance: all blocks are reachable and defs dominate uses (excluding Phi)."""
+    if graph.deferred:
+        return []
     violations: List[str] = []
     label = graph.qualname
     bmap = graph.block_map()

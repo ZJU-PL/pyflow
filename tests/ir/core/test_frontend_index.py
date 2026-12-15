@@ -169,7 +169,6 @@ from pyflow.frontend.extractor import Extractor
 from pyflow.ir.cfg import transform
 from pyflow.ir.core import index_cfg
 from pyflow.ir.cdg import construct_cdg
-from pyflow.ir.dataflow import convert
 from pyflow.ir.ddg import construct_ddg
 
 compiler = context.CompilerContext(None)
@@ -187,7 +186,7 @@ code = next(code for code in program.liveCode if code.codeName() == "main")
 cfg = transform.evaluate(compiler, code)
 index_cfg(program.ir, cfg)
 cdg = construct_cdg(cfg)
-ddg = construct_ddg(convert.evaluateCode(compiler, code))
+ddg = construct_ddg(cfg)
 payload = {
     "codes": [str(item.code_id) for item in program.ir.procedures()],
     "nodes": [str(identity) for identity, _node in program.ir.nodes()],

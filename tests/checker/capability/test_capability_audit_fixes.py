@@ -468,7 +468,7 @@ def test_reexport_only_fast_path_detection(tmp_path) -> None:
 
 def test_capability_location_uses_source_span_without_ast() -> None:
     from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.object import AllocKind, AllocSite
-    from pyflow.analysis.alias.kcfa.ir.source_span import SourceSpan
+    from pyflow.ir.canonical.source_span import SourceSpan
     from pyflow.checker.capability import DefensiveCapabilityAnalysis
 
     span = SourceSpan(

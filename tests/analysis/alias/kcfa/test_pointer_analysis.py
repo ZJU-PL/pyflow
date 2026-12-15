@@ -1706,3 +1706,138 @@ def outer(flag):
 """
         result = PointerAnalysis(closure_source, k=1).run()
         assert result.points_to("outer") is not None
+
+    def test_finite_import_depth_links_already_graphed_modules(self, tmp_path) -> None:
+        (tmp_path / "b.py").write_text("class Item:\n    pass\nVAL = Item()\n", encoding="utf-8")
+        (tmp_path / "a.py").write_text(
+            "import b\ndef get_val():\n    return b.VAL\n", encoding="utf-8"
+        )
+        entry = tmp_path / "entry.py"
+        entry.write_text("import a\nimport b\nout = a.get_val()\n", encoding="utf-8")
+
+        result = PointerAnalysis.from_project(entry, max_import_depth=1).run()
+        assert result.complete
+        pts = result.points_to("out")
+        assert any("b.Item" in str(obj) for obj in pts)
+
+    def test_finite_import_depth_preserves_bundled_stub_transitive_internals(
+        self, tmp_path
+    ) -> None:
+        entry = tmp_path / "entry.py"
+        entry.write_text(
+            "from typing import Any, Callable\n"
+            "class Validator:\n"
+            "    def __init__(self, fn: Callable[[Any], bool]):\n"
+            "        self.fn = fn\n"
+            "v = Validator(lambda x: True)\n",
+            encoding="utf-8",
+        )
+
+        result = PointerAnalysis.from_project(entry, max_import_depth=1).run()
+        assert result.complete
+        assert any("Callable" in str(obj) for obj in result.points_to("Callable"))
+
+    def test_from_project_discovers_ancestor_pyproject_and_src_without_project_path(
+        self, tmp_path
+    ) -> None:
+        # Layout 1: pyproject.toml root above non-package agents/ directory.
+        backend1 = tmp_path / "proj1" / "backend"
+        (backend1 / "agents").mkdir(parents=True)
+        (backend1 / "config").mkdir(parents=True)
+        (backend1 / "pyproject.toml").write_text("[project]\nname='proj1'\n", encoding="utf-8")
+        (backend1 / "config" / "llm.py").write_text(
+            "class Model:\n    pass\ndef get_model():\n    return Model()\n", encoding="utf-8"
+        )
+        entry1 = backend1 / "agents" / "itinerary.py"
+        entry1.write_text("from config.llm import get_model\nm = get_model()\n", encoding="utf-8")
+
+        res1 = PointerAnalysis.from_project(entry1).run()
+        assert res1.complete
+        assert any("Model" in str(obj) for obj in res1.points_to("m"))
+
+        # Layout 2: src/__init__.py + services/__init__.py importing ``from services.text_processing``.
+        backend2 = tmp_path / "proj2" / "backend"
+        services = backend2 / "src" / "services"
+        services.mkdir(parents=True)
+        (backend2 / "pyproject.toml").write_text("[project]\nname='proj2'\n", encoding="utf-8")
+        (backend2 / "src" / "__init__.py").write_text("", encoding="utf-8")
+        (services / "__init__.py").write_text("", encoding="utf-8")
+        (services / "text_processing.py").write_text(
+            "class CleanText:\n    pass\ndef strip_calls():\n    return CleanText()\n",
+            encoding="utf-8",
+        )
+        entry2 = services / "reporter.py"
+        entry2.write_text(
+            "from services.text_processing import strip_calls\nres = strip_calls()\n",
+            encoding="utf-8",
+        )
+
+        res2 = PointerAnalysis.from_project(entry2).run()
+        assert res2.complete
+        assert any("CleanText" in str(obj) for obj in res2.points_to("res"))
+
+    def test_lazy_ir_construction_resolves_transitive_cycles_star_and_called_imports(
+        self, tmp_path
+    ) -> None:
+        (tmp_path / "leaf.py").write_text(
+            "class StarVal:\n    pass\nSTAR_ITEM = StarVal()\n__all__ = ['STAR_ITEM']\n",
+            encoding="utf-8",
+        )
+        (tmp_path / "late_mod.py").write_text(
+            "class Late:\n    pass\ndef make_late():\n    return Late()\n", encoding="utf-8"
+        )
+        # Mutual static import cycle: cyc_a <-> cyc_b
+        (tmp_path / "cyc_a.py").write_text(
+            "import cyc_b\nclass AObj:\n    pass\ndef get_from_b():\n    return cyc_b.make_b()\n",
+            encoding="utf-8",
+        )
+        (tmp_path / "cyc_b.py").write_text(
+            "import cyc_a\n"
+            "class BObj:\n"
+            "    pass\n"
+            "def make_b():\n"
+            "    return BObj()\n"
+            "def make_a():\n"
+            "    return cyc_a.AObj()\n"
+            "def dead_unused():\n"
+            "    import missing_dead_mod\n"
+            "    return missing_dead_mod\n",
+            encoding="utf-8",
+        )
+        entry = tmp_path / "entry.py"
+        entry.write_text(
+            "from leaf import *\n"
+            "import cyc_a\n"
+            "import cyc_b\n"
+            "def use_late():\n"
+            "    import late_mod\n"
+            "    return late_mod.make_late()\n"
+            "a_out = cyc_b.make_a()\n"
+            "b_out = cyc_a.get_from_b()\n"
+            "s_out = STAR_ITEM\n"
+            "l_out = use_late()\n",
+            encoding="utf-8",
+        )
+
+        result = PointerAnalysis.from_project(entry, lazy_ir_construction=True).run()
+        assert result.complete
+        assert any("AObj" in str(obj) for obj in result.points_to("a_out"))
+        assert any("BObj" in str(obj) for obj in result.points_to("b_out"))
+        assert any("StarVal" in str(obj) for obj in result.points_to("s_out"))
+        assert any("Late" in str(obj) for obj in result.points_to("l_out"))
+
+        # Verify a missing project import inside a called function still reports incomplete.
+        bad_pkg = tmp_path / "bad_pkg"
+        bad_pkg.mkdir()
+        (bad_pkg / "__init__.py").write_text("", encoding="utf-8")
+        bad_entry = bad_pkg / "bad_entry.py"
+        bad_entry.write_text(
+            "def fail_late():\n"
+            "    from .missing_sub import missing_val\n"
+            "    return missing_val\n"
+            "x = fail_late()\n",
+            encoding="utf-8",
+        )
+        bad_result = PointerAnalysis.from_project(bad_entry, lazy_ir_construction=True).run()
+        assert not bad_result.complete
+        assert any(d["kind"] == "import_not_found" for d in bad_result.unknown_details())

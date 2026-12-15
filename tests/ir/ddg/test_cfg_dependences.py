@@ -1,8 +1,8 @@
 """Dependence paths must follow CFG branches and back-edges, not line order."""
 
 from pyflow.ir.cfg import graph
-from pyflow.ir.dataflow import convert, graph as dataflow_graph
 from pyflow.ir.ddg import construct_ddg
+from pyflow.ir.ddg import graph as dataflow_graph
 from pyflow.ir.ddg.cfg_construction import CFGOperation
 from pyflow.ir.core.source import syntax_source_span
 from pyflow.language.python import ast
@@ -109,16 +109,6 @@ def test_zero_iteration_loop_keeps_parameter_binding():
     assert any(
         isinstance(producer, CFGOperation) and producer.phase == "index" for producer in producers
     )
-
-
-def test_dataflow_conversion_retains_cfg_snapshot_for_ddg():
-    code, cfg = lower("def f(flag):\n    x = 0\n    while flag:\n        x = x + 1\n    return x\n")
-    dataflow = convert.evaluateCode(None, code)
-    assert dataflow.control_flow is not None
-    # The snapshot survives a caller replacing the source AST after lowering.
-    code.ast = ast.Suite([])
-    ddg = construct_ddg(dataflow)
-    assert any(isinstance(getattr(node.ir_node, "op", None), ast.Assign) for node in ddg.nodes)
 
 
 def test_global_heap_slots_can_be_rendered():

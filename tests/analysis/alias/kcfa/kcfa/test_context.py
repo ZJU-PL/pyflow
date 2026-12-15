@@ -11,7 +11,7 @@ from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.context import (
     TypeContext,
 )
 from pyflow.analysis.alias.kcfa.ir.ir_statements import IRAstStmt
-from pyflow.analysis.alias.kcfa.ir.source_span import SourceSpan
+from pyflow.ir.canonical.source_span import SourceSpan
 
 
 def test_call_site_is_bound_to_ir_statement(call_site_factory):

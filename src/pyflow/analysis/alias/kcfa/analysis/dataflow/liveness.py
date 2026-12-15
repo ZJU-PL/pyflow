@@ -2,7 +2,7 @@ from dataclasses import fields
 from typing import Set, Union
 
 from pyflow.analysis.alias.kcfa.graph.cfg import BaseBlock, ControlFlowGraph
-from pyflow.analysis.alias.kcfa.ir.canonical import (
+from pyflow.ir.canonical import (
     BasicBlock,
     ConstOperand,
     IRInstr,

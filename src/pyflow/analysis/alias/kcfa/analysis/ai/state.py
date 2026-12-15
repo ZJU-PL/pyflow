@@ -6,7 +6,7 @@ import ast
 import sys
 from dataclasses import dataclass, field
 
-from pyflow.analysis.alias.kcfa.ir.canonical import IRScopeGraph
+from pyflow.ir.canonical import IRScopeGraph
 from pyflow.analysis.alias.kcfa.ir.ir_statements import (
     IRStatement,
     IRScope,

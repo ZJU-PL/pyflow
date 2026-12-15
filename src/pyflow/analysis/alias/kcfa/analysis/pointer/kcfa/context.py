@@ -13,9 +13,9 @@ from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.object import (
     ClassObject,
     ModuleObject,
 )
-from pyflow.analysis.alias.kcfa.ir.canonical import IRInstr, IRScopeGraph
+from pyflow.ir.canonical import IRInstr, IRScopeGraph
 from pyflow.analysis.alias.kcfa.ir.ir_statements import IRScope, IRModule, IRStatement
-from pyflow.analysis.alias.kcfa.ir.source_span import SourceSpan
+from pyflow.ir.canonical.source_span import SourceSpan
 from .stable_key import stable_token
 
 if TYPE_CHECKING:

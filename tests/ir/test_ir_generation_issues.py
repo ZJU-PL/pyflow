@@ -297,7 +297,7 @@ def test_ast_nodes_traversal_linear_scaling():
 
 def test_ddg_dot_dump_syntax_validity(tmp_path):
     """DDG DOT dump must produce valid Graphviz syntax that passes dot parsing."""
-    from pyflow.ir.dataflow import convert
+    from pyflow.ir.cfg import transform as cfg_transform
     from pyflow.ir.ddg import construction, dump as ddg_dump
     import shutil
 
@@ -311,8 +311,8 @@ def is_even(number):
     conv = ASTConverter()
     code = conv._convert_function_def(tree.body[0]).code
     compiler = CompilerContext(Console(verbose=False))
-    dfg = convert.evaluateCode(compiler, code)
-    ddg = construction.construct_ddg(dfg)
+    cfg = cfg_transform.evaluate(compiler, code)
+    ddg = construction.construct_ddg(cfg)
 
     dot_file = tmp_path / "ddg.dot"
     ddg_dump.dump_ddg(ddg, str(dot_file), fmt="dot", title="is_even")
@@ -336,7 +336,7 @@ def is_even(number):
 
 def test_dataflow_and_ddg_named_expr_def_use():
     """Walrus operator := must create definition edges and def-use chains in DDG."""
-    from pyflow.ir.dataflow import convert
+    from pyflow.ir.cfg import transform as cfg_transform
     from pyflow.ir.ddg import construction
 
     source = """
@@ -349,8 +349,8 @@ def f(x):
     conv = ASTConverter()
     code = conv._convert_function_def(tree.body[0]).code
     compiler = CompilerContext(Console(verbose=False))
-    dfg = convert.evaluateCode(compiler, code)
-    ddg = construction.construct_ddg(dfg)
+    cfg = cfg_transform.evaluate(compiler, code)
+    ddg = construction.construct_ddg(cfg)
 
     val_edges = [e for e in ddg.all_edges() if "val" in repr(e.label)]
     assert len(val_edges) >= 2, "Expected at least 2 def-use edges involving walrus target 'val'"
@@ -392,8 +392,8 @@ def f(flag):
 
 
 def test_dataflow_dce_preserves_generator_yields():
-    """Dataflow DCE must treat yields as live sinks so generator bodies are retained in DDG."""
-    from pyflow.ir.dataflow import convert
+    """DDG lowering must preserve generator yield operations."""
+    from pyflow.ir.cfg import transform as cfg_transform
     from pyflow.ir.ddg import construction
 
     source = """
@@ -407,8 +407,8 @@ def gen():
     conv = ASTConverter()
     code = conv._convert_function_def(tree.body[0]).code
     compiler = CompilerContext(Console(verbose=False))
-    dfg = convert.evaluateCode(compiler, code)
-    ddg = construction.construct_ddg(dfg)
+    cfg = cfg_transform.evaluate(compiler, code)
+    ddg = construction.construct_ddg(cfg)
 
     yield_nodes = [n for n in ddg.nodes if "Yield" in repr(n.ir_node)]
     assert (
@@ -441,32 +441,6 @@ def f(items):
     assert "items" in foriter_blocks[0]["condition"]
     assert foriter_blocks[0].get("index") == "Local(%item)"
     assert foriter_blocks[0].get("iterator") == "Local(%items)"
-
-
-def test_dataflow_state_deep_parent_chain_no_recursion_error():
-    """AbstractState.get must traverse deep State parent chains
-    iteratively without RecursionError.
-    """
-    from pyflow.ir.dataflow import convert, graph as df_graph
-    from pyflow.language.python import ast as lang_ast
-
-    hyperblock = df_graph.Hyperblock(0)
-    pred = df_graph.PredicateNode(hyperblock, "true")
-
-    base = convert.DeferedEntryPoint(hyperblock, pred, None, None)
-    curr = convert.State(hyperblock, pred, base)
-    for _ in range(1500):
-        curr = convert.State(hyperblock, pred, curr)
-
-    local = lang_ast.Local("x")
-    curr.set(local, df_graph.LocalNode(hyperblock, (local,)))
-
-    child = curr
-    for _ in range(500):
-        child = convert.State(hyperblock, pred, child)
-
-    val = child.get(local)
-    assert val is not None
 
 
 def _reachable_blocks(entry):
@@ -618,7 +592,7 @@ def test_ddg_aliased_attribute_memory_dependencies():
     """Conservative parameter aliases and explicit copies both create RAW edges."""
     from pyflow.application.context import CompilerContext
     from pyflow.util.application.console import Console
-    from pyflow.ir.dataflow import convert
+    from pyflow.ir.cfg import transform as cfg_transform
     from pyflow.ir.ddg import construction
 
     source = """
@@ -636,18 +610,18 @@ def g(a):
     compiler = CompilerContext(Console(verbose=False))
 
     code_f = conv._convert_function_def(tree.body[0]).code
-    df_f = convert.evaluateCode(compiler, code_f)
-    default_f = construction.construct_ddg(df_f)
+    cfg_f = cfg_transform.evaluate(compiler, code_f)
+    default_f = construction.construct_ddg(cfg_f)
     assert not any(e.kind == "memory" and e.label == "RAW" for e in default_f.all_edges())
     ddg_f = construction.construct_ddg(
-        df_f, options=construction.DDGConstructionOptions(assume_distinct_parameters=False)
+        cfg_f, options=construction.DDGConstructionOptions(assume_distinct_parameters=False)
     )
     mem_edges_f = [e for e in ddg_f.all_edges() if e.kind == "memory"]
     assert any(e.label == "RAW" for e in mem_edges_f)
 
     code_g = conv._convert_function_def(tree.body[1]).code
-    df_g = convert.evaluateCode(compiler, code_g)
-    ddg_g = construction.construct_ddg(df_g)
+    cfg_g = cfg_transform.evaluate(compiler, code_g)
+    ddg_g = construction.construct_ddg(cfg_g)
     mem_edges_g = [e for e in ddg_g.all_edges() if e.kind == "memory"]
     assert any(e.label == "RAW" for e in mem_edges_g)
 
@@ -656,7 +630,7 @@ def test_ddg_tuple_unpacking_alias_memory_dependency():
     """DDG must recover must-alias through tuple unpacking lowerings."""
     from pyflow.application.context import CompilerContext
     from pyflow.util.application.console import Console
-    from pyflow.ir.dataflow import convert
+    from pyflow.ir.cfg import transform as cfg_transform
     from pyflow.ir.ddg import construction
 
     source = """
@@ -667,8 +641,8 @@ def f(a):
 """
     tree = python_ast.parse(source)
     code = ASTConverter()._convert_function_def(tree.body[0]).code
-    dataflow = convert.evaluateCode(CompilerContext(Console(verbose=False)), code)
-    ddg = construction.construct_ddg(dataflow)
+    cfg = cfg_transform.evaluate(CompilerContext(Console(verbose=False)), code)
+    ddg = construction.construct_ddg(cfg)
     memory = [e for e in ddg.all_edges() if e.kind == "memory"]
     assert any(e.label == "RAW" for e in memory)
 
@@ -734,7 +708,7 @@ def test_ddg_conditional_write_reaches_join_read():
     """A branch-local heap write must reach a read after the join."""
     from pyflow.application.context import CompilerContext
     from pyflow.util.application.console import Console
-    from pyflow.ir.dataflow import convert
+    from pyflow.ir.cfg import transform as cfg_transform
     from pyflow.ir.ddg import construction
 
     source = """
@@ -745,8 +719,8 @@ def f(a, flag):
 """
     tree = python_ast.parse(source)
     code = ASTConverter()._convert_function_def(tree.body[0]).code
-    dataflow = convert.evaluateCode(CompilerContext(Console(verbose=False)), code)
-    ddg = construction.construct_ddg(dataflow)
+    cfg = cfg_transform.evaluate(CompilerContext(Console(verbose=False)), code)
+    ddg = construction.construct_ddg(cfg)
     memory = [e for e in ddg.all_edges() if e.kind == "memory"]
     assert any(e.label == "RAW" for e in memory)
 
@@ -832,7 +806,7 @@ def test_ddg_global_copy_alias_memory_dependency():
     """A local copied from a global must alias that global's attributes."""
     from pyflow.application.context import CompilerContext
     from pyflow.util.application.console import Console
-    from pyflow.ir.dataflow import convert
+    from pyflow.ir.cfg import transform as cfg_transform
     from pyflow.ir.ddg import construction
 
     source = """
@@ -847,8 +821,8 @@ def f(obj):
 """
     tree = python_ast.parse(source)
     code = ASTConverter()._convert_function_def(tree.body[1]).code
-    dataflow = convert.evaluateCode(CompilerContext(Console(verbose=False)), code)
-    ddg = construction.construct_ddg(dataflow)
+    cfg = cfg_transform.evaluate(CompilerContext(Console(verbose=False)), code)
+    ddg = construction.construct_ddg(cfg)
     memory = [e for e in ddg.all_edges() if e.kind == "memory"]
     assert any(e.label == "RAW" and "x" in str(e.location) for e in memory)
 
@@ -881,7 +855,7 @@ def test_ddg_nested_attribute_copy_alias():
     """A local copied from an attribute must alias that nested attribute storage."""
     from pyflow.application.context import CompilerContext
     from pyflow.util.application.console import Console
-    from pyflow.ir.dataflow import convert
+    from pyflow.ir.cfg import transform as cfg_transform
     from pyflow.ir.ddg import construction
 
     source = """
@@ -893,8 +867,8 @@ def f(a):
 """
     tree = python_ast.parse(source)
     code = ASTConverter()._convert_function_def(tree.body[0]).code
-    dataflow = convert.evaluateCode(CompilerContext(Console(verbose=False)), code)
-    ddg = construction.construct_ddg(dataflow)
+    cfg = cfg_transform.evaluate(CompilerContext(Console(verbose=False)), code)
+    ddg = construction.construct_ddg(cfg)
     memory = [e for e in ddg.all_edges() if e.kind == "memory"]
     assert any(e.label == "RAW" and "y" in str(e.location) for e in memory)
 
@@ -903,7 +877,7 @@ def test_ddg_function_definition_decorator_is_visible():
     """Decorator/default expressions execute at definition time and belong in the DDG."""
     from pyflow.application.context import CompilerContext
     from pyflow.util.application.console import Console
-    from pyflow.ir.dataflow import convert
+    from pyflow.ir.cfg import transform as cfg_transform
     from pyflow.ir.ddg import construction
     from pyflow.language.python import ast as pyflow_ast
 
@@ -923,8 +897,8 @@ def target():
         pyflow_ast.CodeParameters(None, [], [], [], [], [], None, None, [], None),
         suite,
     )
-    dataflow = convert.evaluateCode(CompilerContext(Console(verbose=False)), module)
-    ddg = construction.construct_ddg(dataflow)
+    cfg = cfg_transform.evaluate(CompilerContext(Console(verbose=False)), module)
+    ddg = construction.construct_ddg(cfg)
     ops = [repr(op) for op in ddg.op_node_map]
     assert any("deco" in text and "side_effect" in text for text in ops)
 

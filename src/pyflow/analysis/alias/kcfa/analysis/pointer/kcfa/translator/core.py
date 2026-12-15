@@ -7,7 +7,7 @@ from collections import defaultdict
 from dataclasses import replace
 from typing import Dict, List, Optional, Sequence, Set, Tuple, Union
 
-from pyflow.analysis.alias.kcfa.ir.canonical import (
+from pyflow.ir.canonical import (
     AllocDict,
     AllocSequence,
     AllocSlice,
@@ -47,7 +47,7 @@ from pyflow.analysis.alias.kcfa.ir.canonical import (
     WrapExceptionGroup,
     Yield,
 )
-from pyflow.analysis.alias.kcfa.ir.frame_slots import CAUGHT_EXC_VAR, RAISED_EXC_VAR
+from pyflow.ir.canonical.frame_slots import CAUGHT_EXC_VAR, RAISED_EXC_VAR
 
 from ..builtin_types import BUILTIN_EXCEPTION_NAMES
 from ..config import Config
@@ -104,6 +104,7 @@ class IRTranslator(
         self._current_module: Optional[object] = None
         self._current_graph: Optional[IRScopeGraph] = None
         self._scope_constraints: Dict[object, List[Constraint]] = {}
+        self._materialized_graphs: Dict[str, IRScopeGraph] = {}
         self._local_vars: Dict[object, Set[str]] = defaultdict(set)
         self._subscope_graphs: Dict[str, IRScopeGraph] = {}
         self._subscope_parents: Dict[object, object] = {}
@@ -131,13 +132,52 @@ class IRTranslator(
         module = self._enclosing_module() or self._current_scope
         return self._import_aliases_by_module[module]
 
+    def _bind_materialized_subscopes(
+        self, parent_key: object, scope_graph: IRScopeGraph, session: object
+    ) -> None:
+        for sub in scope_graph.subscopes:
+            self._subscope_graphs[sub.qualname] = sub
+            self._subscope_parents[sub] = parent_key
+            self.scope_manager.set_ir(sub, "canonical_ir", sub)
+            self.scope_manager.set_ir(sub, "lexical_info", sub.lexical)
+            self.scope_manager.set_ir(sub, "lowering_session", session)
+            self.scope_manager.father.setdefault(sub, parent_key)
+            self.scope_manager.scopes.add(sub)
+            self.scope_manager.names2scope[sub.qualname] = sub
+            self.scope_manager.subscope_idx[(parent_key, sub.name)] = sub
+            children = self.scope_manager.subscopes.setdefault(parent_key, [])
+            if sub not in children:
+                children.append(sub)
+            self._bind_materialized_subscopes(sub, sub, session)
+
     def _get_canonical_graph(self, scope: object) -> Optional[IRScopeGraph]:
         if isinstance(scope, IRScopeGraph):
-            return scope
-        graph = self.scope_manager.get_ir(scope, "canonical_ir")
-        if isinstance(graph, IRScopeGraph):
+            graph = scope
+        else:
+            graph = self.scope_manager.get_ir(scope, "canonical_ir")
+        if not isinstance(graph, IRScopeGraph):
+            return None
+        if not graph.deferred:
             return graph
-        return None
+        cached = self._materialized_graphs.get(graph.qualname)
+        if cached is not None:
+            return cached
+        session = self.scope_manager.get_ir(scope, "lowering_session")
+        if session is None:
+            return graph
+        materialized = session.materialize(graph.qualname)
+        if not isinstance(materialized, IRScopeGraph) or materialized.deferred:
+            return graph
+        self._materialized_graphs[graph.qualname] = materialized
+        self.scope_manager.set_ir(scope, "canonical_ir", materialized)
+        self.scope_manager.set_ir(materialized, "canonical_ir", materialized)
+        self.scope_manager.set_ir(materialized, "lowering_session", session)
+        self._subscope_graphs[materialized.qualname] = materialized
+        parent = self._subscope_parents.get(scope) or self.scope_manager.father.get(scope)
+        if parent is not None:
+            self._subscope_parents[materialized] = parent
+        self._bind_materialized_subscopes(scope, materialized, session)
+        return materialized
 
     def _register_subscopes(self, graph: IRScopeGraph) -> None:
         self._subscope_graphs[graph.qualname] = graph

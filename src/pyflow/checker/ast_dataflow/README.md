@@ -12,7 +12,7 @@ fallback through `formal_semantics=False`.
 source AST
    │
    ▼
-frontend/ast_cfg.py       explicit branches, loops, exceptions, abrupt exits
+frontend/canonical.py     canonical IR basic-block CFG via pyflow.frontend.canonical
    │
    ▼
 semantics/                Python expression and statement transfer functions

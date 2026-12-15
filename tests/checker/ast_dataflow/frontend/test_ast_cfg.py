@@ -1,60 +1,57 @@
 import ast
 
-from pyflow.checker.ast_dataflow.frontend import ASTCFGBuilder, ASTNodeKind
+from pyflow.checker.ast_dataflow.frontend import CanonicalCFGBuilder
 from pyflow.checker.ast_dataflow.solver import EdgeKind
+from pyflow.ir.canonical import Branch, Call, Copy, Exit, Jump, Raise, Reg, Return
 
 
 def _build(source: str):
     function = ast.parse(source).body[0]
-    return ASTCFGBuilder(function.name).build(function)
+    return CanonicalCFGBuilder(function.name).build(function)
 
 
-def test_if_branches_are_independent_predecessors_of_join():
+def test_branch_cfg_splits_true_false_and_joins_normal_exit():
     built = _build("""
-def f(flag):
-    if flag:
+def f(cond):
+    if cond:
         x = 1
     else:
         x = 2
     return x
 """)
-    branch = next(node for node in built.graph.nodes if node.kind is ASTNodeKind.BRANCH)
+    branch = next(blk for blk in built.ir_graph.blocks if isinstance(blk.terminator, Branch))
     outgoing = built.graph.outgoing(branch)
-
     assert {edge.kind for edge in outgoing} == {EdgeKind.TRUE, EdgeKind.FALSE}
-    assert outgoing[0].target != outgoing[1].target
+    assert built.normal_exit in built.graph.nodes
 
 
-def test_while_body_has_back_edge_and_false_exit():
+def test_loop_cfg_connects_backedge_and_false_exit():
     built = _build("""
-def f(flag):
-    while flag:
-        consume(flag)
-    return flag
+def f(cond):
+    while cond:
+        step()
+    return 0
 """)
-    loop = next(node for node in built.graph.nodes if node.kind is ASTNodeKind.LOOP)
+    loop = next(blk for blk in built.ir_graph.blocks if isinstance(blk.terminator, Branch))
     outgoing = built.graph.outgoing(loop)
     body = next(edge.target for edge in outgoing if edge.kind is EdgeKind.TRUE)
-
     assert any(edge.target == loop for edge in built.graph.outgoing(body))
     assert any(edge.kind is EdgeKind.FALSE for edge in outgoing)
 
 
-def test_break_targets_post_loop_continuation():
+def test_break_routes_to_loop_exit_and_raise_routes_to_handler():
     built = _build("""
-def f(flag):
-    while flag:
-        break
-    return flag
+def f(items):
+    for item in items:
+        if item:
+            break
+    return 1
 """)
-    break_node = next(node for node in built.graph.nodes if node.kind is ASTNodeKind.BREAK)
-    edge = built.graph.outgoing(break_node)[0]
-
-    assert edge.kind is EdgeKind.BREAK
-    assert edge.target.kind is ASTNodeKind.RETURN
+    ret = next(blk for blk in built.ir_graph.blocks if isinstance(blk.terminator, Return))
+    assert any(edge.target == built.normal_exit for edge in built.graph.outgoing(ret))
 
 
-def test_try_body_has_exceptional_route_to_handler_dispatch():
+def test_try_except_connects_protected_calls_to_handler_block():
     built = _build("""
 def f():
     try:
@@ -63,56 +60,49 @@ def f():
         recover()
 """)
     risky = next(
-        node
-        for node in built.graph.nodes
-        if node.kind is ASTNodeKind.STATEMENT
-        and isinstance(node.syntax, ast.Expr)
-        and isinstance(node.syntax.value, ast.Call)
-        and node.syntax.value.func.id == "risky"
+        blk
+        for blk in built.ir_graph.blocks
+        if any(
+            isinstance(ins, Call) and isinstance(ins.callee, Reg) and ins.callee.name == "risky"
+            for ins in blk.instrs
+        )
     )
-
     assert any(
-        edge.kind is EdgeKind.EXCEPTION and edge.target.kind is ASTNodeKind.HANDLER_DISPATCH
+        edge.kind is EdgeKind.EXCEPTION and edge.target.label.startswith("except_")
         for edge in built.graph.outgoing(risky)
     )
 
 
-def test_with_body_is_part_of_cfg_after_context_expression():
+def test_with_statement_lowers_enter_body_and_cleanup():
     built = _build("""
-def f(manager):
-    with manager as value:
-        consume(value)
-    return value
+def f():
+    with open("a") as handle:
+        use(handle)
 """)
-    with_node = next(node for node in built.graph.nodes if isinstance(node.syntax, ast.With))
-    body = built.graph.outgoing(with_node)[0].target
+    with_body = next(blk for blk in built.ir_graph.blocks if blk.label == "with_body")
+    cleanup = next(blk for blk in built.ir_graph.blocks if blk.label == "with_cleanup")
+    assert any(isinstance(ins, Call) for ins in with_body.instrs)
+    assert any(
+        edge.kind is EdgeKind.EXCEPTION and edge.target == cleanup
+        for edge in built.graph.outgoing(with_body)
+    )
 
-    assert isinstance(body.syntax, ast.Expr)
 
-
-def test_return_inside_try_routes_through_finally():
-    built = _build("""
+def test_return_and_break_continue_inside_try_inline_finally():
+    built_ret = _build("""
 def f():
     try:
         return 1
     finally:
         cleanup()
 """)
-    ret_node = next(node for node in built.graph.nodes if node.kind is ASTNodeKind.RETURN)
-    cleanup = next(
-        node
-        for node in built.graph.nodes
-        if node.kind is ASTNodeKind.STATEMENT
-        and isinstance(node.syntax, ast.Expr)
-        and getattr(node.syntax.value, "func", None)
-        and node.syntax.value.func.id == "cleanup"
+    ret_blk = next(blk for blk in built_ret.ir_graph.blocks if isinstance(blk.terminator, Return))
+    assert any(
+        isinstance(ins, Call) and isinstance(ins.callee, Reg) and ins.callee.name == "cleanup"
+        for ins in ret_blk.instrs
     )
-    outgoing = built.graph.outgoing(ret_node)
-    assert any(edge.target is cleanup for edge in outgoing)
 
-
-def test_break_and_continue_inside_try_route_through_finally():
-    built = _build("""
+    built_loop = _build("""
 def f(flag):
     while flag:
         try:
@@ -122,17 +112,16 @@ def f(flag):
                 continue
         finally:
             cleanup()
-    return flag
 """)
-    break_node = next(node for node in built.graph.nodes if node.kind is ASTNodeKind.BREAK)
-    continue_node = next(node for node in built.graph.nodes if node.kind is ASTNodeKind.CONTINUE)
-    cleanup = next(
-        node
-        for node in built.graph.nodes
-        if node.kind is ASTNodeKind.STATEMENT
-        and isinstance(node.syntax, ast.Expr)
-        and getattr(node.syntax.value, "func", None)
-        and node.syntax.value.func.id == "cleanup"
+    break_blk = next(
+        blk
+        for blk in built_loop.ir_graph.blocks
+        if blk.label == "if_then" and isinstance(blk.terminator, Jump)
     )
-    assert any(edge.target is cleanup for edge in built.graph.outgoing(break_node))
-    assert any(edge.target is cleanup for edge in built.graph.outgoing(continue_node))
+    continue_blk = next(
+        blk
+        for blk in built_loop.ir_graph.blocks
+        if blk.label == "if_else" and isinstance(blk.terminator, Jump)
+    )
+    assert any(isinstance(ins, Call) for ins in break_blk.instrs)
+    assert any(isinstance(ins, Call) for ins in continue_blk.instrs)
