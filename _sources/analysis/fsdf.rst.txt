@@ -2,7 +2,7 @@ Flow-Sensitive Data Flow (FSDF)
 ================================
 
 The Flow-Sensitive Data Flow module provides statement-by-statement data flow
-analysis over PyFlow's data flow IR.  Unlike standard data flow which may
+analysis over PyFlow's compiler IR.  Unlike standard data flow which may
 aggregate at basic block boundaries, FSDF tracks facts at every program point
 for maximum precision.
 
@@ -20,13 +20,13 @@ Key Features
 Architecture
 ------------
 
-The FSDF module operates on PyFlow's internal data flow representation and
+The FSDF module operates on PyFlow's compiler AST/heap representation and
 produces analysis results that downstream analyses can consume.  It integrates
 with the program culler to identify live code.
 
 See Also
 --------
 
-- :doc:`/ir/dataflow` — The data flow IR that FSDF operates on
+- :doc:`/ir/cfg` — Control Flow Graph representation
 - :doc:`ipa` — Inter-procedural extension of data flow analysis
 - :doc:`cpa` — Constraint-based alternative to data flow analysis

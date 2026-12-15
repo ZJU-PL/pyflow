@@ -20,7 +20,7 @@
     <link rel="index" title="Index" href="../genindex.html" />
     <link rel="search" title="Search" href="../search.html" />
     <link rel="next" title="Program Dependence Graph (PDG)" href="pdg.html" />
-    <link rel="prev" title="Data Flow Intermediate Representation" href="dataflow.html" /> 
+    <link rel="prev" title="Control Dependence Graph (CDG)" href="cdg.html" /> 
 </head>
 
 <body class="wy-body-for-nav"> 
@@ -69,9 +69,9 @@
 <li class="toctree-l1"><a class="reference internal" href="../concolic.html">Concolic Execution</a></li>
 <li class="toctree-l1"><a class="reference internal" href="index.html">Intermediate Representations</a></li>
 <li class="toctree-l1 current"><a class="reference internal" href="index.html#package-layout">Package Layout</a><ul class="current">
+<li class="toctree-l2"><a class="reference internal" href="canonical.html">Canonical SSA IR</a></li>
 <li class="toctree-l2"><a class="reference internal" href="cfg.html">Control Flow Graph (CFG)</a></li>
 <li class="toctree-l2"><a class="reference internal" href="cdg.html">Control Dependence Graph (CDG)</a></li>
-<li class="toctree-l2"><a class="reference internal" href="dataflow.html">Data Flow Intermediate Representation</a></li>
 <li class="toctree-l2 current"><a class="current reference internal" href="#">Data Dependence Graph (DDG)</a><ul>
 <li class="toctree-l3"><a class="reference internal" href="#key-features">Key Features</a></li>
 <li class="toctree-l3"><a class="reference internal" href="#precision-assumptions">Precision assumptions</a></li>
@@ -207,7 +207,7 @@ Text and JSON dumps record the selected assumptions.</p>
 <ul class="simple">
 <li><p><code class="docutils literal notranslate"><span class="pre">graph.py</span></code> — Core data structures (<code class="docutils literal notranslate"><span class="pre">DDGNode</span></code>, <code class="docutils literal notranslate"><span class="pre">DDGEdge</span></code>,
 <code class="docutils literal notranslate"><span class="pre">DataDependenceGraph</span></code>)</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">construction.py</span></code> — CFG and raw-dataflow DDG entrypoints</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">construction.py</span></code> — CFG and explicit op/slot graph DDG entrypoints</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">cfg_construction.py</span></code> — Cyclic CFG def-use and memory dependences</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">dump.py</span></code> — Visualization and serialization</p></li>
 </ul>
@@ -218,15 +218,14 @@ Text and JSON dumps record the selected assumptions.</p>
 <span class="n">ddg</span><span class="p">:</span> <span class="n">DataDependenceGraph</span> <span class="o">=</span> <span class="n">construct_ddg</span><span class="p">(</span><span class="n">cfg</span><span class="p">)</span>
 </pre></div>
 </div>
-<p><code class="docutils literal notranslate"><span class="pre">construct_ddg(dataflow_graph)</span></code> also accepts the result of the source dataflow
-converter, which carries a <code class="docutils literal notranslate"><span class="pre">control_flow</span></code> snapshot for this purpose. Raw
-client-built dataflow graphs without that snapshot retain their supplied
-value/operation topology and cannot recover missing control-flow back-edges.</p>
+<p><code class="docutils literal notranslate"><span class="pre">DDGConstructor().construct_from_graph(graph)</span></code> also accepts explicit
+operation/slot graphs built directly using the node descriptors in
+<code class="docutils literal notranslate"><span class="pre">pyflow.ir.ddg.graph</span></code>.</p>
 </section>
 <section id="see-also">
 <h2>See Also<a class="headerlink" href="#see-also" title="Link to this heading"></a></h2>
 <ul class="simple">
-<li><p><a class="reference internal" href="dataflow.html"><span class="doc">Data Flow Intermediate Representation</span></a> — The data flow IR that DDGs are built from</p></li>
+<li><p><a class="reference internal" href="cfg.html"><span class="doc">Control Flow Graph (CFG)</span></a> — Control Flow Graph that source-backed DDGs project</p></li>
 <li><p><a class="reference internal" href="pdg.html"><span class="doc">Program Dependence Graph (PDG)</span></a> — Program Dependence Graph (combines CDG + DDG)</p></li>
 </ul>
 </section>
@@ -236,7 +235,7 @@ value/operation topology and cannot recover missing control-flow back-edges.</p>
            </div>
           </div>
           <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
-        <a href="dataflow.html" class="btn btn-neutral float-left" title="Data Flow Intermediate Representation" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="cdg.html" class="btn btn-neutral float-left" title="Control Dependence Graph (CDG)" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
         <a href="pdg.html" class="btn btn-neutral float-right" title="Program Dependence Graph (PDG)" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
     </div>
 

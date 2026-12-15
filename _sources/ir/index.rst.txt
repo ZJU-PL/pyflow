@@ -9,9 +9,9 @@ with the algorithms that operate on them.
 Package Layout
 ==============
 
+* :doc:`canonical` — Canonical AST-free SSA scope-graph IR
 * :doc:`cfg` — Control Flow Graph construction, dominance, and SSA support
 * :doc:`cdg` — Control Dependence Graphs
-* :doc:`dataflow` — Lowered data flow intermediate representation
 * :doc:`ddg` — Data Dependence Graphs
 * :doc:`pdg` — Program Dependence Graphs
 * :doc:`cpg` — Code Property Graphs and CPG-backed taint infrastructure
@@ -26,9 +26,9 @@ The corresponding source and test trees mirror this organization under
    :maxdepth: 2
    :caption: Intermediate Representations
 
+   canonical
    cfg
    cdg
-   dataflow
    ddg
    pdg
    cpg

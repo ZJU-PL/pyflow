@@ -6,7 +6,7 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Data Flow Intermediate Representation &mdash; pyflow 0.1.3 documentation</title>
+  <title>Canonical SSA IR &mdash; pyflow 0.1.3 documentation</title>
       <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="../_static/css/theme.css?v=9edc463e" />
 
@@ -19,8 +19,8 @@
     <script src="../_static/js/theme.js"></script>
     <link rel="index" title="Index" href="../genindex.html" />
     <link rel="search" title="Search" href="../search.html" />
-    <link rel="next" title="Data Dependence Graph (DDG)" href="ddg.html" />
-    <link rel="prev" title="Control Dependence Graph (CDG)" href="cdg.html" /> 
+    <link rel="next" title="Control Flow Graph (CFG)" href="cfg.html" />
+    <link rel="prev" title="Intermediate Representations" href="index.html" /> 
 </head>
 
 <body class="wy-body-for-nav"> 
@@ -69,19 +69,14 @@
 <li class="toctree-l1"><a class="reference internal" href="../concolic.html">Concolic Execution</a></li>
 <li class="toctree-l1"><a class="reference internal" href="index.html">Intermediate Representations</a></li>
 <li class="toctree-l1 current"><a class="reference internal" href="index.html#package-layout">Package Layout</a><ul class="current">
-<li class="toctree-l2"><a class="reference internal" href="cfg.html">Control Flow Graph (CFG)</a></li>
-<li class="toctree-l2"><a class="reference internal" href="cdg.html">Control Dependence Graph (CDG)</a></li>
-<li class="toctree-l2 current"><a class="current reference internal" href="#">Data Flow Intermediate Representation</a><ul>
-<li class="toctree-l3"><a class="reference internal" href="#key-features">Key Features</a></li>
-<li class="toctree-l3"><a class="reference internal" href="#exception-state-merging">Exception state merging</a></li>
-<li class="toctree-l3"><a class="reference internal" href="#core-components">Core Components</a><ul>
-<li class="toctree-l4"><a class="reference internal" href="#graph-model">Graph Model</a></li>
-</ul>
-</li>
-<li class="toctree-l3"><a class="reference internal" href="#usage">Usage</a></li>
+<li class="toctree-l2 current"><a class="current reference internal" href="#">Canonical SSA IR</a><ul>
+<li class="toctree-l3"><a class="reference internal" href="#overview">Overview</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#consumers">Consumers</a></li>
 <li class="toctree-l3"><a class="reference internal" href="#see-also">See Also</a></li>
 </ul>
 </li>
+<li class="toctree-l2"><a class="reference internal" href="cfg.html">Control Flow Graph (CFG)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="cdg.html">Control Dependence Graph (CDG)</a></li>
 <li class="toctree-l2"><a class="reference internal" href="ddg.html">Data Dependence Graph (DDG)</a></li>
 <li class="toctree-l2"><a class="reference internal" href="pdg.html">Program Dependence Graph (PDG)</a></li>
 <li class="toctree-l2"><a class="reference internal" href="cpg.html">Code Property Graph (CPG)</a></li>
@@ -125,9 +120,9 @@
   <ul class="wy-breadcrumbs">
       <li><a href="../index.html" class="icon icon-home" aria-label="Home"></a></li>
           <li class="breadcrumb-item"><a href="index.html">Intermediate Representations</a></li>
-      <li class="breadcrumb-item active">Data Flow Intermediate Representation</li>
+      <li class="breadcrumb-item active">Canonical SSA IR</li>
       <li class="wy-breadcrumbs-aside">
-            <a href="../_sources/ir/dataflow.rst.txt" rel="nofollow"> View page source</a>
+            <a href="../_sources/ir/canonical.rst.txt" rel="nofollow"> View page source</a>
       </li>
   </ul>
   <hr/>
@@ -135,80 +130,43 @@
           <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
            <div itemprop="articleBody">
              
-  <section id="data-flow-intermediate-representation">
-<h1>Data Flow Intermediate Representation<a class="headerlink" href="#data-flow-intermediate-representation" title="Link to this heading"></a></h1>
-<p>PyFlow’s data flow IR provides a lowered, instruction-level representation of
-Python programs for data flow analysis.  It decomposes Python AST nodes into
-a linear sequence of operations and storage slots, making it the foundation
-for both intra- and inter-procedural data flow analyses.</p>
-<section id="key-features">
-<h2>Key Features<a class="headerlink" href="#key-features" title="Link to this heading"></a></h2>
+  <section id="canonical-ssa-ir">
+<h1>Canonical SSA IR<a class="headerlink" href="#canonical-ssa-ir" title="Link to this heading"></a></h1>
+<p>The <code class="docutils literal notranslate"><span class="pre">pyflow.ir.canonical</span></code> package defines PyFlow’s AST-free, immutable
+three-address basic-block IR (<code class="xref py py-class docutils literal notranslate"><span class="pre">IRScopeGraph</span></code>,
+<code class="xref py py-class docutils literal notranslate"><span class="pre">BasicBlock</span></code>, and explicit instruction/terminator
+dataclasses).</p>
+<section id="overview">
+<h2>Overview<a class="headerlink" href="#overview" title="Link to this heading"></a></h2>
+<p>Unlike the classic compiler AST/CFG stack (<a class="reference internal" href="cfg.html"><span class="doc">Control Flow Graph (CFG)</span></a>), canonical graphs keep
+lowering self-contained without retaining CPython AST nodes inside instructions:</p>
 <ul class="simple">
-<li><p><strong>Linearized Operations</strong>: Python expressions are broken into primitive ops
-(load, store, call, binary, unary, etc.)</p></li>
-<li><p><strong>SSA Integration</strong>: Converts data flow IR into Static Single Assignment
-form for precise use-def chains</p></li>
-<li><p><strong>Dependency Tracking</strong>: Tracks data dependencies between operations for
-program slicing and optimization</p></li>
-<li><p><strong>Type Annotations</strong>: Associates type information with operations and slots</p></li>
+<li><p><strong>Explicit Registers &amp; Storage</strong>: Symbolic registers carry lexical name,
+optional SSA version, and <code class="docutils literal notranslate"><span class="pre">StorageKind</span></code> (<code class="docutils literal notranslate"><span class="pre">LOCAL_SSA</span></code>, <code class="docutils literal notranslate"><span class="pre">PARAM</span></code>,
+<code class="docutils literal notranslate"><span class="pre">TEMPORARY</span></code>, <code class="docutils literal notranslate"><span class="pre">GLOBAL_SLOT</span></code>, <code class="docutils literal notranslate"><span class="pre">CELL_SLOT</span></code>, <code class="docutils literal notranslate"><span class="pre">CLASS_SLOT</span></code>).</p></li>
+<li><p><strong>Explicit Operations</strong>: Attributes, subscripts, calls, closures, classes,
+imports, exceptions, and path-sensitivity guards (<code class="docutils literal notranslate"><span class="pre">GuardNarrow</span></code>) map to
+uniform instruction nodes.</p></li>
+<li><p><strong>Lazy Per-Function Lowering</strong>: <code class="docutils literal notranslate"><span class="pre">pyflow.frontend.canonical</span></code> exposes
+<code class="docutils literal notranslate"><span class="pre">CanonicalLoweringSession</span></code> and <code class="docutils literal notranslate"><span class="pre">lower_function_to_graph</span></code> so whole-module
+analyses lower scopes on demand (with either <code class="docutils literal notranslate"><span class="pre">flow_sensitive_ssa=True</span></code> for
+pointer analysis or <code class="docutils literal notranslate"><span class="pre">flow_sensitive_ssa=False</span></code> for block-level dataflow).</p></li>
 </ul>
 </section>
-<section id="exception-state-merging">
-<h2>Exception state merging<a class="headerlink" href="#exception-state-merging" title="Link to this heading"></a></h2>
-<p>Source-loaded <code class="docutils literal notranslate"><span class="pre">try/except/else/finally</span></code> and context managers can be converted
-to dataflow IR and DDGs. Exceptional states are captured before committing
-assignment targets, so handlers see the bindings established before the
-operation that failed. Local occurrences are matched by lexical symbol
-identity. Normal and handled states merge at joins; <code class="docutils literal notranslate"><span class="pre">else</span></code> applies only to
-normal completion of the protected body. Finally suites also process pending
-returns, loop transfers, and unhandled exceptions, including overrides by a
-return or raise in cleanup.</p>
-<p>These graphs conservatively retain possible handler matches and heap states
-before and after a throwing operation. As with the acyclic loop summary,
-this supports dependence analysis rather than exact execution simulation.
-<code class="docutils literal notranslate"><span class="pre">except*</span></code> exception-group partitioning remains approximate.</p>
-</section>
-<section id="core-components">
-<h2>Core Components<a class="headerlink" href="#core-components" title="Link to this heading"></a></h2>
-<p>The legacy value graph summarizes zero iterations and one body execution and
-remains acyclic for its existing transformation passes. It is not a complete
-loop dependence graph. Source conversion also saves a cyclic CFG in
-<code class="docutils literal notranslate"><span class="pre">dataflow_graph.control_flow</span></code>; DDG construction uses that snapshot to recover
-loop-carried local and memory dependences. CLI and PDG construction build DDGs
-directly from CFGs. See <a class="reference internal" href="ddg.html"><span class="doc">Data Dependence Graph (DDG)</span></a> for the dependence model and alias limits.</p>
-<section id="graph-model">
-<h3>Graph Model<a class="headerlink" href="#graph-model" title="Link to this heading"></a></h3>
-<p>The data flow graph represents a function as a sequence of operations connected
-by data dependencies.  Each operation produces a result stored in a slot, and
-slots are consumed by subsequent operations.</p>
-<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">pyflow.ir.dataflow.convert</span><span class="w"> </span><span class="kn">import</span> <span class="n">CodeToDataflow</span><span class="p">,</span> <span class="n">evaluateCode</span>
-
-<span class="c1"># Build a graph from a language-level Code object.</span>
-<span class="n">dataflow_graph</span> <span class="o">=</span> <span class="n">evaluateCode</span><span class="p">(</span><span class="n">compiler</span><span class="p">,</span> <span class="n">code</span><span class="p">)</span>
-
-<span class="c1"># Or drive the converter directly.</span>
-<span class="n">converter</span> <span class="o">=</span> <span class="n">CodeToDataflow</span><span class="p">(</span><span class="n">code</span><span class="p">)</span>
-<span class="n">dataflow_graph</span> <span class="o">=</span> <span class="n">converter</span><span class="o">.</span><span class="n">processCode</span><span class="p">()</span>
-</pre></div>
-</div>
-</section>
-</section>
-<section id="usage">
-<h2>Usage<a class="headerlink" href="#usage" title="Link to this heading"></a></h2>
-<p>Data flow IR is used internally by many subsystems:</p>
+<section id="consumers">
+<h2>Consumers<a class="headerlink" href="#consumers" title="Link to this heading"></a></h2>
 <ul class="simple">
-<li><p><strong>IFDS/IDE solver</strong>: builds supergraphs from dataflow IR</p></li>
-<li><p><strong>DDG construction</strong>: derives data dependence edges from def-use chains</p></li>
-<li><p><strong>Optimization passes</strong>: load/store elimination, dead code elimination</p></li>
-<li><p><strong>Analysis clients</strong>: taint, nullness, typestate tracking</p></li>
+<li><p><strong>k-CFA Pointer Analysis</strong> (<code class="docutils literal notranslate"><span class="pre">pyflow.analysis.alias.kcfa</span></code>)</p></li>
+<li><p><strong>Constraint Call Graph</strong> (<code class="docutils literal notranslate"><span class="pre">pyflow.analysis.callgraph.constraint_based</span></code>)</p></li>
+<li><p><strong>Capability Checker</strong> (<code class="docutils literal notranslate"><span class="pre">pyflow.checker.capability</span></code>)</p></li>
+<li><p><strong>AST-Dataflow Taint Checker</strong> (<code class="docutils literal notranslate"><span class="pre">pyflow.checker.ast_dataflow</span></code>)</p></li>
 </ul>
 </section>
 <section id="see-also">
 <h2>See Also<a class="headerlink" href="#see-also" title="Link to this heading"></a></h2>
 <ul class="simple">
-<li><p><a class="reference internal" href="../analysis/fsdf.html"><span class="doc">Flow-Sensitive Data Flow (FSDF)</span></a> — Flow-Sensitive Data Flow analysis over data flow IR</p></li>
-<li><p><a class="reference internal" href="../analysis/ifds.html"><span class="doc">IFDS/IDE Data Flow Engine</span></a> — IFDS/IDE interprocedural engine consuming data flow IR</p></li>
-<li><p><a class="reference internal" href="ddg.html"><span class="doc">Data Dependence Graph (DDG)</span></a> — Data Dependence Graph built on dataflow IR</p></li>
+<li><p><a class="reference internal" href="../lang/frontend.html"><span class="doc">Frontend Module</span></a> — Frontend lowering paths (classic extractor vs canonical SSA)</p></li>
+<li><p><a class="reference internal" href="cfg.html"><span class="doc">Control Flow Graph (CFG)</span></a> — Classic compiler CFG and SSA pass infrastructure</p></li>
 </ul>
 </section>
 </section>
@@ -217,8 +175,8 @@ slots are consumed by subsequent operations.</p>
            </div>
           </div>
           <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
-        <a href="cdg.html" class="btn btn-neutral float-left" title="Control Dependence Graph (CDG)" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
-        <a href="ddg.html" class="btn btn-neutral float-right" title="Data Dependence Graph (DDG)" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+        <a href="index.html" class="btn btn-neutral float-left" title="Intermediate Representations" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="cfg.html" class="btn btn-neutral float-right" title="Control Flow Graph (CFG)" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
     </div>
 
   <hr/>

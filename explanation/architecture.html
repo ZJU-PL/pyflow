@@ -66,7 +66,8 @@
 </li>
 <li class="toctree-l3"><a class="reference internal" href="#ir-layer">IR Layer</a><ul>
 <li class="toctree-l4"><a class="reference internal" href="#control-flow-graph-cfg">Control Flow Graph (CFG)</a></li>
-<li class="toctree-l4"><a class="reference internal" href="#data-flow-ir">Data Flow IR</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#canonical-ssa-ir">Canonical SSA IR</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#shared-ir-catalog-source-metadata">Shared IR Catalog &amp; Source Metadata</a></li>
 <li class="toctree-l4"><a class="reference internal" href="#store-graph">Store Graph</a></li>
 </ul>
 </li>
@@ -266,20 +267,28 @@ representing program structure and analysis results.</p>
 <li><p><strong>DominanceInfo</strong>: Dominator tree and dominance frontiers</p></li>
 </ul>
 </section>
-<section id="data-flow-ir">
-<h3>Data Flow IR<a class="headerlink" href="#data-flow-ir" title="Link to this heading"></a></h3>
-<p>Represents data flow information for analysis:</p>
-<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">pyflow.ir.dataflow.convert</span><span class="w"> </span><span class="kn">import</span> <span class="n">CodeToDataflow</span>
+<section id="canonical-ssa-ir">
+<h3>Canonical SSA IR<a class="headerlink" href="#canonical-ssa-ir" title="Link to this heading"></a></h3>
+<p>Represents Python scopes as AST-free three-address basic-block SSA graphs for
+pointer, callgraph, capability, and AST-dataflow analyses:</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">pyflow.frontend.canonical</span><span class="w"> </span><span class="kn">import</span> <span class="n">lower_function_to_graph</span>
 
-<span class="n">converter</span> <span class="o">=</span> <span class="n">CodeToDataflow</span><span class="p">(</span><span class="n">code</span><span class="p">)</span>
+<span class="n">ir_graph</span> <span class="o">=</span> <span class="n">lower_function_to_graph</span><span class="p">(</span><span class="n">func_def</span><span class="p">,</span> <span class="n">filename</span><span class="o">=</span><span class="s2">"input.py"</span><span class="p">)</span>
 </pre></div>
 </div>
 <p>Key components:</p>
 <ul class="simple">
-<li><p><strong>Lattice</strong>: Abstract domain for values</p></li>
-<li><p><strong>TransferFunction</strong>: How values flow through instructions</p></li>
-<li><p><strong>WorklistAlgorithm</strong>: Iterative fixed-point computation</p></li>
+<li><p><strong>IRScopeGraph / BasicBlock</strong>: Immutable scope graphs with explicit registers
+(<code class="docutils literal notranslate"><span class="pre">Reg</span></code>) and exception edges</p></li>
+<li><p><strong>Flow-sensitive or non-SSA lowering</strong>: Toggleable via <code class="docutils literal notranslate"><span class="pre">flow_sensitive_ssa</span></code></p></li>
+<li><p><strong>CanonicalLoweringSession</strong>: Lazily lowers individual functions on demand</p></li>
 </ul>
+</section>
+<section id="shared-ir-catalog-source-metadata">
+<h3>Shared IR Catalog &amp; Source Metadata<a class="headerlink" href="#shared-ir-catalog-source-metadata" title="Link to this heading"></a></h3>
+<p>Maintains deterministic code/node/symbol identities and parsed-once per-module
+metadata (<code class="docutils literal notranslate"><span class="pre">SourceModuleMetadata</span></code>) across <code class="docutils literal notranslate"><span class="pre">Extractor</span></code>, <code class="docutils literal notranslate"><span class="pre">CFG</span></code>, <code class="docutils literal notranslate"><span class="pre">DDG</span></code>,
+<code class="docutils literal notranslate"><span class="pre">PDG</span></code>, <code class="docutils literal notranslate"><span class="pre">CPG</span></code>, and <code class="docutils literal notranslate"><span class="pre">IFDS</span></code> via <code class="docutils literal notranslate"><span class="pre">pyflow.ir.core.IRCatalog</span></code>.</p>
 </section>
 <section id="store-graph">
 <h3>Store Graph<a class="headerlink" href="#store-graph" title="Link to this heading"></a></h3>

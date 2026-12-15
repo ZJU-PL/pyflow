@@ -19,7 +19,7 @@
     <script src="../_static/js/theme.js"></script>
     <link rel="index" title="Index" href="../genindex.html" />
     <link rel="search" title="Search" href="../search.html" />
-    <link rel="next" title="Control Flow Graph (CFG)" href="cfg.html" />
+    <link rel="next" title="Canonical SSA IR" href="canonical.html" />
     <link rel="prev" title="Concolic Execution" href="../concolic.html" /> 
 </head>
 
@@ -69,9 +69,9 @@
 <li class="toctree-l1"><a class="reference internal" href="../concolic.html">Concolic Execution</a></li>
 <li class="toctree-l1 current"><a class="current reference internal" href="#">Intermediate Representations</a></li>
 <li class="toctree-l1"><a class="reference internal" href="#package-layout">Package Layout</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="canonical.html">Canonical SSA IR</a></li>
 <li class="toctree-l2"><a class="reference internal" href="cfg.html">Control Flow Graph (CFG)</a></li>
 <li class="toctree-l2"><a class="reference internal" href="cdg.html">Control Dependence Graph (CDG)</a></li>
-<li class="toctree-l2"><a class="reference internal" href="dataflow.html">Data Flow Intermediate Representation</a></li>
 <li class="toctree-l2"><a class="reference internal" href="ddg.html">Data Dependence Graph (DDG)</a></li>
 <li class="toctree-l2"><a class="reference internal" href="pdg.html">Program Dependence Graph (PDG)</a></li>
 <li class="toctree-l2"><a class="reference internal" href="cpg.html">Code Property Graph (CPG)</a></li>
@@ -134,9 +134,9 @@ with the algorithms that operate on them.</p>
 <section id="package-layout">
 <h1>Package Layout<a class="headerlink" href="#package-layout" title="Link to this heading"></a></h1>
 <ul class="simple">
+<li><p><a class="reference internal" href="canonical.html"><span class="doc">Canonical SSA IR</span></a> — Canonical AST-free SSA scope-graph IR</p></li>
 <li><p><a class="reference internal" href="cfg.html"><span class="doc">Control Flow Graph (CFG)</span></a> — Control Flow Graph construction, dominance, and SSA support</p></li>
 <li><p><a class="reference internal" href="cdg.html"><span class="doc">Control Dependence Graph (CDG)</span></a> — Control Dependence Graphs</p></li>
-<li><p><a class="reference internal" href="dataflow.html"><span class="doc">Data Flow Intermediate Representation</span></a> — Lowered data flow intermediate representation</p></li>
 <li><p><a class="reference internal" href="ddg.html"><span class="doc">Data Dependence Graph (DDG)</span></a> — Data Dependence Graphs</p></li>
 <li><p><a class="reference internal" href="pdg.html"><span class="doc">Program Dependence Graph (PDG)</span></a> — Program Dependence Graphs</p></li>
 <li><p><a class="reference internal" href="cpg.html"><span class="doc">Code Property Graph (CPG)</span></a> — Code Property Graphs and CPG-backed taint infrastructure</p></li>
@@ -149,6 +149,12 @@ with the algorithms that operate on them.</p>
 <div class="toctree-wrapper compound">
 <p class="caption" role="heading"><span class="caption-text">Intermediate Representations</span></p>
 <ul>
+<li class="toctree-l1"><a class="reference internal" href="canonical.html">Canonical SSA IR</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="canonical.html#overview">Overview</a></li>
+<li class="toctree-l2"><a class="reference internal" href="canonical.html#consumers">Consumers</a></li>
+<li class="toctree-l2"><a class="reference internal" href="canonical.html#see-also">See Also</a></li>
+</ul>
+</li>
 <li class="toctree-l1"><a class="reference internal" href="cfg.html">Control Flow Graph (CFG)</a><ul>
 <li class="toctree-l2"><a class="reference internal" href="cfg.html#key-features">Key Features</a></li>
 <li class="toctree-l2"><a class="reference internal" href="cfg.html#core-components">Core Components</a></li>
@@ -158,14 +164,6 @@ with the algorithms that operate on them.</p>
 <li class="toctree-l2"><a class="reference internal" href="cdg.html#overview">Overview</a></li>
 <li class="toctree-l2"><a class="reference internal" href="cdg.html#construction-process">Construction Process</a></li>
 <li class="toctree-l2"><a class="reference internal" href="cdg.html#applications">Applications</a></li>
-</ul>
-</li>
-<li class="toctree-l1"><a class="reference internal" href="dataflow.html">Data Flow Intermediate Representation</a><ul>
-<li class="toctree-l2"><a class="reference internal" href="dataflow.html#key-features">Key Features</a></li>
-<li class="toctree-l2"><a class="reference internal" href="dataflow.html#exception-state-merging">Exception state merging</a></li>
-<li class="toctree-l2"><a class="reference internal" href="dataflow.html#core-components">Core Components</a></li>
-<li class="toctree-l2"><a class="reference internal" href="dataflow.html#usage">Usage</a></li>
-<li class="toctree-l2"><a class="reference internal" href="dataflow.html#see-also">See Also</a></li>
 </ul>
 </li>
 <li class="toctree-l1"><a class="reference internal" href="ddg.html">Data Dependence Graph (DDG)</a><ul>
@@ -219,7 +217,7 @@ with the algorithms that operate on them.</p>
           </div>
           <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
         <a href="../concolic.html" class="btn btn-neutral float-left" title="Concolic Execution" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
-        <a href="cfg.html" class="btn btn-neutral float-right" title="Control Flow Graph (CFG)" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+        <a href="canonical.html" class="btn btn-neutral float-right" title="Canonical SSA IR" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
     </div>
 
   <hr/>

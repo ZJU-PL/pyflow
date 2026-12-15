@@ -143,7 +143,7 @@
   <section id="flow-sensitive-data-flow-fsdf">
 <h1>Flow-Sensitive Data Flow (FSDF)<a class="headerlink" href="#flow-sensitive-data-flow-fsdf" title="Link to this heading"></a></h1>
 <p>The Flow-Sensitive Data Flow module provides statement-by-statement data flow
-analysis over PyFlow’s data flow IR.  Unlike standard data flow which may
+analysis over PyFlow’s compiler IR.  Unlike standard data flow which may
 aggregate at basic block boundaries, FSDF tracks facts at every program point
 for maximum precision.</p>
 <section id="key-features">
@@ -160,14 +160,14 @@ facts (gen/kill)</p></li>
 </section>
 <section id="architecture">
 <h2>Architecture<a class="headerlink" href="#architecture" title="Link to this heading"></a></h2>
-<p>The FSDF module operates on PyFlow’s internal data flow representation and
+<p>The FSDF module operates on PyFlow’s compiler AST/heap representation and
 produces analysis results that downstream analyses can consume.  It integrates
 with the program culler to identify live code.</p>
 </section>
 <section id="see-also">
 <h2>See Also<a class="headerlink" href="#see-also" title="Link to this heading"></a></h2>
 <ul class="simple">
-<li><p><a class="reference internal" href="../ir/dataflow.html"><span class="doc">Data Flow Intermediate Representation</span></a> — The data flow IR that FSDF operates on</p></li>
+<li><p><a class="reference internal" href="../ir/cfg.html"><span class="doc">Control Flow Graph (CFG)</span></a> — Control Flow Graph representation</p></li>
 <li><p><a class="reference internal" href="ipa.html"><span class="doc">Inter-procedural Analysis (IPA)</span></a> — Inter-procedural extension of data flow analysis</p></li>
 <li><p><a class="reference internal" href="cpa.html"><span class="doc">Constraint-based Analysis (CPA)</span></a> — Constraint-based alternative to data flow analysis</p></li>
 </ul>

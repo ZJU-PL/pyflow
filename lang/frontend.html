@@ -149,10 +149,19 @@
 <li><p><strong>Object Management</strong>: Managing Python objects and representations</p></li>
 <li><p><strong>Intrinsic Models</strong>: Providing IR models for built-in interpreter operations</p></li>
 </ul>
-<p>The implementation is grouped by responsibility:</p>
+<p>The implementation is grouped into two intentional lowering stacks plus shared
+module/dependency resolution:</p>
 <ul class="simple">
-<li><p><code class="docutils literal notranslate"><span class="pre">pyflow.frontend.conversion</span></code> converts source AST into PyFlow IR.</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">pyflow.frontend.resolution</span></code> coordinates dependency and hierarchy resolution.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">pyflow.frontend.canonical</span></code> lowers CPython ASTs lazily into
+<code class="xref py py-class docutils literal notranslate"><span class="pre">IRScopeGraph</span></code> SSA graphs for k-CFA pointer
+analysis, constraint call graphs, capability checks, and AST-dataflow taint.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">pyflow.frontend.extractor</span></code> and <code class="docutils literal notranslate"><span class="pre">pyflow.frontend.conversion</span></code> lower
+Python sources into compiler AST <code class="docutils literal notranslate"><span class="pre">Code</span></code> objects and <code class="docutils literal notranslate"><span class="pre">IRCatalog</span></code> entries
+(with parsed-once <code class="docutils literal notranslate"><span class="pre">SourceModuleMetadata</span></code>) for <code class="docutils literal notranslate"><span class="pre">cfg</span></code>/<code class="docutils literal notranslate"><span class="pre">ddg</span></code>/<code class="docutils literal notranslate"><span class="pre">pdg</span></code>/<code class="docutils literal notranslate"><span class="pre">cpg</span></code>,
+<code class="docutils literal notranslate"><span class="pre">ifds</span></code>, and optimization passes.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">pyflow.frontend.resolution</span></code> and <code class="docutils literal notranslate"><span class="pre">pyflow.language.modules</span></code> coordinate
+project discovery, import/dependency resolution, class hierarchies, and
+type stubs.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">pyflow.frontend.runtime</span></code> manages object representations and intrinsic models.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">pyflow.frontend.interface_builder</span></code> discovers analysis entry points from paths.</p></li>
 </ul>

@@ -294,17 +294,19 @@ numbers.</p>
 </section>
 <section id="ir-semantics-and-facts">
 <h2>IR semantics and facts<a class="headerlink" href="#ir-semantics-and-facts" title="Link to this heading"></a></h2>
-<p>The IFDS frontend consumes context-independent operation semantics and
-revisioned analysis facts from the program IR catalog.  Calls, storage effects,
-and source identities are therefore shared with CFG, DDG, IPA, and CPA rather
-than reconstructed from AST annotations.  Missing required facts remain
-explicitly unavailable; IFDS does not synthesize a private fallback view.</p>
+<p>The IFDS frontend consumes context-independent operation semantics, shared
+parsed module metadata (<code class="docutils literal notranslate"><span class="pre">SourceModuleMetadata</span></code>), and revisioned analysis facts
+from the program IR catalog.  Calls, storage effects, imports, receiver
+bindings, and source identities are therefore shared with CFG, DDG, CPG, IPA,
+and CPA rather than re-parsed or reconstructed from AST annotations.  Missing
+required facts remain explicitly unavailable; IFDS does not synthesize a private
+fallback view.</p>
 </section>
 <section id="see-also">
 <h2>See Also<a class="headerlink" href="#see-also" title="Link to this heading"></a></h2>
 <ul class="simple">
-<li><p><a class="reference internal" href="../ir/dataflow.html"><span class="doc">Data Flow Intermediate Representation</span></a> — Data flow IR that IFDS operates on</p></li>
 <li><p><a class="reference internal" href="../ir/cfg.html"><span class="doc">Control Flow Graph (CFG)</span></a> — CFG construction (supergraph foundation)</p></li>
+<li><p><a class="reference internal" href="../ir/storegraph.html"><span class="doc">Store Graph Intermediate Representation</span></a> — Shared heap and points-to representation</p></li>
 <li><p><a class="reference internal" href="alias/flow_sensitive.html"><span class="doc">Flow-Sensitive Alias Analysis</span></a> — Flow-sensitive alias analysis consumed by taint analyses</p></li>
 </ul>
 </section>

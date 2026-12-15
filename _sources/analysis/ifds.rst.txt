@@ -160,15 +160,17 @@ numbers.
 IR semantics and facts
 ----------------------
 
-The IFDS frontend consumes context-independent operation semantics and
-revisioned analysis facts from the program IR catalog.  Calls, storage effects,
-and source identities are therefore shared with CFG, DDG, IPA, and CPA rather
-than reconstructed from AST annotations.  Missing required facts remain
-explicitly unavailable; IFDS does not synthesize a private fallback view.
+The IFDS frontend consumes context-independent operation semantics, shared
+parsed module metadata (``SourceModuleMetadata``), and revisioned analysis facts
+from the program IR catalog.  Calls, storage effects, imports, receiver
+bindings, and source identities are therefore shared with CFG, DDG, CPG, IPA,
+and CPA rather than re-parsed or reconstructed from AST annotations.  Missing
+required facts remain explicitly unavailable; IFDS does not synthesize a private
+fallback view.
 
 See Also
 --------
 
-- :doc:`/ir/dataflow` — Data flow IR that IFDS operates on
 - :doc:`/ir/cfg` — CFG construction (supergraph foundation)
+- :doc:`/ir/storegraph` — Shared heap and points-to representation
 - :doc:`alias/flow_sensitive` — Flow-sensitive alias analysis consumed by taint analyses
