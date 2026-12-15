@@ -4,13 +4,12 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Optional, Set, TYPE_CHECKING
+from typing import Optional
 
 
 from ..builtin_types import BUILTIN_EXCEPTION_NAMES
 from ..call_binding import default_owner
 from ..constraints import (
-    AttrReadConstraint,
     CallConstraint,
     InheritanceConstraint,
     LoadConstraint,
@@ -763,74 +762,16 @@ class _FieldOperationsMixin:
         container: AbstractObject,
     ) -> None:
         """Invoke user-defined ``__hash__`` when instances are used as dict keys or set elements."""
-        state = self.state
-        watch_key = ("hashable-store", scope, context, c, source_ctx, container)
-        if watch_key in self._scheduled_optional_calls:
-            return
-        self._scheduled_optional_calls.add(watch_key)
-        dispatched: Set[AbstractObject] = set()
-        watched_classes: Set[ClassObject] = set()
 
-        def sync_hash() -> None:
-            for val in state.get_points_to(source_ctx):
-                if not isinstance(val, InstanceObject) or val in dispatched:
-                    continue
-                val_cls = getattr(val, "class_obj", None)
-                if not isinstance(val_cls, ClassObject):
-                    continue
-                if self.builtin_manager is not None:
-                    self.builtin_manager.get_handler().watch_key_comparisons(scope, container)
-                if val_cls not in watched_classes:
-                    watched_classes.add(val_cls)
-                    state.dependencies.subscribe(
-                        ("hashable-store-cls", watch_key, val_cls),
-                        (("class-variants", val_cls),),
-                        sync_hash,
-                        run_initial=False,
-                    )
-                has_hash = False
-                for type_ref in state.types.mro(state.types.ref(val_cls)):
-                    target = getattr(type_ref, "target", None)
-                    if isinstance(target, ClassObject):
-                        try:
-                            if "__hash__" in target.ir.get_definitely_declared_names():
-                                has_hash = True
-                                break
-                        except Exception:
-                            continue
-                if not has_hash:
-                    continue
-                dispatched.add(val)
-                tok = stable_token((watch_key, val))
-                recv_var = Variable(f"$hash_recv@{tok}", VariableKind.TEMPORARY)
-                recv_ctx = state.get_variable(scope, context, recv_var)
-                self.solver.handle_new_points_to(
-                    recv_ctx, scope, PointsToSet.singleton(val, arena=state.arena)
-                )
-                fn_var = Variable(f"$hash_fn@{tok}", VariableKind.TEMPORARY)
-                call_site = CallSite(
-                    statement=c.site if c.site is not None else val_cls.ir,
-                    scope_name=scope.stmt.get_qualname(),
-                )
-                self.add_constraint(
-                    scope,
-                    context,
-                    AttrReadConstraint(
-                        base=recv_var,
-                        attr="__hash__",
-                        target=fn_var,
-                        call_site=call_site,
-                    ),
-                )
-                self.classes._schedule_optional_call(
-                    scope,
-                    context,
-                    state.get_variable(scope, context, fn_var),
-                    ("hash-call", watch_key, val),
-                    lambda _callee: (),
-                    (),
-                    None,
-                    call_site,
-                )
+        def dispatch(obj):
+            if self.builtin_manager is not None:
+                self.builtin_manager.get_handler().watch_key_comparisons(scope, container)
+            self.solver.special_methods.probe(scope, obj, c.source, "__hash__", c.site)
 
-        state.dependencies.subscribe(watch_key, (source_ctx,), sync_hash, run_initial=True)
+        self.state.on_each_object(
+            ("hashable-store", scope, context, c, container),
+            source_ctx,
+            dispatch,
+            obj_types=InstanceObject,
+            immediate=True,
+        )

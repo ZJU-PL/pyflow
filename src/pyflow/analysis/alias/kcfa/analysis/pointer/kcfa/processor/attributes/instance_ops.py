@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any, TYPE_CHECKING
 
 
@@ -14,7 +15,7 @@ from ...constraints import (
     StoreConstraint,
 )
 from ...call_binding import default_owner
-from ...context import CallSite, Ctx
+from ...context import Ctx
 from ...heap_model import Field, attr, dict_keys, elem, elem_only, is_dunder_name, key
 from ...object import (
     AllocKind,
@@ -26,17 +27,24 @@ from ...object import (
     DictViewObject,
     FunctionObject,
     InstanceObject,
-    MethodObject,
 )
 from ...pointer_flow_graph import ClassBindingNode, PointerFlowEdge, PointerFlowKind
 from ...points_to_set import PointsToSet
 from ...stable_key import stable_token
-from ...variable import Variable, VariableKind
+from ...variable import Variable
 
 if TYPE_CHECKING:
     from ...constraints import Constraint
     from ...context import Scope
     from ...solver import PointerSolver
+
+
+@dataclass(frozen=True, slots=True)
+class ClassMemberRead:
+    """Low-level class binding lookup without invoking attribute interceptors."""
+
+    field: Field
+    target: Ctx[Variable]
 
 
 class _InstanceAttributeOpsMixin:
@@ -103,7 +111,9 @@ class _InstanceAttributeOpsMixin:
             ("$optional_callee@fstr_", "$optional_callee@in_getitem@")
         )
         for base_obj in pts:
-            if isinstance(base_obj, InstanceObject):
+            if constraint.type_only and isinstance(base_obj, (InstanceObject, ClassObject)):
+                self.resolve_special(solver, scope, base_obj, constraint)
+            elif isinstance(base_obj, InstanceObject):
                 self.apply_instance_access(solver, scope, base_obj, constraint)
             elif not skip_non_instances:
                 non_instances.append(base_obj)
@@ -192,11 +202,14 @@ class _InstanceAttributeOpsMixin:
         """Install or replay an operation for one possible runtime class."""
         if lookup_class is None:
             self._watch_reassigned_class(solver, scope, obj, operation)
-        if isinstance(operation, tuple):
-            # Implicit special-method lookup has no source attribute instruction.
-            field, target = operation
+        if isinstance(operation, ClassMemberRead):
             self._install_class_lookup(
-                solver, scope, lookup_class or obj.class_obj, field, target, instance_obj=obj
+                solver,
+                scope,
+                lookup_class or obj.class_obj,
+                operation.field,
+                operation.target,
+                instance_obj=obj,
             )
             return
         field, name = self._resolve_attr(operation.attr)
@@ -214,14 +227,9 @@ class _InstanceAttributeOpsMixin:
             self._apply_instance_attr_delete(*args, *options)
             hooks = (self._DUNDER_DELATTR,)
 
-        if solver._is_summary_solver:
-            # A sibling can install a class field, descriptor or interceptor
-            # after the summary's solver (and its callbacks) has gone away.
-            cls = lookup_class or obj.class_obj
-            access = (scope, obj, operation, lookup_class)
-            for candidate in ((field,) if operation.direct else (field, *hooks)):
-                binding = self._class_lookup_source(solver, cls, candidate)
-                solver.state._summary_class_accesses.add(binding, access)
+        solver.summary_dependencies.record_class_access(
+            scope, obj, operation, lookup_class, (field,) if operation.direct else (field, *hooks)
+        )
 
     def _watch_reassigned_class(self, solver, scope, obj, operation):
         """Keep ordinary and implicit attribute operations live across __class__ writes."""
@@ -384,7 +392,7 @@ class _InstanceAttributeOpsMixin:
                 solver,
                 base_obj,
                 self._DUNDER_GETATTRIBUTE,
-                lambda: solver._install_optional_object_method_call(
+                lambda: solver.special_methods.optional(
                     scope,
                     context,
                     owner=base_obj,
@@ -434,38 +442,7 @@ class _InstanceAttributeOpsMixin:
                 )
             )
             getter_lookup_key = ("class-lookup", class_obj, attr_field, target_ctx, base_obj)
-            applied = set()
-
-            def apply_getters():
-                for method in state.get_points_to(getters):
-                    if not isinstance(method, MethodObject) or not method.ir.is_getter:
-                        continue
-                    if method in applied:
-                        continue
-                    applied.add(method)
-                    callee = Variable(
-                        f"$getter@{stable_token(getter_lookup_key, method)}",
-                        VariableKind.TEMPORARY,
-                    )
-                    callee_ctx = state.get_variable(scope, target_ctx.context, callee)
-                    solver.handle_new_points_to(
-                        callee_ctx,
-                        scope,
-                        PointsToSet.singleton(method, arena=state.arena),
-                    )
-                    solver.add_constraint(
-                        scope,
-                        target_ctx.context,
-                        CallConstraint(
-                            callee=callee,
-                            args=(),
-                            kwargs=(),
-                            target=target_ctx.content,
-                            call_site=CallSite(method.ir, scope_name=scope.stmt.get_qualname()),
-                        ),
-                    )
-
-            self._defer_on_getters(state, getters, getter_lookup_key, apply_getters)
+            self._connect_property_getters(solver, scope, getters, getter_lookup_key, target_ctx)
             state._add_points_flow_edge(
                 PointerFlowEdge(plain_class_values, result_node, PointerFlowKind.NORMAL)
             )
@@ -491,7 +468,7 @@ class _InstanceAttributeOpsMixin:
                         target=descriptor_get_var,
                     ),
                 )
-                solver._schedule_optional_call(
+                solver.special_methods.schedule(
                     scope,
                     context,
                     state.get_variable(scope, context, descriptor_get_var),
@@ -526,7 +503,7 @@ class _InstanceAttributeOpsMixin:
                     solver, class_obj, attr_name
                 ):
                     return
-                solver._install_optional_object_method_call(
+                solver.special_methods.optional(
                     scope,
                     context,
                     owner=base_obj,

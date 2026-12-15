@@ -99,6 +99,7 @@ via_float = {1: marker}[1.0]
     "operation",
     [
         "items[i] = 0",
+        "range(3)[i]",
         "memoryview(buf)[i] = 0",
         "buf[0] = i",
         "buf[:1] = [i]",
@@ -123,6 +124,21 @@ buf = bytearray(b'xy')
 observed = i.seen
 """).run()
     assert result.points_to("marker") and result.points_to("marker") <= result.points_to("observed")
+
+
+def test_mapping_key_does_not_invoke_sequence_index_conversion():
+    result = PointerAnalysis("""
+class Key:
+    def __index__(self):
+        self.converted = self
+        return 0
+key = Key()
+mapping = {key: key}
+value = mapping[key]
+converted = key.converted
+""").run()
+    assert result.points_to("key") and result.points_to("key") <= result.points_to("value")
+    assert not result.points_to("converted")
 
 
 @pytest.mark.parametrize("policy", ["fifo", "lifo"])

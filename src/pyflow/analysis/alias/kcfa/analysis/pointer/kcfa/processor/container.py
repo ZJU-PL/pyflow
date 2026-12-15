@@ -11,7 +11,6 @@ from ..object import (
     AllocSite,
     BuiltinInstanceObject,
     ByteArrayObject,
-    ClassObject,
     ConstantObject,
     DictObject,
     DictViewObject,
@@ -24,7 +23,6 @@ from ..heap_model import attr, dict_keys, elem, elem_only, key
 from ..points_to_set import PointsToSet
 from ..constraints import (
     AllocConstraint,
-    AttrReadConstraint,
     CallConstraint,
     CopyConstraint,
     LoadSubscrConstraint,
@@ -383,85 +381,28 @@ class ContainerProcessor(Processor):
                         state.raw_field(scope, scope.context, base, attr("obj")),
                         state.raw_field(scope, scope.context, result, attr("obj")),
                     )
-        # Dispatch user-defined ``__index__`` (sequence indices) and ``__hash__``
-        # (dict keys) when an instance is used as a subscript index.
-        has_dict_base = any(
-            isinstance(obj, DictObject)
-            or (
-                isinstance(obj, InstanceObject) and state.builtin_base_name(obj.class_obj) == "dict"
-            )
-            for obj in base_objects
-        )
-        for idx_obj in pts:
-            if not isinstance(idx_obj, InstanceObject):
-                continue
-            idx_cls = getattr(idx_obj, "class_obj", None)
-            if not isinstance(idx_cls, ClassObject):
-                continue
-            state.dependencies.subscribe(
-                ("subscr-index-cls", scope, scope.context, c, idx_cls),
-                (("class-variants", idx_cls),),
-                lambda: self._apply_load_subscr(
-                    solver, scope, index_ctx, c, state.get_points_to(index_ctx)
-                ),
-                run_initial=False,
-            )
-            has_index = False
-            has_hash = False
-            for type_ref in state.types.mro(state.types.ref(idx_cls)):
-                target = getattr(type_ref, "target", None)
-                if isinstance(target, ClassObject):
-                    try:
-                        declared = target.ir.get_definitely_declared_names()
-                    except Exception:
-                        continue
-                    if "__index__" in declared:
-                        has_index = True
-                    if "__hash__" in declared:
-                        has_hash = True
-            dunders_to_dispatch = []
-            if has_index:
-                dunders_to_dispatch.append("__index__")
-            if has_hash and has_dict_base:
-                dunders_to_dispatch.append("__hash__")
-            for dunder_name in dunders_to_dispatch:
-                idx_key = (f"subscr-{dunder_name}-dunder", scope, scope.context, c, idx_obj)
-                if idx_key in self._installed_slice_ops:
-                    continue
-                self._installed_slice_ops.add(idx_key)
-                tok = stable_token(idx_key)
-                idx_holder = Variable(f"$index_recv@{tok}", VariableKind.TEMPORARY)
-                idx_holder_ctx = state.get_variable(scope, scope.context, idx_holder)
-                solver.handle_new_points_to(
-                    idx_holder_ctx,
-                    scope,
-                    PointsToSet.singleton(idx_obj, arena=state.arena),
+        # A known mapping hashes its keys, it does not coerce them to
+        # integers. Keep the index fallback for opaque sequences like range.
+        instances = [obj for obj in pts if isinstance(obj, InstanceObject)]
+        if instances:
+            hooks = {
+                (
+                    "__hash__"
+                    if (
+                        isinstance(base, (DictObject, DictViewObject))
+                        or isinstance(base, InstanceObject)
+                        and state.builtin_base_name(base.class_obj) == "dict"
+                    )
+                    else "__index__"
                 )
-                idx_fn = Variable(f"$index_fn@{tok}", VariableKind.TEMPORARY)
-                idx_site = CallSite(
-                    statement=c.site if c.site is not None else idx_cls.ir,
-                    scope_name=scope.stmt.get_qualname(),
-                )
-                solver.add_constraint(
-                    scope,
-                    scope.context,
-                    AttrReadConstraint(
-                        base=idx_holder,
-                        attr=dunder_name,
-                        target=idx_fn,
-                        call_site=idx_site,
-                    ),
-                )
-                solver._schedule_optional_call(
-                    scope,
-                    scope.context,
-                    state.get_variable(scope, scope.context, idx_fn),
-                    idx_key,
-                    lambda _callee: (),
-                    (),
-                    None,
-                    idx_site,
-                )
+                for base in base_objects
+            }
+            for index in instances:
+                for name in sorted(hooks):
+                    token = ("subscript-hook", scope, c, index, name)
+                    if token not in self._installed_slice_ops:
+                        self._installed_slice_ops.add(token)
+                        solver.special_methods.probe(scope, index, c.index, name, c.site)
         if pts:
             has_str_base = any(
                 (isinstance(obj, BuiltinInstanceObject) and obj.builtin_type == "str")
@@ -604,7 +545,6 @@ class ContainerProcessor(Processor):
     ):
         """Apply store constraint: base[index] = source."""
 
-        state = solver.state
         # An empty index set means "the index is not known", not "no store
         # happens": keep the write visible through the generic element cell.
         unknown_index = len(pts) == 0

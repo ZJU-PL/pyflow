@@ -22,7 +22,6 @@ from .frame_channels import exception_arguments
 from ...builtin_types import BUILTIN_EXCEPTION_NAMES
 from ...constraints import (
     AllocConstraint,
-    AttrReadConstraint,
     CallConstraint,
     LoadConstraint,
     StoreConstraint,
@@ -529,50 +528,7 @@ class _ClassCallsMixin:
         call: "CallConstraint",
         callee_obj: "AbstractObject",
     ) -> bool:
-        # Keep one dispatch target for all alternatives of the source
-        # callee (e.g. None or a callable instance). For nested __call__
-        # objects key by receiver instead of the synthetic variable: a
-        # cycle then reuses its constraint instead of growing names.
-        dispatch_key = callee_obj if call.callee.name.startswith("$call@") else call.callee
-        call_tok = stable_token(dispatch_key, call.args, call.kwargs, call.target, call.starred)
-        call_var = solver.variable_factory.make_variable(
-            f"$call@{call.call_site.short_id()}@{call_tok}"
-        )
-        ctx_call_var = solver.state.get_variable(scope, context, call_var)
-        if isinstance(callee_obj, InstanceObject) and not solver._custom_processor:
-            # Special-method lookup bypasses __getattribute__ but still
-            # invokes descriptors on the class, including property objects.
-            solver.attributes.resolver.apply_instance_access(
-                solver,
-                scope,
-                callee_obj,
-                AttrReadConstraint(
-                    call.callee, "__call__", call_var, call.call_site, type_only=True
-                ),
-            )
-        elif not solver.processor.handle_field_read(
-            solver,
-            scope,
-            context,
-            callee_obj,
-            attr("__call__"),
-            call_var,
-        ):
-            call_field = solver.state.raw_field(scope, context, callee_obj, attr("__call__"))
-            solver.state._add_var_points_flow(call_field, ctx_call_var)
-        solver.add_constraint(
-            scope,
-            context,
-            CallConstraint(
-                callee=call_var,
-                args=call.args,
-                kwargs=call.kwargs,
-                target=call.target,
-                call_site=call.call_site,
-                starred=call.starred,
-                iteration_owner=call.iteration_owner,
-            ),
-        )
+        solver.special_methods.call_object(scope, context, callee_obj, call)
         return True
 
     def _make_default_alloc_site(

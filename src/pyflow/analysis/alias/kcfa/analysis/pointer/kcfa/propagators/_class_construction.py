@@ -784,7 +784,7 @@ class _ClassConstructionMixin:
         )
         prepared_ctx = self.state.get_variable(scope, context, prepare_result)
         if self._variant_has_custom_metaclass_method(variant, "__prepare__"):
-            self._install_optional_object_method_call(
+            self.solver.special_methods.optional(
                 scope,
                 context,
                 owner=meta_obj,
@@ -815,7 +815,7 @@ class _ClassConstructionMixin:
 
         if self.state.classes.variant_has_custom_metaclass_new(variant):
             meta_var = self._class_object_variable(scope, context, meta_obj, "metaclass")
-            self._install_optional_object_method_call(
+            self.solver.special_methods.optional(
                 scope,
                 context,
                 owner=meta_obj,
@@ -884,7 +884,7 @@ class _ClassConstructionMixin:
             )
 
         created_class_var = self._class_object_variable(scope, context, class_obj, "created_class")
-        self._install_optional_object_method_call(
+        self.solver.special_methods.optional(
             scope,
             context,
             owner=meta_obj,
@@ -950,7 +950,7 @@ class _ClassConstructionMixin:
                 class_obj.context,
                 method_var,
             )
-            self._schedule_optional_call(
+            self.solver.special_methods.schedule(
                 scope,
                 context,
                 method_ctx,
@@ -998,7 +998,7 @@ class _ClassConstructionMixin:
                     class_obj, attr("__init_subclass__"), selector
                 ),
             )
-        self._schedule_optional_call(
+        self.solver.special_methods.schedule(
             scope,
             context,
             init_subclass_ctx,
@@ -1016,85 +1016,6 @@ class _ClassConstructionMixin:
                 index=30,
             ),
         )
-
-    def _install_optional_object_method_call(
-        self,
-        scope,
-        context,
-        *,
-        owner,
-        field,
-        key_,
-        args_factory,
-        kwargs,
-        target,
-        call_site,
-    ) -> None:
-        method_var = Variable(
-            name=f"$optional_method@{stable_token(key_)}",
-            kind=VariableKind.TEMPORARY,
-        )
-        method_ctx = self.state.get_variable(scope, context, method_var)
-        if not (
-            self.processor.handle_field_read(self.solver, scope, context, owner, field, method_var)
-            or (
-                self.solver._custom_processor
-                and self.attributes.handle_field_read(
-                    self.solver, scope, context, owner, field, method_var
-                )
-            )
-        ):
-            owner_scope = self.state.get_internal_scope(owner) or scope
-            raw = self.state.raw_field(owner_scope, owner.context, owner, field)
-            self.state._add_var_points_flow(raw, method_ctx)
-        self._schedule_optional_call(
-            scope,
-            context,
-            method_ctx,
-            key_,
-            args_factory,
-            kwargs,
-            target,
-            call_site,
-        )
-
-    def _schedule_optional_call(
-        self,
-        scope,
-        context,
-        callee_ctx,
-        key_,
-        args_factory,
-        kwargs,
-        target,
-        call_site,
-        *,
-        callee_filter=None,
-    ) -> None:
-        def dispatch_callee(callee) -> None:
-            if callee_filter is not None and not callee_filter(callee):
-                return
-            isolated = Variable(
-                name=f"$optional_callee@{stable_token(key_)}@{stable_token(callee)}",
-                kind=VariableKind.TEMPORARY,
-            )
-            isolated_ctx = self.state.get_variable(scope, context, isolated)
-            self.solver.handle_new_points_to(
-                isolated_ctx, scope, PointsToSet.singleton(callee, arena=self.state.arena)
-            )
-            self.add_constraint(
-                scope,
-                context,
-                CallConstraint(
-                    callee=isolated,
-                    args=tuple(args_factory(callee)),
-                    kwargs=tuple(kwargs),
-                    target=target,
-                    call_site=call_site,
-                ),
-            )
-
-        self.state.on_each_object(("optional-call", key_), callee_ctx, dispatch_callee)
 
     def _class_object_variable(self, scope, context, class_obj, prefix) -> "Variable":
         key_ = (scope, context, class_obj, prefix)

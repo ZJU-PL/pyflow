@@ -35,6 +35,7 @@ from ...points_to_set import PointsToSet
 from ...stable_key import stable_token
 from ...type_ref import TypeRefKind
 from ...variable import Variable, VariableKind
+from .instance_ops import ClassMemberRead
 
 if TYPE_CHECKING:
     from ...constraints import Constraint
@@ -53,6 +54,8 @@ class _MetaclassAndDescriptorsMixin:
         class_obj: ClassObject,
         field: Field,
         target_ctx: "Ctx[Any]",
+        *,
+        implicit: bool = False,
     ) -> None:
         """Expose metaclass attributes/operators (for example ``_CDataMeta.__mul__``) on classes."""
         state = solver.state
@@ -60,19 +63,13 @@ class _MetaclassAndDescriptorsMixin:
         installed_metas: set = set()
 
         def sync_metaclasses() -> None:
-            if field.name and self._class_mro_declares(solver, class_obj, field.name):
+            if (
+                not implicit
+                and field.name
+                and self._class_mro_declares(solver, class_obj, field.name)
+            ):
                 return
-            candidates = []
-            for variant in state.class_variants(class_obj):
-                meta_ref = variant.metaclass
-                if meta_ref.kind is TypeRefKind.USER and isinstance(meta_ref.target, ClassObject):
-                    candidates.append(meta_ref.target)
-            for meta_var in class_obj.metaclass_variables:
-                meta_ctx = state.get_variable(class_scope, class_scope.context, meta_var)
-                for meta_obj in state.get_points_to(meta_ctx):
-                    if isinstance(meta_obj, ClassObject):
-                        candidates.append(meta_obj)
-            for meta_obj in candidates:
+            for meta_obj in self._metaclass_candidates(solver, class_obj):
                 if meta_obj in installed_metas:
                     continue
                 installed_metas.add(meta_obj)
@@ -109,39 +106,7 @@ class _MetaclassAndDescriptorsMixin:
                     PointerFlowEdge(bind_guard, getters, PointerFlowKind.NORMAL)
                 )
                 meta_key = ("meta-attr", class_obj, meta_obj, field, target_ctx)
-                applied_getters = set()
-
-                def apply_meta_getters(
-                    g_node=getters, m_key=meta_key, seen=applied_getters
-                ) -> None:
-                    for method in state.get_points_to(g_node):
-                        if not isinstance(method, MethodObject) or not method.ir.is_getter:
-                            continue
-                        if method in seen:
-                            continue
-                        seen.add(method)
-                        callee = Variable(
-                            f"$meta_getter@{stable_token(m_key, method)}", VariableKind.TEMPORARY
-                        )
-                        callee_ctx = state.get_variable(scope, target_ctx.context, callee)
-                        solver.handle_new_points_to(
-                            callee_ctx,
-                            scope,
-                            PointsToSet.singleton(method, arena=state.arena),
-                        )
-                        solver.add_constraint(
-                            scope,
-                            target_ctx.context,
-                            CallConstraint(
-                                callee=callee,
-                                args=(),
-                                kwargs=(),
-                                target=target_ctx.content,
-                                call_site=CallSite(method.ir, scope_name=scope.stmt.get_qualname()),
-                            ),
-                        )
-
-                self._defer_on_getters(state, getters, meta_key, apply_meta_getters)
+                self._connect_property_getters(solver, scope, getters, meta_key, target_ctx)
                 applied_descs: Set[AbstractObject] = set()
 
                 def apply_meta_descriptors(
@@ -197,7 +162,7 @@ class _MetaclassAndDescriptorsMixin:
                             desc_call_site,
                             desc_tok,
                         )
-                        solver._schedule_optional_call(
+                        solver.special_methods.schedule(
                             scope,
                             target_ctx.context,
                             state.get_variable(scope, target_ctx.context, desc_get_var),
@@ -294,7 +259,7 @@ class _MetaclassAndDescriptorsMixin:
                     PointerFlowEdge(bind_guard, state.normal_node(fn_ctx), PointerFlowKind.NORMAL)
                 )
                 name_var = self._make_const_name_var(solver, scope, attr_name, call_site)
-                solver._schedule_optional_call(
+                solver.special_methods.schedule(
                     scope,
                     target_ctx.context,
                     fn_ctx,
@@ -365,7 +330,7 @@ class _MetaclassAndDescriptorsMixin:
                         )
                     )
                     name_var = self._make_const_name_var(solver, scope, attr_name, call_site)
-                    solver._schedule_optional_call(
+                    solver.special_methods.schedule(
                         scope,
                         context,
                         fn_ctx,
@@ -452,7 +417,7 @@ class _MetaclassAndDescriptorsMixin:
                             cls_inst_var = self._make_object_var(
                                 solver, scope, class_obj, "meta_desc_set_cls", call_site, tok
                             )
-                            solver._schedule_optional_call(
+                            solver.special_methods.schedule(
                                 scope,
                                 context,
                                 state.get_variable(scope, context, set_fn_var),
@@ -527,7 +492,7 @@ class _MetaclassAndDescriptorsMixin:
                         )
                     )
                     name_var = self._make_const_name_var(solver, scope, attr_name, call_site)
-                    solver._schedule_optional_call(
+                    solver.special_methods.schedule(
                         scope,
                         context,
                         fn_ctx,
@@ -613,7 +578,7 @@ class _MetaclassAndDescriptorsMixin:
                             cls_inst_var = self._make_object_var(
                                 solver, scope, class_obj, "meta_desc_del_cls", call_site, tok
                             )
-                            solver._schedule_optional_call(
+                            solver.special_methods.schedule(
                                 scope,
                                 context,
                                 state.get_variable(scope, context, del_fn_var),
@@ -801,6 +766,41 @@ class _MetaclassAndDescriptorsMixin:
                 flush_hook,
             )
         pending.append(activate_once)
+
+    def _connect_property_getters(self, solver, scope, getters, lookup_key, target_ctx):
+        """Call each bound getter once for class, metaclass and instance reads."""
+        state = solver.state
+        applied = set()
+
+        def apply_getters():
+            for method in state.get_points_to(getters):
+                if not isinstance(method, MethodObject) or not method.ir.is_getter:
+                    continue
+                if method in applied:
+                    continue
+                applied.add(method)
+                callee = Variable(
+                    f"$getter@{stable_token(lookup_key, method)}", VariableKind.TEMPORARY
+                )
+                callee_ctx = state.get_variable(scope, target_ctx.context, callee)
+                solver.handle_new_points_to(
+                    callee_ctx,
+                    scope,
+                    PointsToSet.singleton(method, arena=state.arena),
+                )
+                solver.add_constraint(
+                    scope,
+                    target_ctx.context,
+                    CallConstraint(
+                        callee=callee,
+                        args=(),
+                        kwargs=(),
+                        target=target_ctx.content,
+                        call_site=CallSite(method.ir, scope_name=scope.stmt.get_qualname()),
+                    ),
+                )
+
+        self._defer_on_getters(state, getters, lookup_key, apply_getters)
 
     def _defer_on_getters(
         self,
@@ -1141,9 +1141,6 @@ class _MetaclassAndDescriptorsMixin:
             return
         self._installed_field_lookups.add(lookup_key)
 
-        if instance_obj is not None and class_obj == instance_obj.class_obj:
-            self._watch_reassigned_class(solver, scope, instance_obj, (field, target_ctx))
-
         if instance_obj is None:
             class_binding = self._class_lookup_source(solver, class_obj, field)
             plain_class_edge = GuardNode(
@@ -1223,7 +1220,7 @@ class _MetaclassAndDescriptorsMixin:
                     call_site,
                     tok,
                 )
-                solver._schedule_optional_call(
+                solver.special_methods.schedule(
                     scope,
                     target_ctx.context,
                     state.get_variable(scope, target_ctx.context, descriptor_get_var),
@@ -1248,37 +1245,7 @@ class _MetaclassAndDescriptorsMixin:
             _instance_binding, ordinary, getters = self._ensure_instance_binding_nodes(
                 state, class_binding, class_obj, field, instance_obj
             )
-            applied = set()
-
-            def apply_getters():
-                for method in state.get_points_to(getters):
-                    if not isinstance(method, MethodObject) or not method.ir.is_getter:
-                        continue
-                    if method in applied:
-                        continue
-                    applied.add(method)
-                    callee = Variable(
-                        f"$getter@{stable_token(lookup_key, method)}", VariableKind.TEMPORARY
-                    )
-                    callee_ctx = state.get_variable(scope, target_ctx.context, callee)
-                    solver.handle_new_points_to(
-                        callee_ctx,
-                        scope,
-                        PointsToSet.singleton(method, arena=state.arena),
-                    )
-                    solver.add_constraint(
-                        scope,
-                        target_ctx.context,
-                        CallConstraint(
-                            callee=callee,
-                            args=(),
-                            kwargs=(),
-                            target=target_ctx.content,
-                            call_site=CallSite(method.ir, scope_name=scope.stmt.get_qualname()),
-                        ),
-                    )
-
-            self._defer_on_getters(state, getters, lookup_key, apply_getters)
+            self._connect_property_getters(solver, scope, getters, lookup_key, target_ctx)
             state._add_points_flow_edge(
                 PointerFlowEdge(
                     ordinary,
@@ -1287,11 +1254,10 @@ class _MetaclassAndDescriptorsMixin:
                 )
             )
 
-        if solver._is_summary_solver:
-            # An implicit protocol call has no AttrReadConstraint to replay
-            # when a sibling module installs the method after this solve.
-            binding = self._class_lookup_source(solver, class_obj, field)
-            state._summary_class_accesses.add(
-                binding, (scope, instance_obj, (field, target_ctx), class_obj)
-            )
+        read = ClassMemberRead(field, target_ctx)
+        if class_obj == instance_obj.class_obj:
+            self._watch_reassigned_class(solver, scope, instance_obj, read)
+        solver.summary_dependencies.record_class_access(
+            scope, instance_obj, read, class_obj, (field,)
+        )
         self._defer_on_class_binding(solver, class_obj, field, connect_instance_lookup)

@@ -7,9 +7,9 @@ from functools import partial
 from typing import TYPE_CHECKING, Dict, List, Optional, Set, Tuple
 
 from ..builtin_types import BUILTIN_EXCEPTION_NAMES
-from ..constraints import AllocConstraint, AttrReadConstraint, CallConstraint
+from ..constraints import AllocConstraint, CallConstraint
 from ..context import CallSite
-from ..heap_model import Field, FieldKind, attr, dict_keys, elem
+from ..heap_model import Field, FieldKind, dict_keys, elem
 from ..object import (
     AllocKind,
     AllocSite,
@@ -17,7 +17,6 @@ from ..object import (
     BuiltinFunctionObject,
     BuiltinInstanceObject,
     BuiltinMethodObject,
-    ClassObject,
     ConstantObject,
     DictObject,
     DictViewObject,
@@ -30,7 +29,6 @@ from ..object import (
 from ..pointer_flow_graph import NormalNode
 from ..points_to_set import PointsToSet
 from ..stable_key import stable_token
-from ..type_ref import TypeRefKind
 from ..variable import Variable, VariableKind
 
 if TYPE_CHECKING:
@@ -267,177 +265,8 @@ class BuiltinAPIHandler(
         truth_fallback: bool = False,
     ) -> None:
         """Model user special-method side effects behind scalar builtins."""
-        solver = self._solver
-        if solver is None:
-            return
-
-        method_var = self._make_temp_var(
-            f"optional_callee@protocol_{method_name}_{stable_token(receiver)}", call
-        )
-        receiver_ctx = self.state.get_variable(scope, context, receiver)
-        method_ctx = self.state.get_variable(scope, context, method_var)
-        dispatched_meta: Set[Tuple[ClassObject, ClassObject]] = set()
-        installed_call = False
-
-        def protocol_result():
-            if method_name != "__len__":
-                return call.target if forward_result else None
-            # PyNumber_AsSsize_t converts a user-defined length via __index__.
-            # This result is internal; bool() and len() return scalars.
-            length = self._make_temp_var(f"length_result_{stable_token(receiver)}", call)
-            # Keep the conversion as constraints: a different module may
-            # provide __len__ after the original solver has been discarded.
-            index = self._make_temp_var(
-                f"optional_callee@protocol_index_{stable_token(receiver)}", call
-            )
-            solver.add_constraint(
-                scope,
-                context,
-                AttrReadConstraint(length, "__index__", index, call.call_site, type_only=True),
-            )
-            solver.add_constraint(
-                scope,
-                context,
-                CallConstraint(
-                    callee=index,
-                    args=(),
-                    kwargs=(),
-                    target=None,
-                    call_site=call.call_site,
-                ),
-            )
-            return length
-
-        def bool_declared(cls):
-            variants = self.state.class_variants(cls)
-            return bool(variants) and all(
-                not variant.widened
-                and any(
-                    ref.kind is TypeRefKind.USER
-                    and isinstance(ref.target, ClassObject)
-                    and "__bool__" in ref.target.ir.get_definitely_declared_names()
-                    for ref in variant.mro
-                )
-                for variant in variants
-            )
-
-        def dispatch_meta_variants(cls_obj: ClassObject) -> None:
-            for variant in self.state.class_variants(cls_obj):
-                meta_ref = variant.metaclass
-                if meta_ref.kind is not TypeRefKind.USER or not isinstance(
-                    meta_ref.target, ClassObject
-                ):
-                    continue
-                meta_cls = meta_ref.target
-                pair = (cls_obj, meta_cls)
-                if pair in dispatched_meta:
-                    continue
-                if truth_fallback and bool_declared(meta_cls):
-                    continue
-                if method_name not in {"__bool__", "__len__", "__index__"} and not any(
-                    ref.kind is TypeRefKind.USER
-                    and isinstance(ref.target, ClassObject)
-                    and method_name in ref.target.ir.get_definitely_declared_names()
-                    for ref in self.state.types.mro(self.state.types.ref(meta_cls))
-                ):
-                    continue
-                dispatched_meta.add(pair)
-                tok = stable_token((scope, context, call, cls_obj, meta_cls, method_name))
-                cls_holder = self._make_temp_var(f"meta_proto_cls_{tok}", call)
-                cls_holder_ctx = self.state.get_variable(scope, context, cls_holder)
-                solver.handle_new_points_to(
-                    cls_holder_ctx,
-                    scope,
-                    PointsToSet.singleton(cls_obj, arena=self.state.arena),
-                )
-                meta_fn = self._make_temp_var(
-                    f"optional_callee@meta_proto_{method_name}_{tok}", call
-                )
-                meta_fn_ctx = self.state.get_variable(scope, context, meta_fn)
-                if not solver.processor.handle_field_read(
-                    solver, scope, context, meta_cls, attr(method_name), meta_fn
-                ):
-                    meta_field = self.state.raw_field(
-                        meta_cls.container_scope,
-                        meta_cls.container_scope.context,
-                        meta_cls,
-                        attr(method_name),
-                    )
-                    self.state._add_var_points_flow(meta_field, meta_fn_ctx)
-                solver.add_constraint(
-                    scope,
-                    context,
-                    CallConstraint(
-                        callee=meta_fn,
-                        args=(cls_holder, *call_args),
-                        kwargs=(),
-                        target=protocol_result(),
-                        call_site=call.call_site,
-                    ),
-                )
-
-        def on_receiver_obj(obj: "AbstractObject") -> None:
-            nonlocal installed_call
-            if isinstance(obj, InstanceObject):
-                if truth_fallback and bool_declared(obj.class_obj):
-                    assigned = self.state.raw_field(scope, context, obj, attr("__class__"))
-                    if not self.state.get_points_to(assigned):
-                        self.state.dependencies.subscribe_once_nonempty(
-                            ("truth-reassigned", scope, context, call, receiver, obj),
-                            (assigned,),
-                            lambda: on_receiver_obj(obj),
-                        )
-                        return
-                if (
-                    method_name in {"__bool__", "__len__", "__index__"}
-                    and not solver._custom_processor
-                ):
-                    solver.attributes.resolver.apply_instance_access(
-                        solver,
-                        scope,
-                        obj,
-                        AttrReadConstraint(
-                            receiver, method_name, method_var, call.call_site, type_only=True
-                        ),
-                    )
-                elif not solver.processor.handle_dunder_read(
-                    solver, scope, context, obj, attr(method_name), method_var
-                ):
-                    raw_field = self.state.raw_field(scope, context, obj, attr(method_name))
-                    self.state._add_var_points_flow(raw_field, method_ctx)
-                if not installed_call:
-                    installed_call = True
-                    solver.add_constraint(
-                        scope,
-                        context,
-                        CallConstraint(
-                            callee=method_var,
-                            args=call_args,
-                            kwargs=(),
-                            target=protocol_result(),
-                            call_site=call.call_site,
-                        ),
-                    )
-            elif isinstance(obj, ClassObject):
-                dispatch_meta_variants(obj)
-                self.state.dependencies.subscribe(
-                    (
-                        "builtin-user-meta-protocol",
-                        scope,
-                        context,
-                        call,
-                        receiver,
-                        method_name,
-                        obj,
-                    ),
-                    (("class-variants", obj),),
-                    lambda c=obj: dispatch_meta_variants(c),
-                    run_initial=False,
-                )
-
-        self.state.on_each_object(
-            (
-                "builtin-user-protocol",
+        if self._solver is not None:
+            self._solver.special_methods.watch(
                 scope,
                 context,
                 call,
@@ -445,20 +274,15 @@ class BuiltinAPIHandler(
                 method_name,
                 call_args,
                 forward_result,
-                truth_fallback,
-            ),
-            receiver_ctx,
-            on_receiver_obj,
-            immediate=True,
-        )
+                truth_fallback=truth_fallback,
+            )
 
     def watch_key_comparisons(self, scope, container, probe=None):
         """Join possible operands of hash collisions without enumerating key pairs."""
         if self._solver is None:
             return
         state = self.state
-        if self._solver._is_summary_solver:
-            state._summary_key_comparisons.add((scope, container, probe))
+        self._solver.summary_dependencies.key_comparison(scope, container, probe)
         if container in self._key_comparisons:
             if probe is not None:
                 state._add_var_points_flow(probe, self._key_comparisons[container])

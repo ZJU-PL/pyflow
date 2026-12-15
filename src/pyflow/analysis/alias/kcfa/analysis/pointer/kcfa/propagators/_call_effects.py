@@ -284,7 +284,7 @@ class _CallEffectsMixin:
             )
             result = Variable(f"$field_factory@{stable_token(site)}", VariableKind.TEMPORARY)
             state._add_var_points_flow(state.get_variable(scope, context, result), dst)
-            self.solver._schedule_optional_call(
+            self.solver.special_methods.schedule(
                 scope,
                 context,
                 state.raw_field(scope, context, field, attr("default_factory")),
@@ -717,7 +717,7 @@ class _CallEffectsMixin:
                 )
 
             def install_copy_hook(obj: "InstanceObject") -> None:
-                self.classes._install_optional_object_method_call(
+                self.solver.special_methods.optional(
                     scope,
                     context,
                     owner=obj,
@@ -761,7 +761,7 @@ class _CallEffectsMixin:
                     ("__reduce__", lambda _c: ()),
                     ("__reduce_ex__", lambda _c, pv=proto_var: (pv,)),
                 ):
-                    self.classes._install_optional_object_method_call(
+                    self.solver.special_methods.optional(
                         scope,
                         context,
                         owner=obj,

@@ -234,6 +234,82 @@ class AttributeResolver(
         )
         return True
 
+    def resolve_special(self, solver, scope, obj, operation):
+        """Resolve an implicit operation on the type, including metaclasses."""
+        if isinstance(obj, InstanceObject):
+            self.apply_instance_access(solver, scope, obj, operation)
+            return
+        field, _ = self._resolve_attr(operation.attr)
+        target = solver.state.get_variable(scope, scope.context, operation.target)
+        self._install_metaclass_lookup(solver, scope, obj, field, target, implicit=True)
+        self._class_operator_fallback(solver, scope, obj, field, target)
+
+    def _class_operator_fallback(self, solver, scope, base_obj, field, target_ctx):
+        """Model type unions and the __class_getitem__ fallback for subscriptions."""
+        state = solver.state
+        if (
+            field.kind is FieldKind.ATTRIBUTE
+            and field.name in {"__or__", "__ror__"}
+            and not self._metaclass_declares(solver, base_obj, field.name)
+        ):
+            solver.handle_new_points_to(
+                target_ctx,
+                scope,
+                PointsToSet.singleton(
+                    BuiltinMethodObject(
+                        context=base_obj.context,
+                        alloc_site=AllocSite(
+                            stmt=f"<builtin_method:{field.name}:{stable_token(base_obj)}>",
+                            kind=AllocKind.BUILTIN,
+                        ),
+                        method_name=field.name,
+                        receiver=base_obj,
+                    ),
+                    arena=state.arena,
+                ),
+            )
+        if field.kind is FieldKind.ATTRIBUTE and field.name == "__getitem__":
+            # ``Box[int]`` invokes ``Box.__class_getitem__`` (a
+            # classmethod) rather than the class's own ``__getitem__``.
+            # Without this fallback every generic user class subscription
+            # produced an empty, "complete" points-to set.
+            self._install_class_lookup(
+                solver, scope, base_obj, attr("__class_getitem__"), target_ctx
+            )
+            if (
+                not getattr(target_ctx.content, "name", "").startswith(
+                    "$optional_callee@in_getitem@"
+                )
+                and not self._class_mro_declares(solver, base_obj, "__class_getitem__")
+                and not self._metaclass_declares(solver, base_obj, "__getitem__")
+                and not solver._is_enum_class(base_obj)
+            ):
+                # ``typing.Generic`` / PEP 585 aliases are native.  A
+                # sound over-approximation of ``Box[int]`` is ``Box``;
+                # otherwise generic-alias construction produced nothing.
+                solver.handle_new_points_to(
+                    target_ctx,
+                    scope,
+                    PointsToSet.singleton(
+                        BuiltinMethodObject(
+                            context=base_obj.context,
+                            alloc_site=AllocSite(
+                                stmt="<builtin_method:__class_getitem__>",
+                                kind=AllocKind.BUILTIN,
+                            ),
+                            method_name="__class_getitem__",
+                            receiver=base_obj,
+                        ),
+                        arena=state.arena,
+                    ),
+                )
+                solver.mark_semantic_incomplete(
+                    variables=(target_ctx,),
+                    scopes=(scope,),
+                    kind="class_subscription",
+                    message=("class subscription has no modeled " "__class_getitem__/__getitem__"),
+                )
+
     def handle_field_read(
         self,
         solver: "PointerSolver",
@@ -724,70 +800,7 @@ class AttributeResolver(
                     sync_inherited_builtin_method,
                     run_initial=True,
                 )
-            if (
-                field.kind is FieldKind.ATTRIBUTE
-                and field.name in {"__or__", "__ror__"}
-                and not self._metaclass_declares(solver, base_obj, field.name)
-            ):
-                solver.handle_new_points_to(
-                    target_ctx,
-                    scope,
-                    PointsToSet.singleton(
-                        BuiltinMethodObject(
-                            context=base_obj.context,
-                            alloc_site=AllocSite(
-                                stmt=f"<builtin_method:{field.name}:{stable_token(base_obj)}>",
-                                kind=AllocKind.BUILTIN,
-                            ),
-                            method_name=field.name,
-                            receiver=base_obj,
-                        ),
-                        arena=state.arena,
-                    ),
-                )
-            if field.kind is FieldKind.ATTRIBUTE and field.name == "__getitem__":
-                # ``Box[int]`` invokes ``Box.__class_getitem__`` (a
-                # classmethod) rather than the class's own ``__getitem__``.
-                # Without this fallback every generic user class subscription
-                # produced an empty, "complete" points-to set.
-                self._install_class_lookup(
-                    solver, scope, base_obj, attr("__class_getitem__"), target_ctx
-                )
-                if (
-                    not getattr(target_ctx.content, "name", "").startswith(
-                        "$optional_callee@in_getitem@"
-                    )
-                    and not self._class_mro_declares(solver, base_obj, "__class_getitem__")
-                    and not self._metaclass_declares(solver, base_obj, "__getitem__")
-                    and not solver._is_enum_class(base_obj)
-                ):
-                    # ``typing.Generic`` / PEP 585 aliases are native.  A
-                    # sound over-approximation of ``Box[int]`` is ``Box``;
-                    # otherwise generic-alias construction produced nothing.
-                    solver.handle_new_points_to(
-                        target_ctx,
-                        scope,
-                        PointsToSet.singleton(
-                            BuiltinMethodObject(
-                                context=base_obj.context,
-                                alloc_site=AllocSite(
-                                    stmt="<builtin_method:__class_getitem__>",
-                                    kind=AllocKind.BUILTIN,
-                                ),
-                                method_name="__class_getitem__",
-                                receiver=base_obj,
-                            ),
-                            arena=state.arena,
-                        ),
-                    )
-                    solver.mark_semantic_incomplete(
-                        variables=(target_ctx,),
-                        scopes=(scope,),
-                        kind="class_subscription",
-                        message=(
-                            "class subscription has no modeled " "__class_getitem__/__getitem__"
-                        ),
-                    )
+            self._class_operator_fallback(solver, scope, base_obj, field, target_ctx)
             return True
         if isinstance(base_obj, SuperObject):
             if (

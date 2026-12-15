@@ -477,8 +477,9 @@ class PythonCallService(
                 for slot in self.runtime_default_slots(solver, callee_obj, final.missing)
             ):
                 return
-            if final.missing and solver._is_summary_solver:
-                state._summary_default_calls.add((scope, context, call, callee_obj))
+            if final.missing and solver.summary_dependencies.retry_call(
+                scope, context, call, callee_obj
+            ):
                 return
             solver._unknown_tracker.record(
                 UnknownKind.INVALID_CALL,
@@ -671,24 +672,8 @@ class PythonCallService(
         else:
             holder_obj = method_obj.instance_obj
             if holder_obj is None:
-                if call.callee.name.startswith(
-                    (
-                        "$optional_callee@fstr_",
-                        "$optional_callee@protocol_",
-                        "$optional_callee@truth_",
-                        "$optional_callee@binop:",
-                        "$optional_callee@rbinop:",
-                        "$optional_callee@unaryop:",
-                        "$optional_callee@getitem:",
-                        "$optional_callee@setitem:",
-                        "$optional_callee@delitem:",
-                        "$optional_callee@iter:",
-                        "$optional_callee@next:",
-                        "$optional_callee@enter:",
-                        "$optional_callee@exit:",
-                    )
-                ):
-                    return True
+                # A descriptor can return an unbound callable. Validate it
+                # against the supplied arguments like any other function.
                 return self._handle_function_call(solver, scope, context, call, method_obj)
 
         if not holder_obj:
@@ -896,20 +881,6 @@ class PythonCallService(
             return True
 
         func_ir: IRScopeGraph = func_obj.alloc_site.stmt
-        if (
-            call.callee.name.startswith(
-                (
-                    "$optional_callee@fstr_",
-                    "$optional_callee@protocol_",
-                    "$optional_callee@truth_",
-                )
-            )
-            and not getattr(func_ir, "is_static_method", False)
-            and func_ir.args.args
-            and func_ir.args.args[0].arg == "self"
-        ):
-            return True
-
         binding = self._validate_call(solver, scope, context, func_ir, call, callee_obj=func_obj)
         if binding.definitely_invalid:
             self._subscribe_invalid_star_call(

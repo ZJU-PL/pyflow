@@ -553,7 +553,11 @@ class _AssignmentsTranslationMixin:
         constraints.extend(
             [
                 AttrReadConstraint(
-                    base=container_var, attr="__getitem__", target=getitem_var, call_site=call_site
+                    base=container_var,
+                    attr="__getitem__",
+                    target=getitem_var,
+                    call_site=call_site,
+                    type_only=True,
                 ),
                 CallConstraint(
                     callee=getitem_var,
@@ -609,7 +613,11 @@ class _AssignmentsTranslationMixin:
         constraints.extend(
             [
                 AttrReadConstraint(
-                    base=container_var, attr="__setitem__", target=setitem_var, call_site=call_site
+                    base=container_var,
+                    attr="__setitem__",
+                    target=setitem_var,
+                    call_site=call_site,
+                    type_only=True,
                 ),
                 CallConstraint(
                     callee=setitem_var,
@@ -631,7 +639,11 @@ class _AssignmentsTranslationMixin:
         constraints.extend(
             [
                 AttrReadConstraint(
-                    base=container_var, attr="__delitem__", target=delitem_var, call_site=call_site
+                    base=container_var,
+                    attr="__delitem__",
+                    target=delitem_var,
+                    call_site=call_site,
+                    type_only=True,
                 ),
                 CallConstraint(
                     callee=delitem_var,

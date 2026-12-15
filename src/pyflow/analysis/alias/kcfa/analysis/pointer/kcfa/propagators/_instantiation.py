@@ -185,8 +185,9 @@ class _ClassInstantiationMixin:
 
             def report():
                 if not recovered:
-                    if invalid.missing and self.solver._is_summary_solver:
-                        state._summary_default_calls.add((scope, context, call, class_obj))
+                    if invalid.missing and self.solver.summary_dependencies.retry_call(
+                        scope, context, call, class_obj
+                    ):
                         return
                     self._unknown_tracker.record(
                         UnknownKind.INVALID_CALL,

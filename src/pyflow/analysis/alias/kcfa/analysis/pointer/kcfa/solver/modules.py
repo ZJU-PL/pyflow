@@ -4,26 +4,11 @@ from __future__ import annotations
 
 import logging
 from collections import deque
-from typing import Any
 
 from pyflow.analysis.alias.kcfa.ir import IRModule
-from pyflow.ir.canonical import ImportModule
-
-from ..constraints import (
-    AllocConstraint,
-    AttrWriteConstraint,
-    AwaitConstraint,
-    BaseResolutionConstraint,
-    CallConstraint,
-    Constraint,
-    LoadSubscrConstraint,
-    RaiseConstraint,
-    SuperResolveConstraint,
-)
-from ..context import AbstractContext, Ctx, Scope
-from ..object import AllocKind, AllocSite, BuiltinFunctionObject, BuiltinMethodObject, ModuleObject
+from ..context import AbstractContext, Scope
+from ..object import AllocKind, AllocSite, ModuleObject
 from ..pointer_flow_graph import NormalNode
-from ..points_to_set import PointsToSet
 from ..unknown_tracker import UnknownKind
 from ..variable import Variable, VariableKind
 
@@ -225,97 +210,6 @@ class _SolverModulesMixin:
             self._cached_module_graph_sig = sig
         return self._cached_module_sccs
 
-    def _reregister_hydrated_dependencies(
-        self,
-        c_scope: "Scope",
-        trigger_var: "Ctx[Any]",
-        constraint: "Constraint",
-    ) -> None:
-        """Re-attach cross-variable dependencies for hydrated SCC constraints.
-
-        A summarized SCC's ``DependencyManager`` closures belong to the
-        transient sub-solver and are discarded once extracted.  If a secondary
-        input (such as ``getattr``'s attribute-name argument or a subscript base)
-        later grows in the parent solver, re-attaching those subscriptions
-        triggers incremental updates. Operations that also observe mutable
-        keys or class registrations need an initial pass to restore those
-        listeners even when argument identities do not change.
-        """
-        state = self.state
-        context = c_scope.context
-        if isinstance(constraint, AttrWriteConstraint) and (
-            getattr(constraint.attr, "name", constraint.attr) == "__dict__"
-        ):
-            # Keys added in a sibling module need new attribute/key edges
-            # even when the identities of both objects were already known.
-            self.attributes.handle_constraint(
-                self, trigger_var, c_scope, constraint, state.get_points_to(trigger_var)
-            )
-            return
-        if isinstance(constraint, LoadSubscrConstraint):
-            base_ctx = state.get_variable(c_scope, context, constraint.base)
-            state.dependencies.subscribe(
-                ("hydrated-load-subscr-base", c_scope, context, constraint),
-                (base_ctx,),
-                lambda c=constraint, s=c_scope, tv=trigger_var: self.processor.handle_constraint(
-                    self, tv, s, c, state.get_points_to(tv)
-                ),
-                run_initial=False,
-            )
-            return
-        if isinstance(constraint, BaseResolutionConstraint):
-            base_ctx = state.get_variable(c_scope, context, constraint.base)
-            state.dependencies.subscribe(
-                ("hydrated-base-res", constraint.owner, constraint.position, base_ctx),
-                (base_ctx,),
-                lambda c=constraint, s=c_scope, b=base_ctx: self.processor.handle_new_constraint(
-                    self, s, c
-                ),
-                run_initial=False,
-            )
-            return
-        if isinstance(constraint, SuperResolveConstraint):
-            sources = [trigger_var]
-            if constraint.class_var is not None:
-                sources.append(state.get_variable(c_scope, context, constraint.class_var))
-            if constraint.instance_var is not None:
-                sources.append(state.get_variable(c_scope, context, constraint.instance_var))
-            state.dependencies.subscribe(
-                ("hydrated-super", c_scope, constraint),
-                sources,
-                lambda c=constraint, s=c_scope, tv=trigger_var: self.processor.handle_constraint(
-                    self, tv, s, c, state.get_points_to(tv)
-                ),
-                run_initial=False,
-            )
-            return
-        if isinstance(constraint, CallConstraint):
-            watch = [state.get_variable(c_scope, context, arg) for arg in constraint.args]
-            watch.extend(state.get_variable(c_scope, context, arg) for _, arg in constraint.kwargs)
-            restore_listeners = not self._is_summary_solver and (
-                any(name is None for name, _ in constraint.kwargs)
-                or any(
-                    (isinstance(obj, BuiltinFunctionObject) and obj.function_name == "vars")
-                    or (
-                        isinstance(obj, BuiltinMethodObject)
-                        and obj.method_name in {"update", "__subclasses__"}
-                    )
-                    for obj in state.get_points_to(trigger_var)
-                )
-            )
-            if not watch and not restore_listeners:
-                return
-            state.dependencies.subscribe(
-                ("hydrated-call-args", c_scope, constraint),
-                tuple(dict.fromkeys(watch)),
-                lambda c=constraint, s=c_scope, tv=trigger_var: (
-                    None
-                    if state.get_points_to(tv).is_empty()
-                    else self._apply_call(s, tv, c, state.get_points_to(tv))
-                ),
-                run_initial=restore_listeners,
-            )
-
     def _apply_module_summary(self, summary, context: "AbstractContext") -> "ModuleObject":
         """Hydrate a pre-solved module summary and its SCC state into this solver."""
         module_ir = summary.module_ir
@@ -400,96 +294,10 @@ class _SolverModulesMixin:
         constraints_by_var = state.constraints._by_variable
         deps_by_source = state.dependencies._by_source
         heap_regs = state._heap.heap
-        field_ctx_cache = state._field_ctx_cache
         points_to_rel = state._points_to_rel
 
-        def _on_field_accesses(added):
-            for pair, fa in added.items():
-                field_ctx_cache[pair] = payload.field_ctx_cache_entries.get(pair) or Ctx(
-                    pair[0].context, None, fa
-                )
-                state.record_object_attr_field(pair[0], pair[1])
-
-        def _on_dynamic_attr_written(added):
-            for obj in added:
-                state._activate_dynamic_attr_obj(obj)
-
-        def _on_protocol_fields(added):
-            for key_pf in added:
-                for callback in state._protocol_field_listeners.pop(key_pf, ()):
-                    callback()
-
-        def _on_length_mutated_lists(added):
-            for list_obj in added:
-                state.dependencies.notify_growth(("list-length-mutated", list_obj))
-
-        def _on_sequence_copy_sources(added):
-            for seq_obj, entries in added.items():
-                for src_entry in entries:
-                    src_scope, src_context, src_var, _elem_var = src_entry
-                    src_ctx = state.get_variable(src_scope, src_context, src_var)
-                    state.dependencies.subscribe(
-                        ("hydrated-seq-copy", seq_obj, src_entry),
-                        (src_ctx,),
-                        lambda s=seq_obj: state.sync_sequence_copy_sources(s),
-                        run_initial=False,
-                    )
-                state.sync_sequence_copy_sources(seq_obj)
-
-        def _on_class_variants(added):
-            for cls_obj in added:
-                state.notify_class_variants_growth(cls_obj)
-
-        def _on_class_hierarchy_bases(added):
-            if self.class_hierarchy is None:
-                return
-            for cls_obj, bases in added.items():
-                if self.class_hierarchy.has_class(cls_obj):
-                    self.class_hierarchy.update_bases(cls_obj, list(bases))
-                else:
-                    self.class_hierarchy.add_class(cls_obj, list(bases))
-
-        def _on_constraint_definitions(added):
-            for c_scope, c_context, constraint in added:
-                state._index_constraint_definition(c_scope, c_context, constraint)
-                if isinstance(constraint, (AwaitConstraint, RaiseConstraint)):
-                    # Restore watchers for awaitables and exception causes
-                    # supplied by a different SCC.
-                    self.calls.on_new_constraint(self, c_scope, c_context, constraint)
-                if (
-                    isinstance(constraint, AllocConstraint)
-                    and constraint.alloc_site.kind is AllocKind.MODULE
-                    and isinstance(constraint.alloc_site.stmt, ImportModule)
-                    and constraint.alloc_site.stmt.is_star
-                ):
-                    self.dynamic._watch_star_exports(c_scope, c_context, constraint)
-
-        applied_facts = state.facts.hydrate(
-            payload.fact_delta,
-            mark_hydrated=track_hydrated,
-            summary_mode=is_summary_solver,
-            on_hydrate={
-                "field_accesses": _on_field_accesses,
-                "traceback_sources": state._connect_traceback_sources,
-                "dynamic_attr_written": _on_dynamic_attr_written,
-                "populated_protocol_fields": _on_protocol_fields,
-                "length_mutated_lists": _on_length_mutated_lists,
-                "sequence_copy_sources": _on_sequence_copy_sources,
-                "class_variants": _on_class_variants,
-                "effective_base_sequences": lambda _added: state._builtin_base_name_cache.clear(),
-                "class_hierarchy_bases": _on_class_hierarchy_bases,
-                "constraint_definitions": _on_constraint_definitions,
-            },
-        )
-        if self.builtin_manager is not None:
-            for module_scope, namespace in applied_facts.get("module_globals_dicts", {}).items():
-                self.builtin_manager.get_handler().connect_module_namespace(module_scope, namespace)
-        added_seq_indices = applied_facts.get("sequence_copy_indices")
-        if added_seq_indices:
-            added_seq_sources = applied_facts.get("sequence_copy_sources") or {}
-            for seq_obj in added_seq_indices:
-                if seq_obj not in added_seq_sources:
-                    state.sync_sequence_copy_sources(seq_obj)
+        dependencies = self.summary_dependencies
+        applied_facts = dependencies.hydrate(payload, is_summary_solver)
 
         bucket_groups = (payload.var_reg_buckets,)
         if not is_summary_solver and payload.query_var_reg_buckets:
@@ -601,30 +409,8 @@ class _SolverModulesMixin:
                         node = state.normal_node(cvar)
                     state._worklist.add((getattr(cvar, "scope", None), node, diff))
 
-        for obj, reads in applied_facts.get("class_reassignment_accesses", {}).items():
-            self.attributes.resolver.connect_reassigned_class_accesses(self, obj, reads)
-
+        dependencies.restore_bindings(applied_facts)
         if not is_summary_solver:
-            if self.builtin_manager is not None:
-                for owner, ctx, view in applied_facts.get("summary_namespace_views", ()):
-                    self.builtin_manager.get_handler().connect_attribute_mapping(
-                        owner, ctx, view.instance, view
-                    )
-                for owner, container, probe in applied_facts.get("summary_key_comparisons", ()):
-                    self.builtin_manager.get_handler().watch_key_comparisons(
-                        owner, container, probe
-                    )
-            for owner, name, offset in applied_facts.get("summary_default_slots", ()):
-                self.calls.call_service._runtime_default_slot(self, owner, name, offset)
-            # An isolated summary cannot rule out defaults supplied by other
-            # imported modules. Repeat signature checks in the composed state.
-            for caller, ctx, call, callee in applied_facts.get("summary_default_calls", ()):
-                self._apply_call(
-                    caller,
-                    state.get_variable(caller, ctx, call.callee),
-                    call,
-                    PointsToSet.singleton(callee, arena=arena),
-                )
             if payload.pfg_node_pts:
                 for node, pts in payload.pfg_node_pts.items():
                     if not arena_matches and pts.arena is not arena:
@@ -652,22 +438,7 @@ class _SolverModulesMixin:
             for base_obj, r_scope, r_ctx, target_ctx in payload.dynamic_attr_readers:
                 state.register_dynamic_attr_reader(r_scope, r_ctx, base_obj, target_ctx)
 
-            # Other imported modules may have added class members before
-            # this reader was hydrated, or may add them later. Rebuild the
-            # instance lookup only for bindings that gain new candidates.
-            for binding, reads in applied_facts.get("summary_class_accesses", {}).items():
-
-                def refresh(reads=reads):
-                    for read in reads:
-                        self.attributes.resolver.apply_instance_access(self, *read)
-
-                old = payload.pfg_node_pts.get(binding, empty_pts)
-                state.dependencies.subscribe_once_nonempty(
-                    ("hydrated-class-reads", payload.scc_uid, binding),
-                    (binding,),
-                    refresh,
-                    already_nonempty=bool(state.get_points_to(binding) - old),
-                )
+            dependencies.restore_class_accesses(applied_facts, payload)
 
             for edge in payload.call_edges:
                 state.call_graph.add_edge(edge)
@@ -675,7 +446,7 @@ class _SolverModulesMixin:
             for c_scope, trigger_var, constraint in payload.constraints:
                 state.constraints.add(c_scope, trigger_var, constraint)
                 self._summarized_constraints.add((c_scope, constraint))
-                self._reregister_hydrated_dependencies(c_scope, trigger_var, constraint)
+                dependencies.restore_constraint(c_scope, trigger_var, constraint)
 
             for site in applied_facts.get("deferred_summary_calls", ()):
                 self._summarized_constraints.discard(site)

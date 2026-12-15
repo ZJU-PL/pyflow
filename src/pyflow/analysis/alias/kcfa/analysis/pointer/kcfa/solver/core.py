@@ -50,6 +50,8 @@ from ..object import (
 from ..pointer_flow_graph import NormalNode, PointerFlowNode
 from ..points_to_set import PointsToSet
 from ..processor import Processor
+from ..processor.summary_dependencies import SummaryDependencies
+from ..processor.special_methods import SpecialMethods
 from ..processor.calls.frame_channels import connect_awaitable_variable
 from ..solver_interface import ISolverQuery
 from ..stable_key import stable_token
@@ -542,6 +544,8 @@ class PointerSolver(_SolverModulesMixin):
         self._dead_derived_copy_cursor: int = 0
         self._dead_derived_def_cursor: int = 0
         self._init_propagators()
+        self.summary_dependencies = SummaryDependencies(self)
+        self.special_methods = SpecialMethods(self)
 
     def _init_propagators(self) -> None:
         if isinstance(self.processor, PropagatorChain):
@@ -603,12 +607,6 @@ class PointerSolver(_SolverModulesMixin):
         return self.dynamic._handle_dynamic_type_call(
             scope, context, call, metaclass_obj=metaclass_obj
         )
-
-    def _install_optional_object_method_call(self, *args, **kwargs):
-        return self.classes._install_optional_object_method_call(*args, **kwargs)
-
-    def _schedule_optional_call(self, *args, **kwargs):
-        return self.classes._schedule_optional_call(*args, **kwargs)
 
     def _is_enum_class(self, *args, **kwargs):
         return self.classes._is_enum_class(*args, **kwargs)

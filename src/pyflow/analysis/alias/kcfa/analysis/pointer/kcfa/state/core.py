@@ -126,21 +126,6 @@ class PointerAnalysisState(
             "dynamic_class_readers", hydrate_in_summary=False
         )
         self._dynamic_class_readers.subscribe(self._watch_dynamic_class_readers)
-        self._summary_class_accesses = self.facts.get_or_create_multimap(
-            "summary_class_accesses", hydrate_in_summary=False
-        )
-        self._summary_default_slots = self.facts.get_or_create_set(
-            "summary_default_slots", hydrate_in_summary=False
-        )
-        self._summary_key_comparisons = self.facts.get_or_create_set(
-            "summary_key_comparisons", hydrate_in_summary=False
-        )
-        self._summary_namespace_views = self.facts.get_or_create_set(
-            "summary_namespace_views", hydrate_in_summary=False
-        )
-        self._summary_default_calls = self.facts.get_or_create_set(
-            "summary_default_calls", hydrate_in_summary=False
-        )
         self._class_reassignment_accesses = self.facts.get_or_create_multimap(
             "class_reassignment_accesses", ordered=True
         )

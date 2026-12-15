@@ -186,7 +186,7 @@ class _SuperLookupMixin:
                         desc_call_site,
                         desc_tok,
                     )
-                    solver._schedule_optional_call(
+                    solver.special_methods.schedule(
                         scope,
                         target_ctx.context,
                         state.get_variable(scope, target_ctx.context, desc_get_var),

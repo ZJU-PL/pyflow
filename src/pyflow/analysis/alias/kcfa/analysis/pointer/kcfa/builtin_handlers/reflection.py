@@ -102,6 +102,7 @@ class _ReflectionBuiltinsMixin:
                 )
             ]
 
+        solver.summary_dependencies.watch_call(scope, call)
         target_ctx = self.state.get_variable(scope, context, call.target)
         list_obj = ListObject(context, AllocSite(stmt=call.stmt, kind=AllocKind.LIST))
         solver.handle_new_points_to(
@@ -219,7 +220,7 @@ class _ReflectionBuiltinsMixin:
                                 attr(meta_hook),
                             )
                             self.state._add_var_points_flow(meta_field, fn_ctx)
-                            solver._schedule_optional_call(
+                            solver.special_methods.schedule(
                                 scope,
                                 context,
                                 fn_ctx,
@@ -275,7 +276,7 @@ class _ReflectionBuiltinsMixin:
                                 attr("__subclasshook__"),
                             )
                             self.state._add_var_points_flow(hook_field, sh_fn_ctx)
-                            solver._schedule_optional_call(
+                            solver.special_methods.schedule(
                                 scope,
                                 context,
                                 sh_fn_ctx,
@@ -1100,8 +1101,8 @@ class _ReflectionBuiltinsMixin:
         """Expose own attributes to vars() and live __dict__ views."""
         solver = self._solver
         view = isinstance(plain_dict, DictViewObject)
-        if view and solver._is_summary_solver:
-            self.state._summary_namespace_views.add((scope, context, plain_dict))
+        if view:
+            solver.summary_dependencies.namespace_view(scope, context, plain_dict)
         plain_elem = self.state.raw_field(scope, context, plain_dict, elem())
         plain_keys = self.state.raw_field(scope, context, obj if view else plain_dict, dict_keys())
 
@@ -1168,6 +1169,7 @@ class _ReflectionBuiltinsMixin:
             alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.DICT)
             return [AllocConstraint(target=call.target, alloc_site=alloc_site)]
 
+        solver.summary_dependencies.watch_call(scope, call)
         plain_dict = DictObject(context, AllocSite(stmt=call.stmt, kind=AllocKind.DICT))
         target_ctx = self.state.get_variable(scope, context, call.target)
         plain_elem = self.state.raw_field(scope, context, plain_dict, elem())

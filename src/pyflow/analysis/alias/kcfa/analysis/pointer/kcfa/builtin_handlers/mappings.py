@@ -576,6 +576,8 @@ class _MappingBuiltinsMixin:
                 named_kwargs.append((name, argument))
 
         solver = self._solver
+        if solver is not None:
+            solver.summary_dependencies.watch_call(scope, call)
         if named_kwargs:
             if solver is None:
                 for name, argument in named_kwargs:

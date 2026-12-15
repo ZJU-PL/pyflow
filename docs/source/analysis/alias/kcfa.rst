@@ -166,6 +166,23 @@ Key Features
   cells or otherwise mutate analysis state
 - **Self-Contained**: Operates independently of other pyflow analysis modules
 
+Extending protocol and summary handling
+---------------------------------------
+
+For an implicit operation, use a type-only attribute read or the
+``SpecialMethods`` dispatcher in ``processor/special_methods.py``. Both use
+``AttributeResolver.resolve_special``: instances look up methods on their
+type, while classes look on their metaclass. For example, ``C[key]`` can
+invoke the metaclass's ``__getitem__`` or fall back to ``C.__class_getitem__``.
+An explicit ``C.__getitem__`` remains an ordinary attribute lookup.
+
+When a model watches mutable state beyond the identities of its arguments,
+register the call with ``SummaryDependencies.watch_call``. For a dependency
+that cannot be restored by replaying the call, pair its registration with
+a restore function in ``processor/summary_dependencies.py``. Store the
+arguments in the summary, never a callback bound to the source solver.
+Test both import orders and compare with ``modular_summaries=False``.
+
 Quick Start
 -----------
 

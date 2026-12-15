@@ -57,8 +57,7 @@ class _ParameterBindingMixin:
         """
         state = solver.state
         owner = default_owner(callee_obj)
-        if solver._is_summary_solver:
-            state._summary_default_slots.add((owner, name, from_end))
+        solver.summary_dependencies.default_slot(owner, name, from_end)
         scope = owner.container_scope
         metadata = "__kwdefaults__" if from_end is None else "__defaults__"
         source = state.raw_field(scope, owner.context, owner, attr(metadata))

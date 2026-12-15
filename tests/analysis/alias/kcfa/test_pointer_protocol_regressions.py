@@ -89,6 +89,49 @@ split(instance)
     assert _points(result, "instance") and _points(result, "ready") == _points(result, "instance")
 
 
+@pytest.mark.parametrize("policy", ["fifo", "lifo"])
+def test_subscription_distinguishes_class_and_instance_protocols(policy):
+    result = _run(
+        """
+class ClassValue: pass
+class ItemValue: pass
+class_value = ClassValue()
+item_value = ItemValue()
+class Meta(type):
+    def __getitem__(cls, key): return class_value
+class Container(metaclass=Meta):
+    def __getitem__(self, key): return item_value
+on_class = Container[0]
+on_item = Container()[0]
+""",
+        worklist_policy=policy,
+    )
+    assert _points(result, "class_value") == _points(result, "on_class")
+    assert _points(result, "item_value") == _points(result, "on_item")
+    assert not result.unknown_details()
+
+
+def test_descriptor_returned_callable_can_have_a_default_named_self():
+    result = _run("""
+class Token: pass
+marker = Token()
+class Holder: pass
+holder = Holder()
+class Descriptor:
+    def __get__(self, obj, cls):
+        def compute(self=marker):
+            holder.seen = self
+            return 1
+        return compute
+class Key:
+    __hash__ = Descriptor()
+hash(Key())
+seen = holder.seen
+""")
+    assert _points(result, "marker") and _points(result, "marker") <= _points(result, "seen")
+    assert not result.unknown_details()
+
+
 def test_implicit_operations_skip_instance_overrides_but_explicit_reads_keep_them():
     result = _run("""
 class Marker: pass
