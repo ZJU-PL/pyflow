@@ -10,11 +10,11 @@ PyFlow provides several checking subsystems:
   simple pattern matching to identify common security vulnerabilities.
   Fast and suitable for quick scans.
 
-**AST dataflow checker** (``pyflow.checker.ast_dataflow``)
-  A CFG-backed abstract interpreter with typed taint kinds, shape-sensitive
-  heap access paths, strong/weak updates, outcome-sensitive relational
-  summaries, explicit uncertainty diagnostics, and bounded source-to-sink
-  witnesses. More thorough but slower than pattern matching.
+**Legacy dataflow checker** (``pyflow.checker.legacy_dataflow``)
+  A canonical-IR CFG-backed abstract interpreter with typed taint kinds,
+  shape-sensitive heap access paths, strong/weak updates, outcome-sensitive
+  relational summaries, explicit uncertainty diagnostics, and bounded
+  source-to-sink witnesses. More thorough but slower than pattern matching.
 
 **IFDS checker** (``pyflow.checker.ifds``)
   Interprocedural security checking using the general IFDS solver, including
@@ -39,7 +39,7 @@ PyFlow provides several checking subsystems:
 Package Layout
 --------------
 
-``ast_rules/`` and ``ast_dataflow/`` keep their execution frameworks and
+``ast_rules/`` and ``legacy_dataflow/`` keep their execution frameworks and
 detection rules together. ``ifds/`` contains the complete IFDS taint analysis,
 file-analysis entry point, reporting adapter, shadow scanning, and class
 pollution checking. ``cpg/`` contains the complete CPG taint analysis, rule
@@ -234,18 +234,17 @@ Pattern-Based Checker Infrastructure
 - AST pattern matching rules for various vulnerability types
 - Configurable blacklists and pattern definitions
 
-AST Dataflow Checker Infrastructure
------------------------------------
+Legacy Dataflow Checker Infrastructure
+--------------------------------------
 
-**ast_dataflow/core/runner.py**: AST dataflow checker orchestration
-- Runs the full PyFlow analysis pipeline
-- Runs its standalone AST dataflow engine without IPA/CPA/lifetime preparation
+**legacy_dataflow/core/runner.py**: Legacy dataflow checker orchestration
+- Runs standalone canonical-IR lowering and fixed-point analysis without IPA/CPA/lifetime preparation
 - Feeds analysis results to detectors
 
-**ast_dataflow/detectors/**: AST dataflow detectors
+**legacy_dataflow/detectors/**: Legacy dataflow detectors
 - **taint.py**: Public taint detector API
-- **_taint_detector.py** and supporting ``_taint_*`` modules: Taint propagation implementation
-- Uses dataflow facts and function summaries rather than AST patterns
+- **_taint_detector.py**: Fixed-point interprocedural taint analysis over canonical IR graphs
+- Uses canonical SSA dataflow semantics and summaries rather than AST visitors
 
 Output Formatters
 -----------------
@@ -465,14 +464,14 @@ remain subject to license checks, and root SPDX declarations survive lock merges
 Taint engine coverage and input policy
 --------------------------------------
 
-``ast-dataflow`` keeps file identity in summaries when function or class names
+``legacy-dataflow`` keeps file identity in summaries when function or class names
 collide, resolves local and imported calls against those definitions, and scans
 executable module statements, including ``__main__`` guards. Receiver-preserving
 string operations retain taint when called directly on a source expression.
 
 The security CLI disables generic library parameter sources for both
-``ast-dataflow`` and ``ifds``. Use repeatable ``--entry-source-kind user_input``
-to enable them; ``--ast-entry-source-kind`` and ``--ifds-entry-source-kind`` are
+``legacy-dataflow`` and ``ifds``. Use repeatable ``--entry-source-kind user_input``
+to enable them; ``--legacy-entry-source-kind`` and ``--ifds-entry-source-kind`` are
 aliases. Declared Flask, Quart, and FastAPI route parameters remain request
 boundaries. Explicit calls such as ``input()`` and request accessors remain
 sources independently of this option. The low-level IFDS Python API preserves

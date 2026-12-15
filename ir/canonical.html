@@ -148,9 +148,11 @@ optional SSA version, and <code class="docutils literal notranslate"><span class
 imports, exceptions, and path-sensitivity guards (<code class="docutils literal notranslate"><span class="pre">GuardNarrow</span></code>) map to
 uniform instruction nodes.</p></li>
 <li><p><strong>Lazy Per-Function Lowering</strong>: <code class="docutils literal notranslate"><span class="pre">pyflow.frontend.canonical</span></code> exposes
-<code class="docutils literal notranslate"><span class="pre">CanonicalLoweringSession</span></code> and <code class="docutils literal notranslate"><span class="pre">lower_function_to_graph</span></code> so whole-module
-analyses lower scopes on demand (with either <code class="docutils literal notranslate"><span class="pre">flow_sensitive_ssa=True</span></code> for
-pointer analysis or <code class="docutils literal notranslate"><span class="pre">flow_sensitive_ssa=False</span></code> for block-level dataflow).</p></li>
+<code class="docutils literal notranslate"><span class="pre">prepare_module_lowering</span></code>, <code class="docutils literal notranslate"><span class="pre">CanonicalLoweringSession</span></code>,
+<code class="docutils literal notranslate"><span class="pre">lower_function_to_graph</span></code>, and <code class="docutils literal notranslate"><span class="pre">lower_code_string_to_graph</span></code> so whole-module
+and dynamic analyses lower scopes on demand (with either
+<code class="docutils literal notranslate"><span class="pre">flow_sensitive_ssa=True</span></code> for pointer/call-graph analysis or
+<code class="docutils literal notranslate"><span class="pre">flow_sensitive_ssa=False</span></code> for block-level dataflow).</p></li>
 </ul>
 </section>
 <section id="consumers">
@@ -159,7 +161,7 @@ pointer analysis or <code class="docutils literal notranslate"><span class="pre"
 <li><p><strong>k-CFA Pointer Analysis</strong> (<code class="docutils literal notranslate"><span class="pre">pyflow.analysis.alias.kcfa</span></code>)</p></li>
 <li><p><strong>Constraint Call Graph</strong> (<code class="docutils literal notranslate"><span class="pre">pyflow.analysis.callgraph.constraint_based</span></code>)</p></li>
 <li><p><strong>Capability Checker</strong> (<code class="docutils literal notranslate"><span class="pre">pyflow.checker.capability</span></code>)</p></li>
-<li><p><strong>AST-Dataflow Taint Checker</strong> (<code class="docutils literal notranslate"><span class="pre">pyflow.checker.ast_dataflow</span></code>)</p></li>
+<li><p><strong>Legacy-Dataflow Taint Checker</strong> (<code class="docutils literal notranslate"><span class="pre">pyflow.checker.legacy_dataflow</span></code>)</p></li>
 </ul>
 </section>
 <section id="see-also">

@@ -95,7 +95,7 @@
 </li>
 <li class="toctree-l1"><a class="reference internal" href="#analysis-framework">Analysis Framework</a><ul>
 <li class="toctree-l2"><a class="reference internal" href="#pattern-based-checker-infrastructure">Pattern-Based Checker Infrastructure</a></li>
-<li class="toctree-l2"><a class="reference internal" href="#ast-dataflow-checker-infrastructure">AST Dataflow Checker Infrastructure</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#legacy-dataflow-checker-infrastructure">Legacy Dataflow Checker Infrastructure</a></li>
 <li class="toctree-l2"><a class="reference internal" href="#output-formatters">Output Formatters</a></li>
 <li class="toctree-l2"><a class="reference internal" href="#llm-integration">LLM Integration</a></li>
 <li class="toctree-l2"><a class="reference internal" href="#local-supply-chain-analysis">Local Supply-Chain Analysis</a><ul>
@@ -156,10 +156,10 @@
 simple pattern matching to identify common security vulnerabilities.
 Fast and suitable for quick scans.</p>
 </dd>
-<dt><strong>AST dataflow checker</strong> (<code class="docutils literal notranslate"><span class="pre">pyflow.checker.ast_dataflow</span></code>)</dt><dd><p>A CFG-backed abstract interpreter with typed taint kinds, shape-sensitive
-heap access paths, strong/weak updates, outcome-sensitive relational
-summaries, explicit uncertainty diagnostics, and bounded source-to-sink
-witnesses. More thorough but slower than pattern matching.</p>
+<dt><strong>Legacy dataflow checker</strong> (<code class="docutils literal notranslate"><span class="pre">pyflow.checker.legacy_dataflow</span></code>)</dt><dd><p>A canonical-IR CFG-backed abstract interpreter with typed taint kinds,
+shape-sensitive heap access paths, strong/weak updates, outcome-sensitive
+relational summaries, explicit uncertainty diagnostics, and bounded
+source-to-sink witnesses. More thorough but slower than pattern matching.</p>
 </dd>
 <dt><strong>IFDS checker</strong> (<code class="docutils literal notranslate"><span class="pre">pyflow.checker.ifds</span></code>)</dt><dd><p>Interprocedural security checking using the general IFDS solver, including
 taint and class-pollution analysis.</p>
@@ -179,7 +179,7 @@ observation or denial of classified events.</p>
 </dl>
 <section id="package-layout">
 <h2>Package Layout<a class="headerlink" href="#package-layout" title="Link to this heading"></a></h2>
-<p><code class="docutils literal notranslate"><span class="pre">ast_rules/</span></code> and <code class="docutils literal notranslate"><span class="pre">ast_dataflow/</span></code> keep their execution frameworks and
+<p><code class="docutils literal notranslate"><span class="pre">ast_rules/</span></code> and <code class="docutils literal notranslate"><span class="pre">legacy_dataflow/</span></code> keep their execution frameworks and
 detection rules together. <code class="docutils literal notranslate"><span class="pre">ifds/</span></code> contains the complete IFDS taint analysis,
 file-analysis entry point, reporting adapter, shadow scanning, and class
 pollution checking. <code class="docutils literal notranslate"><span class="pre">cpg/</span></code> contains the complete CPG taint analysis, rule
@@ -344,16 +344,15 @@ subsystems directly and import shared types from <code class="docutils literal n
 - AST pattern matching rules for various vulnerability types
 - Configurable blacklists and pattern definitions</p>
 </section>
-<section id="ast-dataflow-checker-infrastructure">
-<h2>AST Dataflow Checker Infrastructure<a class="headerlink" href="#ast-dataflow-checker-infrastructure" title="Link to this heading"></a></h2>
-<p><strong>ast_dataflow/core/runner.py</strong>: AST dataflow checker orchestration
-- Runs the full PyFlow analysis pipeline
-- Runs its standalone AST dataflow engine without IPA/CPA/lifetime preparation
+<section id="legacy-dataflow-checker-infrastructure">
+<h2>Legacy Dataflow Checker Infrastructure<a class="headerlink" href="#legacy-dataflow-checker-infrastructure" title="Link to this heading"></a></h2>
+<p><strong>legacy_dataflow/core/runner.py</strong>: Legacy dataflow checker orchestration
+- Runs standalone canonical-IR lowering and fixed-point analysis without IPA/CPA/lifetime preparation
 - Feeds analysis results to detectors</p>
-<p><strong>ast_dataflow/detectors/</strong>: AST dataflow detectors
+<p><strong>legacy_dataflow/detectors/</strong>: Legacy dataflow detectors
 - <strong>taint.py</strong>: Public taint detector API
-- <strong>_taint_detector.py</strong> and supporting <code class="docutils literal notranslate"><span class="pre">_taint_*</span></code> modules: Taint propagation implementation
-- Uses dataflow facts and function summaries rather than AST patterns</p>
+- <strong>_taint_detector.py</strong>: Fixed-point interprocedural taint analysis over canonical IR graphs
+- Uses canonical SSA dataflow semantics and summaries rather than AST visitors</p>
 </section>
 <section id="output-formatters">
 <h2>Output Formatters<a class="headerlink" href="#output-formatters" title="Link to this heading"></a></h2>
@@ -830,13 +829,13 @@ remain subject to license checks, and root SPDX declarations survive lock merges
 </section>
 <section id="taint-engine-coverage-and-input-policy">
 <h2>Taint engine coverage and input policy<a class="headerlink" href="#taint-engine-coverage-and-input-policy" title="Link to this heading"></a></h2>
-<p><code class="docutils literal notranslate"><span class="pre">ast-dataflow</span></code> keeps file identity in summaries when function or class names
+<p><code class="docutils literal notranslate"><span class="pre">legacy-dataflow</span></code> keeps file identity in summaries when function or class names
 collide, resolves local and imported calls against those definitions, and scans
 executable module statements, including <code class="docutils literal notranslate"><span class="pre">__main__</span></code> guards. Receiver-preserving
 string operations retain taint when called directly on a source expression.</p>
 <p>The security CLI disables generic library parameter sources for both
-<code class="docutils literal notranslate"><span class="pre">ast-dataflow</span></code> and <code class="docutils literal notranslate"><span class="pre">ifds</span></code>. Use repeatable <code class="docutils literal notranslate"><span class="pre">--entry-source-kind</span> <span class="pre">user_input</span></code>
-to enable them; <code class="docutils literal notranslate"><span class="pre">--ast-entry-source-kind</span></code> and <code class="docutils literal notranslate"><span class="pre">--ifds-entry-source-kind</span></code> are
+<code class="docutils literal notranslate"><span class="pre">legacy-dataflow</span></code> and <code class="docutils literal notranslate"><span class="pre">ifds</span></code>. Use repeatable <code class="docutils literal notranslate"><span class="pre">--entry-source-kind</span> <span class="pre">user_input</span></code>
+to enable them; <code class="docutils literal notranslate"><span class="pre">--legacy-entry-source-kind</span></code> and <code class="docutils literal notranslate"><span class="pre">--ifds-entry-source-kind</span></code> are
 aliases. Declared Flask, Quart, and FastAPI route parameters remain request
 boundaries. Explicit calls such as <code class="docutils literal notranslate"><span class="pre">input()</span></code> and request accessors remain
 sources independently of this option. The low-level IFDS Python API preserves

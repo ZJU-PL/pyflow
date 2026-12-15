@@ -164,8 +164,8 @@ closure/<code class="docutils literal notranslate"><span class="pre">global</spa
 <li><p><strong>Compositional SCC Module Summaries</strong>: Analyzes non-entry strongly
 connected components in the static import graph in isolated per-SCC
 fixpoints (bounded by <code class="docutils literal notranslate"><span class="pre">summary_max_iterations</span></code>) with O(1) closed-function
-fast paths for pure helpers (<code class="docutils literal notranslate"><span class="pre">modular_summaries</span></code>) and AST-driven lazy
-builtin initialization (<code class="docutils literal notranslate"><span class="pre">lazy_builtins</span></code>)</p></li>
+fast paths for pure helpers (<code class="docutils literal notranslate"><span class="pre">modular_summaries</span></code>) and canonical lexical-metadata
+lazy builtin initialization (<code class="docutils literal notranslate"><span class="pre">lazy_builtins</span></code>) over <code class="xref py py-class docutils literal notranslate"><span class="pre">IRScopeGraph</span></code></p></li>
 <li><p><strong>Points-To Queries</strong>: Answer what objects a variable or expression may
 reference</p></li>
 <li><p><strong>Read-Only Result Facade</strong>: Fixed-point field queries never allocate heap

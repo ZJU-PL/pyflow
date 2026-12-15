@@ -24,8 +24,8 @@ Key Features
 - **Compositional SCC Module Summaries**: Analyzes non-entry strongly
   connected components in the static import graph in isolated per-SCC
   fixpoints (bounded by ``summary_max_iterations``) with O(1) closed-function
-  fast paths for pure helpers (``modular_summaries``) and AST-driven lazy
-  builtin initialization (``lazy_builtins``)
+  fast paths for pure helpers (``modular_summaries``) and canonical lexical-metadata
+  lazy builtin initialization (``lazy_builtins``) over :class:`~pyflow.ir.canonical.IRScopeGraph`
 - **Points-To Queries**: Answer what objects a variable or expression may
   reference
 - **Read-Only Result Facade**: Fixed-point field queries never allocate heap

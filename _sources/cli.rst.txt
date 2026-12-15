@@ -195,14 +195,14 @@ Run security analysis on Python code using one of the available engines.
   pyflow security input.py
   pyflow security package/ --recursive
   pyflow security src/ -v --exclude tests/
-  pyflow security input.py --engine ast-dataflow
+  pyflow security input.py --engine legacy-dataflow
   pyflow security input.py --engine ifds --sources input --sinks eval
   pyflow security project/ --engine ifds --entry app.py --sources input --sinks eval
   pyflow security input.py --engine cpg --framework flask
 
 Options:
 
-- ``--engine``: Analysis engine (``ast-scanner``, ``ast-dataflow``, ``ifds``, or ``cpg``)
+- ``--engine``: Analysis engine (``ast-scanner``, ``legacy-dataflow``, ``ifds``, or ``cpg``)
 - ``--config``: JSON config file for IFDS parameters; defaults to ``pyflow.json`` in the target directory (or the parent of a file target)
 - ``--sources`` / ``--sinks`` / ``--sanitizers``: Function names for taint-style dataflow checks
 - ``--entry``: Entry file relative to the project root for IFDS; repeat to select multiple files. All discovered entries are analyzed when omitted
@@ -222,9 +222,9 @@ Options:
   time budget and exhaustion is reported as ``partial``
 - ``--cpg-context-depth``: Maximum CPG call-string depth (default: 3)
 - ``--cpg-total-max-seconds``: Total budget across CPG targets, including construction (default: 60 seconds); remaining targets are skipped with a partial-analysis diagnostic when exhausted
-- ``--ast-max-seconds``: Total AST-dataflow budget including source preparation (default: 30 seconds)
+- ``--legacy-max-seconds``: Total legacy-dataflow budget including source preparation (default: 30 seconds)
 - ``--ifds-total-max-seconds``: Total IFDS budget across entries and source preparation (default: 60 seconds); findings from completed entries are retained when interrupted
-- ``--framework``: Framework rule packs for taint sources/sinks/sanitizers (shared by the ``ast-dataflow``, ``cpg``, and ``ifds`` engines)
+- ``--framework``: Framework rule packs for taint sources/sinks/sanitizers (shared by the ``legacy-dataflow``, ``cpg``, and ``ifds`` engines)
 - ``--format``: Output format: ``text``, ``screen``, ``markdown``, ``html``, ``json``, ``sarif``, ``custom``, ``csv``, ``xml``, or ``yaml``. The shared report renderer supports every listed format for all four engines; YAML additionally requires PyYAML.
 - ``--custom-template``: Template string for ``--format custom`` (for example ``'{abspath}:{line}: {test_id} [{severity}] {msg}'``)
 - ``--output``: Output file path
@@ -240,8 +240,8 @@ Options:
 - ``--no-deduplicate``: Show every overlapping AST rule individually
 - ``--baseline``: Previous JSON report; suppress matching rule/file/line findings
 - ``--fail-on`` / ``--fail-on-severity``: Return 1 when a reported finding reaches the selected severity, after report filtering
-- ``--ast-unknown-call-policy {preserve,havoc}``: Preserve real input kinds by default, disclosing unknown effects as partial coverage, or introduce all possible kinds conservatively
-- ``--entry-source-kind`` (aliases ``--ast-entry-source-kind``, ``--ifds-entry-source-kind``): Source kinds for AST-dataflow/IFDS library entry parameters (repeatable; disabled by default). Declared HTTP handlers remain input boundaries. Constant-only callers and unused library helpers are not implicit parameter sources.
+- ``--legacy-unknown-call-policy {preserve,havoc}``: Preserve real input kinds by default, disclosing unknown effects as partial coverage, or introduce all possible kinds conservatively
+- ``--entry-source-kind`` (aliases ``--legacy-entry-source-kind``, ``--ifds-entry-source-kind``): Source kinds for legacy-dataflow/IFDS library entry parameters (repeatable; disabled by default). Declared HTTP handlers remain input boundaries. Constant-only callers and unused library helpers are not implicit parameter sources.
 
 IFDS taint rule packs may model library calls that preserve or transform taint
 without declaring them as sources or sinks. Propagation ports support

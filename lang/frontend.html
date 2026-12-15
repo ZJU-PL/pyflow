@@ -165,9 +165,22 @@ type stubs.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">pyflow.frontend.runtime</span></code> manages object representations and intrinsic models.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">pyflow.frontend.interface_builder</span></code> discovers analysis entry points from paths.</p></li>
 </ul>
-<p>New code should import supported classes from <code class="docutils literal notranslate"><span class="pre">pyflow.frontend</span></code>. Historical
-The package does not retain forwarding modules for its previous flat layout;
-imports should use the canonical locations shown below.</p>
+<p>New code should import supported classes from <code class="docutils literal notranslate"><span class="pre">pyflow.frontend</span></code>. The package
+does not retain forwarding modules for its previous flat layout; imports
+should use the canonical locations shown below.</p>
+<section id="canonical-ssa-frontend">
+<h3>Canonical SSA Frontend<a class="headerlink" href="#canonical-ssa-frontend" title="Link to this heading"></a></h3>
+<p><code class="docutils literal notranslate"><span class="pre">pyflow.frontend.canonical</span></code> lowers Python source modules lazily into AST-free
+<code class="xref py py-class docutils literal notranslate"><span class="pre">IRScopeGraph</span></code> graphs for k-CFA pointer analysis,
+constraint call graphs, capability checks, and AST-dataflow taint analysis.</p>
+<p><strong>Usage:</strong></p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">pyflow.frontend.canonical</span><span class="w"> </span><span class="kn">import</span> <span class="n">lower_module_to_ir</span>
+
+<span class="n">ir_module</span> <span class="o">=</span> <span class="n">lower_module_to_ir</span><span class="p">(</span><span class="s2">"def f(x): return x + 1"</span><span class="p">,</span> <span class="n">module_name</span><span class="o">=</span><span class="s2">"mod"</span><span class="p">)</span>
+<span class="n">entry</span> <span class="o">=</span> <span class="n">ir_module</span><span class="o">.</span><span class="n">module_graph</span>
+</pre></div>
+</div>
+</section>
 </section>
 <section id="key-components">
 <h2>Key Components<a class="headerlink" href="#key-components" title="Link to this heading"></a></h2>
@@ -337,6 +350,7 @@ such as arithmetic, comparison, attribute access, and function calls.</p>
 <section id="see-also">
 <h2>See Also<a class="headerlink" href="#see-also" title="Link to this heading"></a></h2>
 <ul class="simple">
+<li><p><a class="reference internal" href="../ir/canonical.html"><span class="doc">Canonical SSA IR</span></a> - Canonical AST-free SSA IR</p></li>
 <li><p><a class="reference internal" href="ast.html"><span class="doc">AST for Python</span></a> - PyFlow AST node definitions</p></li>
 <li><p><a class="reference internal" href="index.html"><span class="doc">Language Module</span></a> - Language module overview</p></li>
 <li><p><a class="reference internal" href="../analysis/index.html"><span class="doc">Analysis Modules</span></a> - Analysis modules</p></li>

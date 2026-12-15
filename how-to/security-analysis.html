@@ -63,7 +63,7 @@
 <li class="toctree-l4"><a class="reference internal" href="#basic-security-scan">Basic security scan</a></li>
 <li class="toctree-l4"><a class="reference internal" href="#full-security-analysis">Full security analysis</a></li>
 <li class="toctree-l4"><a class="reference internal" href="#specific-security-engines">Specific security engines</a></li>
-<li class="toctree-l4"><a class="reference internal" href="#ast-dataflow-completion-status">AST dataflow completion status</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#legacy-dataflow-completion-status">Legacy dataflow completion status</a></li>
 <li class="toctree-l4"><a class="reference internal" href="#machine-readable-execution-contract">Machine-readable execution contract</a></li>
 </ul>
 </li>
@@ -198,7 +198,7 @@ vulnerabilities in your Python code.</p>
 </section>
 <section id="full-security-analysis">
 <h3>Full security analysis<a class="headerlink" href="#full-security-analysis" title="Link to this heading"></a></h3>
-<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>pyflow<span class="w"> </span>security<span class="w"> </span>input.py<span class="w"> </span>--engine<span class="w"> </span>ast-dataflow
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>pyflow<span class="w"> </span>security<span class="w"> </span>input.py<span class="w"> </span>--engine<span class="w"> </span>legacy-dataflow
 </pre></div>
 </div>
 </section>
@@ -206,17 +206,17 @@ vulnerabilities in your Python code.</p>
 <h3>Specific security engines<a class="headerlink" href="#specific-security-engines" title="Link to this heading"></a></h3>
 <p>Run with a specific analysis engine:</p>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>pyflow<span class="w"> </span>security<span class="w"> </span>input.py<span class="w"> </span>--engine<span class="w"> </span>ast-scanner
-pyflow<span class="w"> </span>security<span class="w"> </span>input.py<span class="w"> </span>--engine<span class="w"> </span>ast-dataflow
+pyflow<span class="w"> </span>security<span class="w"> </span>input.py<span class="w"> </span>--engine<span class="w"> </span>legacy-dataflow
 pyflow<span class="w"> </span>security<span class="w"> </span>input.py<span class="w"> </span>--engine<span class="w"> </span>ifds<span class="w"> </span>--sources<span class="w"> </span>input<span class="w"> </span>--sinks<span class="w"> </span><span class="nb">eval</span>
 pyflow<span class="w"> </span>security<span class="w"> </span>input.py<span class="w"> </span>--engine<span class="w"> </span>cpg<span class="w"> </span>--framework<span class="w"> </span>flask
 </pre></div>
 </div>
 </section>
-<section id="ast-dataflow-completion-status">
-<h3>AST dataflow completion status<a class="headerlink" href="#ast-dataflow-completion-status" title="Link to this heading"></a></h3>
+<section id="legacy-dataflow-completion-status">
+<h3>Legacy dataflow completion status<a class="headerlink" href="#legacy-dataflow-completion-status" title="Link to this heading"></a></h3>
 <p>Library function parameters are not automatically treated as untrusted inputs
-by the <code class="docutils literal notranslate"><span class="pre">ast-dataflow</span></code> CLI. To analyze an externally exposed API whose parameters
-are untrusted, explicitly pass <code class="docutils literal notranslate"><span class="pre">--ast-entry-source-kind</span> <span class="pre">user_input</span></code> (repeat the
+by the <code class="docutils literal notranslate"><span class="pre">legacy-dataflow</span></code> CLI. To analyze an externally exposed API whose parameters
+are untrusted, explicitly pass <code class="docutils literal notranslate"><span class="pre">--legacy-entry-source-kind</span> <span class="pre">user_input</span></code> (repeat the
 option for additional kinds). Modeled sources such as <code class="docutils literal notranslate"><span class="pre">input()</span></code> and framework
 request APIs continue to introduce taint independently. Use <code class="docutils literal notranslate"><span class="pre">--framework</span></code> with
 no names to detect rule packs from imports, including the SQL pack for SQLite.</p>
@@ -224,7 +224,7 @@ no names to detect rule packs from imports, including the SQL pack for SQLite.</
 <code class="docutils literal notranslate"><span class="pre">user_input</span></code> sources: the decorator must refer to an application/router created
 through a known imported framework constructor. Ordinary undecorated helpers
 are not inferred to be HTTP entry points.</p>
-<p>AST-dataflow and CPG resolve SQLite connection and cursor methods through known
+<p><code class="docutils literal notranslate"><span class="pre">legacy-dataflow</span></code> and <code class="docutils literal notranslate"><span class="pre">cpg</span></code> resolve SQLite connection and cursor methods through known
 factory returns, including <code class="docutils literal notranslate"><span class="pre">sqlite3.connect(...).cursor().execute(query)</span></code>.
 Unqualified method names such as <code class="docutils literal notranslate"><span class="pre">__init__</span></code> and <code class="docutils literal notranslate"><span class="pre">items</span></code> do not establish a
 library identity; import aliases and qualified receiver names are required.</p>
@@ -242,7 +242,7 @@ enough to match a qualified source model just because its method name agrees.</p
 analysis roots, so a library does not need a <code class="docutils literal notranslate"><span class="pre">main.py</span></code> or console entry.
 Without <code class="docutils literal notranslate"><span class="pre">-r</span></code>, normal application-entry discovery still applies.</p>
 <p>CPG marks unmodeled external call effects as <code class="docutils literal notranslate"><span class="pre">partial</span></code>. Text output displays
-completion status even when AST-dataflow finds no issues. For CI, use
+completion status even when <code class="docutils literal notranslate"><span class="pre">legacy-dataflow</span></code> finds no issues. For CI, use
 <code class="docutils literal notranslate"><span class="pre">--require-complete</span></code> to return exit code 3 on partial/cancelled reports;
 <code class="docutils literal notranslate"><span class="pre">--exit-code-policy</span> <span class="pre">report</span></code> otherwise retains its existing zero-exit behavior.
 An empty finding list with <code class="docutils literal notranslate"><span class="pre">status:</span> <span class="pre">partial</span></code> is not a clean result.</p>
@@ -252,7 +252,7 @@ B608. Unsafe YAML loading is medium severity and weak security hashes are high
 severity; <code class="docutils literal notranslate"><span class="pre">usedforsecurity=False</span></code> is respected by the hashlib checks. These
 align the specific rules with Bandit’s published contracts, while PyFlow’s full
 rule set is not a drop-in Bandit compatibility layer.</p>
-<p>JSON and SARIF output from <code class="docutils literal notranslate"><span class="pre">ast-dataflow</span></code> includes <code class="docutils literal notranslate"><span class="pre">status</span></code>, diagnostics,
+<p>JSON and SARIF output from <code class="docutils literal notranslate"><span class="pre">legacy-dataflow</span></code> includes <code class="docutils literal notranslate"><span class="pre">status</span></code>, diagnostics,
 precision reasons, and a bounded source-to-sink <code class="docutils literal notranslate"><span class="pre">trace</span></code> for each finding.
 <code class="docutils literal notranslate"><span class="pre">complete</span></code> means the fixed points converged without assumed or unsupported
 behavior. <code class="docutils literal notranslate"><span class="pre">partial</span></code> means findings remain useful, but one or more dynamic
