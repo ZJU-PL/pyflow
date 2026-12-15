@@ -151,12 +151,36 @@ a program, answering questions like “what objects can this variable point to?�
 <ul class="simple">
 <li><p><strong>k-CFA Algorithm</strong>: Configurable context sensitivity via the <em>k</em> parameter</p></li>
 <li><p><strong>Constraint-Based</strong>: Uses set constraints to model pointer relationships</p></li>
+<li><p><strong>Starred Arguments</strong>: Calls with multiple <code class="docutils literal notranslate"><span class="pre">*iterable</span></code> arguments track
+possible positional shifts. Variable lengths can introduce extra aliases
+in later parameters and <code class="docutils literal notranslate"><span class="pre">*args</span></code>, including possible keyword and default
+bindings for parameters left open by shorter expansions.
+Builtin summaries expand known tuple arguments and track alternative
+arities for operations such as <code class="docutils literal notranslate"><span class="pre">getattr</span></code>, <code class="docutils literal notranslate"><span class="pre">next</span></code> and <code class="docutils literal notranslate"><span class="pre">dict.get</span></code>.</p></li>
+<li><p><strong>Generated Constructors</strong>: Dataclasses and named tuples track unpacked
+arguments, including dataclass <code class="docutils literal notranslate"><span class="pre">InitVar</span></code> values passed to <code class="docutils literal notranslate"><span class="pre">__post_init__</span></code>.
+The <code class="docutils literal notranslate"><span class="pre">dataclasses.replace</span></code> model invokes the constructor on the new object.
+Named tuples expose their field names and defaults. The class form of
+<code class="docutils literal notranslate"><span class="pre">typing.NamedTuple</span></code> tracks individual fields through <code class="docutils literal notranslate"><span class="pre">_asdict()</span></code> and
+<code class="docutils literal notranslate"><span class="pre">_replace()</span></code>; the functional form accepts name/type pairs.</p></li>
 <li><p><strong>Monotone Semantics</strong>: Static constraints, semantic dependencies, and
 pointer-flow deltas converge to a schedule-independent may-analysis result</p></li>
+<li><p><strong>Native Effects</strong>: Argument selectors operate on unpacked values. A
+wildcard field write can reach later named reads. Fresh container effects
+support container operations, and unsupported effects cannot establish
+that a native call is fully modeled.</p></li>
 <li><p><strong>Unified Type Model</strong>: <code class="docutils literal notranslate"><span class="pre">TypeUniverse</span></code> applies MRO, metaclass, subtype,
 and raw-member operations uniformly to user and builtin type references</p></li>
+<li><p><strong>Runtime Types</strong>: <code class="docutils literal notranslate"><span class="pre">type(value)</span></code> and builtin <code class="docutils literal notranslate"><span class="pre">value.__class__</span></code> reads
+use the same abstract identities as builtin constructor names. Type
+guards account for class reassignment and proxy <code class="docutils literal notranslate"><span class="pre">__class__</span></code> properties.</p></li>
 <li><p><strong>Explicit Class State</strong>: Class construction exposes one of <code class="docutils literal notranslate"><span class="pre">Pending</span></code>,
 <code class="docutils literal notranslate"><span class="pre">Feasible</span></code>, <code class="docutils literal notranslate"><span class="pre">Invalid</span></code>, or <code class="docutils literal notranslate"><span class="pre">Unknown</span></code> to call resolution</p></li>
+<li><p><strong>Computed Attributes</strong>: Dynamic lookups include class and inherited
+attributes, bound methods and properties. Writes with an unknown name
+can reach declared slots and reads on subclasses.
+Direct calls to the builtin attribute accessors retain descriptor
+behavior without recursively re-entering instance interceptors.</p></li>
 <li><p><strong>Flow-Sensitive SSA Strong Updates</strong>: Exception-aware Braun SSA over
 local variables and non-escaped module globals kills dead overwrites before
 branch/loop joins while keeping loops, <code class="docutils literal notranslate"><span class="pre">try</span></code>/<code class="docutils literal notranslate"><span class="pre">except</span></code>/<code class="docutils literal notranslate"><span class="pre">finally</span></code>, and
@@ -166,8 +190,69 @@ connected components in the static import graph in isolated per-SCC
 fixpoints (bounded by <code class="docutils literal notranslate"><span class="pre">summary_max_iterations</span></code>) with O(1) closed-function
 fast paths for pure helpers (<code class="docutils literal notranslate"><span class="pre">modular_summaries</span></code>) and canonical lexical-metadata
 lazy builtin initialization (<code class="docutils literal notranslate"><span class="pre">lazy_builtins</span></code>) over <code class="xref py py-class docutils literal notranslate"><span class="pre">IRScopeGraph</span></code></p></li>
+<li><p><strong>Cross-module Updates</strong>: Imported summaries reconnect dynamic attribute
+reads and class bindings to writes from other modules. Empty call targets
+are rechecked after those writes. A truncated dependency can leave reads
+of shared imports incomplete even when the entry solver reaches a fixed point.</p></li>
+<li><p><strong>Module Namespaces</strong>: <code class="docutils literal notranslate"><span class="pre">globals()</span></code>, module-level <code class="docutils literal notranslate"><span class="pre">locals()</span></code>,
+<code class="docutils literal notranslate"><span class="pre">vars(module)</span></code> and <code class="docutils literal notranslate"><span class="pre">module.__dict__</span></code> share a live mapping. Dynamic
+writes may reach both attribute reads and bare global loads.</p></li>
 <li><p><strong>Points-To Queries</strong>: Answer what objects a variable or expression may
-reference</p></li>
+reference. An incomplete callee or awaitable also makes its result
+incomplete, even when a known alternative supplies some return values.
+Builtin summaries propagate input uncertainty to their results. Deferred
+fallback batches count toward the solver budget, and a fixed point requires
+all such batches to finish.</p></li>
+<li><p><strong>File Objects</strong>: Builtin <code class="docutils literal notranslate"><span class="pre">open</span></code> models path conversion and custom opener
+callbacks. Reading or iterating a file yields text or bytes according to
+literal mode flags; computed modes conservatively allow both.</p></li>
+<li><p><strong>Binary Buffers</strong>: <code class="docutils literal notranslate"><span class="pre">bytes</span></code> conversions preserve possible aliases returned
+by <code class="docutils literal notranslate"><span class="pre">__bytes__</span></code>. Bytearray slices copy elements, while memoryview slices
+keep the original buffer and share element writes across views.</p></li>
+<li><p><strong>Dictionary Views</strong>: The <code class="docutils literal notranslate"><span class="pre">.mapping</span></code> proxy on keys, items and values
+sees later dictionary writes. Proxy reads may include other keys’ values.
+<code class="docutils literal notranslate"><span class="pre">ChainMap.new_child</span></code> includes supplied keyword arguments.</p></li>
+<li><p><strong>Escaping Methods and Imports</strong>: Bound builtin callbacks retain their
+receivers across scopes. Star imports include string names that flow
+into <code class="docutils literal notranslate"><span class="pre">__all__</span></code>, including private names. Named imports from builtin
+modules such as <code class="docutils literal notranslate"><span class="pre">itertools</span></code> use the bundled function models.</p></li>
+<li><p><strong>Iterators</strong>: Explicit <code class="docutils literal notranslate"><span class="pre">__next__()</span></code> calls on builtin iterators read
+the same elements as <code class="docutils literal notranslate"><span class="pre">next()</span></code>. Bound iterator methods can also supply
+dataclass defaults.</p></li>
+<li><p><strong>Context Managers</strong>: Context decorators retain wrapped return values.
+Both exit stack variants track registered callbacks across <code class="docutils literal notranslate"><span class="pre">pop_all()</span></code>,
+and <code class="docutils literal notranslate"><span class="pre">aclosing</span></code> invokes the asynchronous cleanup method.</p></li>
+<li><p><strong>User Interface Callbacks</strong>: Gradio component values can reach event
+handlers and their outputs. Streamlit models widget selections, callback
+arguments and shared session state. These are possible flows, independent
+of event order or whether a user interacts with a widget.</p></li>
+<li><p><strong>Datetime</strong>: Arithmetic with timedeltas and conversions such as <code class="docutils literal notranslate"><span class="pre">combine</span></code>
+and <code class="docutils literal notranslate"><span class="pre">timetz</span></code> retain timezone objects without evaluating calendar values.</p></li>
+<li><p><strong>JSON and Regular Expressions</strong>: Decoder hooks can supply top-level or
+nested JSON values, and encoder callbacks can see nested objects. The JSON
+model merges possible elements across nesting depths. Regex matches track
+indexed captures and defaults for unmatched groups.</p></li>
+<li><p><strong>Formatting</strong>: Single-field formatting can preserve a string subclass
+returned by user code. Explicit print streams receive <code class="docutils literal notranslate"><span class="pre">write</span></code> calls and
+possible <code class="docutils literal notranslate"><span class="pre">flush</span></code> calls.</p></li>
+<li><p><strong>Logging</strong>: Log records carry <code class="docutils literal notranslate"><span class="pre">extra</span></code> values through adapters, filters,
+handlers and formatters. The model includes custom record factories,
+stream writes and flushes, and handlers registered on the root logger
+via <code class="docutils literal notranslate"><span class="pre">basicConfig</span></code>.</p></li>
+<li><p><strong>Pydantic</strong>: Model copies track updated values separately from the source
+model. Field factories run at construction, even for unread fields.
+Single-argument factories receive a view of the model’s field data.
+This can include later fields; the model does not enforce validation order.
+Updates and exports may retain extra values.</p></li>
+<li><p><strong>Async Results</strong>: With <code class="docutils literal notranslate"><span class="pre">asyncio.gather(...,</span> <span class="pre">return_exceptions=True)</span></code>,
+exceptions raised by child coroutines can flow to the awaited result list.
+A dynamic flag or <code class="docutils literal notranslate"><span class="pre">**kwargs</span></code> can also enable this flow.
+The bundled <code class="docutils literal notranslate"><span class="pre">asyncio.create_task</span></code> model keeps a task distinct from its
+coroutine and forwards results and exceptions through both <code class="docutils literal notranslate"><span class="pre">await</span> <span class="pre">task</span></code>
+and <code class="docutils literal notranslate"><span class="pre">task.result()</span></code>. Tasks may appear in either set returned by
+<code class="docutils literal notranslate"><span class="pre">asyncio.wait</span></code> when a timeout or early completion is possible.
+The model also tracks <code class="docutils literal notranslate"><span class="pre">task.exception()</span></code> and the possible task or
+existing future returned by <code class="docutils literal notranslate"><span class="pre">asyncio.ensure_future()</span></code>.</p></li>
 <li><p><strong>Read-Only Result Facade</strong>: Fixed-point field queries never allocate heap
 cells or otherwise mutate analysis state</p></li>
 <li><p><strong>Self-Contained</strong>: Operates independently of other pyflow analysis modules</p></li>

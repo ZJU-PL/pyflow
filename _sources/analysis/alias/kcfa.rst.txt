@@ -11,12 +11,36 @@ Key Features
 
 - **k-CFA Algorithm**: Configurable context sensitivity via the *k* parameter
 - **Constraint-Based**: Uses set constraints to model pointer relationships
+- **Starred Arguments**: Calls with multiple ``*iterable`` arguments track
+  possible positional shifts. Variable lengths can introduce extra aliases
+  in later parameters and ``*args``, including possible keyword and default
+  bindings for parameters left open by shorter expansions.
+  Builtin summaries expand known tuple arguments and track alternative
+  arities for operations such as ``getattr``, ``next`` and ``dict.get``.
+- **Generated Constructors**: Dataclasses and named tuples track unpacked
+  arguments, including dataclass ``InitVar`` values passed to ``__post_init__``.
+  The ``dataclasses.replace`` model invokes the constructor on the new object.
+  Named tuples expose their field names and defaults. The class form of
+  ``typing.NamedTuple`` tracks individual fields through ``_asdict()`` and
+  ``_replace()``; the functional form accepts name/type pairs.
 - **Monotone Semantics**: Static constraints, semantic dependencies, and
   pointer-flow deltas converge to a schedule-independent may-analysis result
+- **Native Effects**: Argument selectors operate on unpacked values. A
+  wildcard field write can reach later named reads. Fresh container effects
+  support container operations, and unsupported effects cannot establish
+  that a native call is fully modeled.
 - **Unified Type Model**: ``TypeUniverse`` applies MRO, metaclass, subtype,
   and raw-member operations uniformly to user and builtin type references
+- **Runtime Types**: ``type(value)`` and builtin ``value.__class__`` reads
+  use the same abstract identities as builtin constructor names. Type
+  guards account for class reassignment and proxy ``__class__`` properties.
 - **Explicit Class State**: Class construction exposes one of ``Pending``,
   ``Feasible``, ``Invalid``, or ``Unknown`` to call resolution
+- **Computed Attributes**: Dynamic lookups include class and inherited
+  attributes, bound methods and properties. Writes with an unknown name
+  can reach declared slots and reads on subclasses.
+  Direct calls to the builtin attribute accessors retain descriptor
+  behavior without recursively re-entering instance interceptors.
 - **Flow-Sensitive SSA Strong Updates**: Exception-aware Braun SSA over
   local variables and non-escaped module globals kills dead overwrites before
   branch/loop joins while keeping loops, ``try``/``except``/``finally``, and
@@ -26,8 +50,69 @@ Key Features
   fixpoints (bounded by ``summary_max_iterations``) with O(1) closed-function
   fast paths for pure helpers (``modular_summaries``) and canonical lexical-metadata
   lazy builtin initialization (``lazy_builtins``) over :class:`~pyflow.ir.canonical.IRScopeGraph`
+- **Cross-module Updates**: Imported summaries reconnect dynamic attribute
+  reads and class bindings to writes from other modules. Empty call targets
+  are rechecked after those writes. A truncated dependency can leave reads
+  of shared imports incomplete even when the entry solver reaches a fixed point.
+- **Module Namespaces**: ``globals()``, module-level ``locals()``,
+  ``vars(module)`` and ``module.__dict__`` share a live mapping. Dynamic
+  writes may reach both attribute reads and bare global loads.
 - **Points-To Queries**: Answer what objects a variable or expression may
-  reference
+  reference. An incomplete callee or awaitable also makes its result
+  incomplete, even when a known alternative supplies some return values.
+  Builtin summaries propagate input uncertainty to their results. Deferred
+  fallback batches count toward the solver budget, and a fixed point requires
+  all such batches to finish.
+- **File Objects**: Builtin ``open`` models path conversion and custom opener
+  callbacks. Reading or iterating a file yields text or bytes according to
+  literal mode flags; computed modes conservatively allow both.
+- **Binary Buffers**: ``bytes`` conversions preserve possible aliases returned
+  by ``__bytes__``. Bytearray slices copy elements, while memoryview slices
+  keep the original buffer and share element writes across views.
+- **Dictionary Views**: The ``.mapping`` proxy on keys, items and values
+  sees later dictionary writes. Proxy reads may include other keys' values.
+  ``ChainMap.new_child`` includes supplied keyword arguments.
+- **Escaping Methods and Imports**: Bound builtin callbacks retain their
+  receivers across scopes. Star imports include string names that flow
+  into ``__all__``, including private names. Named imports from builtin
+  modules such as ``itertools`` use the bundled function models.
+- **Iterators**: Explicit ``__next__()`` calls on builtin iterators read
+  the same elements as ``next()``. Bound iterator methods can also supply
+  dataclass defaults.
+- **Context Managers**: Context decorators retain wrapped return values.
+  Both exit stack variants track registered callbacks across ``pop_all()``,
+  and ``aclosing`` invokes the asynchronous cleanup method.
+- **User Interface Callbacks**: Gradio component values can reach event
+  handlers and their outputs. Streamlit models widget selections, callback
+  arguments and shared session state. These are possible flows, independent
+  of event order or whether a user interacts with a widget.
+- **Datetime**: Arithmetic with timedeltas and conversions such as ``combine``
+  and ``timetz`` retain timezone objects without evaluating calendar values.
+- **JSON and Regular Expressions**: Decoder hooks can supply top-level or
+  nested JSON values, and encoder callbacks can see nested objects. The JSON
+  model merges possible elements across nesting depths. Regex matches track
+  indexed captures and defaults for unmatched groups.
+- **Formatting**: Single-field formatting can preserve a string subclass
+  returned by user code. Explicit print streams receive ``write`` calls and
+  possible ``flush`` calls.
+- **Logging**: Log records carry ``extra`` values through adapters, filters,
+  handlers and formatters. The model includes custom record factories,
+  stream writes and flushes, and handlers registered on the root logger
+  via ``basicConfig``.
+- **Pydantic**: Model copies track updated values separately from the source
+  model. Field factories run at construction, even for unread fields.
+  Single-argument factories receive a view of the model's field data.
+  This can include later fields; the model does not enforce validation order.
+  Updates and exports may retain extra values.
+- **Async Results**: With ``asyncio.gather(..., return_exceptions=True)``,
+  exceptions raised by child coroutines can flow to the awaited result list.
+  A dynamic flag or ``**kwargs`` can also enable this flow.
+  The bundled ``asyncio.create_task`` model keeps a task distinct from its
+  coroutine and forwards results and exceptions through both ``await task``
+  and ``task.result()``. Tasks may appear in either set returned by
+  ``asyncio.wait`` when a timeout or early completion is possible.
+  The model also tracks ``task.exception()`` and the possible task or
+  existing future returned by ``asyncio.ensure_future()``.
 - **Read-Only Result Facade**: Fixed-point field queries never allocate heap
   cells or otherwise mutate analysis state
 - **Self-Contained**: Operates independently of other pyflow analysis modules
