@@ -16,6 +16,20 @@ class Task(Future):
     def get_coro(self):
         return self._coro
 
+    def result(self):
+        # The analyzer models run() as a read of the coroutine's result
+        # and exception channels, without executing an event loop.
+        from asyncio import run
+
+        return run(self._coro)
+
+    def exception(self):
+        try:
+            self.result()
+        except BaseException as error:
+            return error
+        return None
+
     def get_name(self):
         return self._name or "Task"
 
@@ -28,11 +42,13 @@ class Task(Future):
 
 
 def create_task(coro, *, name=None, context=None):
-    return coro
+    return Task(coro, name=name, context=context)
 
 
 def ensure_future(coro_or_future, *, loop=None):
-    return coro_or_future
+    if isinstance(coro_or_future, Future):
+        return coro_or_future
+    return Task(coro_or_future, loop=loop)
 
 
 async def sleep(delay, result=None):
@@ -56,9 +72,12 @@ async def shield(arg):
 
 async def wait(fs, *, timeout=None, return_when=ALL_COMPLETED):
     done = set()
+    pending = set()
     for item in fs:
         done.add(item)
-    return (done, set())
+        if timeout is not None or return_when != ALL_COMPLETED:
+            pending.add(item)
+    return (done, pending)
 
 
 def as_completed(fs, *, timeout=None):

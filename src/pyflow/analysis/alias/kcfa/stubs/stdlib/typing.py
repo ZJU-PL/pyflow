@@ -1,5 +1,8 @@
 """Bundled stub for ``typing``."""
 
+# Class syntax is lowered separately. The namedtuple helpers normalize
+# both bare names and (name, annotation) pairs for the functional form.
+from collections import namedtuple as NamedTuple
 from collections.abc import (
     AsyncGenerator as _AsyncGeneratorABC,
     AsyncIterable as _AsyncIterableABC,
@@ -174,16 +177,6 @@ def assert_type(val, typ):
 
 def assert_never(arg):
     raise AssertionError("Unreachable")
-
-
-class _NamedTupleMeta(type):
-    def __new__(mcs, typename, bases, ns):
-        return super().__new__(mcs, typename, bases, ns)
-
-
-class NamedTuple(tuple):
-    def __new__(cls, *args, **kwargs):
-        return tuple.__new__(cls, args)
 
 
 class TypedDict(dict):

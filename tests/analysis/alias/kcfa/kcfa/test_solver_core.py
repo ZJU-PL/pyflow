@@ -26,6 +26,8 @@ from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.processor.calls import (
 from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.solver import PointerSolver
 from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.state import PointerAnalysisState
 from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.variable import Variable
+from pyflow.analysis.alias.kcfa.world.scope_manager import ModuleGraph, ScopeManager
+from pyflow.ir.canonical import ImportModule
 
 
 class RecordingProcessor:
@@ -58,6 +60,26 @@ def test_solver_requires_current_constructor_dependencies(module_scope):
     assert solver.state is state
     assert solver.processor is processor
     assert solver.config.max_iterations == 10
+
+
+def test_missing_module_edge_retains_native_path_and_incomplete_binding(
+    module_scope, simple_context
+):
+    solver, state, _ = _solver(module_scope)
+    state._scope_manager = ScopeManager()
+    state._scope_manager.build()
+    state._scope_manager.set_module_graph(ModuleGraph())
+    stmt = ImportModule(module=None, names=(("unavailable", None),))
+    target = Variable("dependency")
+    constraint = AllocConstraint(target, AllocSite(stmt, AllocKind.MODULE))
+    obj = solver.dynamic._alloc_module(module_scope, simple_context, constraint)
+    assert isinstance(obj, NativeObject)
+    assert obj.access_path == "unavailable"
+    assert obj.context == simple_context
+    binding = state.get_variable(module_scope, simple_context, target)
+    complete, reasons = solver.query().completeness_for([binding])
+    assert not complete
+    assert any(reason["kind"] == "import_not_found" for reason in reasons)
 
 
 def test_add_alloc_constraint_records_static_constraint(
@@ -319,6 +341,28 @@ def test_random_schedule_interleaves_all_solver_queue_classes(
 
     assert all(set(order) == {"static", "dependency", "dynamic"} for order in orders)
     assert len(orders) > 1
+
+
+def test_fallback_only_work_is_ordered_and_budgeted(module_scope):
+    for budget, expected, complete in (
+        (1, ["first"], False),
+        (3, ["first", "nested", "last"], True),
+    ):
+        solver = PointerSolver(
+            PointerAnalysisState(), Config(max_iterations=budget), RecordingProcessor()
+        )
+        events = []
+
+        def first():
+            events.append("first")
+            solver.schedule_fallback("nested", lambda: events.append("nested"), stratum=1)
+            return False
+
+        solver.schedule_fallback("first", first, stratum=1)
+        solver.schedule_fallback("last", lambda: events.append("last"), stratum=2)
+        solver.solve_to_fixpoint()
+        assert events == expected
+        assert solver.query().get_statistics()["fixpoint_complete"] is complete
 
 
 def test_stratum_fallback_orders_strata_and_reenters_fixpoint_on_new_work(

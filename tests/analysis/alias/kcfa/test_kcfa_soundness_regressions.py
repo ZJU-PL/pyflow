@@ -788,6 +788,150 @@ value_x = values[0]
     assert _points(result, "value_x") == _points(result, "a")
 
 
+@pytest.mark.parametrize("policy", ["fifo", "lifo", "random"])
+def test_reassigned_class_affects_guards_and_implicit_method_lookup(policy):
+    result = PointerAnalysis(
+        """
+class Previous: pass
+class Current:
+    def __call__(self):
+        return self
+def checked(value):
+    if isinstance(value, Current):
+        return value
+def rejected_old(value):
+    if not isinstance(value, Previous):
+        return value
+instance = Previous()
+instance.__class__ = Current
+positive = checked(instance)
+negative = rejected_old(instance)
+called = instance()
+reported = type(instance)
+""",
+        worklist_policy=policy,
+    ).run()
+    instance = _points(result, "instance")
+    assert instance
+    for name in ("positive", "negative", "called"):
+        assert instance <= _points(result, name), name
+    assert _points(result, "Current") <= _points(result, "reported")
+    assert not result.unknown_details()
+
+
+def test_proxy_class_property_is_observed_by_isinstance_but_not_type():
+    result = PointerAnalysis("""
+class Reported: pass
+seen = []
+class Parent:
+    @property
+    def __class__(self):
+        seen.append(self)
+        return Reported
+class Proxy(Parent): pass
+def check(value):
+    if isinstance(value, Reported):
+        return value
+proxy = Proxy()
+guarded = check(proxy)
+observed = seen[0]
+actual = type(proxy)
+""").run()
+    assert _points(result, "proxy") and _points(result, "proxy") <= _points(result, "guarded")
+    assert _points(result, "proxy") <= _points(result, "observed")
+    assert _points(result, "actual") == _points(result, "Proxy")
+
+
+@pytest.mark.parametrize(
+    "expected, expression",
+    [
+        ("list", "[]"),
+        ("tuple", "()"),
+        ("dict", "{}"),
+        ("set", "set()"),
+        ("int", "1 + 1"),
+        ("str", "'x'.strip()"),
+        ("bool", "True"),
+        ("float", "1.5"),
+        ("bytes", "b'data'"),
+        ("object", "object()"),
+        ("frozenset", "frozenset([1]).copy()"),
+        ("bytearray", "bytearray()"),
+        ("ValueError", "ValueError()"),
+        ("type", "type"),
+        ("type", "Example"),
+        ("Meta", "Custom"),
+        ("map", "map(str, [1])"),
+    ],
+)
+def test_type_and_class_reads_alias_the_runtime_constructor(expected, expression):
+    result = PointerAnalysis(f"""
+class Example: pass
+class Meta(type): pass
+class Custom(metaclass=Meta): pass
+constructor = {expected}
+value = {expression}
+inspected = type(value)
+reported = value.__class__
+""").run()
+    assert result.alias_status("constructor", "inspected") is AliasStatus.ALIASES
+    assert result.alias_status("constructor", "reported") is AliasStatus.ALIASES
+
+
+def test_super_getattribute_bypasses_interceptor_without_losing_property_binding():
+    result = PointerAnalysis("""
+class Marker: pass
+marker = Marker()
+class Proxy:
+    def __init__(self, fn):
+        self.fn = fn
+    def __getattribute__(self, name):
+        return super().__getattribute__(name)
+    @property
+    def current(self):
+        return marker
+callback = lambda: marker
+match Proxy(callback):
+    case Proxy() as bound:
+        selected = bound.fn
+        value = selected()
+        prop = object.__getattribute__(bound, "current")
+""").run()
+    assert _points(result, "selected") == _points(result, "callback")
+    assert _points(result, "marker") == _points(result, "value") == _points(result, "prop")
+    assert not result.unknown_details()
+
+
+def test_explicit_object_writes_bypass_interceptors_but_call_descriptors():
+    result = PointerAnalysis("""
+class Marker: pass
+marker = Marker()
+intercepted = []
+written = []
+deleted = []
+class Proxy:
+    def __setattr__(self, name, value): intercepted.append(value)
+    def __delattr__(self, name): intercepted.append(self)
+    @property
+    def field(self): return marker
+    @field.setter
+    def field(self, value): written.append(value)
+    @field.deleter
+    def field(self): deleted.append(self)
+proxy = Proxy()
+object.__setattr__(proxy, "field", marker)
+object.__delattr__(proxy, "field")
+by_setter = written[0]
+by_deleter = deleted[0]
+by_hook = intercepted[0] if intercepted else None
+""").run()
+    assert _points(result, "marker") == _points(result, "by_setter")
+    assert _points(result, "proxy") == _points(result, "by_deleter")
+    assert _points(result, "by_hook").isdisjoint(
+        _points(result, "proxy") | _points(result, "marker")
+    )
+
+
 def test_type_and_class_attributes_resolve_class_objects():
     result = PointerAnalysis("""
 class A: pass
@@ -3596,6 +3740,506 @@ y = Norm(4)
     res = PointerAnalysis(source, k=1, analyze_all_scopes=True).run()
     invalid = [u for u in res.unknown_details() if u.get("kind") == "invalid_call"]
     assert not invalid
+
+
+@pytest.mark.parametrize("policy", ["fifo", "lifo", "random"])
+def test_dynamic_lookup_uses_class_mro_and_descriptor_binding(policy):
+    result = PointerAnalysis(
+        """
+class Marker: pass
+plain = Marker()
+computed = Marker()
+late = Marker()
+class Base:
+    field = plain
+    @property
+    def prop(self):
+        return computed
+    def method(self):
+        return self
+class Derived(Base): pass
+obj = Derived()
+name = input()
+candidate = getattr(obj, name)
+class_candidate = getattr(Derived, name)
+selected = candidate()
+Base.added = late
+exact = obj.field
+""",
+        worklist_policy=policy,
+    ).run()
+    plain, computed, late = (_points(result, n) for n in ("plain", "computed", "late"))
+    assert plain and computed and late
+    assert plain | computed | late <= _points(result, "candidate")
+    assert plain | late <= _points(result, "class_candidate")
+    assert _points(result, "obj") <= _points(result, "selected")
+    assert _points(result, "exact") == plain
+
+
+def test_inherited_and_unbound_attribute_protocol_methods():
+    result = PointerAnalysis("""
+class Marker: pass
+class Box: pass
+marker = Marker()
+box = Box()
+box.__setattr__("first", marker)
+bound = box.__getattribute__("first")
+Box.__setattr__(box, "second", marker)
+unbound = Box.__getattribute__(box, "second")
+type.__setattr__(Box, "shared", marker)
+on_type = type.__getattribute__(Box, "shared")
+inherited = box.shared
+""").run()
+    marker = _points(result, "marker")
+    assert marker
+    for name in ("bound", "unbound", "on_type", "inherited"):
+        assert marker <= _points(result, name)
+    assert not result.unknown_details()
+
+
+def test_unknown_attribute_writes_reach_subclasses_and_slots():
+    result = PointerAnalysis("""
+class Marker: pass
+class Base: pass
+class Derived(Base): pass
+class Slotted:
+    __slots__ = ("item",)
+marker = Marker()
+name = input()
+setattr(Base, name, marker)
+via_class = Derived.item
+via_instance = Derived().item
+obj = Slotted()
+setattr(obj, name, marker)
+via_slot = obj.item
+""").run()
+    marker = _points(result, "marker")
+    assert marker
+    for name in ("via_class", "via_instance", "via_slot"):
+        assert marker <= _points(result, name)
+
+
+@pytest.mark.parametrize("policy", ["fifo", "lifo"])
+def test_explicit_iterator_protocol_and_reverse_identity(policy):
+    result = PointerAnalysis(
+        """
+class Marker: pass
+marker = Marker()
+it = iter([marker])
+again = iter(it)
+class Backwards:
+    def __reversed__(self):
+        return it
+back = reversed(Backwards())
+item = it.__next__()
+mapped = map(lambda x: x, [marker]).__next__()
+filtered = filter(None, [marker]).__next__()
+counted = enumerate([marker]).__next__()[1]
+zipped = zip([marker]).__next__()[0]
+reverse_item = reversed([marker]).__next__()
+sentinel_item = iter(lambda: marker, None).__next__()
+explicit = [marker].__iter__().__next__()
+""",
+        worklist_policy=policy,
+    ).run()
+    it = _points(result, "it")
+    assert it and it <= _points(result, "again") and it <= _points(result, "back")
+    marker = _points(result, "marker")
+    assert marker
+    for name in (
+        "item",
+        "mapped",
+        "filtered",
+        "counted",
+        "zipped",
+        "reverse_item",
+        "sentinel_item",
+        "explicit",
+    ):
+        assert marker <= _points(result, name), name
+    assert not result.unknown_details()
+
+
+def test_dataclass_factories_use_bound_methods_and_resolved_names():
+    result = PointerAnalysis("""
+from dataclasses import dataclass, field
+class Marker: pass
+left = Marker()
+right = Marker()
+values = [left]
+iterator = iter([right])
+def list():
+    return right
+@dataclass
+class Record:
+    popped: object = field(default_factory=values.pop)
+    advanced: object = field(default_factory=iterator.__next__)
+    shadowed: object = field(default_factory=list)
+    frozen: object = field(default_factory=frozenset)
+record = Record()
+popped_result = record.popped
+advanced_result = record.advanced
+shadowed_result = record.shadowed
+factory_type = type(record.frozen)
+expected_type = frozenset
+""").run()
+    assert _points(result, "left") == _points(result, "popped_result")
+    assert _points(result, "right") == _points(result, "advanced_result")
+    assert _points(result, "right") == _points(result, "shadowed_result")
+    assert result.alias_status("factory_type", "expected_type") is AliasStatus.ALIASES
+
+
+@pytest.mark.parametrize("policy", ["fifo", "lifo"])
+def test_bound_builtin_keeps_its_receiver_after_escaping(policy):
+    result = PointerAnalysis(
+        """
+from atexit import register
+class Marker: pass
+marker = Marker()
+def make():
+    items = []
+    return items, items.append
+def invoke(fn, key):
+    data = {}
+    return fn(key)
+def lookup():
+    data = {"key": marker}
+    return invoke(data.get, "key")
+items, callback = make()
+owner = callback.__self__
+callback.__call__(marker)
+appended = items[0]
+read = lookup()
+events = []
+register(events.append, marker)
+registered = events[0]
+""",
+        worklist_policy=policy,
+    ).run()
+    marker = _points(result, "marker")
+    assert marker and marker <= _points(result, "appended")
+    assert marker <= _points(result, "read")
+    assert marker <= _points(result, "registered")
+    assert _points(result, "items") == _points(result, "owner")
+
+
+@pytest.mark.parametrize("lazy", [True, False])
+def test_star_import_explicit_private_export_and_builtin_stub(tmp_path, lazy):
+    (tmp_path / "source.py").write_text(
+        'def _identity(value): return value\n__all__ = []\n__all__.append("_identity")\n',
+        encoding="utf8",
+    )
+    entry = tmp_path / "entry.py"
+    entry.write_text(
+        """
+from source import *
+from itertools import *
+from itertools import repeat as repeat_one
+class Marker: pass
+marker = Marker()
+private = _identity(marker)
+first = next(accumulate([marker]))
+repeated = next(repeat_one(marker, 1))
+""",
+        encoding="utf8",
+    )
+    result = PointerAnalysis.from_project(
+        entry, project_path=tmp_path, max_import_depth=-1, lazy_ir_construction=lazy
+    ).run()
+    marker = _points(result, "marker")
+    assert marker
+    for name in ("private", "first", "repeated"):
+        assert marker <= _points(result, name), name
+
+
+def test_namespace_view_constant_reads_keep_dynamic_writes_but_exclude_other_fields():
+    result = PointerAnalysis("""
+class Marker: pass
+obj = Marker()
+exact = Marker()
+dynamic = Marker()
+other = Marker()
+namespace = vars(obj)
+obj.first = exact
+obj.second = other
+namespace[input()] = dynamic
+selected = obj.__dict__["first"]
+""").run()
+    selected = _points(result, "selected")
+    assert _points(result, "exact") | _points(result, "dynamic") <= selected
+    assert _points(result, "other").isdisjoint(selected)
+
+
+@pytest.mark.parametrize("policy", ["fifo", "lifo"])
+def test_live_dict_view_proxies_and_chainmap_child_keywords(policy):
+    result = PointerAnalysis(
+        """
+from collections import ChainMap
+class Marker: pass
+marker = Marker()
+data = {}
+keys_proxy = data.keys().mapping
+items_proxy = data.items().mapping
+values_proxy = data.values().mapping
+data["late"] = marker
+from_keys = keys_proxy["late"]
+from_items = items_proxy.get("late")
+from_values = next(iter(values_proxy.values()))
+child = ChainMap({}).new_child(item=marker)
+from_child = child["item"]
+""",
+        worklist_policy=policy,
+    ).run()
+    marker = _points(result, "marker")
+    assert marker
+    for name in ("from_keys", "from_items", "from_values", "from_child"):
+        assert marker <= _points(result, name)
+    assert _points(result, "data").isdisjoint(_points(result, "items_proxy"))
+
+
+@pytest.mark.parametrize("policy", ["fifo", "lifo"])
+def test_namedtuple_metadata_and_field_preserving_replacement(policy):
+    result = PointerAnalysis(
+        """
+from typing import NamedTuple
+class Marker: pass
+first = Marker()
+second = Marker()
+replacement = Marker()
+class Pair(NamedTuple):
+    x: object
+    y: object = second
+default_y = Pair._field_defaults["y"]
+field = Pair._fields[1]
+original = Pair(first)
+as_dict = original._asdict()
+from_dict = as_dict["x"]
+updated = original._replace(x=replacement)
+kept = updated.y
+changed = updated.x
+""",
+        worklist_policy=policy,
+    ).run()
+    assert _points(result, "default_y") == _points(result, "second")
+    assert any("'y'" in obj for obj in _points(result, "field"))
+    assert _points(result, "first") == _points(result, "from_dict")
+    assert _points(result, "second") == _points(result, "kept")
+    assert _points(result, "replacement") == _points(result, "changed")
+    assert _points(result, "updated").isdisjoint(_points(result, "original"))
+    assert not result.unknown_details()
+
+
+@pytest.mark.parametrize("module", ["typing", "typing_extensions"])
+def test_functional_namedtuple_projects_names_from_typed_pairs(module):
+    result = PointerAnalysis(f"""
+from {module} import NamedTuple
+class Marker: pass
+left = Marker()
+right = Marker()
+Pair = NamedTuple("Pair", [("x", object), ("y", object)])
+pair = Pair(left, right)
+value = pair.y
+field = Pair._fields[0]
+""").run()
+    assert _points(result, "right") and _points(result, "right") == _points(result, "value")
+    assert any("'x'" in obj for obj in _points(result, "field"))
+    assert not result.unknown_details()
+
+
+@pytest.mark.parametrize("policy", ["fifo", "lifo"])
+def test_dataclass_initvar_and_namedtuple_starred_sources(policy):
+    result = PointerAnalysis(
+        """
+from dataclasses import dataclass, InitVar
+from typing import NamedTuple
+class A: pass
+class B: pass
+left = A()
+right = B()
+@dataclass
+class Record:
+    first: object
+    second: InitVar[object]
+    def __post_init__(self, second):
+        self.value = second
+class Options:
+    def keys(self): return ["second"]
+    def __getitem__(self, name): return right
+class Pair(NamedTuple):
+    x: object
+    y: object
+fixed = Record(*(right, left)).value
+dynamic = Record(*[left], right).value
+named = Record(left, **{"second": right}).value
+custom = Record(left, **Options()).value
+pair = Pair(*[left], right)
+attr_value = pair.y
+indexed = pair[1]
+""",
+        k=1,
+        worklist_policy=policy,
+    ).run()
+    left, right = _points(result, "left"), _points(result, "right")
+    assert left and right and left.isdisjoint(right)
+    assert _points(result, "fixed") == left
+    for name in ("dynamic", "named", "custom", "attr_value", "indexed"):
+        assert right <= _points(result, name), name
+
+
+def test_dataclass_replace_replays_post_init_side_effects():
+    result = PointerAnalysis("""
+from dataclasses import dataclass, replace
+class Marker: pass
+marker = Marker()
+seen = []
+@dataclass
+class Record:
+    item: object
+    def __post_init__(self):
+        seen.append(self.item)
+source = Record(None)
+clone = replace(source, item=marker)
+observed = seen[-1]
+""").run()
+    assert _points(result, "marker") and _points(result, "marker") <= _points(result, "observed")
+    assert _points(result, "clone") and _points(result, "clone").isdisjoint(
+        _points(result, "source")
+    )
+
+
+@pytest.mark.parametrize("policy", ["fifo", "lifo"])
+def test_starred_arguments_reach_builtin_functions_methods_and_callbacks(policy):
+    result = PointerAnalysis(
+        """
+class Box: pass
+class Marker: pass
+box = Box()
+marker = Marker()
+def identity(value):
+    return value
+setattr(*(box, "item", marker))
+reflected = getattr(*(box, "item"))
+copied = list(*([marker],))[0]
+filtered = next(filter(*(identity, [marker])))
+mapped = next(map(*[identity, [marker]]))
+fallback = next(iter(()), *[marker])
+mapping = {}
+mapping.setdefault(*("key", marker))
+stored = mapping.get(*("key",))
+exception_item = ValueError(*[marker]).args[0]
+""",
+        worklist_policy=policy,
+    ).run()
+    marker = _points(result, "marker")
+    assert marker
+    for name in (
+        "reflected",
+        "copied",
+        "filtered",
+        "mapped",
+        "fallback",
+        "stored",
+        "exception_item",
+    ):
+        assert marker <= _points(result, name), name
+    assert _points(result, "box").isdisjoint(_points(result, "reflected"))
+
+
+@pytest.mark.parametrize("policy", ["fifo", "lifo"])
+def test_late_starred_builtin_source_rebinds_all_possible_arities(policy):
+    result = PointerAnalysis(
+        """
+class Marker: pass
+left = Marker()
+right = Marker()
+def choose(flag):
+    if flag:
+        return (iter([left]),)
+    return (iter(()), right)
+args = choose(False)
+value = next(*args)
+""",
+        worklist_policy=policy,
+    ).run()
+    expected = _points(result, "left") | _points(result, "right")
+    assert len(expected) == 2 and expected <= _points(result, "value")
+
+
+@pytest.mark.parametrize("policy", ["fifo", "lifo"])
+def test_starred_prefix_shifts_suffix_and_leaves_defaults_and_keywords_possible(policy):
+    result = PointerAnalysis(
+        """
+class A: pass
+class B: pass
+class D: pass
+a = A()
+b = B()
+d = D()
+def bind(first, second=d, /):
+    return first, second
+def keyword(value):
+    return value
+def run(flag):
+    prefix = (a,) if flag else ()
+    pair = bind(*prefix, *(b,))
+    return pair
+out = run(False)
+first_out = out[0]
+second_out = out[1]
+options = (a,) if first_out is a else ()
+kw_out = keyword(*options, value=b)
+""",
+        k=1,
+        worklist_policy=policy,
+    ).run()
+
+    a, b, d = (_points(result, name) for name in "abd")
+    assert a and b and d
+    assert _points(result, "first_out") == a | b
+    assert _points(result, "second_out") == b | d
+    assert b <= _points(result, "kw_out")
+
+
+@pytest.mark.parametrize("policy", ["fifo", "lifo"])
+def test_unknown_star_before_fixed_tuple_reaches_method_and_varargs(policy):
+    result = PointerAnalysis(
+        """
+class Target:
+    def bind(self, head, *tail):
+        return head, tail[0]
+class A: pass
+class B: pass
+a = A()
+b = B()
+prefix = []
+pair = Target().bind(*prefix, *(a, b))
+first_out = pair[0]
+tail_out = pair[1]
+""",
+        k=1,
+        worklist_policy=policy,
+    ).run()
+
+    assert _points(result, "a") == _points(result, "first_out")
+    assert _points(result, "b") <= _points(result, "tail_out")
+    assert _points(result, "a") and _points(result, "b")
+
+
+def test_required_slots_anchor_fixed_suffix_after_unknown_star():
+    result = PointerAnalysis("""
+class A: pass
+class B: pass
+a = A()
+b = B()
+def coordinates(x, y, u, v):
+    return u, v
+dest = coordinates(*[1, 2], *(a, b))
+latitude = dest[0]
+longitude = dest[1]
+""").run()
+    assert _points(result, "a") and _points(result, "b")
+    assert _points(result, "latitude") == _points(result, "a")
+    assert _points(result, "longitude") == _points(result, "b")
 
 
 def test_starred_tuple_slice_and_polymorphic_star_args_preserve_call_edges() -> None:
@@ -7225,6 +7869,317 @@ except ValueError as direct_err:
     assert {ce for _, ce in results["fifo"].call_edges()} == {
         ce for _, ce in results["lifo"].call_edges()
     }
+
+
+@pytest.mark.parametrize("policy", ["fifo", "lifo"])
+def test_formatting_forwards_subclass_results_and_print_callbacks(policy):
+    result = PointerAnalysis(
+        """
+class Text(str):
+    def __format__(self, spec):
+        return converted
+class Wrapper:
+    def __str__(self): return text
+    def __repr__(self): return text
+    def __format__(self, spec): return text
+text = Text("text")
+converted = Text("converted")
+wrapped = Wrapper()
+string = str(wrapped)
+representation = repr(wrapped)
+formatted = format(wrapped)
+interpolated = f"{wrapped}"
+after_conversion = f"{wrapped!s}"
+multiple = f"prefix {wrapped}"
+percent = "%s" % wrapped
+mapped = "{name}".format_map({"name": wrapped})
+starred = "{0[0]}".format(*[], [wrapped])
+written = []
+flushed = []
+class Stream:
+    def write(self, value): written.append(value)
+    def flush(self): flushed.append(self)
+stream = Stream()
+print(wrapped, file=stream, flush=True)
+output = written[0]
+drained = flushed[0]
+""",
+        worklist_policy=policy,
+    ).run()
+    text = _points(result, "text")
+    assert text
+    for name in (
+        "string",
+        "representation",
+        "formatted",
+        "interpolated",
+        "percent",
+        "mapped",
+        "starred",
+        "output",
+    ):
+        assert text <= _points(result, name), name
+    assert _points(result, "multiple").isdisjoint(text)
+    assert _points(result, "converted") <= _points(result, "after_conversion")
+    assert _points(result, "stream") == _points(result, "drained")
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        'json.loads("1", parse_int=hook)',
+        """json.loads('{"k": [{"x": 1}]}', parse_int=hook)["k"][0].get("x")""",
+        'json.loads("[{}]", object_hook=hook)[0]',
+        """json.loads('{"k": 1}', parse_int=hook, object_pairs_hook=lambda p: p[0][1])""",
+        'json.JSONDecoder(parse_float=hook).raw_decode("1.5")[0]',
+    ],
+)
+def test_json_parse_callbacks_reach_nested_values(expression):
+    result = PointerAnalysis(f"""
+import json
+class Marker: pass
+marker = Marker()
+def hook(value):
+    return marker
+out = {expression}
+""").run()
+    assert _points(result, "marker") and _points(result, "marker") <= _points(result, "out")
+    assert not result.unknown_details()
+
+
+def test_json_encoder_calls_default_for_nested_objects():
+    result = PointerAnalysis("""
+import json
+class Marker: pass
+marker = Marker()
+seen = []
+def encode(value):
+    seen.append(value)
+    return "ok"
+encoded = json.dumps({"key": [marker]}, default=encode)
+item = seen[0]
+""").run()
+    marker = _points(result, "marker")
+    assert marker and marker <= _points(result, "item")
+    assert marker.isdisjoint(_points(result, "encoded"))
+
+
+def test_regex_named_and_unmatched_groups_preserve_values():
+    result = PointerAnalysis("""
+import re
+class Missing: pass
+missing = Missing()
+text = "ab"
+match = re.match(r"(?P<a>a)(?P<b>b)(?P<c>c)?", text)
+first = match["a"].strip()
+named = match.groupdict(missing)["c"]
+positional = match.groups(missing)[2]
+multi = re.findall("(a)(b)", text)[0][1]
+""").run()
+    missing = _points(result, "missing")
+    assert missing and missing <= _points(result, "named")
+    assert missing <= _points(result, "positional")
+    assert _points(result, "first") and _points(result, "multi")
+    assert not result.unknown_details()
+
+
+@pytest.mark.parametrize("policy", ["fifo", "lifo"])
+def test_binary_conversions_preserve_identity_and_method_results(policy):
+    result = PointerAnalysis(
+        """
+payload = b"abc"
+class Source:
+    def __bytes__(self):
+        return payload
+converted = bytes(Source())
+unchanged = bytes(payload)
+decoded = bytes([97]).decode().strip()
+hexed = "abc".encode().upper().split()[0].hex()
+formatted = (b"%s" % payload).hex()
+parsed = bytes.fromhex("61").decode()
+encoded_byte = "a".encode()[0]
+""",
+        worklist_policy=policy,
+    ).run()
+    payload = _points(result, "payload")
+    assert payload and payload <= _points(result, "converted")
+    assert payload <= _points(result, "unchanged")
+    for name in ("decoded", "hexed", "formatted", "parsed"):
+        assert any("AllocKind.STRING" in item for item in _points(result, name))
+    assert any("AllocKind.INTEGER" in item for item in _points(result, "encoded_byte"))
+    assert not result.unknown_details()
+
+
+@pytest.mark.parametrize("policy", ["fifo", "lifo"])
+def test_memoryview_slices_retain_exporter_and_share_writes(policy):
+    result = PointerAnalysis(
+        """
+buf = bytearray(4)
+view = memoryview(buf)
+part = view[1:]
+owner = part.obj
+nested_owner = memoryview(part).obj
+value = 87
+part[0] = value
+stored = buf[1]
+decoded = (buf[:2] + b"a").decode()
+read = part.tobytes().decode()
+byte = memoryview(b"abc").tolist()[0]
+""",
+        worklist_policy=policy,
+    ).run()
+    buf = _points(result, "buf")
+    assert buf and buf == _points(result, "owner") == _points(result, "nested_owner")
+    value = _points(result, "value")
+    assert value and value <= _points(result, "stored")
+    assert _points(result, "part").isdisjoint(_points(result, "view"))
+    assert _points(result, "decoded") and _points(result, "read") and _points(result, "byte")
+    assert not result.unknown_details()
+
+
+@pytest.mark.parametrize("policy", ["fifo", "lifo"])
+def test_file_contents_and_open_callbacks(policy):
+    result = PointerAnalysis(
+        """
+class Marker: pass
+marker = Marker()
+path = "data.txt"
+paths = []
+calls = []
+class Path:
+    def __fspath__(self):
+        calls.append(marker)
+        return path
+def opener(name, flags):
+    paths.append(name)
+    return 10
+open(Path(), **{"opener": opener})
+converted = paths[0]
+seen = calls[0]
+first = open(path, encoding="utf8").read().splitlines()[0].strip()
+with open(path, mode="rb") as stream:
+    decoded = stream.readlines()[1].decode()
+    line = next(stream).decode()
+    single = stream.readline().decode()
+""",
+        worklist_policy=policy,
+    ).run()
+    assert _points(result, "marker") and _points(result, "marker") <= _points(result, "seen")
+    assert _points(result, "path") and _points(result, "path") <= _points(result, "converted")
+    for name in ("first", "decoded", "line", "single"):
+        assert _points(result, name)
+    assert not result.unknown_details()
+
+
+@pytest.mark.parametrize("policy", ["fifo", "lifo"])
+def test_asyncio_ensure_future_and_task_exception(policy):
+    result = PointerAnalysis(
+        """
+import asyncio
+class Marker: pass
+marker = Marker()
+async def success():
+    return marker
+async def fail():
+    raise ValueError(marker)
+async def main():
+    success_task = asyncio.ensure_future(success())
+    failure = asyncio.create_task(fail())
+    await asyncio.wait([success_task, failure])
+    obtained = success_task.result()
+    caught = failure.exception().args[0]
+    existing = asyncio.Future()
+    preserved = asyncio.ensure_future(existing)
+asyncio.run(main())
+""",
+        worklist_policy=policy,
+    ).run()
+    marker = _points(result, "marker")
+    assert marker and marker <= _points(result, "obtained")
+    assert marker <= _points(result, "caught")
+    existing = _points(result, "existing")
+    assert existing and existing <= _points(result, "preserved")
+
+
+@pytest.mark.parametrize("policy", ["fifo", "lifo"])
+def test_asyncio_task_wait_preserves_task_identity_and_result(policy):
+    result = PointerAnalysis(
+        """
+import asyncio
+class Marker: pass
+marker = Marker()
+async def work():
+    return marker
+async def main():
+    coro = work()
+    task = asyncio.create_task(coro)
+    done, pending = await asyncio.wait({task}, timeout=0)
+    pending_item = next(iter(pending), None)
+    done_item = next(iter(done), None)
+    awaited = await task
+    return task.result()
+payload = asyncio.run(main())
+""",
+        worklist_policy=policy,
+    ).run()
+    task = _points(result, "task")
+    assert task and task.isdisjoint(_points(result, "coro"))
+    assert task <= _points(result, "pending_item")
+    assert task <= _points(result, "done_item")
+    marker = _points(result, "marker")
+    assert marker and marker <= _points(result, "awaited")
+    assert marker <= _points(result, "payload")
+
+
+@pytest.mark.parametrize("read", ["await task", "task.result()"])
+def test_asyncio_task_propagates_exceptions(read):
+    result = PointerAnalysis(f"""
+import asyncio
+class Marker: pass
+marker = Marker()
+async def fail():
+    raise ValueError(marker)
+async def main():
+    task = asyncio.create_task(fail())
+    try:
+        {read}
+    except ValueError as exc:
+        return exc.args[0]
+payload = asyncio.run(main())
+""").run()
+    assert _points(result, "marker")
+    assert _points(result, "marker") <= _points(result, "payload")
+
+
+@pytest.mark.parametrize("policy", ["fifo", "lifo"])
+@pytest.mark.parametrize(
+    "options, collected",
+    [
+        ("return_exceptions=True", True),
+        ('**{"return_exceptions": True}', True),
+        ("return_exceptions=False", False),
+        ("", False),
+    ],
+)
+def test_gather_exception_payload_reaches_indexed_results(policy, options, collected):
+    result = PointerAnalysis(
+        f"""
+import asyncio
+class Marker: pass
+marker = Marker()
+async def fail():
+    raise ValueError(marker)
+async def main():
+    coros = [fail()]
+    results = await asyncio.gather(*coros, {options})
+    return results[0].args[0]
+payload = asyncio.run(main())
+""",
+        k=1,
+        worklist_policy=policy,
+    ).run()
+    assert _points(result, "marker")
+    assert _points(result, "payload") == (_points(result, "marker") if collected else set())
 
 
 def test_frame_channels_asyncio_gather_and_wait_for_exception_propagation():

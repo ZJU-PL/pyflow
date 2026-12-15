@@ -112,14 +112,25 @@ class PointerAnalysisState(
         self._pending_dynamic_attr_readers: Dict[
             "AbstractObject", List[Tuple["Scope", "AbstractContext", Ctx[Any]]]
         ] = defaultdict(list)
-        self._dynamic_attr_wildcard_readers: Dict["AbstractObject", List[Ctx[Any]]] = defaultdict(
-            list
+        # Either side of this join can arrive from a different SCC. Existing
+        # PFG edges only cover pairs already seen together in the same solver.
+        self._dynamic_attr_wildcard_readers = self.facts.get_or_create_multimap(
+            "dynamic_attr_wildcard_readers", ordered=True
         )
-        self._named_attr_writers: Dict["AbstractObject", List[Ctx[FieldAccess]]] = defaultdict(list)
-        self._named_attr_writer_seen = self.facts.get_or_create_set(
-            "named_attr_writer_seen",
-            export_in_summary=False,
-            hydrate_in_summary=False,
+        self._named_attr_writers = self.facts.get_or_create_multimap(
+            "named_attr_writers", ordered=True
+        )
+        self._dynamic_attr_wildcard_readers.subscribe(self._connect_new_wildcard_readers)
+        self._named_attr_writers.subscribe(self._connect_new_named_writers)
+        self._dynamic_class_readers = self.facts.get_or_create_multimap(
+            "dynamic_class_readers", hydrate_in_summary=False
+        )
+        self._dynamic_class_readers.subscribe(self._watch_dynamic_class_readers)
+        self._summary_class_accesses = self.facts.get_or_create_multimap(
+            "summary_class_accesses", hydrate_in_summary=False
+        )
+        self._class_reassignment_accesses = self.facts.get_or_create_multimap(
+            "class_reassignment_accesses", ordered=True
         )
         self._populated_protocol_fields = self.facts.get_or_create_set("populated_protocol_fields")
         self._protocol_field_listeners: Dict[Tuple["AbstractObject", "Field"], List[Any]] = (
@@ -155,7 +166,7 @@ class PointerAnalysisState(
             export_in_summary=False,
             hydrate_in_summary=False,
         )
-        self._module_globals_dicts: Dict["Scope", "AbstractObject"] = {}
+        self._module_globals_dicts = self.facts.get_or_create_map("module_globals_dicts")
         self._effective_base_sequences = self.facts.get_or_create_multimap(
             "effective_base_sequences"
         )

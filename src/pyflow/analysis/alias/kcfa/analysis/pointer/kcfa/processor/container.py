@@ -10,9 +10,11 @@ from ..object import (
     AllocKind,
     AllocSite,
     BuiltinInstanceObject,
+    ByteArrayObject,
     ClassObject,
     ConstantObject,
     DictObject,
+    DictViewObject,
     InstanceObject,
     ListObject,
     SetObject,
@@ -290,7 +292,10 @@ class ContainerProcessor(Processor):
                 (AllocKind.LIST, ListObject, "list"),
                 (AllocKind.TUPLE, TupleObject, "tuple"),
             ):
-                matched = any(isinstance(obj, cls_type) for obj in base_objects)
+                matched = any(
+                    isinstance(obj, cls_type) and not isinstance(obj, ByteArrayObject)
+                    for obj in base_objects
+                )
                 if not matched:
                     matched = any(
                         isinstance(obj, InstanceObject)
@@ -343,6 +348,41 @@ class ContainerProcessor(Processor):
             and not (isinstance(obj, BuiltinInstanceObject) and obj.builtin_type == "slice")
             for obj in pts
         )
+        if has_slice_index or non_slice_non_const:
+            for base in base_objects:
+                view = isinstance(base, BuiltinInstanceObject) and base.builtin_type == "memoryview"
+                if not view and not isinstance(base, ByteArrayObject):
+                    continue
+                # A bytearray slice copies its elements. A sliced view still
+                # references the original exporter and shares writes with it.
+                token = ("buffer-slice", scope, scope.context, c, base)
+                if token in self._installed_slice_ops:
+                    continue
+                self._installed_slice_ops.add(token)
+                site = AllocSite.synthetic(
+                    AllocKind.OBJECT if view else AllocKind.LIST,
+                    ("buffer-slice", stable_token(c)),
+                    site=c.site,
+                )
+                result = (
+                    BuiltinInstanceObject(scope.context, site, "memoryview")
+                    if view
+                    else ByteArrayObject(scope.context, site)
+                )
+                solver.handle_new_points_to(
+                    state.get_variable(scope, scope.context, c.target),
+                    scope,
+                    PointsToSet.singleton(result, arena=state.arena),
+                )
+                source_elem = state.raw_field(scope, scope.context, base, elem())
+                result_elem = state.raw_field(scope, scope.context, result, elem())
+                state._add_var_points_flow(source_elem, result_elem)
+                if view:
+                    state._add_var_points_flow(result_elem, source_elem)
+                    state._add_var_points_flow(
+                        state.raw_field(scope, scope.context, base, attr("obj")),
+                        state.raw_field(scope, scope.context, result, attr("obj")),
+                    )
         # Dispatch user-defined ``__index__`` (sequence indices) and ``__hash__``
         # (dict keys) when an instance is used as a subscript index.
         has_dict_base = any(
@@ -524,7 +564,16 @@ class ContainerProcessor(Processor):
             and not has_slice_index
             and not non_slice_non_const
             and not unresolved_negative_index
-            and all(obj in state._precise_container_objects for obj in base_objects)
+            # Reads of a namespace view already redirect string keys to
+            # named attribute cells and elem_only to dynamic writes.
+            and all(
+                obj in state._precise_container_objects
+                or (
+                    isinstance(obj, DictViewObject)
+                    and all(isinstance(idx.value, str) for idx in constant_indices)
+                )
+                for obj in base_objects
+            )
         )
         if precise:
             # Literal containers mirror key(i) and elem(); only values added

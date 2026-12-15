@@ -10,7 +10,9 @@
       "prelude": [
         "class _MissingSentinel:",
         "    pass",
-        "_MISSING = _MissingSentinel()"
+        "_MISSING = _MissingSentinel()",
+        "def _initialize_fields(instance, data):",
+        "    pass"
       ],
       "classes": {
         "ValidationError": {
@@ -35,10 +37,6 @@
               "params": "self, instance, owner=None",
               "behavior": "custom",
               "body": [
-                "if instance is None:",
-                "    return self.default",
-                "if self.default_factory is not _MISSING:",
-                "    return self.default_factory()",
                 "return self.default"
               ]
             }
@@ -54,7 +52,8 @@
               "params": "self, *args, **data",
               "behavior": "custom",
               "body": [
-                "self.__dict__.update(data)"
+                "self.__dict__.update(data)",
+                "_initialize_fields(self, self.__dict__)"
               ]
             },
             "model_dump": {
@@ -68,13 +67,27 @@
               "params": "self, *args, **kwargs",
               "behavior": "custom",
               "body": [
-                "return dict(self.__dict__)"
+                "return self.model_dump(*args, **kwargs)"
               ]
             },
             "model_dump_json": {"params": "self, *args, **kwargs", "behavior": "return_str"},
             "json": {"params": "self, *args, **kwargs", "behavior": "return_str"},
-            "model_copy": {"params": "self, *, update=None, deep=False", "behavior": "return_self"},
-            "copy": {"params": "self, *, include=None, exclude=None, update=None, deep=False", "behavior": "return_self"}
+            "model_copy": {
+              "params": "self, *, update=None, deep=False",
+              "behavior": "custom",
+              "body": [
+                "clone = type(self).__new__(type(self))",
+                "clone.__dict__.update(self.__dict__)",
+                "if update is not None:",
+                "    clone.__dict__.update(update)",
+                "return clone"
+              ]
+            },
+            "copy": {
+              "params": "self, *, include=None, exclude=None, update=None, deep=False",
+              "behavior": "custom",
+              "body": ["return self.model_copy(update=update, deep=deep)"]
+            }
           },
           "classmethods": {
             "model_validate": {

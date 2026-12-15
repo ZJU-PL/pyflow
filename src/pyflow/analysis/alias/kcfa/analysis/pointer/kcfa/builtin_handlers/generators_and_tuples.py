@@ -14,14 +14,16 @@ from ..constraints import (
     LoadConstraint,
     StoreConstraint,
 )
-from ..heap_model import attr, elem, elem_only, key
+from ..heap_model import attr, dict_keys, elem, elem_only, key
 from ..object import (
     AllocKind,
     AllocSite,
+    BuiltinInstanceObject,
     BuiltinMethodObject,
     ClassObject,
     ConstantObject,
     CoroutineObject,
+    DictObject,
     GeneratorObject,
     ListObject,
     TupleObject,
@@ -56,6 +58,80 @@ EXCEPTION_BUILTINS = BUILTIN_EXCEPTION_NAMES
 
 class _GeneratorAndTupleBuiltinsMixin:
     """Generator/async-generator methods and namedtuple runtime helpers."""
+
+    def _handle_namedtuple_fields_method(self, scope, context, call, method_obj):
+        """Export or replace fields without merging values from different names."""
+        solver = self._solver
+        if solver is None or call.target is None:
+            return []
+        receiver = method_obj.receiver
+        cls = receiver.class_obj
+        names = tuple(spec["name"] for spec in solver._dataclass_field_specs(cls))
+        if method_obj.method_name == "_asdict":
+            mapping = DictObject(
+                context,
+                AllocSite.synthetic(
+                    AllocKind.DICT,
+                    ("namedtuple-asdict", stable_token(call)),
+                    site=call.stmt,
+                    literal_keys=names,
+                ),
+            )
+            self.state._precise_container_objects.add(mapping)
+            solver.handle_new_points_to(
+                self.state.get_variable(scope, context, call.target),
+                scope,
+                PointsToSet.singleton(mapping, arena=self.state.arena),
+            )
+            keys = self.state.raw_field(scope, context, mapping, dict_keys())
+            for name in names:
+                value = self.state.raw_field(scope, context, receiver, attr(name))
+                for field in (key(name), elem()):
+                    self.state._add_var_points_flow(
+                        value, self.state.raw_field(scope, context, mapping, field)
+                    )
+                key_obj = ConstantObject(
+                    context,
+                    AllocSite.constant(name, token=("namedtuple-key", name), site=call.stmt),
+                    name,
+                )
+                solver.handle_new_points_to(
+                    keys, scope, PointsToSet.singleton(key_obj, arena=self.state.arena)
+                )
+            return []
+
+        # _replace builds a fresh instance, retaining fields not overridden.
+        token = stable_token(receiver)
+        constructor = self._make_temp_var(f"nt_replace_cls_{token}", call)
+        solver.handle_new_points_to(
+            self.state.get_variable(scope, context, constructor),
+            scope,
+            PointsToSet.singleton(cls, arena=self.state.arena),
+        )
+        constraints = []
+        kwargs = []
+        for name in names:
+            arg, speculative, reads = self._extract_keyword_arg(
+                scope, context, call, name, "nt_replace"
+            )
+            constraints.extend(reads)
+            if arg is None or speculative:
+                arg = arg or self._make_temp_var(f"nt_replace_{token}_{name}", call)
+                self.state._add_var_points_flow(
+                    self.state.raw_field(scope, context, receiver, attr(name)),
+                    self.state.get_variable(scope, context, arg),
+                )
+            kwargs.append((name, arg))
+        constraints.append(
+            CallConstraint(
+                callee=constructor,
+                args=(),
+                kwargs=tuple(kwargs),
+                target=call.target,
+                call_site=call.call_site,
+            )
+        )
+        return constraints
 
     def _handle_namedtuple_make(
         self,
@@ -115,36 +191,44 @@ class _GeneratorAndTupleBuiltinsMixin:
                 if len(direct_names) == elem_count and direct_names:
                     results.append(direct_names)
                     continue
-                elif (
-                    isinstance(obj, (ListObject, TupleObject))
-                    and getattr(site, "positions_complete", None) is not False
-                    and getattr(site, "literal_length", None) is not None
-                ):
-                    elem_count = site.literal_length
+            elif (
+                isinstance(obj, (ListObject, TupleObject))
+                and getattr(site, "positions_complete", None) is not False
+            ):
+                elem_count = getattr(site, "literal_length", None)
             if not elem_count:
                 continue
             # Lowering materializes element string constants through indexed container
             # fields; recover the ordered names from the precise key(i) cells and
             # watch those cells so callers react once populated.
             scope_obj = self.state.get_internal_scope(obj) or scope
-            ordered: List[str] = []
-            complete = True
+            options = []
             for index in range(elem_count):
                 field_ctx = self.state.raw_field(scope_obj, obj.context, obj, key(index))
                 watch_cells.append(field_ctx)
-                values = sorted(
-                    {
-                        value.value
-                        for value in self.state.get_points_to(field_ctx)
-                        if isinstance(value, ConstantObject) and isinstance(value.value, str)
-                    }
+                candidates = list(self.state.get_points_to(field_ctx))
+                for item in tuple(candidates):
+                    if isinstance(item, (TupleObject, ListObject)):
+                        first = self.state.raw_field(scope_obj, item.context, item, key(0))
+                        watch_cells.append(first)
+                        candidates.extend(self.state.get_points_to(first))
+                options.append(
+                    sorted(
+                        {
+                            v.value
+                            for v in candidates
+                            if isinstance(v, ConstantObject) and isinstance(v.value, str)
+                        }
+                    )
                 )
-                if len(values) != 1:
-                    complete = False
-                    continue
-                ordered.append(values[0])
-            if complete and len(ordered) == elem_count and ordered:
+            if all(options):
+                # Binding consumes one field at a time. Cover each alternative
+                # at its position without taking a Cartesian product.
+                ordered = [names[0] for names in options]
                 results.append(ordered)
+                for index, names in enumerate(options):
+                    for name in names[1:]:
+                        results.append(ordered[:index] + [name] + ordered[index + 1 :])
         return results, watch_cells
 
     def _namedtuple_field_names(
@@ -383,8 +467,20 @@ class _GeneratorAndTupleBuiltinsMixin:
                     for index in range(elem_count):
                         src_key = self.state.raw_field(scope_obj, obj.context, obj, key(index))
                         dst_key = self.state.get_field(scope, context, tuple_obj, key(index))
-                        self.state._add_var_points_flow(src_key, dst_key)
-                        self.state._add_var_points_flow(src_key, elem_var)
+
+                        def project(item, dst=dst_key):
+                            if isinstance(item, (TupleObject, ListObject)):
+                                first = self.state.raw_field(scope, item.context, item, key(0))
+                                self.state._add_var_points_flow(first, dst)
+                                self.state._add_var_points_flow(first, elem_var)
+                            else:
+                                pts = PointsToSet.singleton(item, arena=self.state.arena)
+                                solver.handle_new_points_to(dst, scope, pts)
+                                solver.handle_new_points_to(elem_var, scope, pts)
+
+                        self.state.on_each_object(
+                            ("namedtuple-field-name", tuple_obj, src_key, dst_key), src_key, project
+                        )
                     src_elem_only = self.state.raw_field(scope_obj, obj.context, obj, elem_only())
                     self.state._add_var_points_flow(src_elem_only, elem_only_var)
                     self.state._add_var_points_flow(src_elem_only, elem_var)
@@ -466,6 +562,15 @@ class _GeneratorAndTupleBuiltinsMixin:
         method_obj: "BuiltinMethodObject",
     ) -> List["Constraint"]:
         """Model ``generator.__next__()`` yielding from ``elem()``."""
+        if (
+            isinstance(method_obj.receiver, BuiltinInstanceObject)
+            and method_obj.receiver.builtin_type == "iterator"
+        ):
+            if method_obj.receiver_var is not None and call.target is not None:
+                return [
+                    LoadConstraint(base=method_obj.receiver_var, field=elem(), target=call.target)
+                ]
+            return []
         if not isinstance(method_obj.receiver, GeneratorObject):
             return self._handle_generic_method(scope, context, call, method_obj)
         if method_obj.receiver_var is None:

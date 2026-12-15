@@ -125,6 +125,7 @@ _BUILTIN_METHODS_BY_TYPE: Dict[str, FrozenSet[str]] = {
             "__rmul__",
         }
     ),
+    "iterator": frozenset({"__iter__", "__next__"}),
     "file": frozenset(
         {
             "read",
@@ -318,6 +319,7 @@ _BUILTIN_METHODS_BY_TYPE: Dict[str, FrozenSet[str]] = {
         }
     ),
 }
+_BUILTIN_METHODS_BY_TYPE["dict_items"] = _BUILTIN_METHODS_BY_TYPE["dict_keys"]
 _BUILTIN_METHODS_BY_TYPE["bytes"] = _BUILTIN_METHODS_BY_TYPE["str"] | frozenset({"hex", "fromhex"})
 _BUILTIN_METHODS_BY_TYPE["bytearray"] = (
     _BUILTIN_METHODS_BY_TYPE["list"] | _BUILTIN_METHODS_BY_TYPE["bytes"]

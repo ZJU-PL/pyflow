@@ -139,6 +139,8 @@ class _ClassConstructionMixin:
         self._install_class_base_resolution(scope, context, obj)
         self._install_class_namespace(scope, context, obj, ctx_scope, cls_context)
         self._install_class_slots(scope, context, obj)
+        if self._is_namedtuple_class(obj):
+            self._install_namedtuple_metadata(obj, ctx_scope, cls_context)
         self._install_enum_members(obj, ctx_scope, cls_context)
         self.state.refresh_class_variants(obj)
 

@@ -6,6 +6,7 @@ import _string
 import logging
 import re
 import string
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, List, Optional, Set, Tuple
 
 from ..builtin_types import BUILTIN_EXCEPTION_NAMES
@@ -28,6 +29,7 @@ from ..object import (
     ConstantObject,
     FunctionObject,
     InstanceObject,
+    ByteArrayObject,
     ListObject,
     MethodObject,
     ObjectFactory,
@@ -36,7 +38,7 @@ from ..object import (
 )
 from ..pointer_flow_graph import NormalNode
 from ..points_to_set import PointsToSet
-from pyflow.ir.canonical import AllocSequence, ContainerKind
+from pyflow.ir.canonical import AllocSequence, ConstOperand, ContainerKind
 
 from ..stable_key import stable_token
 from ..variable import Variable, VariableKind
@@ -64,6 +66,27 @@ class _PrimitiveBuiltinsMixin:
         if call.target:
             target_ctx = self.state.get_variable(scope, context, call.target)
             file_obj = ObjectFactory.create_builtin_instance("file", context, call.stmt)
+            # Only literal modes are stable. An unpacked or computed mode
+            # may yield either a binary stream or a text stream.
+            types = ("str", "bytes")
+            positional = getattr(call.stmt, "pos_args", ())
+            keywords = dict(getattr(call.stmt, "kw_args", ()))
+            if not any(call.starred) and None not in keywords:
+                mode = positional[1][0] if len(positional) > 1 else keywords.get("mode")
+                if len(call.args) < 2 and not any(k in (None, "mode") for k, _ in call.kwargs):
+                    types = ("str",)
+                elif isinstance(mode, ConstOperand) and isinstance(mode.value, str):
+                    types = ("bytes" if "b" in mode.value else "str",)
+            contents = self.state.raw_field(scope, context, file_obj, elem())
+            for name in types:
+                item = ObjectFactory.create_builtin_instance(name, context, call.stmt)
+                self.state._worklist.add(
+                    (
+                        scope,
+                        self.state.normal_node(contents),
+                        PointsToSet.singleton(item, arena=self.state.arena),
+                    )
+                )
             self.state._worklist.add(
                 (
                     scope,
@@ -71,7 +94,102 @@ class _PrimitiveBuiltinsMixin:
                     PointsToSet.singleton(file_obj, arena=self.state.arena),
                 )
             )
-        return []
+        return self._open_hooks(scope, context, call)
+
+    def _read_star_slot(self, scope, context, call, index, target, label):
+        """Join sources that can occupy a positional slot after unpacking."""
+        constraints = []
+        plain = 0
+        shifted = False
+        for arg, starred in call.iter_args():
+            if plain > index:
+                break
+            if starred:
+                shifted = True
+                constraints.extend(
+                    self._emit_iterable_elem_reads(scope, context, call, arg, target, label)
+                )
+            else:
+                if shifted or plain == index:
+                    constraints.append(CopyConstraint(source=arg, target=target))
+                plain += 1
+        return constraints
+
+    def _open_hooks(self, scope, context, call):
+        """A path object and a custom opener can execute user code even for a discarded file."""
+        constraints = []
+
+        def argument(index, name):
+            kw, _, reads = self._extract_keyword_arg(scope, context, call, name, "open")
+            constraints.extend(reads)
+            if not any(call.starred[: index + 1]):
+                return call.args[index] if len(call.args) > index else kw
+            possible = self._make_temp_var(f"open_{name}", call)
+            if kw is not None:
+                constraints.append(CopyConstraint(source=kw, target=possible))
+            constraints.extend(
+                self._read_star_slot(scope, context, call, index, possible, f"open_{name}")
+            )
+            return possible
+
+        path = argument(0, "file")
+        if path is None:
+            return constraints
+        resolved = self._make_temp_var("open_path", call)
+        self._install_user_special_method_call(
+            scope, context, replace(call, target=resolved), path, "__fspath__", forward_result=True
+        )
+        opener = argument(7, "opener")
+        if opener is None:
+            return constraints
+        callback = self._make_temp_var("optional_callee@open_opener", call)
+        flags = self._make_temp_var("open_flags", call)
+        callback_ctx = self.state.get_variable(scope, context, callback)
+
+        def forward(obj):
+            if isinstance(obj, ConstantObject) and obj.value is None:
+                return
+            self._solver.handle_new_points_to(
+                callback_ctx, scope, PointsToSet.singleton(obj, arena=self.state.arena)
+            )
+
+        self.state.on_each_object(
+            ("open-opener", scope, context, call),
+            self.state.get_variable(scope, context, opener),
+            forward,
+        )
+        constraints.extend(
+            [
+                CopyConstraint(source=path, target=resolved),
+                AllocConstraint(target=flags, alloc_site=AllocSite(call.stmt, AllocKind.INTEGER)),
+                CallConstraint(
+                    callee=callback,
+                    args=(resolved, flags),
+                    kwargs=(),
+                    target=None,
+                    call_site=call.call_site,
+                ),
+            ]
+        )
+        return constraints
+
+    def _handle_file_read(self, scope, context, call, method_obj):
+        """File iteration and read methods share the stream's text/binary type."""
+        if call.target is None:
+            return []
+        lines = method_obj.method_name == "readlines"
+        item = self._make_temp_var("file_line", call) if lines else call.target
+        self.state._add_var_points_flow(
+            self.state.raw_field(scope, context, method_obj.receiver, elem()),
+            self.state.get_variable(scope, context, item),
+        )
+        if not lines:
+            return []
+        return [
+            AllocConstraint(target=call.target, alloc_site=AllocSite(call.stmt, AllocKind.LIST)),
+            StoreConstraint(base=call.target, field=elem(), source=item),
+            StoreConstraint(base=call.target, field=elem_only(), source=item),
+        ]
 
     def _handle_enter_method(
         self,
@@ -105,9 +223,19 @@ class _PrimitiveBuiltinsMixin:
         if call.args:
             spec_var = call.args[1] if len(call.args) > 1 else None
             self._emit_user_format_hooks(
-                scope, context, call, call.args[0], include_format=True, spec_var=spec_var
+                scope,
+                context,
+                call,
+                call.args[0],
+                include_format=True,
+                spec_var=spec_var,
+                forward_result=True,
             )
-        return self._handle_generic_builtin(scope, context, call, "scalar")
+        if call.target is None:
+            return []
+        return [
+            AllocConstraint(target=call.target, alloc_site=AllocSite(call.stmt, AllocKind.STRING))
+        ]
 
     def _handle_slice(
         self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
@@ -132,13 +260,71 @@ class _PrimitiveBuiltinsMixin:
         )
         return []
 
+    @staticmethod
+    def _binary_type(obj):
+        if isinstance(obj, ByteArrayObject):
+            return "bytearray"
+        if isinstance(obj, ConstantObject) and isinstance(obj.value, bytes):
+            return "bytes"
+        for attr_name in ("builtin_type", "function_name", "builtin_name"):
+            name = getattr(obj, attr_name, None)
+            if name in ("bytes", "bytearray"):
+                return name
+        return None
+
+    def _emit_binary_value(self, scope, context, call, target, kind):
+        if not target or self._solver is None:
+            return
+        if kind == "bytearray":
+            obj = ByteArrayObject(context, AllocSite(call.stmt, AllocKind.LIST))
+        else:
+            obj = ObjectFactory.create_builtin_instance("bytes", context, call.stmt)
+        self._solver.handle_new_points_to(
+            self.state.get_variable(scope, context, target),
+            scope,
+            PointsToSet.singleton(obj, arena=self.state.arena),
+        )
+        # Nonliteral buffers also supply integer elements to iteration and views.
+        self._seed_byte_elements(scope, context, call, obj)
+
+    def _seed_byte_elements(self, scope, context, call, obj):
+        byte = ObjectFactory.create_builtin_instance("int", context, call.stmt)
+        for field in (elem(), elem_only()):
+            self._solver.handle_new_points_to(
+                self.state.raw_field(scope, context, obj, field),
+                scope,
+                PointsToSet.singleton(byte, arena=self.state.arena),
+            )
+
+    def _handle_binary_result(self, scope, context, call, method_obj):
+        kind = self._binary_type(method_obj.receiver) or "bytes"
+        self._emit_binary_value(scope, context, call, call.target, kind)
+        return []
+
     def _handle_bytes(
         self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
     ) -> List["Constraint"]:
         """Handle bytes(obj)."""
         constraints: List["Constraint"] = []
         if call.args:
-            self._install_user_special_method_call(scope, context, call, call.args[0], "__bytes__")
+            self._install_user_special_method_call(
+                scope, context, call, call.args[0], "__bytes__", forward_result=True
+            )
+            if call.target and self._solver is not None:
+                source = self.state.get_variable(scope, context, call.args[0])
+                target = self.state.get_variable(scope, context, call.target)
+
+                def forward_bytes(obj):
+                    if self._binary_type(obj) == "bytes" and isinstance(
+                        obj, (ConstantObject, BuiltinInstanceObject)
+                    ):
+                        self._solver.handle_new_points_to(
+                            target, scope, PointsToSet.singleton(obj, arena=self.state.arena)
+                        )
+
+                self.state.on_each_object(
+                    ("bytes-identity", scope, context, call), source, forward_bytes
+                )
             self._install_user_special_method_call(scope, context, call, call.args[0], "__index__")
             elem_var = self._make_temp_var("bytes_elem", call)
             constraints.extend(
@@ -147,7 +333,7 @@ class _PrimitiveBuiltinsMixin:
                 )
             )
             self._install_user_special_method_call(scope, context, call, elem_var, "__index__")
-        constraints.extend(self._handle_generic_builtin(scope, context, call, "scalar"))
+        self._emit_binary_value(scope, context, call, call.target, "bytes")
         return constraints
 
     def _handle_bytearray(
@@ -166,8 +352,9 @@ class _PrimitiveBuiltinsMixin:
             )
             self._install_user_special_method_call(scope, context, call, elem_var, "__index__")
         if call.target and self._solver is not None:
-            ba_obj = ListObject(context, AllocSite(stmt=call.stmt, kind=AllocKind.LIST))
-            self._bytearray_objects.add(ba_obj)
+            ba_obj = ByteArrayObject(context, AllocSite(stmt=call.stmt, kind=AllocKind.LIST))
+            if call.args:
+                self._seed_byte_elements(scope, context, call, ba_obj)
             constraints.extend(
                 self._populate_sequence_from_iterable(
                     scope, context, call, ba_obj, "bytearray_ctor"
@@ -197,6 +384,7 @@ class _PrimitiveBuiltinsMixin:
         )
         if call.args:
             buf_var = call.args[0]
+            owner = self.state.raw_field(scope, context, mv_obj, attr("obj"))
             mv_elem = self.state.get_field(scope, context, mv_obj, elem())
             wired_buffers: Set["AbstractObject"] = set()
 
@@ -206,6 +394,19 @@ class _PrimitiveBuiltinsMixin:
                     if buf_obj in wired_buffers:
                         continue
                     wired_buffers.add(buf_obj)
+                    if (
+                        isinstance(buf_obj, BuiltinInstanceObject)
+                        and buf_obj.builtin_type == "memoryview"
+                    ):
+                        self.state._add_var_points_flow(
+                            self.state.raw_field(scope, context, buf_obj, attr("obj")), owner
+                        )
+                    else:
+                        solver.handle_new_points_to(
+                            owner, scope, PointsToSet.singleton(buf_obj, arena=self.state.arena)
+                        )
+                    if self._binary_type(buf_obj):
+                        self._seed_byte_elements(scope, context, call, mv_obj)
                     buf_elem = self.state.get_field(scope, context, buf_obj, elem())
                     self.state._add_var_points_flow(buf_elem, mv_elem)
                     self.state._add_var_points_flow(mv_elem, buf_elem)
@@ -320,15 +521,62 @@ class _PrimitiveBuiltinsMixin:
         self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
     ) -> List["Constraint"]:
         """Handle ``print(*args, ...)`` invoking ``__str__`` on printed values."""
-        constraints: List["Constraint"] = []
+        stream, _, constraints = self._extract_keyword_arg(scope, context, call, "file", "print")
+        text = self._make_temp_var("print_text", call)
+        conversion = replace(call, target=text) if stream is not None else call
         for idx, (arg_var, is_starred) in enumerate(call.iter_args()):
             if is_starred:
-                elem_var = self._make_temp_var(f"print_star_{idx}", call)
-                constraints.append(LoadConstraint(base=arg_var, field=elem(), target=elem_var))
-                self._emit_user_format_hooks(scope, context, call, elem_var, include_format=False)
-            else:
-                self._emit_user_format_hooks(scope, context, call, arg_var, include_format=False)
-        constraints.extend(self._handle_generic_builtin(scope, context, call, "print"))
+                item = self._make_temp_var(f"print_star_{idx}", call)
+                constraints.extend(
+                    self._emit_iterable_elem_reads(
+                        scope, context, call, arg_var, item, f"print_star_{idx}"
+                    )
+                )
+                arg_var = item
+            self._emit_user_format_hooks(
+                scope,
+                context,
+                conversion,
+                arg_var,
+                include_format=False,
+                forward_result=stream is not None,
+            )
+        if stream is not None:
+            constraints.append(
+                AllocConstraint(target=text, alloc_site=AllocSite(call.stmt, AllocKind.STRING))
+            )
+            for name in ("sep", "end"):
+                delimiter, _, reads = self._extract_keyword_arg(scope, context, call, name, "print")
+                constraints.extend(reads)
+                if delimiter is not None:
+                    constraints.append(CopyConstraint(source=delimiter, target=text))
+            methods = [("write", (text,))]
+            flush, _, reads = self._extract_keyword_arg(scope, context, call, "flush", "print")
+            constraints.extend(reads)
+            if flush is not None:
+                self._install_user_truth_protocol(scope, context, call, flush)
+                methods.append(("flush", ()))
+            for name, args in methods:
+                fn = self._make_temp_var(f"optional_callee@print_{name}", call)
+                constraints.extend(
+                    [
+                        AttrReadConstraint(
+                            base=stream, attr=name, target=fn, call_site=call.call_site
+                        ),
+                        CallConstraint(
+                            callee=fn, args=args, kwargs=(), target=None, call_site=call.call_site
+                        ),
+                    ]
+                )
+        if call.target:
+            constraints.append(
+                AllocConstraint(
+                    target=call.target,
+                    alloc_site=AllocSite.constant(
+                        None, token=("print", stable_token(call)), site=call.stmt
+                    ),
+                )
+            )
         return constraints
 
     def _install_str_percent_mapping_reads(
@@ -452,7 +700,16 @@ class _PrimitiveBuiltinsMixin:
             StoreConstraint(base=call.target, field=attr("args"), source=args_var),
         ]
         for index, argument in enumerate(exception_args):
-            constraints.append(StoreConstraint(base=args_var, field=key(index), source=argument))
+            if index < len(call.starred) and call.starred[index]:
+                item = self._make_temp_var(f"exception_star_{index}", call)
+                constraints.extend(
+                    self._emit_iterable_elem_reads(
+                        scope, context, call, argument, item, f"exception_star_{index}"
+                    )
+                )
+                argument = item
+            position = elem_only() if any(call.starred[: index + 1]) else key(index)
+            constraints.append(StoreConstraint(base=args_var, field=position, source=argument))
             constraints.append(StoreConstraint(base=args_var, field=elem(), source=argument))
         return constraints
 
@@ -806,6 +1063,8 @@ class _PrimitiveBuiltinsMixin:
             )
         if not call.target:
             return constraints
+        if self._binary_type(method_obj.receiver):
+            return constraints + self._handle_binary_result(scope, context, call, method_obj)
         constraints.append(
             AllocConstraint(
                 target=call.target,
@@ -1010,6 +1269,10 @@ class _PrimitiveBuiltinsMixin:
             and call.args
         ):
             self._install_user_special_method_call(scope, context, call, call.args[0], "__index__")
+        if method_obj.method_name not in {"decode", "hex"} and self._binary_type(
+            method_obj.receiver
+        ):
+            return constraints + self._handle_binary_result(scope, context, call, method_obj)
         if call.target:
             constraints.append(
                 AllocConstraint(
@@ -1124,15 +1387,10 @@ class _PrimitiveBuiltinsMixin:
                     return call.args[idx]
                 return None
             root_var = self._make_temp_var(f"str_fmt_posroot_{tag}", call)
-            for a_idx, (a_var, is_star) in enumerate(call.iter_args()):
-                if is_star:
-                    solver.add_constraint(
-                        scope, context, LoadConstraint(base=a_var, field=elem(), target=root_var)
-                    )
-                elif a_idx == idx:
-                    solver.add_constraint(
-                        scope, context, CopyConstraint(source=a_var, target=root_var)
-                    )
+            for constraint in self._read_star_slot(
+                scope, context, call, idx, root_var, f"str_fmt_{tag}"
+            ):
+                solver.add_constraint(scope, context, constraint)
             return root_var
 
         def process_template(template: str) -> None:
@@ -1144,6 +1402,7 @@ class _PrimitiveBuiltinsMixin:
             except (ValueError, KeyError, IndexError):
                 return
             auto_idx = 0
+            single_field = len(parsed) == 1 and not parsed[0][0]
             field_specs: List[str] = []
             for _, field_name, format_spec, _ in parsed:
                 if field_name is not None:
@@ -1164,7 +1423,7 @@ class _PrimitiveBuiltinsMixin:
                 cur_auto = auto_idx
                 if first == "":
                     auto_idx += 1
-                if not rest and not is_format_map:
+                if not rest and not is_format_map and not single_field:
                     continue
                 tag = stable_token((template, f_pos, field_name))
                 cur_var = resolve_root(first, cur_auto, tag)
@@ -1205,7 +1464,14 @@ class _PrimitiveBuiltinsMixin:
                             ),
                         )
                     cur_var = next_var
-                self._emit_user_format_hooks(scope, context, call, cur_var, include_format=True)
+                self._emit_user_format_hooks(
+                    scope,
+                    context,
+                    call,
+                    cur_var,
+                    include_format=True,
+                    forward_result=single_field and f_pos == 0,
+                )
 
         def sync_templates() -> None:
             recv = getattr(method_obj, "receiver", None)
@@ -1258,6 +1524,17 @@ class _PrimitiveBuiltinsMixin:
             )
         )
         solver = self._solver
+        binary = self._binary_type(method_obj.receiver)
+        if binary:
+            item = self._make_temp_var("binary_split_elem", call)
+            self._emit_binary_value(scope, context, call, item, binary)
+            constraints.extend(
+                [
+                    StoreConstraint(base=call.target, field=elem(), source=item),
+                    StoreConstraint(base=call.target, field=elem_only(), source=item),
+                ]
+            )
+            return constraints
         if solver is None or method_obj.method_name != "split" or len(call.args) > 1 or call.kwargs:
             element_var = self._make_temp_var("str_split_elem", call)
             constraints.append(

@@ -187,11 +187,13 @@ def test_class_attribute_capability_escapes_with_instance() -> None:
 
 
 def test_unresolved_callback_reports_argument_escape() -> None:
+    # The host supplies the callback outside the analyzed module.
+    # object().__class__ is the known builtin object, not an unknown target.
     source = (
         "def inner(fh, cb):\n"
         "    cb(fh)\n"
         "def outer():\n"
-        "    inner(open('x'), object().__class__)\n"
+        "    inner(open('x'), external_callback)\n"
         "outer()\n"
     )
     result = _result(source)

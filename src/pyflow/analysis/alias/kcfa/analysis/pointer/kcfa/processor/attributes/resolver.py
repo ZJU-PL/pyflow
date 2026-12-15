@@ -216,6 +216,25 @@ class AttributeResolver(
         )
         return True
 
+    @staticmethod
+    def _bind_namedtuple_method(solver, scope, base, name, target):
+        """Resolve generated typing.NamedTuple methods absent from the class body."""
+        if name not in {"_asdict", "_replace", "__replace__", "_make"}:
+            return False
+        cls = base.class_obj if isinstance(base, InstanceObject) else base
+        if not solver._is_namedtuple_class(cls) or (base is cls and name != "_make"):
+            return False
+        method = BuiltinMethodObject(
+            context=base.context,
+            alloc_site=AllocSite.synthetic(AllocKind.BUILTIN, ("namedtuple-method", name)),
+            method_name=name,
+            receiver=cls if name == "_make" else base,
+        )
+        solver.handle_new_points_to(
+            target, scope, PointsToSet.singleton(method, arena=solver.state.arena)
+        )
+        return True
+
     def handle_field_read(
         self,
         solver: "PointerSolver",
@@ -285,6 +304,27 @@ class AttributeResolver(
                     solver, scope, context, base_obj, field.name, target_ctx
                 ):
                     return True
+        if isinstance(base_obj, BuiltinMethodObject) and field.name in {
+            "__self__",
+            "__call__",
+            "__name__",
+        }:
+            if field.name == "__self__":
+                value = base_obj.receiver
+            elif field.name == "__name__":
+                value = ConstantObject(
+                    context,
+                    AllocSite.constant(
+                        base_obj.method_name, token=("builtin-method-name", base_obj.method_name)
+                    ),
+                    base_obj.method_name,
+                )
+            else:
+                value = base_obj
+            solver.handle_new_points_to(
+                target_ctx, scope, PointsToSet.singleton(value, arena=state.arena)
+            )
+            return True
         if isinstance(base_obj, MethodObject) and field.kind is FieldKind.ATTRIBUTE:
             if field.name == "__call__":
                 solver.handle_new_points_to(
@@ -383,6 +423,8 @@ class AttributeResolver(
                 )
                 return True
         if isinstance(base_obj, InstanceObject):
+            if self._bind_namedtuple_method(solver, scope, base_obj, field.name, target_ctx):
+                return True
             raw_instance = state.raw_field(scope, context, base_obj, field)
             # Instance dictionary entries are already values, including plain
             # functions and explicitly bound methods.  Only values found on
@@ -399,27 +441,7 @@ class AttributeResolver(
             )
             return True
         if isinstance(base_obj, ClassObject):
-            if (
-                field.kind is FieldKind.ATTRIBUTE
-                and field.name == "_make"
-                and solver._is_namedtuple_class(base_obj)
-            ):
-                solver.handle_new_points_to(
-                    target_ctx,
-                    scope,
-                    PointsToSet.singleton(
-                        BuiltinMethodObject(
-                            context=base_obj.context,
-                            alloc_site=AllocSite(
-                                stmt=f"<builtin_method:_make:{stable_token(base_obj)}>",
-                                kind=AllocKind.BUILTIN,
-                            ),
-                            method_name="_make",
-                            receiver=base_obj,
-                        ),
-                        arena=state.arena,
-                    ),
-                )
+            if self._bind_namedtuple_method(solver, scope, base_obj, field.name, target_ctx):
                 return True
             if field.kind is FieldKind.ATTRIBUTE and field.name == "__subclasses__":
                 solver.handle_new_points_to(
@@ -450,6 +472,32 @@ class AttributeResolver(
                 # ``Cls.__class__`` is the metaclass, not the class itself.
                 state = solver.state
                 class_scope = base_obj.container_scope
+
+                def publish_metaclasses():
+                    for variant in state.class_variants(base_obj):
+                        meta = variant.metaclass
+                        if meta.kind is TypeRefKind.BUILTIN and meta.name == "type":
+                            ctx = (
+                                solver.context_selector.empty_context()
+                                if solver.context_selector
+                                else context
+                            )
+                            candidate = ObjectFactory.create_builtin_function("type", ctx)
+                        else:
+                            candidate = meta.target
+                        if candidate is not None:
+                            solver.handle_new_points_to(
+                                target_ctx,
+                                scope,
+                                PointsToSet.singleton(candidate, arena=state.arena),
+                            )
+
+                state.dependencies.subscribe(
+                    ("class-metaclass", scope, base_obj, target_ctx),
+                    (("class-variants", base_obj),),
+                    publish_metaclasses,
+                    run_initial=True,
+                )
                 for meta_var in base_obj.metaclass_variables:
                     meta_ctx = state.get_variable(class_scope, class_scope.context, meta_var)
                     for meta_obj in state.get_points_to(meta_ctx):
@@ -610,10 +658,16 @@ class AttributeResolver(
                         if has_user_attr:
                             continue
                         for ref in variant.mro:
-                            if (
-                                ref.kind is TypeRefKind.BUILTIN
-                                and ref.name in state.BUILTIN_METHOD_BASES
-                                and field.name in state._get_builtin_methods_for_type(ref.name)
+                            if ref.kind is TypeRefKind.BUILTIN and (
+                                (
+                                    ref.name in state.BUILTIN_METHOD_BASES
+                                    and field.name in state._get_builtin_methods_for_type(ref.name)
+                                )
+                                or (
+                                    ref.name == "object"
+                                    and field.name
+                                    in {"__getattribute__", "__setattr__", "__delattr__"}
+                                )
                             ):
                                 recv_obj = (
                                     base_obj

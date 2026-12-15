@@ -380,13 +380,25 @@ class _AssignmentsTranslationMixin:
         tok = stable_token(instr)
         for idx, part in enumerate(instr.parts):
             val_var = self._operand_var(part.value, constraints, instr, f"fstr{idx}")
-            if part.conversion in (114, 97):
-                dunders: Tuple[str, ...] = ("__repr__",)
-            elif part.conversion == 115:
-                dunders = ("__str__", "__repr__")
-            else:
-                dunders = ("__format__", "__str__", "__repr__")
-            for dunder in dunders:
+            # A conversion (!s, !r, !a) precedes formatting. Its return may be
+            # a str subclass with its own __format__ and observable attributes.
+            if part.conversion in (114, 97, 115):
+                converted = self._make_variable(f"$fstr_converted@{tok}_{idx}")
+                hooks = ("__str__", "__repr__") if part.conversion == 115 else ("__repr__",)
+                for hook in hooks:
+                    fn = self._make_variable(f"$optional_callee@fstr_convert_{hook}:{tok}_{idx}")
+                    constraints.extend(
+                        [
+                            AttrReadConstraint(
+                                base=val_var, attr=hook, target=fn, call_site=call_site
+                            ),
+                            CallConstraint(
+                                callee=fn, args=(), kwargs=(), target=converted, call_site=call_site
+                            ),
+                        ]
+                    )
+                val_var = converted
+            for dunder in ("__format__", "__str__", "__repr__"):
                 callee_var = self._make_variable(f"$optional_callee@fstr_{dunder}:{tok}_{idx}")
                 constraints.append(
                     AttrReadConstraint(
@@ -417,7 +429,9 @@ class _AssignmentsTranslationMixin:
                         callee=callee_var,
                         args=args,
                         kwargs=(),
-                        target=None,
+                        # A single field can return the exact string object;
+                        # concatenating multiple parts creates a new string.
+                        target=target_var if len(instr.parts) == 1 else None,
                         call_site=call_site,
                     )
                 )

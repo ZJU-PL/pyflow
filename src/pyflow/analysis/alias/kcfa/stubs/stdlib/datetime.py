@@ -10,6 +10,8 @@ class timedelta:
         return self.days * 86400 + self.seconds + self.microseconds / 1000000
 
     def __add__(self, other):
+        if isinstance(other, date):
+            return other + self
         return timedelta(self.days + other.days, self.seconds + other.seconds)
 
     def __sub__(self, other):
@@ -53,7 +55,16 @@ class date:
     def __str__(self):
         return f"{self.year}-{self.month:02d}-{self.day:02d}"
 
+    def __add__(self, other):
+        # Preserve the timezone of aware datetimes across arithmetic.
+        return self.replace()
+
+    def __radd__(self, other):
+        return self + other
+
     def __sub__(self, other):
+        if isinstance(other, timedelta):
+            return self.replace()
         return timedelta()
 
 
@@ -118,7 +129,7 @@ class datetime(date):
         return cls(2024, 1, 1, 0, 0, 0)
 
     @classmethod
-    def combine(cls, date, time, tzinfo=None):
+    def combine(cls, date, time, tzinfo=...):
         return cls(
             date.year,
             date.month,
@@ -127,7 +138,8 @@ class datetime(date):
             time.minute,
             time.second,
             time.microsecond,
-            tzinfo,
+            time.tzinfo if tzinfo is ... else tzinfo,
+            fold=time.fold,
         )
 
     @classmethod
@@ -138,7 +150,17 @@ class datetime(date):
         return date(self.year, self.month, self.day)
 
     def time(self):
-        return time(self.hour, self.minute, self.second, self.microsecond)
+        return time(self.hour, self.minute, self.second, self.microsecond, fold=self.fold)
+
+    def timetz(self):
+        return time(
+            self.hour, self.minute, self.second, self.microsecond, self.tzinfo, fold=self.fold
+        )
+
+    def astimezone(self, tz=None):
+        if self.tzinfo is tz:
+            return self
+        return self.replace(tzinfo=tz)
 
     def replace(
         self,
@@ -167,9 +189,6 @@ class datetime(date):
 
     def timestamp(self):
         return 0.0
-
-    def __sub__(self, other):
-        return timedelta()
 
     def __str__(self):
         return f"{self.year}-{self.month:02d}-{self.day:02d} {self.hour:02d}:{self.minute:02d}:{self.second:02d}"
@@ -200,3 +219,11 @@ class timezone(tzinfo):
 
 MINYEAR = 1
 MAXYEAR = 9999
+date.min = date(MINYEAR, 1, 1)
+date.max = date(MAXYEAR, 12, 31)
+time.min = time()
+time.max = time(23, 59, 59, 999999)
+datetime.min = datetime(MINYEAR, 1, 1)
+datetime.max = datetime(MAXYEAR, 12, 31, 23, 59, 59, 999999)
+UTC = timezone(timedelta())
+timezone.utc = UTC

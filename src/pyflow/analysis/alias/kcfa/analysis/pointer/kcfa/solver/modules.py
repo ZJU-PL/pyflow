@@ -7,8 +7,10 @@ from collections import deque
 from typing import Any, TYPE_CHECKING
 
 from pyflow.analysis.alias.kcfa.ir import IRModule
+from pyflow.ir.canonical import ImportModule
 
 from ..constraints import (
+    AllocConstraint,
     BaseResolutionConstraint,
     CallConstraint,
     Constraint,
@@ -426,6 +428,13 @@ class _SolverModulesMixin:
         def _on_constraint_definitions(added):
             for c_scope, c_context, constraint in added:
                 state._index_constraint_definition(c_scope, c_context, constraint)
+                if (
+                    isinstance(constraint, AllocConstraint)
+                    and constraint.alloc_site.kind is AllocKind.MODULE
+                    and isinstance(constraint.alloc_site.stmt, ImportModule)
+                    and constraint.alloc_site.stmt.is_star
+                ):
+                    self.dynamic._watch_star_exports(c_scope, c_context, constraint)
 
         applied_facts = state.facts.hydrate(
             payload.fact_delta,
@@ -443,6 +452,9 @@ class _SolverModulesMixin:
                 "constraint_definitions": _on_constraint_definitions,
             },
         )
+        if self.builtin_manager is not None:
+            for module_scope, namespace in applied_facts.get("module_globals_dicts", {}).items():
+                self.builtin_manager.get_handler().connect_module_namespace(module_scope, namespace)
         added_seq_indices = applied_facts.get("sequence_copy_indices")
         if added_seq_indices:
             added_seq_sources = applied_facts.get("sequence_copy_sources") or {}
@@ -560,6 +572,9 @@ class _SolverModulesMixin:
                         node = state.normal_node(cvar)
                     state._worklist.add((getattr(cvar, "scope", None), node, diff))
 
+        for obj, reads in applied_facts.get("class_reassignment_accesses", {}).items():
+            self.attributes.resolver.connect_reassigned_class_accesses(self, obj, reads)
+
         if not is_summary_solver:
             if payload.pfg_node_pts:
                 for node, pts in payload.pfg_node_pts.items():
@@ -588,6 +603,23 @@ class _SolverModulesMixin:
             for base_obj, r_scope, r_ctx, target_ctx in payload.dynamic_attr_readers:
                 state.register_dynamic_attr_reader(r_scope, r_ctx, base_obj, target_ctx)
 
+            # Other imported modules may have added class members before
+            # this reader was hydrated, or may add them later. Rebuild the
+            # instance lookup only for bindings that gain new candidates.
+            for binding, reads in applied_facts.get("summary_class_accesses", {}).items():
+
+                def refresh(reads=reads):
+                    for read in reads:
+                        self.attributes.resolver.apply_instance_access(self, *read)
+
+                old = payload.pfg_node_pts.get(binding, empty_pts)
+                state.dependencies.subscribe_once_nonempty(
+                    ("hydrated-class-reads", payload.scc_uid, binding),
+                    (binding,),
+                    refresh,
+                    already_nonempty=bool(state.get_points_to(binding) - old),
+                )
+
             for edge in payload.call_edges:
                 state.call_graph.add_edge(edge)
 
@@ -596,10 +628,19 @@ class _SolverModulesMixin:
                 self._summarized_constraints.add((c_scope, constraint))
                 self._reregister_hydrated_dependencies(c_scope, trigger_var, constraint)
 
+            for site in applied_facts.get("deferred_summary_calls", ()):
+                self._summarized_constraints.discard(site)
+                self._unresolved_calls.add(site)
+
             for edge in payload.pfg_edges:
                 if payload.fixpoint_complete or (
                     isinstance(edge.source, NormalNode) and isinstance(edge.target, NormalNode)
                 ):
+                    # Remember even empty sources. Otherwise a later payload
+                    # can bulk-insert their first values without notifying
+                    # the already hydrated outgoing edges.
+                    if isinstance(edge.source, NormalNode):
+                        normal_nodes.setdefault(edge.source.var, edge.source)
                     state._add_points_flow_edge(edge)
 
             for kind, loc, msg, ctx_str in payload.unknown_records:
@@ -648,6 +689,14 @@ class _SolverModulesMixin:
                         kind=UnknownKind.SOLVER_BUDGET.value,
                         message=budget_msg,
                     )
+                    # An unfinished module can still mutate an imported
+                    # object also used by a sibling. Resolve these scopes
+                    # after all entry imports, regardless of hydration order.
+                    self.register_post_fixpoint_check(
+                        lambda: self._mark_truncated_import_effects(
+                            module_ir, payload.imported_modules, budget_msg
+                        )
+                    )
                 if module_ir is not None:
                     self._non_closable_modules.add(module_ir)
                 for scc_mod_obj in payload.fact_delta.get("internal_scopes", {}):
@@ -655,6 +704,27 @@ class _SolverModulesMixin:
                         self._non_closable_modules.add(scc_mod_obj.ir)
             else:
                 self._closed_function_summaries.update(payload.closed_functions)
+
+    def _mark_truncated_import_effects(self, module_ir, imported_modules, message):
+        graph = self.state.scope_manager.module_graph
+        pending = [module_ir, *imported_modules]
+        seen = set()
+        scopes = set()
+        while pending:
+            module = pending.pop()
+            if module is None or module in seen:
+                continue
+            seen.add(module)
+            pending.extend(graph.succs.get(module, ()))
+            obj = self._module_objects.get(module)
+            if obj is not None:
+                scope = self.state.get_internal_scope(obj)
+                if scope is not None:
+                    scopes.add(scope)
+        if scopes:
+            self.mark_semantic_incomplete(
+                scopes=scopes, kind=UnknownKind.SOLVER_BUDGET.value, message=message
+            )
 
     def materialize_module(
         self,

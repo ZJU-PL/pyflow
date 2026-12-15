@@ -40,7 +40,20 @@ class JSONEncoder:
 
     def encode(self, o):
         fallback = self.default(o)
+        self._encode_children(o)
+        self._encode_children(fallback)
         return str(fallback)
+
+    def _encode_children(self, obj):
+        if isinstance(obj, dict):
+            for key in obj:
+                child = obj[key]
+                self.default(child)
+                self._encode_children(child)
+        if isinstance(obj, (list, tuple)):
+            for child in obj:
+                self.default(child)
+                self._encode_children(child)
 
     def iterencode(self, o):
         return [self.encode(o)]
@@ -66,18 +79,33 @@ class JSONDecoder:
         )
 
     def decode(self, s):
-        data = {"_json_str": s}
+        # One abstract element cell joins possible JSON values. Arrays and
+        # objects point back into that cell, so nesting needs no depth cutoff.
+        text = str(s)
+        values = [text, None, True, False, len(text), float(text)]
         if self.parse_float is not None:
-            data["_float"] = self.parse_float(s)
+            values.append(self.parse_float(text))
         if self.parse_int is not None:
-            data["_int"] = self.parse_int(s)
+            values.append(self.parse_int(text))
         if self.parse_constant is not None:
-            data["_const"] = self.parse_constant(s)
+            values.append(self.parse_constant(text))
+        array = []
+        data = {}
+        pairs = []
+        for item in values:
+            array.append(item)
+            data[text] = item
+            pairs.append((text, item))
+        values.append(array)
+        values.append(data)
         if self.object_pairs_hook is not None:
-            data = self.object_pairs_hook([("_json_str", s)])
+            values.append(self.object_pairs_hook(pairs))
         if self.object_hook is not None:
-            return self.object_hook(data)
-        return data
+            values.append(self.object_hook(data))
+        return next(iter(values))
+
+    def raw_decode(self, s, idx=0):
+        return self.decode(s), len(s)
 
 
 def loads(

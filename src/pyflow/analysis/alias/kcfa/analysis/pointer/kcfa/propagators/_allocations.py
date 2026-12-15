@@ -7,9 +7,9 @@ from typing import Any, Optional, Set, TYPE_CHECKING
 
 from pyflow.ir.canonical import IRScopeGraph, ImportModule, Reg, StorageKind
 
-from ..constraints import AllocConstraint
+from ..constraints import AllocConstraint, LoadConstraint
 from ..context import AbstractContext, Ctx, Scope
-from ..heap_model import key
+from ..heap_model import attr, elem, key
 from ..object import (
     AbstractObject,
     AllocKind,
@@ -72,11 +72,11 @@ class _AllocationsMixin:
         elif c.alloc_site.kind == AllocKind.CONSTANT and self.config.index_sensitive:
             obj = self._alloc_constant(scope, context, c)
 
-        elif c.alloc_site.kind == AllocKind.SLICE:
+        elif c.alloc_site.kind in (AllocKind.SLICE, AllocKind.ITERATOR):
             obj = BuiltinInstanceObject(
                 context=context,
                 alloc_site=c.alloc_site,
-                builtin_type="slice",
+                builtin_type=c.alloc_site.kind.value,
             )
 
         elif c.alloc_site.kind == AllocKind.BUILTIN:
@@ -251,9 +251,33 @@ class _AllocationsMixin:
             c.alloc_site.constant_value,
         )
 
+    def _watch_star_exports(self, scope, context, c):
+        """Supplement static public names with names reaching the module's __all__."""
+        exports = Variable(f"$exports@{c.target.name}", VariableKind.TEMPORARY)
+        names = Variable(f"$export_names@{c.target.name}", VariableKind.TEMPORARY)
+        self.add_constraint(scope, context, LoadConstraint(c.target, attr("__all__"), exports))
+        self.add_constraint(scope, context, LoadConstraint(exports, elem(), names))
+
+        def publish(item):
+            if (
+                isinstance(item, ConstantObject)
+                and isinstance(item.value, str)
+                and item.value.isidentifier()
+            ):
+                target = Variable(item.value, VariableKind.GLOBAL)
+                self.add_constraint(
+                    scope, context, LoadConstraint(c.target, attr(item.value), target)
+                )
+
+        self.state.on_each_object(
+            ("star-exports", scope, context, c),
+            self.state.get_variable(scope, context, names),
+            publish,
+        )
+
     def _alloc_module(
         self, scope: "Scope", context: "AbstractContext", c: "AllocConstraint"
-    ) -> "ModuleObject":
+    ) -> "ModuleObject | NativeModuleObject":
         assert (
             c.alloc_site.kind == AllocKind.MODULE
         ), "AllocSite kind in module allocation should be Module"
@@ -264,17 +288,21 @@ class _AllocationsMixin:
         )
 
         if module_ir is None:
+            message = f"Import has no module graph entry: {c.alloc_site.stmt}"
             self._unknown_tracker.record(
-                UnknownKind.CALLEE_NON_CALLABLE,
+                UnknownKind.IMPORT_NOT_FOUND,
                 str(c.alloc_site),
-                f"Attempting to import unknown module: {c.alloc_site.stmt}",
+                message,
                 context=str(context),
             )
+            self.solver.mark_semantic_incomplete(
+                variables=(self.state.get_variable(scope, context, c.target),),
+                scopes=(scope,) if getattr(c.alloc_site.stmt, "is_star", False) else (),
+                kind=UnknownKind.IMPORT_NOT_FOUND.value,
+                message=message,
+            )
+            return self._alloc_native_module(context, c)
 
-            if self.config.verbose:
-                logger.warning(f"[UNKNOWN] Module not found at {c.alloc_site}")
-
-            unknown_obj = AbstractObject(c.alloc_site, scope.context)
-            return unknown_obj
-
+        if isinstance(c.alloc_site.stmt, ImportModule) and c.alloc_site.stmt.is_star:
+            self._watch_star_exports(scope, context, c)
         return self.materialize_module(scope, context, module_ir, c.alloc_site)

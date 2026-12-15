@@ -10,7 +10,7 @@ from pyflow.ir.canonical import IRScopeGraph
 from ...call_binding import mapping_key_hints, star_lengths
 from ...constraints import AllocConstraint, CallConstraint, LoadConstraint
 from ...context import AbstractContext, Ctx, Scope
-from ...heap_model import dict_keys, elem, elem_only, key, value
+from ...heap_model import Field, dict_keys, elem, elem_only, key, value
 from ...object import (
     AbstractObject,
     AllocKind,
@@ -55,7 +55,7 @@ class _ParameterBindingMixin:
         call: "CallConstraint",
         source: "Variable",
         label: str,
-        fields,
+        field: Field,
     ) -> "Ctx[Variable]":
         target = solver.variable_factory.make_variable(
             f"$expand@{call.call_site.short_id()}@{label}",
@@ -64,24 +64,97 @@ class _ParameterBindingMixin:
         handler = (
             solver.builtin_manager.get_handler() if solver.builtin_manager is not None else None
         )
-        for field in fields:
-            if field == elem() and handler is not None:
-                for sub_c in handler._emit_iterable_elem_reads(
-                    scope,
-                    context,
-                    call,
-                    source,
-                    target,
-                    f"star_expand_{label}",
-                ):
-                    solver.add_constraint(scope, context, sub_c)
-            else:
-                solver.add_constraint(
-                    scope,
-                    context,
-                    LoadConstraint(base=source, field=field, target=target),
-                )
+        if field == elem() and handler is not None:
+            for sub_c in handler._emit_iterable_elem_reads(
+                scope,
+                context,
+                call,
+                source,
+                target,
+                f"star_expand_{label}",
+            ):
+                solver.add_constraint(scope, context, sub_c)
+        else:
+            solver.add_constraint(
+                scope,
+                context,
+                LoadConstraint(base=source, field=field, target=target),
+            )
         return solver.state.get_variable(scope, context, target)
+
+    def _positional_sources(
+        self,
+        solver: "PointerSolver",
+        scope: Scope,
+        context: AbstractContext,
+        call: CallConstraint,
+        self_var: Optional[Ctx[Variable]],
+        capacity: int,
+        required: int,
+        has_varargs: bool,
+    ) -> tuple[list[list[Ctx[Variable]]], int, list[tuple[Optional[int], Ctx[Variable]]]]:
+        """Collect possible sources per formal and (offset, source) pairs for *args.
+
+        Track both prefix and suffix lengths instead of flattening every tuple
+        to its maximum length. Only values with a unique position get a
+        precise vararg index.
+        """
+        slots: list[list[Ctx[Variable]]] = [[] for _ in range(capacity)]
+        rest: list[tuple[Optional[int], Ctx[Variable]]] = []
+
+        # Each expanded item contributes either one position, zero or one
+        # (optional tuple suffix), or zero or more (unknown iterable).
+        items = []
+        if self_var is not None:
+            items.append((self_var, True, False))
+        for index, (source, starred) in enumerate(call.iter_args()):
+            source_var = solver.state.get_variable(scope, context, source)
+            if not starred:
+                items.append((source_var, True, False))
+                continue
+
+            lengths = self._known_star_lengths(solver.state, source_var)
+            if lengths is None:
+                item = self._expanded_argument(
+                    solver, scope, context, call, source, f"star{index}:any-position", elem()
+                )
+                items.append((item, False, True))
+                continue
+
+            shortest = min(lengths)
+            count = max(lengths)
+            if not has_varargs:
+                count = min(count, capacity)
+            for offset in range(count):
+                item = self._expanded_argument(
+                    solver, scope, context, call, source, f"star{index}:{offset}", key(offset)
+                )
+                items.append((item, offset < shortest, False))
+
+        # Bound each position from both ends. In f(*xs, *(a, b)) with
+        # four required slots and no varargs, a and b must occupy slots 2, 3.
+        minimum = sum(mandatory for _, mandatory, _ in items)
+        remaining = minimum
+        suffix_unbounded = sum(repeated for _, _, repeated in items)
+        prefix_min = 0
+        prefix_unbounded = False
+        for index, (source_var, mandatory, repeated) in enumerate(items):
+            remaining -= mandatory
+            prefix_unbounded |= repeated
+            low = prefix_min
+            if not suffix_unbounded:
+                low = max(low, required - (len(items) - index))
+            stop = capacity if prefix_unbounded else min(capacity, index + 1)
+            if not has_varargs:
+                stop = min(stop, capacity - remaining)
+            for slot in range(low, stop):
+                slots[slot].append(source_var)
+            if has_varargs and (prefix_unbounded or index >= capacity):
+                offset = low - capacity if not prefix_unbounded and low == index else None
+                rest.append((offset, source_var))
+            prefix_min += mandatory
+            suffix_unbounded -= repeated
+        return slots, minimum, rest
 
     def _install_parameter_flows(
         self,
@@ -109,97 +182,16 @@ class _ParameterBindingMixin:
             if func_args.args:
                 positional_params.extend(func_args.args)
 
-            arg_vars = []
-            # Parallel to ``arg_vars``: True when the value is a speculative
-            # expansion of an ``*args`` source whose length is unknown.  Such a
-            # value may occupy the slot, but it must not preempt a known
-            # ``**kwargs`` binding for the same parameter.
-            arg_uncertain = []
-            if self_var is not None:
-                arg_vars.append(self_var)
-                arg_uncertain.append(False)
-            starred_sources = []
-            uncertain_star_values = []
-            plain_after_uncertain_star = []
-            saw_uncertain_star = False
-            first_uncertain_index: Optional[int] = None
-            raw_args = tuple(call.iter_args())
-            for source_index, (source, is_starred) in enumerate(raw_args):
-                source_var = state.get_variable(scope, context, source)
-                if not is_starred:
-                    arg_vars.append(source_var)
-                    arg_uncertain.append(saw_uncertain_star)
-                    if saw_uncertain_star:
-                        plain_after_uncertain_star.append(source_var)
-                    continue
-                known_lengths = self._known_star_lengths(state, source_var)
-                future_plain = sum(
-                    not later_starred for _, later_starred in raw_args[source_index + 1 :]
-                )
-                positional_room = max(
-                    0,
-                    len(positional_params) - len(arg_vars) - future_plain,
-                )
-                if known_lengths is None:
-                    if not saw_uncertain_star:
-                        first_uncertain_index = len(arg_vars)
-                    saw_uncertain_star = True
-                    expansion_count = positional_room
-                else:
-                    expansion_count = max(known_lengths, default=0)
-                    if not func_args.vararg:
-                        expansion_count = min(expansion_count, positional_room)
-                for item_index in range(expansion_count):
-                    fields = [key(item_index)]
-                    if known_lengths is None:
-                        fields.append(elem())
-                    arg_vars.append(
-                        self._expanded_argument(
-                            solver,
-                            scope,
-                            context,
-                            call,
-                            source,
-                            f"star{source_index}:{item_index}",
-                            fields,
-                        )
-                    )
-                    arg_uncertain.append(known_lengths is None)
-                starred_sources.append((source_index, source, known_lengths))
-
-                if known_lengths is None:
-                    uncertain_star_values.append(
-                        self._expanded_argument(
-                            solver,
-                            scope,
-                            context,
-                            call,
-                            source,
-                            f"star{source_index}:any-position",
-                            (elem(),),
-                        )
-                    )
-
-            # Unknown unpacking may occupy any remaining positional slot.  The
-            # following plain arguments consequently also have multiple valid
-            # alignments.  Join all feasible formal flows instead of selecting
-            # one flattened sequence.
-            first_user_param = 1 if self_var is not None else 0
-            first_uncertain_param = (
-                first_uncertain_index if first_uncertain_index is not None else first_user_param
+            slots, minimum, rest = self._positional_sources(
+                solver,
+                scope,
+                context,
+                call,
+                self_var,
+                len(positional_params),
+                0 if call.kwargs else len(positional_params) - len(func_args.defaults),
+                bool(func_args.vararg),
             )
-            uncertain_positional_values = [
-                *uncertain_star_values,
-                *plain_after_uncertain_star,
-            ]
-            for param in positional_params[first_uncertain_param:]:
-                param_var = state.get_variable(
-                    callee_scope,
-                    call_context,
-                    solver.variable_factory.make_variable(param.arg),
-                )
-                for possible_value in uncertain_positional_values:
-                    state._add_var_points_flow(possible_value, param_var)
 
             kwarg_vars = {}
             dstar_sources = []
@@ -362,76 +354,34 @@ class _ParameterBindingMixin:
                 state._add_var_points_flow(default_ctx, target_var)
                 return True
 
-            # Track which parameters have been bound
-            arg_index = 0
-            consumed_kwargs = set()  # Track which keyword arguments have been matched
+            consumed_kwargs = set()
+            posonly_count = len(getattr(func_args, "posonlyargs", ()))
+            for index, param in enumerate(positional_params):
+                param_name = param.arg
+                param_var = state.get_variable(
+                    callee_scope, call_context, solver.variable_factory.make_variable(param_name)
+                )
+                for source_var in slots[index]:
+                    state._add_var_points_flow(source_var, param_var)
+                if index < minimum:
+                    continue
 
-            # 1. Handle positional-only parameters (Python 3.8+)
-            # These can ONLY be filled by positional arguments, not keywords
-            if hasattr(func_args, "posonlyargs") and func_args.posonlyargs:
-                for param in func_args.posonlyargs:
-                    param_name = param.arg
-                    param_var = state.get_variable(
-                        callee_scope,
-                        call_context,
-                        solver.variable_factory.make_variable(param_name),
+                # A shorter expansion may leave this slot open for a keyword or default.
+                has_keyword = index >= posonly_count and param_name in kwarg_vars
+                if has_keyword:
+                    state._add_var_points_flow(kwarg_vars[param_name], param_var)
+                    consumed_kwargs.add(param_name)
+                    if param_name not in maybe_dstar_params:
+                        continue
+                has_default = _bind_positional_default(param_name, param_var)
+                if not (has_default or has_keyword or slots[index]):
+                    kind = "positional-only " if index < posonly_count else ""
+                    solver._unknown_tracker.record(
+                        UnknownKind.MISSING_ARGUMENT,
+                        str(call.call_site),
+                        f"Required {kind}parameter {param_name} not provided",
+                        context=func_name,
                     )
-
-                    if arg_index < len(arg_vars):
-                        # Bind positional argument to parameter
-                        state._add_var_points_flow(arg_vars[arg_index], param_var)
-                        if arg_uncertain[arg_index]:
-                            if param_name in kwarg_vars:
-                                state._add_var_points_flow(kwarg_vars[param_name], param_var)
-                            _bind_positional_default(param_name, param_var)
-                        arg_index += 1
-                    elif not _bind_positional_default(param_name, param_var):
-                        solver._unknown_tracker.record(
-                            UnknownKind.MISSING_ARGUMENT,
-                            str(call.call_site),
-                            f"Required positional-only parameter {param_name} not provided",
-                            context=func_name,
-                        )
-
-            # 2. Handle regular positional/keyword parameters
-            # These can be filled by either positional OR keyword arguments
-            if func_args.args:
-                for param_idx, param in enumerate(func_args.args):
-                    param_name = param.arg
-                    param_var = state.get_variable(
-                        callee_scope,
-                        call_context,
-                        solver.variable_factory.make_variable(param_name),
-                    )
-
-                    # Python assigns positional arguments first.  A simultaneous
-                    # keyword was rejected by the pre-call binder as a duplicate.
-                    if arg_index < len(arg_vars):
-                        # Bind positional argument to parameter
-                        state._add_var_points_flow(arg_vars[arg_index], param_var)
-                        if arg_uncertain[arg_index]:
-                            if param_name in kwarg_vars:
-                                # An unknown-length ``*args`` may or may not reach
-                                # this slot; the explicit keyword remains feasible.
-                                state._add_var_points_flow(kwarg_vars[param_name], param_var)
-                                consumed_kwargs.add(param_name)
-                            if param_name not in kwarg_vars or param_name in maybe_dstar_params:
-                                _bind_positional_default(param_name, param_var)
-                        arg_index += 1
-                    elif param_name in kwarg_vars:
-                        # Bind keyword argument to parameter
-                        state._add_var_points_flow(kwarg_vars[param_name], param_var)
-                        consumed_kwargs.add(param_name)
-                        if param_name in maybe_dstar_params:
-                            _bind_positional_default(param_name, param_var)
-                    elif not _bind_positional_default(param_name, param_var):
-                        # Missing required parameter - this is an error in real Python
-                        solver._unknown_tracker.record(
-                            UnknownKind.MISSING_ARGUMENT,
-                            str(call.call_site),
-                            f"Required parameter {param_name} not provided",
-                            context=func_name,
-                        )
 
             # 3. Handle *args (vararg) - collects remaining positional arguments
             if func_args.vararg:
@@ -463,39 +413,16 @@ class _ParameterBindingMixin:
                 unknown_pos_element = state.get_field(
                     callee_scope, call_context, vararg_tuple_obj, elem_only()
                 )
-                for i in range(arg_index, len(arg_vars)):
-                    # Store each remaining argument as an element of the tuple
-                    field = key(i - arg_index)
-                    element_var = state.get_field(
-                        callee_scope, call_context, vararg_tuple_obj, field
+                for offset, source_var in rest:
+                    element_var = (
+                        unknown_pos_element
+                        if offset is None
+                        else state.get_field(
+                            callee_scope, call_context, vararg_tuple_obj, key(offset)
+                        )
                     )
-                    state._add_var_points_flow(arg_vars[i], element_var)
-                    state._add_var_points_flow(arg_vars[i], generic_element)
-                for source_index, source, known_lengths in starred_sources:
-                    if known_lengths is not None:
-                        continue
-                    expanded = self._expanded_argument(
-                        solver,
-                        scope,
-                        context,
-                        call,
-                        source,
-                        f"star{source_index}:rest",
-                        (elem(),),
-                    )
-                    state._add_var_points_flow(expanded, generic_element)
-                    state._add_var_points_flow(expanded, unknown_pos_element)
-                for possible_value in plain_after_uncertain_star:
-                    state._add_var_points_flow(possible_value, generic_element)
-                    state._add_var_points_flow(possible_value, unknown_pos_element)
-            elif arg_index < len(arg_vars):
-                # Too many positional arguments and no *args to catch them
-                solver._unknown_tracker.record(
-                    UnknownKind.MISSING_ARGUMENT,
-                    str(call.call_site),
-                    f"Too many positional arguments: expected {arg_index}, got {len(arg_vars)}",
-                    context=func_name,
-                )
+                    state._add_var_points_flow(source_var, element_var)
+                    state._add_var_points_flow(source_var, generic_element)
 
             # 4. Handle keyword-only parameters
             # These MUST be provided by keyword arguments (or use defaults)

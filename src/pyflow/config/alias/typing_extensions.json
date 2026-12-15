@@ -60,6 +60,7 @@
       }
     },
     "typing_extensions": {
+      "imports": ["from typing import NamedTuple as _NamedTuple"],
       "prelude": [
         "class _TypingForm:",
         "    def __getitem__(self, item):",
@@ -70,6 +71,7 @@
         "        return args[0] if args else self"
       ],
       "globals": {
+        "NamedTuple": "_NamedTuple",
         "Any": "_TypingForm()",
         "Annotated": "_TypingForm()",
         "Literal": "_TypingForm()",
@@ -113,10 +115,6 @@
         },
         "TypedDict": {
           "bases": ["dict"],
-          "class_getitem": true
-        },
-        "NamedTuple": {
-          "bases": ["tuple"],
           "class_getitem": true
         }
       },

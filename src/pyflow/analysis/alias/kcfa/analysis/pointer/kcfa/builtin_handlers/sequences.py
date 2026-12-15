@@ -26,7 +26,10 @@ from ..object import (
     BuiltinMethodObject,
     ClassObject,
     ConstantObject,
+    FrozenSetObject,
+    GeneratorObject,
     InstanceObject,
+    ByteArrayObject,
     ListObject,
     TupleObject,
 )
@@ -359,6 +362,27 @@ class _SequenceBuiltinsMixin:
         tuple_obj = TupleObject(context, AllocSite(stmt=call.stmt, kind=AllocKind.TUPLE))
         return self._populate_sequence_from_iterable(scope, context, call, tuple_obj, "tuple_ctor")
 
+    def _handle_frozenset_constructor(self, scope, context, call):
+        if not call.target or self._solver is None:
+            return self._handle_set_constructor(scope, context, call)
+        target = self.state.get_variable(scope, context, call.target)
+        result = FrozenSetObject(context, AllocSite(call.stmt, AllocKind.SET))
+        self._solver.handle_new_points_to(
+            target, scope, PointsToSet.singleton(result, arena=self.state.arena)
+        )
+        if not call.args:
+            return []
+        source = self.state.get_variable(scope, context, call.args[0])
+        self.state.on_each_object(
+            ("frozenset-identity", scope, context, call),
+            source,
+            lambda obj: self._solver.handle_new_points_to(
+                target, scope, PointsToSet.singleton(obj, arena=self.state.arena)
+            ),
+            obj_types=FrozenSetObject,
+        )
+        return self._copy_iteration_values(scope, context, call, call.args[0], "frozenset_ctor")
+
     def _handle_set_constructor(
         self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
     ) -> List["Constraint"]:
@@ -421,7 +445,7 @@ class _SequenceBuiltinsMixin:
             self._mark_receiver_list_length_mutated(scope, context, method_obj.receiver_var, call)
             # Get the first argument (the item to append)
             item_var = call.args[0]
-            if method_obj.receiver in self._bytearray_objects:
+            if isinstance(method_obj.receiver, ByteArrayObject):
                 self._install_user_special_method_call(scope, context, call, item_var, "__index__")
 
             # Get contextualized variables
@@ -471,7 +495,7 @@ class _SequenceBuiltinsMixin:
                     scope, context, call, iterable_var, elem_var, "list_extend"
                 )
             )
-            if method_obj.receiver in self._bytearray_objects:
+            if isinstance(method_obj.receiver, ByteArrayObject):
                 self._install_user_special_method_call(scope, context, call, elem_var, "__index__")
             constraints.append(
                 StoreConstraint(
@@ -508,7 +532,7 @@ class _SequenceBuiltinsMixin:
         if len(call.args) > 1 and method_obj.receiver_var:
             self._mark_receiver_list_length_mutated(scope, context, method_obj.receiver_var, call)
             item_var = call.args[1]  # Second arg is the item
-            if method_obj.receiver in self._bytearray_objects:
+            if isinstance(method_obj.receiver, ByteArrayObject):
                 self._install_user_special_method_call(scope, context, call, item_var, "__index__")
             # Add constraint to store item to receiver.elem()
             constraints.append(
@@ -706,8 +730,13 @@ class _SequenceBuiltinsMixin:
         constraints = []
 
         if call.target and method_obj.receiver_var:
+            if isinstance(method_obj.receiver, GeneratorObject) or (
+                isinstance(method_obj.receiver, BuiltinInstanceObject)
+                and method_obj.receiver.builtin_type in {"iterator", "file"}
+            ):
+                return [CopyConstraint(source=method_obj.receiver_var, target=call.target)]
             # Create iterator object
-            alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.OBJECT)
+            alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.ITERATOR)
             constraints.append(AllocConstraint(target=call.target, alloc_site=alloc_site))
 
             # Link iterator to container elements
@@ -924,55 +953,36 @@ class _SequenceBuiltinsMixin:
                     )
                 if method_obj.method_name == "__mod__" and call.args:
                     arg_var = call.args[0]
+                    template = getattr(method_obj.receiver, "value", None)
+                    forward = not self._binary_type(method_obj.receiver) and (
+                        not isinstance(template, str)
+                        or (template.startswith("%") and template.endswith(("s", "r", "a")))
+                    )
                     self._emit_user_format_hooks(
-                        scope, context, call, arg_var, include_format=False
+                        scope, context, call, arg_var, include_format=False, forward_result=forward
                     )
                     elem_var = self._make_temp_var("str_mod_elem", call)
                     self._emit_user_format_hooks(
-                        scope, context, call, elem_var, include_format=False
+                        scope, context, call, elem_var, include_format=False, forward_result=forward
                     )
                     self._install_str_percent_mapping_reads(
                         scope, context, call, method_obj, arg_var, elem_var
                     )
                     constraints = [LoadConstraint(base=arg_var, field=elem(), target=elem_var)]
-                    if call.target:
-                        constraints.append(
-                            AllocConstraint(
-                                target=call.target,
-                                alloc_site=AllocSite(stmt=call.stmt, kind=AllocKind.STRING),
-                            )
-                        )
-                    return constraints
-                if call.target:
-                    recv_is_bytes = (
-                        isinstance(method_obj.receiver, ConstantObject)
-                        and isinstance(method_obj.receiver.value, bytes)
-                    ) or (
-                        isinstance(method_obj.receiver, BuiltinInstanceObject)
-                        and method_obj.receiver.builtin_type == "bytes"
+                else:
+                    constraints = []
+                if self._binary_type(method_obj.receiver):
+                    return constraints + self._handle_binary_result(
+                        scope, context, call, method_obj
                     )
-                    if recv_is_bytes:
-                        target_var = self.state.get_variable(scope, context, call.target)
-                        bytes_obj = BuiltinInstanceObject(
-                            context=context,
-                            alloc_site=AllocSite(stmt=call.stmt, kind=AllocKind.OBJECT),
-                            builtin_type="bytes",
-                        )
-                        self.state._worklist.add(
-                            (
-                                scope,
-                                NormalNode(target_var),
-                                PointsToSet.singleton(bytes_obj, arena=self.state.arena),
-                            )
-                        )
-                        return []
-                    return [
+                if call.target:
+                    constraints.append(
                         AllocConstraint(
                             target=call.target,
                             alloc_site=AllocSite(stmt=call.stmt, kind=AllocKind.STRING),
                         )
-                    ]
-                return []
+                    )
+                return constraints
         if kind is None or not call.target or not method_obj.receiver_var:
             if method_obj.method_name in {"__mul__", "__rmul__"} and self._is_string_like(
                 method_obj.receiver
@@ -988,9 +998,24 @@ class _SequenceBuiltinsMixin:
             for arg in call.args:
                 self._install_user_special_method_call(scope, context, call, arg, "__index__")
 
-        constraints: List["Constraint"] = [
-            AllocConstraint(target=call.target, alloc_site=AllocSite(stmt=call.stmt, kind=kind))
-        ]
+        if isinstance(method_obj.receiver, ByteArrayObject):
+            constraints = self._handle_binary_result(scope, context, call, method_obj)
+        elif isinstance(method_obj.receiver, FrozenSetObject) and self._solver is not None:
+            result = (
+                method_obj.receiver
+                if method_obj.method_name == "copy"
+                else FrozenSetObject(context, AllocSite(call.stmt, AllocKind.SET))
+            )
+            self._solver.handle_new_points_to(
+                self.state.get_variable(scope, context, call.target),
+                scope,
+                PointsToSet.singleton(result, arena=self.state.arena),
+            )
+            constraints = []
+        else:
+            constraints = [
+                AllocConstraint(target=call.target, alloc_site=AllocSite(stmt=call.stmt, kind=kind))
+            ]
         sources = [(method_obj.receiver_var, "recv")]
         is_set_filter_op = method_obj.method_name in {
             "difference",

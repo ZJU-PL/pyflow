@@ -269,13 +269,12 @@ def make_dataclass(
 
 
 def replace(obj, **changes):
-    new_obj = object.__new__(type(obj))
-    for name in obj.__dataclass_fields__:
-        if name in changes:
-            setattr(new_obj, name, changes[name])
-        else:
-            setattr(new_obj, name, getattr(obj, name))
-    return new_obj
+    # Re-enter the constructor: init=False fields may be recomputed by
+    # __post_init__, and InitVar values belong in the constructor call.
+    for name, spec in obj.__dataclass_fields__.items():
+        if spec.init and name not in changes:
+            changes[name] = getattr(obj, name)
+    return type(obj)(**changes)
 
 
 def is_dataclass(obj):

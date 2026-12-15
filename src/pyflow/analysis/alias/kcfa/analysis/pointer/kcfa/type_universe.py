@@ -6,12 +6,28 @@ from typing import TYPE_CHECKING, Dict, Optional, Set, Tuple
 
 from .object import (
     AbstractObject,
+    AllocKind,
     BuiltinClassObject,
     BuiltinFunctionObject,
     BuiltinInstanceObject,
+    BuiltinMethodObject,
+    ByteArrayObject,
     ClassObject,
+    ConstantObject,
+    CoroutineObject,
+    DictObject,
+    DictViewObject,
+    FrozenSetObject,
+    FunctionObject,
+    GeneratorObject,
     InstanceObject,
+    ListObject,
+    MethodObject,
+    ModuleObject,
     NativeObject,
+    ObjectFactory,
+    SetObject,
+    TupleObject,
 )
 from .type_ref import TypeRef, TypeRefKind
 from .builtin_types import BUILTIN_EXCEPTION_NAMES
@@ -28,18 +44,27 @@ class TypeUniverse:
 
     _BUILTIN_TYPE_NAMES = {
         "bool",
+        "bytearray",
         "bytes",
+        "complex",
         "dict",
+        "enumerate",
+        "filter",
         "float",
         "frozenset",
         "int",
         "list",
+        "map",
+        "memoryview",
         "object",
         "range",
+        "reversed",
         "set",
+        "slice",
         "str",
         "tuple",
         "type",
+        "zip",
         "BaseException",
         "Exception",
         "AssertionError",
@@ -63,6 +88,54 @@ class TypeUniverse:
         self._user_mro_cache: Dict[ClassObject, Tuple[TypeRef, ...]] = {}
         self._builtin_mro_cache: Dict[str, Tuple[TypeRef, ...]] = {}
         self._object_ref = TypeRef.builtin("object")
+
+    @classmethod
+    def runtime_builtin_class(cls, obj: AbstractObject, context):
+        """Return the same callable identity that a builtin name resolves to."""
+        if isinstance(obj, BuiltinInstanceObject):
+            name = obj.builtin_type
+        elif isinstance(obj, ConstantObject):
+            name = type(obj.value).__name__
+        elif isinstance(obj, BuiltinFunctionObject):
+            name = (
+                "type"
+                if obj.function_name in cls._BUILTIN_TYPE_NAMES
+                else "builtin_function_or_method"
+            )
+        elif isinstance(obj, BuiltinClassObject):
+            name = "type"
+        elif isinstance(obj, BuiltinMethodObject):
+            name = "builtin_function_or_method"
+        elif isinstance(obj, MethodObject):
+            name = "method"
+        elif isinstance(obj, FunctionObject):
+            name = "function"
+        elif isinstance(obj, GeneratorObject):
+            name = "async_generator" if obj.func_obj.ir.is_async else "generator"
+        elif isinstance(obj, CoroutineObject):
+            name = "coroutine"
+        elif isinstance(obj, ModuleObject):
+            name = "module"
+        elif isinstance(obj, ListObject):
+            name = "bytearray" if isinstance(obj, ByteArrayObject) else "list"
+        elif isinstance(obj, (DictObject, DictViewObject)):
+            name = "dict"
+        elif isinstance(obj, TupleObject):
+            name = "tuple"
+        elif isinstance(obj, SetObject):
+            name = "frozenset" if isinstance(obj, FrozenSetObject) else "set"
+        else:
+            name = {
+                AllocKind.STRING: "str",
+                AllocKind.INTEGER: "int",
+                AllocKind.FLOAT: "float",
+                AllocKind.BOOLEAN: "bool",
+            }.get(obj.kind)
+        if name is None:
+            return None
+        if name in cls._BUILTIN_TYPE_NAMES:
+            return ObjectFactory.create_builtin_function(name, context)
+        return ObjectFactory.create_builtin_class(name, context)
 
     def ref(self, obj: AbstractObject) -> TypeRef:
         if isinstance(obj, ClassObject):

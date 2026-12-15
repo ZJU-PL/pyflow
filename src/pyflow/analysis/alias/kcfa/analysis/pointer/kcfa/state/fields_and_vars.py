@@ -109,11 +109,13 @@ class _FieldsAndVarsStateMixin:
         target_ctx: Ctx[Any],
     ) -> None:
         """Forward all existing and future non-dunder writes on ``base_obj`` to ``getattr(obj, dyn)``."""
-        readers = self._dynamic_attr_wildcard_readers[base_obj]
-        if target_ctx not in readers:
-            readers.append(target_ctx)
-        for field_ctx in self._named_attr_writers.get(base_obj, ()):
-            self._add_var_points_flow(field_ctx, target_ctx)
+        self._dynamic_attr_wildcard_readers.add(base_obj, target_ctx)
+
+    def _connect_new_wildcard_readers(self, added):
+        for obj, readers in added.items():
+            for source in self._named_attr_writers.get(obj, ()):
+                for target in readers:
+                    self._add_var_points_flow(source, target)
 
     def register_named_attr_writer(
         self,
@@ -121,12 +123,13 @@ class _FieldsAndVarsStateMixin:
         field_ctx: Ctx[FieldAccess],
     ) -> None:
         """Record a non-dunder named write on ``base_obj`` and notify any wildcard ``getattr`` readers."""
-        key_pair = (base_obj, field_ctx)
-        if key_pair not in self._named_attr_writer_seen:
-            self._named_attr_writer_seen.add(key_pair)
-            self._named_attr_writers[base_obj].append(field_ctx)
-        for target_ctx in self._dynamic_attr_wildcard_readers.get(base_obj, ()):
-            self._add_var_points_flow(field_ctx, target_ctx)
+        self._named_attr_writers.add(base_obj, field_ctx)
+
+    def _connect_new_named_writers(self, added):
+        for obj, writers in added.items():
+            for target in self._dynamic_attr_wildcard_readers.get(obj, ()):
+                for source in writers:
+                    self._add_var_points_flow(source, target)
 
     def is_protocol_field_populated(self, obj: "AbstractObject", field: "Field") -> bool:
         return (obj, field) in self._populated_protocol_fields

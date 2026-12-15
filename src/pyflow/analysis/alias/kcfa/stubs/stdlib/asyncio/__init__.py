@@ -1,5 +1,7 @@
 """Bundled stub for ``asyncio``."""
 
+from inspect import iscoroutine, iscoroutinefunction
+
 from asyncio.events import (
     AbstractEventLoop,
     BaseEventLoop,

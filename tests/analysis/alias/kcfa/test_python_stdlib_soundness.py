@@ -1068,6 +1068,155 @@ def test_qualified_dataclass_initvar_and_shadowed_overloads():
     assert result.points_to("captured")
 
 
+def test_datetime_arithmetic_and_combine_retain_timezone():
+    result = PointerAnalysis(textwrap.dedent("""
+        from datetime import date, datetime, time, timedelta, timezone, tzinfo, UTC
+        class Zone(tzinfo): pass
+        custom_zone = Zone()
+        instant = datetime(2020, 1, 1, tzinfo=custom_zone)
+        delta = timedelta(days=1)
+        later = (instant + delta).tzinfo
+        reversed_add = (delta + instant).tzinfo
+        earlier = (instant - delta).tzinfo
+        combined = datetime.combine(date.today(), time(tzinfo=custom_zone)).tzinfo
+        extracted = instant.timetz().tzinfo
+        converted = datetime.now(UTC).astimezone(custom_zone).tzinfo
+        utc_alias = timezone.utc
+        midnight = datetime.min.time()
+    """)).run()
+    zone = _points(result, "custom_zone")
+    assert zone
+    for name in ("later", "reversed_add", "earlier", "combined", "extracted", "converted"):
+        assert zone <= _points(result, name), name
+    assert _points(result, "utc_alias") == _points(result, "UTC")
+    assert _points(result, "midnight")
+
+
+def test_context_decorators_and_transferred_exit_callbacks():
+    result = PointerAnalysis(textwrap.dedent("""
+        import asyncio
+        from contextlib import ExitStack, AsyncExitStack, contextmanager, asynccontextmanager, aclosing
+        class Marker: pass
+        marker = Marker()
+        sync_seen, async_seen, closed = [], [], []
+        @contextmanager
+        def sync_scope():
+            yield
+        @asynccontextmanager
+        async def async_scope():
+            yield
+        @sync_scope()
+        def run(item):
+            stack = ExitStack()
+            stack.callback(sync_seen.append, item)
+            stack.pop_all().close()
+            return item
+        class Resource:
+            async def aclose(self):
+                closed.append(marker)
+        async def record(item):
+            async_seen.append(item)
+        @async_scope()
+        async def work(item):
+            async with aclosing(Resource()):
+                stack = AsyncExitStack()
+                stack.push_async_callback(record, item)
+                await stack.pop_all().aclose()
+            return item
+        first = run(marker)
+        second = asyncio.run(work(marker))
+        sync_exit = sync_seen[0]
+        async_exit = async_seen[0]
+        cleaned = closed[0]
+    """)).run()
+    marker = _points(result, "marker")
+    assert marker
+    for name in ("first", "second", "sync_exit", "async_exit", "cleaned"):
+        assert marker <= _points(result, name), name
+    assert not result.unknown_details()
+
+
+def test_logging_record_factory_boolean_filter_and_stream_callbacks():
+    result = PointerAnalysis(textwrap.dedent("""
+        import logging
+        class Marker: pass
+        marker = Marker()
+        created, formatted, writes, flushes = [], [], [], []
+        previous = logging.getLogRecordFactory()
+        def factory(*args, **kwargs):
+            created.append(marker)
+            return previous(*args, **kwargs)
+        class Sink:
+            def write(self, text):
+                writes.append(marker)
+            def flush(self):
+                flushes.append(marker)
+        class Handler(logging.StreamHandler):
+            def filter(self, record):
+                return True
+            def format(self, record):
+                formatted.append(record.payload)
+                return "message"
+        logging.setLogRecordFactory(factory)
+        logger = logging.getLogger("sample")
+        logger.addHandler(Handler(Sink()))
+        logger.warning("message", extra={"payload": marker})
+        made = created[0]
+        payload = formatted[0]
+        written = writes[0]
+        flushed = flushes[0]
+    """)).run()
+    marker = _points(result, "marker")
+    assert marker
+    for name in ("made", "payload", "written", "flushed"):
+        assert marker <= _points(result, name)
+    assert not result.unknown_details()
+
+
+def test_logging_adapter_extra_reaches_filters_handler_and_formatter():
+    result = PointerAnalysis(textwrap.dedent("""
+        import logging
+        class Marker: pass
+        marker = Marker()
+        handled, filtered, formatted, checked = [], [], [], []
+        class Sink(logging.Handler):
+            def emit(self, record):
+                handled.append(record.payload)
+                self.format(record)
+        class Format(logging.Formatter):
+            def format(self, record):
+                formatted.append(record.payload)
+                return "done"
+        class Check(logging.Filter):
+            def filter(self, record):
+                filtered.append(record.payload)
+                return True
+        def check(record):
+            checked.append(record.payload)
+            return True
+        class Adapter(logging.LoggerAdapter):
+            def process(self, msg, kwargs):
+                kwargs["extra"] = {"payload": self.extra["item"]}
+                return msg, kwargs
+
+        sink = Sink()
+        sink.setFormatter(Format())
+        sink.addFilter(Check())
+        logging.basicConfig(handlers=[sink])
+        logger = logging.getLogger("app")
+        logger.addFilter(check)
+        Adapter(logger, {"item": marker}).warning("test")
+        emitted = handled[0]
+        by_formatter = formatted[0]
+        by_handler_filter = filtered[0]
+        by_logger_filter = checked[0]
+    """)).run()
+    marker = _points(result, "marker")
+    assert marker
+    for name in ("emitted", "by_formatter", "by_handler_filter", "by_logger_filter"):
+        assert marker <= _points(result, name)
+
+
 def test_file_methods_async_generator_close_and_dict_view_update():
     result = PointerAnalysis(textwrap.dedent("""
         import asyncio

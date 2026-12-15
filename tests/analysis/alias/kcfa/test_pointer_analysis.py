@@ -245,6 +245,59 @@ except Exception as caught:
         assert result.points_to_query("value").complete is False
         assert result.points_to_query("field").complete is False
 
+    def test_partial_callee_cannot_prove_a_negative_alias(self) -> None:
+        result = PointerAnalysis("""
+class Marker: pass
+marker = Marker()
+separate = []
+def known():
+    return separate
+def dispatch(flag):
+    callback = known if flag else unresolved_factory()
+    return callback()
+value = dispatch(True)
+""").run()
+        query = result.points_to_query("value")
+        assert query.objects and not query.complete
+        assert any(reason["kind"] == "callee_empty" for reason in query.reasons)
+        assert result.alias_status("value", "separate") is AliasStatus.ALIASES
+        assert result.alias_status("value", "marker") is AliasStatus.UNKNOWN
+        assert result.alias_status("separate", "marker") is AliasStatus.DOES_NOT_ALIAS
+
+    def test_incomplete_awaitable_reaches_async_result(self) -> None:
+        result = PointerAnalysis("""
+import asyncio
+async def known():
+    return []
+async def dispatch(flag):
+    pending = known() if flag else unresolved_factory()
+    return await pending
+value = asyncio.run(dispatch(True))
+""").run()
+        query = result.points_to_query("value")
+        assert query.objects and not query.complete
+        assert any(reason["kind"] == "callee_empty" for reason in query.reasons)
+
+    @pytest.mark.parametrize("policy", ["fifo", "lifo", "random"])
+    def test_unresolved_builtin_inputs_preserve_fallbacks_and_uncertainty(self, policy):
+        result = PointerAnalysis(
+            """
+class Marker: pass
+obj = Marker()
+marker = Marker()
+obj.value = marker
+missing = unresolved()
+selected = getattr(obj, missing)
+copied = list(missing)[0]
+""",
+            worklist_policy=policy,
+        ).run()
+        assert result.fixpoint_complete
+        assert result.points_to("marker") <= result.points_to("selected")
+        assert result.alias_status("marker", "selected") is AliasStatus.ALIASES
+        assert not result.points_to_query("selected").complete
+        assert result.alias_status("marker", "copied") is AliasStatus.UNKNOWN
+
     def test_opaque_native_truth_method_marks_scope_incomplete(self) -> None:
         result = PointerAnalysis("""
 import missing_native
@@ -1165,6 +1218,93 @@ result = missing_native.identity(sentinel)
         assert native[0]["message"] == "native calls in this scope lack exhaustive effect summaries"
         assert query.complete is False
         assert len(query.reasons) == 1
+
+    @pytest.mark.parametrize("policy", ["fifo", "lifo"])
+    def test_native_effects_select_unpacked_values_and_write_unknown_fields(self, policy):
+        source = """
+import missing_native as lib
+class Box: pass
+class Marker: pass
+box = Box()
+marker = Marker()
+class Options:
+    def keys(self): return ["value"]
+    def __getitem__(self, name): return marker
+lib.write(*(box, marker))
+observed = box.any_field
+named = lib.by_name(**{"item": marker})
+positional = lib.by_position(*(box, marker))
+wildcard = lib.any_value(**Options())
+unpacked = lib.any_value(*[marker])
+"""
+        result = PointerAnalysis(
+            source,
+            worklist_policy=policy,
+            native_effects=(
+                {
+                    "access_path": "missing_native.write",
+                    "kind": "write_argument_field",
+                    "arguments": [0],
+                    "values": [1],
+                    "field": "*",
+                    "exhaustive": True,
+                },
+                *(
+                    {
+                        "access_path": f"missing_native.{name}",
+                        "kind": "return_argument",
+                        "arguments": [selector],
+                        "exhaustive": True,
+                    }
+                    for name, selector in (
+                        ("by_name", "item"),
+                        ("by_position", 1),
+                        ("any_value", "*"),
+                    )
+                ),
+            ),
+        ).run()
+        marker = result.points_to("marker")
+        assert marker
+        for name in ("observed", "named", "positional", "wildcard", "unpacked"):
+            assert marker == result.points_to(name), name
+
+    def test_native_container_effects_preserve_iteration_and_mutation(self):
+        result = PointerAnalysis(
+            """
+import missing_native as lib
+class Marker: pass
+marker = Marker()
+container = lib.allocate()
+container.append(marker)
+stored = container[0]
+first = lib.sequence({marker: "value"})[0]
+unmodeled = lib.future_op()
+""",
+            native_effects=(
+                {
+                    "access_path": "missing_native.allocate",
+                    "kind": "return_fresh",
+                    "alloc_kind": "list",
+                    "exhaustive": True,
+                },
+                {
+                    "access_path": "missing_native.sequence",
+                    "kind": "return_sequence",
+                    "arguments": [0],
+                    "exhaustive": True,
+                },
+                {
+                    "access_path": "missing_native.future_op",
+                    "kind": "unsupported",
+                    "exhaustive": True,
+                },
+            ),
+        ).run()
+        marker = result.points_to("marker")
+        assert marker and marker == result.points_to("stored")
+        assert marker == result.points_to("first")
+        assert not result.points_to_query("unmodeled").complete
 
     def test_native_write_and_escape_effects_update_heap_metadata(self) -> None:
         source = """

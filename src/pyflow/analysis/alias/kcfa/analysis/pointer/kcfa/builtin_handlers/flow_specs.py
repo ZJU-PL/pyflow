@@ -67,8 +67,8 @@ _INDEX_TO_STR_SPEC = BuiltinFlowSpec(
 )
 
 _REPR_SPEC = BuiltinFlowSpec(
-    generic_name="scalar",
-    hooks=(DunderHookSpec(arg_index=0, methods=("__repr__",)),),
+    alloc_kind=AllocKind.STRING,
+    hooks=(DunderHookSpec(arg_index=0, methods=("__repr__",), forward_result=True),),
 )
 
 _GENERIC_SCALAR_SPEC = BuiltinFlowSpec(generic_name="scalar")
@@ -106,7 +106,7 @@ FUNCTION_FLOW_SPECS: Dict[str, BuiltinFlowSpec] = {
     "float": _FLOAT_SPEC,
     "str": BuiltinFlowSpec(
         alloc_kind=AllocKind.STRING,
-        hooks=(DunderHookSpec(arg_index=0, methods=("__str__", "__repr__")),),
+        hooks=(DunderHookSpec(arg_index=0, methods=("__str__", "__repr__"), forward_result=True),),
     ),
     "repr": _REPR_SPEC,
     "ascii": _REPR_SPEC,

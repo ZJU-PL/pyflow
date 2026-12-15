@@ -261,8 +261,11 @@ class NamespaceManager:
         for path in paths:
             if self._is_pep420_package_dir(path, ns.names):
                 return self._cache_ns_path(ns, os.path.join(path, *ns.names))
-        if ns.base() in builtin_module_names():
-            return self._cache_ns_path(ns, f"__builtin__.{ns.base()}")
+        # A builtin parent does not make all of its attributes submodules.
+        # Otherwise "from itertools import repeat" resolves a nonexistent
+        # itertools.repeat module instead of the function in the bundled stub.
+        if ns.to_str() in builtin_module_names():
+            return self._cache_ns_path(ns, f"__builtin__.{ns.to_str()}")
         return None
 
     @classmethod

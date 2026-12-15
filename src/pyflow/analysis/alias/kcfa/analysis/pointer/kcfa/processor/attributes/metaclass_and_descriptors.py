@@ -330,6 +330,7 @@ class _MetaclassAndDescriptorsMixin:
         attr_name: str,
         source_var: Variable,
         call_site,
+        direct: bool = False,
     ) -> None:
         """Dispatch metaclass ``__setattr__``, property setters, and descriptor ``__set__``."""
         if attr_name in self._WRITE_INTERCEPT_SKIP:
@@ -342,8 +343,10 @@ class _MetaclassAndDescriptorsMixin:
 
         def sync() -> None:
             for meta_obj in self._metaclass_candidates(solver, class_obj):
-                if meta_obj not in dispatched_setattr and self._class_mro_declares(
-                    solver, meta_obj, "__setattr__"
+                if (
+                    not direct
+                    and meta_obj not in dispatched_setattr
+                    and self._class_mro_declares(solver, meta_obj, "__setattr__")
                 ):
                     dispatched_setattr.add(meta_obj)
                     tok = stable_token((scope, context, class_obj, meta_obj, attr_name, call_site))
@@ -491,6 +494,7 @@ class _MetaclassAndDescriptorsMixin:
         attr_field: Field,
         attr_name: str,
         call_site,
+        direct: bool = False,
     ) -> None:
         """Dispatch metaclass ``__delattr__``, property deleters, and descriptor ``__delete__``."""
         state = solver.state
@@ -501,8 +505,10 @@ class _MetaclassAndDescriptorsMixin:
 
         def sync() -> None:
             for meta_obj in self._metaclass_candidates(solver, class_obj):
-                if meta_obj not in dispatched_delattr and self._class_mro_declares(
-                    solver, meta_obj, "__delattr__"
+                if (
+                    not direct
+                    and meta_obj not in dispatched_delattr
+                    and self._class_mro_declares(solver, meta_obj, "__delattr__")
                 ):
                     dispatched_delattr.add(meta_obj)
                     tok = stable_token((scope, context, class_obj, meta_obj, attr_name, call_site))
@@ -675,6 +681,7 @@ class _MetaclassAndDescriptorsMixin:
             )
         selector.add_edge(own_edge, 0)
         state._add_points_flow_edge(own_edge)
+        state.connect_dynamic_class_candidates(class_obj, field, selector, 0)
 
         class_binding = ClassBindingNode(class_obj, ("class-field", class_obj, field))
         state._add_points_flow_edge(
@@ -743,10 +750,11 @@ class _MetaclassAndDescriptorsMixin:
         base_obj: InstanceObject,
         hook_field: Field,
         callback,
+        *,
+        class_obj: ClassObject,
     ) -> None:
         """Invoke ``callback()`` only if ``hook_field`` exists on class or instance."""
         state = solver.state
-        class_obj = base_obj.class_obj
         class_hook_key = (class_obj, hook_field)
         if class_hook_key in self._active_class_hooks or state.is_protocol_field_populated(
             base_obj, hook_field
@@ -1132,6 +1140,9 @@ class _MetaclassAndDescriptorsMixin:
         if lookup_key in self._installed_field_lookups:
             return
         self._installed_field_lookups.add(lookup_key)
+
+        if instance_obj is not None and class_obj == instance_obj.class_obj:
+            self._watch_reassigned_class(solver, scope, instance_obj, (field, target_ctx))
 
         if instance_obj is None:
             class_binding = self._class_lookup_source(solver, class_obj, field)

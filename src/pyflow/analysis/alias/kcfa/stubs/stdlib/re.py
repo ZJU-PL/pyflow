@@ -18,11 +18,18 @@ class Match:
             return self.string
         return tuple([self.string] * len(args))
 
+    def __getitem__(self, group):
+        if self.lastindex is None:
+            return None
+        return self.string
+
     def groups(self, default=None):
-        return tuple([self.string, default])
+        # Neither the number nor the positions of unmatched captures are
+        # known. Do not give the summary tuple two precise positions.
+        return tuple(iter([self.string, default]))
 
     def groupdict(self, default=None):
-        return {}
+        return {str(self.re.pattern): value for value in (self.string, default)}
 
     def start(self, group=0):
         return self.pos
@@ -58,13 +65,19 @@ class Pattern:
         return Match(self, string, pos, endpos)
 
     def findall(self, string, pos=0, endpos=None):
-        return [string]
+        results = []
+        results.append(string)
+        results.append(tuple(iter([string])))
+        return results
 
     def finditer(self, string, pos=0, endpos=None):
         return [Match(self, string, pos, endpos)]
 
     def split(self, string, maxsplit=0):
-        return [string]
+        results = []
+        results.append(string)
+        results.append(None)
+        return results
 
     def sub(self, repl, string, count=0):
         cb = repl

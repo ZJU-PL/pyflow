@@ -197,15 +197,47 @@
       }
     },
     "gradio": {
+      "prelude": [
+        "def _event(self, fn=None, inputs=None, outputs=None, *args, **kwargs):",
+        "    sources = inputs if isinstance(inputs, (list, tuple, set)) else [inputs]",
+        "    targets = outputs if isinstance(outputs, (list, tuple, set)) else [outputs]",
+        "    values = [component.value for component in sources]",
+        "    result = fn(*values)",
+        "    for index, target in enumerate(targets):",
+        "        target.value = result",
+        "        if isinstance(result, (list, tuple)):",
+        "            target.value = result[index]",
+        "    return self"
+      ],
+      "functions": {
+        "Warning": {"params": "message, *args, **kwargs", "behavior": "custom", "body": ["print(message)"]},
+        "Info": {"params": "message, *args, **kwargs", "behavior": "custom", "body": ["print(message)"]}
+      },
       "classes": {
         "_Component": {
-          "init": "*args, **kwargs",
+          "attributes": {
+            "click": "_event",
+            "change": "_event",
+            "submit": "_event",
+            "input": "_event",
+            "select": "_event",
+            "then": "_event",
+            "success": "_event"
+          },
           "methods": {
-            "click": {"params": "self, fn=None, *args, **kwargs", "behavior": "return_self"},
-            "change": {"params": "self, fn=None, *args, **kwargs", "behavior": "return_self"},
-            "submit": {"params": "self, fn=None, *args, **kwargs", "behavior": "return_self"}
+            "__init__": {
+              "params": "self, *args, value=None, **kwargs",
+              "behavior": "custom",
+              "body": ["self.value = value", "if args:", "    self.value = args[0]"]
+            }
           }
         },
+        "State": {"bases": ["_Component"]},
+        "Slider": {"bases": ["_Component"]},
+        "Checkbox": {"bases": ["_Component"]},
+        "Dropdown": {"bases": ["_Component"]},
+        "Radio": {"bases": ["_Component"]},
+        "HTML": {"bases": ["_Component"]},
         "Button": {"bases": ["_Component"]},
         "Textbox": {"bases": ["_Component"]},
         "Chatbot": {"bases": ["_Component"]},
@@ -213,34 +245,111 @@
         "Markdown": {"bases": ["_Component"]},
         "Row": {"init": "*args, **kwargs", "context_manager": "self"},
         "Column": {"init": "*args, **kwargs", "context_manager": "self"},
+        "Accordion": {"bases": ["Column"]},
+        "Tab": {"bases": ["Column"]},
+        "TabItem": {"bases": ["Tab"]},
+        "Tabs": {"bases": ["Column"]},
         "Blocks": {
           "init": "*args, **kwargs",
           "context_manager": "self",
+          "attributes": {"load": "_event"},
           "methods": {
             "launch": {"params": "self, *args, **kwargs", "behavior": "return_none"},
             "queue": {"params": "self, *args, **kwargs", "behavior": "return_self"}
           }
         },
         "Interface": {
-          "init": "*args, **kwargs",
           "methods": {
+            "__init__": {
+              "params": "self, fn, inputs=None, outputs=None, *args, **kwargs",
+              "behavior": "custom",
+              "body": ["self.fn = fn", "_event(self, fn, inputs, outputs)"]
+            },
             "launch": {"params": "self, *args, **kwargs", "behavior": "return_none"}
           }
         }
       }
     },
     "streamlit": {
-      "globals": {"session_state": "{}"},
+      "prelude": [
+        "def _notify(callback, args, kwargs):",
+        "    if callback is not None:",
+        "        callback(*(args or ()), **(kwargs or {}))"
+      ],
+      "classes": {
+        "_SessionState": {
+          "bases": ["dict"],
+          "methods": {
+            "__getattr__": {"params": "self, name", "behavior": "custom", "body": ["return self[name]"]},
+            "__setattr__": {"params": "self, name, value", "behavior": "custom", "body": ["self[name] = value"]}
+          }
+        },
+        "_Container": {"init": "*args, **kwargs", "context_manager": "self"}
+      },
+      "globals": {"session_state": "_SessionState()"},
       "functions": {
         "title": {"params": "body, *args, **kwargs", "behavior": "return_none"},
         "header": {"params": "body, *args, **kwargs", "behavior": "return_none"},
         "write": {"params": "*args, **kwargs", "behavior": "return_none"},
         "markdown": {"params": "body, *args, **kwargs", "behavior": "return_none"},
-        "text_input": {"params": "label, *args, **kwargs", "behavior": "return_str"},
-        "button": {"params": "label, *args, **kwargs", "behavior": "return_bool"},
-        "selectbox": {"params": "label, options=(), *args, **kwargs", "behavior": "return_fresh"},
-        "slider": {"params": "label, *args, **kwargs", "behavior": "return_int"},
-        "columns": {"params": "spec, *args, **kwargs", "behavior": "return_list"},
+        "subheader": {"params": "body, *args, **kwargs", "behavior": "return_none"},
+        "caption": {"params": "body, *args, **kwargs", "behavior": "return_none"},
+        "set_page_config": {"params": "*args, **kwargs", "behavior": "return_none"},
+        "info": {"params": "body, *args, **kwargs", "behavior": "return_none"},
+        "success": {"params": "body, *args, **kwargs", "behavior": "return_none"},
+        "warning": {"params": "body, *args, **kwargs", "behavior": "return_none"},
+        "error": {"params": "body, *args, **kwargs", "behavior": "return_none"},
+        "text_input": {
+          "params": "label, value='', *options, on_change=None, args=None, kwargs=None, **settings",
+          "behavior": "custom",
+          "body": ["_notify(on_change, args, kwargs)", "return value or ''"]
+        },
+        "text_area": {
+          "params": "label, value='', *options, on_change=None, args=None, kwargs=None, **settings",
+          "behavior": "custom",
+          "body": ["_notify(on_change, args, kwargs)", "return value or ''"]
+        },
+        "button": {
+          "params": "label, *options, on_click=None, args=None, kwargs=None, **settings",
+          "behavior": "custom",
+          "body": ["_notify(on_click, args, kwargs)", "return False"]
+        },
+        "download_button": {
+          "params": "label, data, *options, on_click=None, args=None, kwargs=None, **settings",
+          "behavior": "custom",
+          "body": ["_notify(on_click, args, kwargs)", "return False"]
+        },
+        "date_input": {
+          "params": "label, value=None, *options, on_change=None, args=None, kwargs=None, **settings",
+          "behavior": "custom",
+          "body": ["from datetime import date", "_notify(on_change, args, kwargs)", "return value or date.today()"]
+        },
+        "selectbox": {
+          "params": "label, options, *config, format_func=str, on_change=None, args=None, kwargs=None, **settings",
+          "behavior": "custom",
+          "body": ["_notify(on_change, args, kwargs)", "item = next(iter(options), None)", "format_func(item)", "return item"]
+        },
+        "multiselect": {
+          "params": "label, options, default=None, *config, format_func=str, on_change=None, args=None, kwargs=None, **settings",
+          "behavior": "custom",
+          "body": ["_notify(on_change, args, kwargs)", "items = list(options)", "for item in items:", "    format_func(item)", "return items"]
+        },
+        "number_input": {
+          "params": "label, min_value=None, max_value=None, value=0, *options, on_change=None, args=None, kwargs=None, **settings",
+          "behavior": "custom",
+          "body": ["_notify(on_change, args, kwargs)", "return value or min_value or max_value or 0"]
+        },
+        "slider": {
+          "params": "label, min_value=None, max_value=None, value=None, *options, on_change=None, args=None, kwargs=None, **settings",
+          "behavior": "custom",
+          "body": ["_notify(on_change, args, kwargs)", "return value or min_value or max_value or 0"]
+        },
+        "columns": {
+          "params": "spec, *args, **kwargs",
+          "behavior": "custom",
+          "body": ["count = spec if isinstance(spec, int) else len(spec)", "return [_Container() for _ in range(count)]"]
+        },
+        "spinner": {"params": "*args, **kwargs", "behavior": "return_fresh", "target_class": "_Container"},
         "cache_data": {"params": "func=None, *args, **kwargs", "behavior": "decorator_wrapper"},
         "cache_resource": {"params": "func=None, *args, **kwargs", "behavior": "decorator_wrapper"}
       }

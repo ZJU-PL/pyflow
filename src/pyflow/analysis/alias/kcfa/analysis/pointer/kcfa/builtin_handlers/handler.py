@@ -111,7 +111,6 @@ class BuiltinAPIHandler(
         self.config = config
         self._solver: Optional["PointerSolver"] = None
         self._installed_iteration_helpers: Set = set()
-        self._bytearray_objects: Set = set()
         self._method_handlers: Dict[str, callable] = self._init_method_handlers()
         self._function_handlers: Dict[str, callable] = self._init_function_handlers()
 
@@ -366,7 +365,16 @@ class BuiltinAPIHandler(
                 )
 
         self.state.on_each_object(
-            ("builtin-user-protocol", scope, context, call, receiver, method_name),
+            (
+                "builtin-user-protocol",
+                scope,
+                context,
+                call,
+                receiver,
+                method_name,
+                call_args,
+                forward_result,
+            ),
             receiver_ctx,
             on_receiver_obj,
             immediate=True,
@@ -381,6 +389,7 @@ class BuiltinAPIHandler(
         *,
         include_format: bool,
         spec_var: Optional["Variable"] = None,
+        forward_result: bool = False,
     ) -> None:
         """Emit ``__format__``/``__str__``/``__repr__`` side-effect calls on ``receiver``."""
         if include_format:
@@ -398,10 +407,18 @@ class BuiltinAPIHandler(
                     )
                 )
             self._install_user_special_method_call(
-                scope, context, call, receiver, "__format__", call_args=(spec_var,)
+                scope,
+                context,
+                call,
+                receiver,
+                "__format__",
+                call_args=(spec_var,),
+                forward_result=forward_result,
             )
-        self._install_user_special_method_call(scope, context, call, receiver, "__str__")
-        self._install_user_special_method_call(scope, context, call, receiver, "__repr__")
+        for name in ("__str__", "__repr__"):
+            self._install_user_special_method_call(
+                scope, context, call, receiver, name, forward_result=forward_result
+            )
 
     def _user_truth_method(self, instance: InstanceObject) -> Optional[str]:
         """Resolve Python's ``__bool__``-before-``__len__`` truth protocol."""
@@ -841,6 +858,9 @@ class BuiltinAPIHandler(
                 "__subclasses__": self._handle_class_subclasses,
                 "__class_getitem__": self._handle_class_getitem,
                 "_make": self._handle_namedtuple_make,
+                "_asdict": self._handle_namedtuple_fields_method,
+                "_replace": self._handle_namedtuple_fields_method,
+                "__replace__": self._handle_namedtuple_fields_method,
                 # Dict methods
                 "get": self._handle_dict_get,
                 "setdefault": self._handle_dict_setdefault,
@@ -891,7 +911,9 @@ class BuiltinAPIHandler(
                 "ljust": self._handle_string_result,
                 "rjust": self._handle_string_result,
                 "expandtabs": self._handle_string_result,
-                "encode": self._handle_string_result,
+                "encode": self._handle_binary_result,
+                "fromhex": self._handle_binary_result,
+                "tobytes": self._handle_binary_result,
                 "hex": self._handle_string_result,
                 "decode": self._handle_string_result,
                 "__str__": self._handle_string_result,
@@ -929,7 +951,7 @@ class BuiltinAPIHandler(
                 "dict": self._handle_dict_constructor,
                 "tuple": self._handle_tuple_constructor,
                 "set": self._handle_set_constructor,
-                "frozenset": self._handle_set_constructor,
+                "frozenset": self._handle_frozenset_constructor,
                 # Iterator functions
                 "iter": self._handle_iter,
                 "next": self._handle_next,
@@ -1041,19 +1063,6 @@ class BuiltinAPIHandler(
         elif isinstance(builtin_obj, BuiltinMethodObject):
             # Calling a builtin method
             recv = getattr(builtin_obj, "receiver", None)
-            if (
-                builtin_obj.receiver_var is not None
-                and builtin_obj.receiver_var.name.startswith("$super_builtin_self@")
-                and recv is not None
-                and self._solver is not None
-            ):
-                recv_ctx = self.state.get_variable(scope, context, builtin_obj.receiver_var)
-                if self.state.get_points_to(recv_ctx).is_empty():
-                    self._solver.handle_new_points_to(
-                        recv_ctx,
-                        scope,
-                        PointsToSet.singleton(recv, arena=self.state.arena),
-                    )
             if isinstance(recv, (BuiltinFunctionObject, BuiltinClassObject)):
                 recv_type_name = getattr(recv, "function_name", None) or getattr(
                     recv, "builtin_name", None
@@ -1073,6 +1082,7 @@ class BuiltinAPIHandler(
                         "__class_getitem__",
                         "__subclasses__",
                         "fromkeys",
+                        "fromhex",
                     }
                     and not (
                         builtin_obj.method_name in {"__or__", "__ror__"} and len(call.args) == 1
@@ -1100,6 +1110,12 @@ class BuiltinAPIHandler(
                         call_site=call.call_site,
                         starred=call.starred[1:] if call.starred else (),
                     )
+            if (
+                isinstance(builtin_obj.receiver, BuiltinInstanceObject)
+                and builtin_obj.receiver.builtin_type == "file"
+                and builtin_obj.method_name in {"read", "readline", "readlines", "__next__"}
+            ):
+                return self._handle_file_read(scope, context, call, builtin_obj)
             handler = self._method_handlers.get(builtin_obj.method_name)
             if handler:
                 # Pass both the receiver object and the method object (which has receiver_var)

@@ -1,4 +1,30 @@
-class _ContextManager:
+class ContextDecorator:
+    def _recreate_cm(self):
+        return self
+
+    def __call__(self, func):
+        def wrapped(*args, **kwargs):
+            with self._recreate_cm():
+                return func(*args, **kwargs)
+
+        wrapped.__wrapped__ = func
+        return wrapped
+
+
+class AsyncContextDecorator:
+    def _recreate_cm(self):
+        return self
+
+    def __call__(self, func):
+        async def wrapped(*args, **kwargs):
+            async with self._recreate_cm():
+                return await func(*args, **kwargs)
+
+        wrapped.__wrapped__ = func
+        return wrapped
+
+
+class _ContextManager(ContextDecorator):
     def __init__(self, value, gen=None):
         self._value = value
         self._gen = gen
@@ -66,28 +92,47 @@ class closing:
         return False
 
 
-class ExitStack:
+class aclosing:
+    def __init__(self, thing):
+        self.thing = thing
+
+    async def __aenter__(self):
+        return self.thing
+
+    async def __aexit__(self, *exc):
+        await self.thing.aclose()
+
+
+class _BaseExitStack:
     def __init__(self):
-        self._stack = []
-        self._callbacks = []
         self._exits = []
 
+    def _push_sync(self, callback):
+        self._exits.append(callback)
+
     def callback(self, callback, /, *args, **kwargs):
-        self._callbacks.append((callback, args, kwargs))
+        def invoke(exc_type, exc, tb):
+            callback(*args, **kwargs)
+
+        self._push_sync(invoke)
         return callback
 
     def push(self, exit):
-        self._exits.append(exit)
+        self._push_sync(getattr(exit, "__exit__", exit))
         return exit
 
     def pop_all(self):
-        return ExitStack()
+        new = type(self)()
+        new._exits, self._exits = self._exits, []
+        return new
 
     def enter_context(self, cm):
         result = cm.__enter__()
-        self._stack.append(cm)
+        self._push_sync(cm.__exit__)
         return result
 
+
+class ExitStack(_BaseExitStack):
     def close(self):
         self.__exit__(None, None, None)
 
@@ -95,48 +140,32 @@ class ExitStack:
         return self
 
     def __exit__(self, exc_type=None, exc=None, tb=None):
-        for cb, args, kwargs in self._callbacks:
-            cb(*args, **kwargs)
-        for item in self._exits:
-            getattr(item, "__exit__", item)(exc_type, exc, tb)
-        for cm in self._stack:
-            cm.__exit__(exc_type, exc, tb)
+        for callback in reversed(self._exits):
+            callback(exc_type, exc, tb)
         return False
 
 
-class AsyncExitStack:
-    def __init__(self):
-        self._stack = []
-        self._callbacks = []
-        self._async_callbacks = []
-        self._exits = []
-        self._async_exits = []
-        self._sync_cms = []
+class AsyncExitStack(_BaseExitStack):
+    def _push_sync(self, callback):
+        async def invoke(exc_type, exc, tb):
+            callback(exc_type, exc, tb)
 
-    def callback(self, callback, /, *args, **kwargs):
-        self._callbacks.append((callback, args, kwargs))
-        return callback
+        self._exits.append(invoke)
 
     def push_async_callback(self, callback, /, *args, **kwargs):
-        self._async_callbacks.append((callback, args, kwargs))
+        async def invoke(exc_type, exc, tb):
+            await callback(*args, **kwargs)
+
+        self._exits.append(invoke)
         return callback
 
-    def push(self, exit):
-        self._exits.append(exit)
-        return exit
-
     def push_async_exit(self, exit):
-        self._async_exits.append(exit)
+        self._exits.append(getattr(exit, "__aexit__", exit))
         return exit
-
-    def enter_context(self, cm):
-        result = cm.__enter__()
-        self._sync_cms.append(cm)
-        return result
 
     async def enter_async_context(self, cm):
         result = await cm.__aenter__()
-        self._stack.append(cm)
+        self._exits.append(cm.__aexit__)
         return result
 
     async def aclose(self):
@@ -146,18 +175,8 @@ class AsyncExitStack:
         return self
 
     async def __aexit__(self, exc_type=None, exc=None, tb=None):
-        for cb, args, kwargs in self._callbacks:
-            cb(*args, **kwargs)
-        for cb, args, kwargs in self._async_callbacks:
-            await cb(*args, **kwargs)
-        for item in self._exits:
-            getattr(item, "__exit__", item)(exc_type, exc, tb)
-        for item in self._async_exits:
-            await getattr(item, "__aexit__", item)(exc_type, exc, tb)
-        for cm in self._sync_cms:
-            cm.__exit__(exc_type, exc, tb)
-        for cm in self._stack:
-            await cm.__aexit__(exc_type, exc, tb)
+        for callback in reversed(self._exits):
+            await callback(exc_type, exc, tb)
         return False
 
 
@@ -222,7 +241,7 @@ class asynccontextmanager:
         return _AsyncContextManager(self.func(*args, **kwargs))
 
 
-class _AsyncContextManager:
+class _AsyncContextManager(AsyncContextDecorator):
     def __init__(self, gen):
         self._gen = gen
 
@@ -230,4 +249,6 @@ class _AsyncContextManager:
         return await self._gen.__anext__()
 
     async def __aexit__(self, exc_type=None, exc=None, tb=None):
+        if exc is not None:
+            await self._gen.athrow(exc)
         return False

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from typing import Any, Dict, Optional, Tuple, TYPE_CHECKING
 
 from pyflow.analysis.alias.kcfa.graph.call_graph import CallEdge, CallKind
@@ -11,9 +12,14 @@ from pyflow.ir.canonical import IRScopeGraph, MakeClass, MakeFunc, Raise
 from ..processor import Processor
 from .frame_channels import ACTIVE_EXC_VAR, CAUGHT_EXC_VAR, RAISED_EXC_VAR, RETURN_VAR
 from ...call_binding import bind_arguments
-from ...constraints import CallConstraint, argument_source_signature
+from ...constraints import (
+    AllocConstraint,
+    CallConstraint,
+    StoreConstraint,
+    argument_source_signature,
+)
 from ...context import AbstractContext, CallStringContext, Ctx, Scope
-from ...heap_model import key, value
+from ...heap_model import elem, key, value
 from ...object import (
     AbstractObject,
     AllocKind,
@@ -44,6 +50,31 @@ from .special_calls import _SpecialCallsMixin
 from .parameter_binding import _ParameterBindingMixin
 
 logger = logging.getLogger(__name__)
+
+# Unlike Python functions these summaries have no IR signature. Bound the
+# possible unpacked lengths for operations that consume individual arguments.
+_BUILTIN_POSITION_LIMITS = {
+    1: "list tuple set frozenset dict reversed sorted vars all any len bool repr ascii hash memoryview",
+    2: "iter next enumerate filter sum int format round divmod hasattr delattr isinstance issubclass ExceptionGroup BaseExceptionGroup",
+    3: "getattr setattr str bytes bytearray pow slice range",
+}
+_FUNCTION_CAPACITY = {
+    name: limit for limit, names in _BUILTIN_POSITION_LIMITS.items() for name in names.split()
+}
+_METHOD_CAPACITY = {
+    "get": 2,
+    "setdefault": 2,
+    "pop": 2,
+    "append": 1,
+    "extend": 1,
+    "insert": 2,
+    "add": 1,
+    "discard": 1,
+    "remove": 1,
+    "join": 1,
+    "__getitem__": 1,
+    "__setitem__": 2,
+}
 __all__ = ["PythonCallService"]
 
 
@@ -152,6 +183,93 @@ class PythonCallService(
             params=params,
         )
 
+    def _bind_starred_map(self, solver, scope, context, call, builtin_obj):
+        """Split map(*args) into possible callbacks and a variadic iterable tail."""
+        slots, _, tail = self._positional_sources(solver, scope, context, call, None, 1, 1, True)
+        token = call.call_site.short_id()
+        fn = solver.variable_factory.make_variable(f"$map_func@{token}", VariableKind.TEMPORARY)
+        streams = solver.variable_factory.make_variable(
+            f"$map_streams@{token}", VariableKind.TEMPORARY
+        )
+        for source in slots[0]:
+            solver.state._add_var_points_flow(source, solver.state.get_variable(scope, context, fn))
+        solver.add_constraint(
+            scope,
+            context,
+            AllocConstraint(
+                target=streams,
+                alloc_site=AllocSite.synthetic(
+                    AllocKind.LIST, ("map-streams", token), site=call.stmt
+                ),
+            ),
+        )
+        for _, source in tail:
+            solver.add_constraint(
+                scope, context, StoreConstraint(base=streams, field=elem(), source=source.content)
+            )
+        normalized = replace(call, args=(fn, streams), starred=(False, True))
+        return solver._handle_builtin_call(scope, context, normalized, builtin_obj)
+
+    def _bind_builtin_stars(self, solver, scope, context, call, builtin_obj, name):
+        """Dispatch ordinary positional calls as unpacked sources become known."""
+        if self._defer_unpack_dependent_call(
+            solver,
+            scope,
+            context,
+            call,
+            builtin_obj,
+            lambda: self._handle_builtin_call(solver, scope, context, call, builtin_obj),
+        ):
+            return True
+
+        if isinstance(builtin_obj, BuiltinMethodObject):
+            capacity = _METHOD_CAPACITY.get(name)
+            if capacity is not None and isinstance(
+                builtin_obj.receiver, (BuiltinFunctionObject, BuiltinClassObject)
+            ):
+                capacity += 1
+        else:
+            capacity = _FUNCTION_CAPACITY.get(name)
+
+        # Variadic summaries (zip, print, etc.) already handle open-ended
+        # sources. Only flatten them when the full argument count is known.
+        if capacity is None:
+            capacity = 0
+            for arg, starred in call.iter_args():
+                if not starred:
+                    capacity += 1
+                    continue
+                lengths = self._known_star_lengths(
+                    solver.state, solver.state.get_variable(scope, context, arg)
+                )
+                if lengths is None or len(lengths) != 1:
+                    if name == "map" and call.starred[0]:
+                        return self._bind_starred_map(solver, scope, context, call, builtin_obj)
+                    return False
+                capacity += next(iter(lengths))
+
+        slots, minimum, _ = self._positional_sources(
+            solver, scope, context, call, None, capacity, 0, False
+        )
+        args = []
+        for index, sources in enumerate(slots):
+            if not sources:
+                break
+            slot = solver.variable_factory.make_variable(
+                f"$builtin_arg@{call.call_site.short_id()}@{name}:{index}", VariableKind.TEMPORARY
+            )
+            target = solver.state.get_variable(scope, context, slot)
+            for source in sources:
+                solver.state._add_var_points_flow(source, target)
+            args.append(slot)
+
+        # Optional trailing arguments change behavior, e.g. iter(x) versus
+        # iter(fn, sentinel). Install all feasible arities, not just the largest.
+        for count in range(minimum, len(args) + 1):
+            expanded = replace(call, args=tuple(args[:count]), starred=(False,) * count)
+            self._handle_builtin_call(solver, scope, context, expanded, builtin_obj)
+        return True
+
     def _handle_builtin_call(
         self,
         solver: "PointerSolver",
@@ -168,6 +286,10 @@ class PythonCallService(
             or getattr(builtin_obj, "name", None)
             or str(builtin_obj)
         )
+        if any(call.starred) and self._bind_builtin_stars(
+            solver, scope, context, call, builtin_obj, builtin_name
+        ):
+            return True
         if builtin_name == "__import__" and self._handle_builtin_import_call(
             solver, scope, context, call
         ):

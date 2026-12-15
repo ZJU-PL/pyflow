@@ -13,6 +13,240 @@ from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.module_analysis import (
 from pyflow.checker.capability import DefensiveCapabilityAnalysis
 
 
+@pytest.mark.parametrize("order", ["reader, writer", "writer, reader"])
+@pytest.mark.parametrize("policy", ["fifo", "lifo"])
+def test_sibling_summaries_reconnect_dynamic_reads_and_late_methods(tmp_path, order, policy):
+    (tmp_path / "shared.py").write_text(
+        """
+class Box: pass
+class Initial: pass
+box = Box()
+initial = Initial()
+box.field = initial
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "writer.py").write_text(
+        """
+from shared import Box, box
+class Later: pass
+later = Later()
+box.added = later
+Box.shared_value = later
+def read(self):
+    return self.added
+Box.read = read
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "reader.py").write_text(
+        """
+from shared import Box, box
+dynamic = getattr(box, input())
+namespace = vars(box)[input()]
+class_dynamic = getattr(Box, input())
+inherited = box.shared_value
+called = box.read()
+""",
+        encoding="utf-8",
+    )
+    entry = tmp_path / "entry.py"
+    entry.write_text(
+        f"""
+import {order}
+from shared import initial, box
+from writer import later
+from reader import dynamic, namespace, class_dynamic, inherited, called
+in_entry = getattr(box, input())
+""",
+        encoding="utf-8",
+    )
+    for modular in (True, False):
+        result = PointerAnalysis.from_project(
+            entry,
+            project_path=tmp_path,
+            max_import_depth=-1,
+            modular_summaries=modular,
+            worklist_policy=policy,
+        ).run()
+        initial, later = result.points_to("initial"), result.points_to("later")
+        assert initial and later and initial.isdisjoint(later)
+        for name in ("dynamic", "namespace", "in_entry"):
+            assert initial | later <= result.points_to(name), (modular, name)
+        for name in ("class_dynamic", "inherited", "called"):
+            assert later <= result.points_to(name), (modular, name)
+        assert result.complete and not result.unknown_details()
+
+
+@pytest.mark.parametrize("policy", ["fifo", "lifo"])
+def test_summary_class_reassignment_updates_existing_method_and_property_reads(tmp_path, policy):
+    (tmp_path / "shared.py").write_text(
+        """
+class Previous: pass
+class Marker: pass
+marker = Marker()
+class Current:
+    def __call__(self): return marker
+    def method(self): return marker
+    @property
+    def prop(self): return marker
+obj = Previous()
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "writer.py").write_text(
+        "from shared import obj, Current\nobj.__class__ = Current\n", encoding="utf-8"
+    )
+    (tmp_path / "reader.py").write_text(
+        "from shared import obj\ncalled = obj()\nbound = obj.method()\nprop_value = obj.prop\n",
+        encoding="utf-8",
+    )
+    entry = tmp_path / "entry.py"
+    entry.write_text(
+        "import writer, reader\nfrom shared import marker\n"
+        "from reader import called, bound, prop_value\n",
+        encoding="utf-8",
+    )
+    result = PointerAnalysis.from_project(
+        entry, project_path=tmp_path, max_import_depth=-1, worklist_policy=policy
+    ).run()
+    marker = result.points_to("marker")
+    assert marker
+    for name in ("called", "bound", "prop_value"):
+        assert marker <= result.points_to(name)
+    assert not result.unknown_details()
+
+
+@pytest.mark.parametrize("lazy", [True, False])
+def test_star_import_follows_export_list_extended_by_sibling(tmp_path, lazy):
+    (tmp_path / "shared.py").write_text(
+        "class Marker: pass\n_token = Marker()\n__all__ = []\n", encoding="utf-8"
+    )
+    (tmp_path / "writer.py").write_text(
+        "import shared\nshared.__all__.append('_token')\n", encoding="utf-8"
+    )
+    (tmp_path / "reader.py").write_text("from shared import *\nalias = _token\n", encoding="utf-8")
+    entry = tmp_path / "entry.py"
+    entry.write_text(
+        "import writer, reader, shared\nsource = shared._token\nout = reader.alias\n",
+        encoding="utf-8",
+    )
+    result = PointerAnalysis.from_project(
+        entry, project_path=tmp_path, max_import_depth=-1, lazy_ir_construction=lazy
+    ).run()
+    assert result.alias_status("source", "out") is AliasStatus.ALIASES
+
+
+@pytest.mark.parametrize("modular", [True, False])
+def test_module_namespace_round_trips_across_imports(tmp_path, modular):
+    (tmp_path / "shared.py").write_text(
+        "class Original: pass\noriginal = Original()\nexported = globals()\n", encoding="utf-8"
+    )
+    entry = tmp_path / "entry.py"
+    entry.write_text(
+        """
+import shared
+class Marker: pass
+marker = Marker()
+namespace = shared.__dict__
+view = vars(shared)
+exported = shared.exported
+namespace["first"] = marker
+view["second"] = marker
+shared.third = marker
+exported["fourth"] = marker
+first = shared.first
+second = shared.second
+third = view["third"]
+fourth = shared.fourth
+original = shared.original
+precise = view["original"]
+dynamic = getattr(shared, input())
+""",
+        encoding="utf-8",
+    )
+    result = PointerAnalysis.from_project(
+        entry, project_path=tmp_path, max_import_depth=-1, modular_summaries=modular
+    ).run()
+    assert result.points_to("namespace") == result.points_to("view") == result.points_to("exported")
+    marker = result.points_to("marker")
+    assert marker
+    for name in ("first", "second", "third", "fourth", "dynamic"):
+        assert marker <= result.points_to(name)
+    assert result.points_to("original") == result.points_to("precise")
+    assert result.points_to("precise").isdisjoint(marker)
+
+
+def test_dynamic_module_writes_reach_global_loads(tmp_path):
+    (tmp_path / "shared.py").write_text("def read(): return injected\n", encoding="utf-8")
+    entry = tmp_path / "entry.py"
+    entry.write_text(
+        """
+import shared
+class Marker: pass
+marker = Marker()
+setattr(shared, input(), marker)
+in_function = shared.read()
+named = shared.injected
+globals()[input()] = marker
+direct = added
+""",
+        encoding="utf-8",
+    )
+    result = PointerAnalysis.from_project(entry, project_path=tmp_path).run()
+    for name in ("in_function", "named", "direct"):
+        assert result.alias_status(name, "marker") is AliasStatus.ALIASES
+
+
+def test_unresolved_summary_call_still_reported_at_entry_fixpoint(tmp_path):
+    (tmp_path / "dependency.py").write_text("value = missing()\n", encoding="utf-8")
+    entry = tmp_path / "entry.py"
+    entry.write_text("from dependency import value\n", encoding="utf-8")
+    result = PointerAnalysis.from_project(entry, project_path=tmp_path).run()
+    assert not result.points_to_query("value").complete
+    assert any(reason["kind"] == "callee_empty" for reason in result.unknown_details())
+
+
+def test_budget_exhaustion_covers_possible_writes_to_shared_imports(tmp_path):
+    (tmp_path / "shared.py").write_text(
+        """
+class Box: pass
+box = Box()
+marker = Box()
+box.value = 0
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "heavy.py").write_text(
+        "import shared\n"
+        + "".join(f"item{i} = object()\n" for i in range(200))
+        + "shared.box.value = shared.marker\n",
+        encoding="utf-8",
+    )
+    entry = tmp_path / "entry.py"
+    entry.write_text(
+        """
+import heavy, shared
+result = shared.box.value
+marker = shared.marker
+unrelated = []
+""",
+        encoding="utf-8",
+    )
+    partial = PointerAnalysis.from_project(
+        entry, project_path=tmp_path, summary_max_iterations=200
+    ).run()
+    assert partial.fixpoint_complete
+    assert partial.points_to_query("unrelated").complete
+    assert any(r["kind"] == "solver_budget" for r in partial.points_to_query("result").reasons)
+    assert partial.alias_status("result", "marker") is AliasStatus.UNKNOWN
+    complete = PointerAnalysis.from_project(
+        entry, project_path=tmp_path, summary_max_iterations=5000
+    ).run()
+    assert complete.complete
+    assert complete.alias_status("result", "marker") is AliasStatus.ALIASES
+
+
 def test_cross_module_summary_hydrates_classes_closures_fields_and_containers(tmp_path) -> None:
     (tmp_path / "base_mod.py").write_text(
         """

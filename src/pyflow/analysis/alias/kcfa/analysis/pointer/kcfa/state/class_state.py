@@ -7,7 +7,7 @@ from typing import FrozenSet, Iterable, Optional, Set, Tuple, TYPE_CHECKING
 
 
 from ..context import Ctx, Scope
-from ..heap_model import Field, FieldKind, key
+from ..heap_model import Field, FieldKind, attr, dynamic_attr, key
 from ..object import AbstractObject, ClassObject
 from ..pointer_flow_graph import NormalNode, PointerFlowEdge, PointerFlowKind, SelectorNode
 from ..points_to_set import PointsToSet
@@ -32,7 +32,9 @@ class _ClassStateMixin:
     MAX_BASE_COMBINATIONS = 64
 
     #: Builtin bases whose method tables the solver models.
-    BUILTIN_METHOD_BASES = frozenset({"list", "dict", "set", "frozenset", "tuple", "str"})
+    BUILTIN_METHOD_BASES = frozenset(
+        {"list", "dict", "set", "frozenset", "tuple", "str", "bytes", "bytearray"}
+    )
 
     def record_class_slots(self, class_obj: "ClassObject", names: Iterable[str]) -> None:
         """Record a resolved fixed slot layout for a class."""
@@ -48,6 +50,9 @@ class _ClassStateMixin:
         slots = self.class_slots(class_obj)
         if slots is None or "__dict__" in slots:
             return True
+        if field == dynamic_attr():
+            # Unknown names can match any of the declared slots.
+            return bool(slots) or bool(class_obj.base_variables)
         # A base without a fixed slot-only layout supplies an instance dict.
         # Keep inherited layouts conservative until every alternative is
         # proven slot-only.
@@ -376,6 +381,45 @@ class _ClassStateMixin:
                 continue
         return False
 
+    def connect_dynamic_class_candidates(self, owner, field, selector, index):
+        """Join computed names with class fields *before* descriptor binding."""
+        if field.kind is not FieldKind.ATTRIBUTE:
+            return
+
+        if field == dynamic_attr():
+            self._dynamic_class_readers.add(owner, (selector, index))
+        else:
+            self._connect_class_field(owner, dynamic_attr(), selector, index)
+
+    def _connect_class_field(self, owner, field, selector, index):
+        cell = self.raw_field(owner.container_scope, owner.context, owner, field)
+        edge = PointerFlowEdge(self.normal_node(cell), selector, PointerFlowKind.NORMAL)
+        selector.add_edge(edge, index)
+        self._add_points_flow_edge(edge)
+
+    def _watch_dynamic_class_readers(self, added):
+        for owner, readers in added.items():
+            for selector, index in readers:
+                self._watch_class_fields(owner, selector, index)
+
+    def _watch_class_fields(self, owner, selector, index):
+        # Do not merge these fields into the dynamic *write* cell: merely
+        # reading getattr(obj, name) must not pollute subsequent exact reads.
+        seen = set()
+
+        def sync():
+            for name in tuple(self._object_attr_fields.get(owner, ())):
+                if name not in seen:
+                    seen.add(name)
+                    self._connect_class_field(owner, attr(name), selector, index)
+
+        self.dependencies.subscribe(
+            ("dynamic-class-lookup", owner, selector),
+            (("object-attr-fields", owner),),
+            sync,
+            run_initial=True,
+        )
+
     def _add_inherited_field_candidate(
         self,
         base_obj: "ClassObject",
@@ -390,3 +434,4 @@ class _ClassStateMixin:
         edge = PointerFlowEdge(NormalNode(base_field), selector, PointerFlowKind.NORMAL)
         selector.add_edge(edge, index)
         self._add_points_flow_edge(edge)
+        self.connect_dynamic_class_candidates(base_obj, field, selector, index)

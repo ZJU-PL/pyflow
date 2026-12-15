@@ -925,91 +925,57 @@ class _MappingBuiltinsMixin:
 
         return constraints
 
-    def _handle_dict_keys(
-        self,
-        scope: "Scope",
-        context: "AbstractContext",
-        call: "CallConstraint",
-        method_obj: "BuiltinMethodObject",
-    ) -> List["Constraint"]:
-        """Handle dict.keys()."""
-        constraints = []
-
-        if call.target and method_obj.receiver_var:
-            # Create dict_keys view object (supports iteration and set operations)
-            if self._solver is not None:
-                view_obj = BuiltinInstanceObject(
-                    context,
-                    AllocSite(stmt=call.stmt, kind=AllocKind.OBJECT),
-                    "dict_keys",
+    def _dict_view(self, scope, context, call, method_obj, kind):
+        """Create a live view and a distinct mapping proxy backed by its source."""
+        if self._solver is None:
+            return [
+                AllocConstraint(
+                    target=call.target, alloc_site=AllocSite(call.stmt, AllocKind.OBJECT)
                 )
-                target_ctx = self.state.get_variable(scope, context, call.target)
-                self._solver.handle_new_points_to(
-                    target_ctx, scope, PointsToSet.singleton(view_obj, arena=self.state.arena)
-                )
-            else:
-                alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.OBJECT)
-                constraints.append(AllocConstraint(target=call.target, alloc_site=alloc_site))
-            key_var = self._make_temp_var("dict_keys_elem", call)
-            constraints.append(
-                LoadConstraint(
-                    base=method_obj.receiver_var,
-                    field=dict_keys(),
-                    target=key_var,
-                )
+            ]
+        view = BuiltinInstanceObject(context, AllocSite(call.stmt, AllocKind.OBJECT), kind)
+        self._solver.handle_new_points_to(
+            self.state.get_variable(scope, context, call.target),
+            scope,
+            PointsToSet.singleton(view, arena=self.state.arena),
+        )
+        proxy = DictObject(
+            context,
+            AllocSite.synthetic(
+                AllocKind.DICT,
+                ("view-mapping", stable_token(call)),
+                site=call.stmt,
+            ),
+        )
+        self._solver.handle_new_points_to(
+            self.state.raw_field(scope, context, view, attr("mapping")),
+            scope,
+            PointsToSet.singleton(proxy, arena=self.state.arena),
+        )
+        # Keep the edges live for writes made after the view was created.
+        # The proxy summarizes all keys; it is not a precise literal dict.
+        for field in (dict_keys(), elem()):
+            self.state._add_var_points_flow(
+                self.state.raw_field(scope, context, method_obj.receiver, field),
+                self.state.raw_field(scope, context, proxy, field),
             )
-            constraints.append(
-                StoreConstraint(
-                    base=call.target,
-                    field=elem(),
-                    source=key_var,
-                )
-            )
+        return []
 
-        return constraints
+    def _handle_dict_keys(self, scope, context, call, method_obj):
+        return self._dict_view_elements(scope, context, call, method_obj, "dict_keys", dict_keys())
 
-    def _handle_dict_values(
-        self,
-        scope: "Scope",
-        context: "AbstractContext",
-        call: "CallConstraint",
-        method_obj: "BuiltinMethodObject",
-    ) -> List["Constraint"]:
-        """Handle dict.values()."""
-        constraints = []
+    def _handle_dict_values(self, scope, context, call, method_obj):
+        return self._dict_view_elements(scope, context, call, method_obj, "dict_values", elem())
 
-        if call.target and method_obj.receiver_var:
-            # Create dict_values view object that yields dict values and supports ``in``
-            if self._solver is not None:
-                view_obj = BuiltinInstanceObject(
-                    context,
-                    AllocSite(stmt=call.stmt, kind=AllocKind.OBJECT),
-                    "dict_values",
-                )
-                target_ctx = self.state.get_variable(scope, context, call.target)
-                self._solver.handle_new_points_to(
-                    target_ctx, scope, PointsToSet.singleton(view_obj, arena=self.state.arena)
-                )
-            else:
-                alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.OBJECT)
-                constraints.append(AllocConstraint(target=call.target, alloc_site=alloc_site))
-            elem_var = self._make_temp_var("dict_values_elem", call)
-            constraints.append(
-                LoadConstraint(
-                    base=method_obj.receiver_var,
-                    field=elem(),
-                    target=elem_var,
-                )
-            )
-            constraints.append(
-                StoreConstraint(
-                    base=call.target,
-                    field=elem(),
-                    source=elem_var,
-                )
-            )
-
-        return constraints
+    def _dict_view_elements(self, scope, context, call, method_obj, kind, field):
+        if not call.target or not method_obj.receiver_var:
+            return []
+        item = self._make_temp_var(f"{kind}_elem", call)
+        return [
+            *self._dict_view(scope, context, call, method_obj, kind),
+            LoadConstraint(base=method_obj.receiver_var, field=field, target=item),
+            StoreConstraint(base=call.target, field=elem(), source=item),
+        ]
 
     def _alloc_precise_tuple(
         self,
@@ -1041,20 +1007,7 @@ class _MappingBuiltinsMixin:
         constraints = []
 
         if call.target and method_obj.receiver_var:
-            # Create dict_items view object (supports iteration and set operations)
-            if self._solver is not None:
-                view_obj = BuiltinInstanceObject(
-                    context,
-                    AllocSite(stmt=call.stmt, kind=AllocKind.OBJECT),
-                    "dict_keys",
-                )
-                target_ctx = self.state.get_variable(scope, context, call.target)
-                self._solver.handle_new_points_to(
-                    target_ctx, scope, PointsToSet.singleton(view_obj, arena=self.state.arena)
-                )
-            else:
-                alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.OBJECT)
-                constraints.append(AllocConstraint(target=call.target, alloc_site=alloc_site))
+            constraints.extend(self._dict_view(scope, context, call, method_obj, "dict_items"))
             tuple_var = self._make_temp_var("dict_items_tuple", call)
             alloc_constraint = self._alloc_precise_tuple(scope, context, tuple_var, call.stmt)
             if alloc_constraint is not None:

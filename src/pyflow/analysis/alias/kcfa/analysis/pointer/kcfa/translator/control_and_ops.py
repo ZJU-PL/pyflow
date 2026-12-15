@@ -8,6 +8,7 @@ from typing import Dict, List, Optional, Set, Union
 from pyflow.ir.canonical import (
     BinaryOp,
     BinaryOpKind,
+    Call,
     CompareOp,
     CompareOpKind,
     ConstOperand,

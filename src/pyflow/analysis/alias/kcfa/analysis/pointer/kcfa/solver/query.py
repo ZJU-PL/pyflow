@@ -7,9 +7,15 @@ from typing import Any, Dict, List, Tuple, TYPE_CHECKING
 
 from pyflow.analysis.alias.kcfa.graph.call_graph import AbstractCallGraph
 
-from ..constraints import AttrReadConstraint, LoadConstraint, LoadSubscrConstraint
+from ..constraints import (
+    AttrReadConstraint,
+    AwaitConstraint,
+    CallConstraint,
+    LoadConstraint,
+    LoadSubscrConstraint,
+)
 from ..heap_model import Field
-from ..object import AbstractObject
+from ..object import AbstractObject, BuiltinClassObject, BuiltinFunctionObject, BuiltinMethodObject
 from ..pointer_flow_graph import NormalNode
 from ..points_to_set import PointsToSet
 from ..solver_interface import ISolverQuery
@@ -44,7 +50,7 @@ class SolverQuery(ISolverQuery):
         self._global_incomplete_reasons = global_incomplete_reasons
         self._complete = fixpoint_complete and frontend_complete and semantic_complete
         self._statistics_cache: Dict[str, Any] | None = None
-        self._completeness_transfer_succs = None
+        self._completeness_predecessors = None
 
     def points_to(self, var: "Variable") -> "PointsToSet":
         return self._state.get_points_to(var)
@@ -96,18 +102,44 @@ class SolverQuery(ISolverQuery):
     def get_unknown_details(self) -> List[Dict]:
         return self._unknown_tracker.get_detailed_report()
 
-    def _load_completeness_successors(self):
-        """Build conservative base-to-result edges for reads absent from the PFG."""
-        if self._completeness_transfer_succs is not None:
-            return self._completeness_transfer_succs
+    def _load_completeness_predecessors(self):
+        """Index dependencies backwards, including unresolved reads and calls."""
+        if self._completeness_predecessors is not None:
+            return self._completeness_predecessors
         graph = self._state.pointer_flow_graph
-        successors = defaultdict(set)
+        predecessors = defaultdict(set)
+        # Non-normal edges can still point to a node redirected during cycle
+        # elimination. Normalize both ends before walking backwards.
+        for source, edges in graph.succs.items():
+            origin = graph.get_representative(source)
+            for edge in edges:
+                predecessors[graph.get_representative(edge.target)].add(origin)
+
         for scope, context, constraint in self._state.constraint_definitions:
             if isinstance(constraint, (LoadConstraint, AttrReadConstraint)):
                 bases = (constraint.base,)
                 target = constraint.target
             elif isinstance(constraint, LoadSubscrConstraint):
                 bases = (constraint.base, constraint.index)
+                target = constraint.target
+            elif isinstance(constraint, CallConstraint) and constraint.target is not None:
+                # A known alternative installs return edges only for that
+                # callee. Missing alternatives may return additional aliases.
+                bases = (constraint.callee,)
+                # Builtin summaries can inspect an argument without installing
+                # a copy edge (e.g. getattr's name or list's iterable). Missing
+                # input facts then affect the result even if a fallback ran.
+                callee = self._state.get_variable(scope, context, constraint.callee)
+                if any(
+                    isinstance(
+                        obj, (BuiltinClassObject, BuiltinFunctionObject, BuiltinMethodObject)
+                    )
+                    for obj in self._state.get_points_to(callee)
+                ):
+                    bases += constraint.args + tuple(arg for _, arg in constraint.kwargs)
+                target = constraint.target
+            elif isinstance(constraint, AwaitConstraint) and constraint.target is not None:
+                bases = (constraint.awaitable,)
                 target = constraint.target
             else:
                 continue
@@ -118,9 +150,9 @@ class SolverQuery(ISolverQuery):
                 base_node = graph.get_representative(
                     NormalNode(self._state.get_variable(scope, context, base))
                 )
-                successors[base_node].add(target_node)
-        self._completeness_transfer_succs = successors
-        return successors
+                predecessors[target_node].add(base_node)
+        self._completeness_predecessors = predecessors
+        return predecessors
 
     def completeness_for(self, variables) -> Tuple[bool, Tuple[Dict, ...]]:
         """Return completeness for the dataflow region reaching variables."""
@@ -140,41 +172,34 @@ class SolverQuery(ISolverQuery):
                 }
             )
 
+        if not self._incomplete_scopes and not self._incomplete_variables:
+            return not reasons, tuple(reasons)
+
         graph = self._state.pointer_flow_graph
-        transfer_succs = self._load_completeness_successors()
+        predecessors = self._load_completeness_predecessors()
         targets = set(variables)
-        target_nodes = {graph.get_representative(NormalNode(target)) for target in targets}
+        reaching = {graph.get_representative(NormalNode(target)) for target in targets}
+        queue = deque(reaching)
+        while queue:
+            for source in predecessors.get(queue.popleft(), ()):
+                if source not in reaching:
+                    reaching.add(source)
+                    queue.append(source)
 
-        def reaches_any_target(start_nodes) -> bool:
-            queue = deque(graph.get_representative(node) for node in start_nodes)
-            seen = set(queue)
-            while queue:
-                node = queue.popleft()
-                if node in target_nodes:
-                    return True
-                successors = [
-                    graph.get_representative(edge.target) for edge in graph.succs.get(node, ())
-                ]
-                successors.extend(graph.get_representative(s) for s in transfer_succs.get(node, ()))
-                for successor in successors:
-                    if successor not in seen:
-                        seen.add(successor)
-                        queue.append(successor)
-            return False
-
-        for incomplete_scope, scope_reasons in self._incomplete_scopes.items():
-            starts = [
-                graph.get_representative(node)
-                for node in self._state._normal_nodes.values()
-                if node.var.scope == incomplete_scope
-            ]
-            if any(target.scope == incomplete_scope for target in targets) or reaches_any_target(
-                starts
-            ):
-                reasons.extend(scope_reasons)
+        if self._incomplete_scopes:
+            scopes = {target.scope for target in targets}
+            for node in self._state._normal_nodes.values():
+                if (
+                    node.var.scope in self._incomplete_scopes
+                    and graph.get_representative(node) in reaching
+                ):
+                    scopes.add(node.var.scope)
+            for scope, scope_reasons in self._incomplete_scopes.items():
+                if scope in scopes:
+                    reasons.extend(scope_reasons)
 
         for source, source_reasons in self._incomplete_variables.items():
-            if reaches_any_target((graph.get_representative(NormalNode(source)),)):
+            if graph.get_representative(NormalNode(source)) in reaching:
                 reasons.extend(source_reasons)
 
         unique = []

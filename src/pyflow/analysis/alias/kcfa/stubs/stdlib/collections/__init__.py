@@ -200,9 +200,10 @@ class ChainMap(dict):
     def __len__(self):
         return len(self.keys())
 
-    def new_child(self, m=None):
+    def new_child(self, m=None, **kwargs):
         if m is None:
             m = {}
+        m.update(kwargs)
         return ChainMap(m, *self.maps)
 
     @property
@@ -349,6 +350,7 @@ def namedtuple(typename, field_names, *, rename=False, defaults=None, module=Non
 
     class _NamedTuple:
         _fields = fields
+        _field_defaults = dict(zip(fields[-len(defaults) :], defaults)) if defaults else {}
         __match_args__ = fields
 
         def __new__(cls, *args, **kwargs):
@@ -373,6 +375,8 @@ def namedtuple(typename, field_names, *, rename=False, defaults=None, module=Non
             data = self._asdict()
             data.update(kwargs)
             return type(self)(**data)
+
+        __replace__ = _replace
 
         def __getitem__(self, index):
             if isinstance(index, slice):

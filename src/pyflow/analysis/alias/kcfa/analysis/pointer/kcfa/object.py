@@ -66,6 +66,7 @@ class AllocKind(Enum):
     FLOAT = "float"
     STRING = "str"
     SLICE = "slice"
+    ITERATOR = "iterator"
     FUNCTION = "func"
     METHOD = "method"
     CLASS = "class"
@@ -607,6 +608,13 @@ class ListObject(AbstractObject):
 
 
 @dataclass(frozen=True, eq=False)
+class ByteArrayObject(ListObject):
+    """Mutable byte buffer sharing list element propagation but not list methods."""
+
+    __hash__ = AbstractObject.__hash__
+
+
+@dataclass(frozen=True, eq=False)
 class TupleObject(AbstractObject):
     """Tuple object with immutable elements tracked via position(i) fields."""
 
@@ -623,6 +631,13 @@ class DictObject(AbstractObject):
 @dataclass(frozen=True, eq=False)
 class SetObject(AbstractObject):
     """Set object with elements tracked via elem() field."""
+
+    __hash__ = AbstractObject.__hash__
+
+
+@dataclass(frozen=True, eq=False)
+class FrozenSetObject(SetObject):
+    """An immutable set, sharing the set element model."""
 
     __hash__ = AbstractObject.__hash__
 

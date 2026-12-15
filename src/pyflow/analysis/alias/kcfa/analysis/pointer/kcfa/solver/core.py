@@ -530,6 +530,9 @@ class PointerSolver(_SolverModulesMixin):
         self._attr_base_names_cache: Dict[str, Set[str]] = {}
         self._attr_base_cursors: Dict[Any, int] = {LoadConstraint: 0, AttrReadConstraint: 0}
         self._unresolved_calls: Set[Tuple[Any, Any]] = set()
+        self._deferred_summary_calls = self.state.facts.get_or_create_set(
+            "deferred_summary_calls", hydrate_in_summary=False
+        )
         self._call_index_cursor: int = 0
         self._resolved_callable_sites: Set[str] = set()
         self._unresolved_subscripts: Set[Tuple[Any, Any]] = set()
@@ -649,29 +652,14 @@ class PointerSolver(_SolverModulesMixin):
         self._fallback_rules[stratum].append((key, callback))
         return True
 
-    def _flush_fallback_strata(self) -> bool:
-        for stratum in sorted(self._fallback_rules):
-            pending = self._fallback_rules.pop(stratum, None)
-            if not pending:
-                continue
-            progressed = False
-            for key, callback in pending:
-                full_key = (stratum, key)
-                self._scheduled_fallbacks.discard(full_key)
-                if full_key in self._flushed_fallbacks:
-                    continue
-                self._flushed_fallbacks.add(full_key)
-                if callback():
-                    progressed = True
-            if (
-                progressed
-                or not self.state._worklist.empty()
-                or self.state._static_constraints
-                or self.state._pending_call_activations
-                or self.state.dependencies.has_pending()
-            ):
-                return True
-        return False
+    def _flush_next_fallback_stratum(self) -> None:
+        """Process one batch, then reconsider normal work and newly registered rules."""
+        stratum = min(self._fallback_rules)
+        for key, callback in self._fallback_rules.pop(stratum):
+            full_key = (stratum, key)
+            self._scheduled_fallbacks.discard(full_key)
+            self._flushed_fallbacks.add(full_key)
+            callback()
 
     def record_empty_subscript(self, scope: "Scope", constraint: "Constraint") -> None:
         def flush_empty_subscript() -> bool:
@@ -815,7 +803,8 @@ class PointerSolver(_SolverModulesMixin):
 
         self._stats["iterations"] = self._iteration
         self._fixpoint_complete = (
-            self.state._worklist.empty()
+            not self._fallback_rules
+            and self.state._worklist.empty()
             and not self.state._static_constraints
             and not self.state._pending_call_activations
             and not self.state.dependencies.has_pending()
@@ -1047,6 +1036,11 @@ class PointerSolver(_SolverModulesMixin):
             if key in seen:
                 continue
             seen.add(key)
+            if self._is_summary_solver and self._fixpoint_complete:
+                # A sibling SCC can still supply the callable. Carry the
+                # unresolved site, not a permanent negative diagnostic.
+                self._deferred_summary_calls.add(key)
+                continue
             self._unknown_tracker.record(
                 UnknownKind.CALLEE_EMPTY,
                 str(constraint.call_site),
@@ -1097,14 +1091,13 @@ class PointerSolver(_SolverModulesMixin):
             or self.state._pending_call_activations
             or self.state.dependencies.has_pending()
         )
-        if not has_work and self._iteration < self.config.max_iterations:
-            if self._flush_fallback_strata():
-                has_work = (
-                    not self.state._worklist.empty()
-                    or bool(self.state._static_constraints)
-                    or bool(self.state._pending_call_activations)
-                    or self.state.dependencies.has_pending()
-                )
+        if not has_work and self._fallback_rules and self._iteration < self.config.max_iterations:
+            # A callback can schedule another fallback without producing an
+            # ordinary delta. Count the batch as work so it cannot terminate
+            # the fixpoint early or bypass the iteration budget.
+            self._iteration += 1
+            self._flush_next_fallback_stratum()
+            return self.state
         if has_work and self._iteration < self.config.max_iterations:
             pfg = self.state.pointer_flow_graph
             if (

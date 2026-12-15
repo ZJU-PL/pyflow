@@ -46,7 +46,7 @@ def accumulate(iterable, func=None, initial=None):
         total = next(it)
     else:
         total = initial
-        yield total
+    yield total
     for element in it:
         if func:
             total = func(total, element)

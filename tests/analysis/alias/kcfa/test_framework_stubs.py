@@ -186,6 +186,129 @@ d = u.model_dump()
     assert result.points_to("d")
 
 
+def test_pydantic_factories_run_on_construction_and_receive_field_data() -> None:
+    source = """
+from pydantic import BaseModel, Field
+class Source: pass
+class Fallback: pass
+supplied = Source()
+fallback_value = Fallback()
+seen = []
+def factory(data):
+    seen.append(data["source"])
+    return data["source"]
+class ReadDefault:
+    def __call__(self, data):
+        return data["fallback"]
+class Parent(BaseModel):
+    source: object
+    fallback: object = Field(default=fallback_value)
+class Child(Parent):
+    computed: object = Field(default_factory=ReadDefault())
+    unread: object = Field(default_factory=factory)
+    items: list = Field(default_factory=list)
+record = Child(source=supplied)
+observed = seen[0]
+derived = record.computed
+record.items.append(supplied)
+reloaded = record.items[0]
+"""
+    for policy in ("fifo", "lifo"):
+        result = PointerAnalysis(source, worklist_policy=policy).run()
+        supplied = _points(result, "supplied")
+        fallback = _points(result, "fallback_value")
+        assert supplied and _points(result, "observed") == supplied
+        assert fallback and fallback <= _points(result, "derived")
+        assert supplied.isdisjoint(_points(result, "derived"))
+        assert supplied <= _points(result, "reloaded")
+        assert not result.unknown_details()
+
+
+def test_pydantic_model_copy_and_inherited_field_dump() -> None:
+    result = PointerAnalysis("""
+from pydantic import BaseModel, Field
+class Original: pass
+class Replacement: pass
+class Default: pass
+original = Original()
+replacement = Replacement()
+default_marker = Default()
+class Parent(BaseModel):
+    item: object
+    fallback: object = Field(default_factory=lambda: default_marker)
+class Child(Parent): pass
+source = Child(item=original)
+clone = source.model_copy(update={"item": replacement})
+legacy = source.copy(update={"item": replacement})
+updated = clone.item
+legacy_updated = legacy.item
+unchanged = source.item
+dumped = source.model_dump()["fallback"]
+legacy_dumped = source.dict()["fallback"]
+""").run()
+    replacement = _points(result, "replacement")
+    assert replacement and replacement <= _points(result, "updated")
+    assert replacement <= _points(result, "legacy_updated")
+    assert _points(result, "unchanged") == _points(result, "original")
+    assert _points(result, "source").isdisjoint(_points(result, "clone"))
+    default = _points(result, "default_marker")
+    assert default and default <= _points(result, "dumped")
+    assert default <= _points(result, "legacy_dumped")
+    assert not any("AllocKind.METHOD" in obj for obj in _points(result, "dumped"))
+
+
+def test_gradio_event_inputs_callback_and_multiple_outputs():
+    result = PointerAnalysis("""
+import gradio as gr
+class Marker: pass
+marker = Marker()
+seen = []
+def respond(value):
+    seen.append(value)
+    return "done", value
+with gr.Blocks():
+    with gr.Tabs():
+        with gr.TabItem("demo"):
+            src = gr.State(value=marker)
+            dst = gr.State()
+            text = gr.Textbox()
+            gr.Button("send").click(respond, inputs=[src], outputs=[text, dst])
+observed = seen[0]
+stored = dst.value
+""").run()
+    marker = _points(result, "marker")
+    assert marker and marker <= _points(result, "observed")
+    assert marker <= _points(result, "stored")
+    assert not result.unknown_details()
+
+
+def test_streamlit_callbacks_and_shared_session_state():
+    result = PointerAnalysis("""
+import streamlit as st
+class Marker: pass
+marker = Marker()
+seen = []
+def record(*, value):
+    seen.append(value)
+selected = st.selectbox("Choose", [marker])
+multiple = st.multiselect("Choices", [marker])[0]
+st.button("Send", on_click=record, kwargs={"value": marker})
+clicked = seen[0]
+st.session_state.current = marker
+keyed = st.session_state["current"]
+st.session_state["previous"] = marker
+named = st.session_state.previous
+with st.spinner("Wait"):
+    column = st.columns(2)[1]
+""").run()
+    marker = _points(result, "marker")
+    assert marker
+    for name in ("selected", "multiple", "clicked", "keyed", "named"):
+        assert marker <= _points(result, name)
+    assert _points(result, "column")
+    assert not result.unknown_details()
+
+
 def test_click_command_group_and_bare_decorator() -> None:
     result = PointerAnalysis("""
 import click

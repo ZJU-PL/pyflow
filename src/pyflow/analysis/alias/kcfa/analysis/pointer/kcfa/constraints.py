@@ -197,17 +197,21 @@ class AttrReadConstraint(Constraint):
         attr: Attribute name or field key
         target: Target variable receiving the attribute value
         call_site: Call site metadata for context-sensitive processing
+        direct: Bypass interception for explicit object.__getattribute__ calls.
     """
 
     base: "Variable"
     attr: Union[str, "Field"]
     target: "Variable"
     call_site: "CallSite"
+    direct: bool = False
     _cached_hash: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(
-            self, "_cached_hash", hash((self.base, self.attr, self.target, self.call_site))
+            self,
+            "_cached_hash",
+            hash((self.base, self.attr, self.target, self.call_site, self.direct)),
         )
 
     def __hash__(self) -> int:
@@ -225,6 +229,7 @@ class AttrReadConstraint(Constraint):
             and self.attr == other.attr
             and self.target == other.target
             and self.call_site == other.call_site
+            and self.direct == other.direct
         )
 
     def variables(self) -> Set["Variable"]:
@@ -256,11 +261,14 @@ class AttrWriteConstraint(Constraint):
     attr: Union[str, "Field"]
     source: "Variable"
     call_site: "CallSite"
+    direct: bool = False
     _cached_hash: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(
-            self, "_cached_hash", hash((self.base, self.attr, self.source, self.call_site))
+            self,
+            "_cached_hash",
+            hash((self.base, self.attr, self.source, self.call_site, self.direct)),
         )
 
     def __hash__(self) -> int:
@@ -278,6 +286,7 @@ class AttrWriteConstraint(Constraint):
             and self.attr == other.attr
             and self.source == other.source
             and self.call_site == other.call_site
+            and self.direct == other.direct
         )
 
     def variables(self) -> Set["Variable"]:
@@ -299,10 +308,13 @@ class AttrDeleteConstraint(Constraint):
     base: "Variable"
     attr: Union[str, "Field"]
     call_site: "CallSite"
+    direct: bool = False
     _cached_hash: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "_cached_hash", hash((self.base, self.attr, self.call_site)))
+        object.__setattr__(
+            self, "_cached_hash", hash((self.base, self.attr, self.call_site, self.direct))
+        )
 
     def __hash__(self) -> int:
         return self._cached_hash
@@ -318,6 +330,7 @@ class AttrDeleteConstraint(Constraint):
             self.base == other.base
             and self.attr == other.attr
             and self.call_site == other.call_site
+            and self.direct == other.direct
         )
 
     def variables(self) -> Set["Variable"]:

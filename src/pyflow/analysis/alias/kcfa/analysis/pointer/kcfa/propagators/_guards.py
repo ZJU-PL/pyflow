@@ -16,7 +16,9 @@ from ..object import (
     ClassObject,
     ConstantObject,
     DictObject,
+    FrozenSetObject,
     InstanceObject,
+    ByteArrayObject,
     ListObject,
     SetObject,
     TupleObject,
@@ -134,13 +136,13 @@ class _GuardsMixin:
         elif isinstance(obj, ConstantObject):
             obj_builtin = type(obj.value).__name__
         elif isinstance(obj, ListObject):
-            obj_builtin = "list"
+            obj_builtin = "bytearray" if isinstance(obj, ByteArrayObject) else "list"
         elif isinstance(obj, TupleObject):
             obj_builtin = "tuple"
         elif isinstance(obj, DictObject):
             obj_builtin = "dict"
         elif isinstance(obj, SetObject):
-            obj_builtin = "set"
+            obj_builtin = "frozenset" if isinstance(obj, FrozenSetObject) else "set"
 
         if obj_builtin is None:
             return True
@@ -188,13 +190,13 @@ class _GuardsMixin:
             if isinstance(obj, ConstantObject):
                 obj_builtin = type(obj.value).__name__
             elif isinstance(obj, ListObject):
-                obj_builtin = "list"
+                obj_builtin = "bytearray" if isinstance(obj, ByteArrayObject) else "list"
             elif isinstance(obj, TupleObject):
                 obj_builtin = "tuple"
             elif isinstance(obj, DictObject):
                 obj_builtin = "dict"
             elif isinstance(obj, SetObject):
-                obj_builtin = "set"
+                obj_builtin = "frozenset" if isinstance(obj, FrozenSetObject) else "set"
             elif isinstance(obj, BuiltinInstanceObject):
                 if obj.builtin_type in _DEFINITE_EXCLUDABLE_BUILTIN_TYPES:
                     obj_builtin = obj.builtin_type
@@ -426,12 +428,29 @@ class _GuardsMixin:
                                         ref.target, ClassObject
                                     ):
                                         watch_call_field(ref.target)
-                if c.require_callable and not self._is_callable_object(obj):
-                    continue
-                if allowed_tuple and not self._object_matches_guard_types(obj, allowed_tuple):
-                    continue
-                if excl_tuple and self._object_excluded_by_guard_types(obj, excl_tuple):
-                    continue
+                rejected = (
+                    (c.require_callable and not self._is_callable_object(obj))
+                    or (allowed_tuple and not self._object_matches_guard_types(obj, allowed_tuple))
+                    or (excl_tuple and self._object_excluded_by_guard_types(obj, excl_tuple))
+                )
+                if rejected:
+                    if not isinstance(obj, InstanceObject):
+                        continue
+                    # The allocation type alone cannot disprove a branch if
+                    # the instance has changed class or reports a proxy type.
+                    assigned = self.state.raw_field(scope, context, obj, attr("__class__"))
+                    self.state.dependencies.subscribe(
+                        ("guard-reassigned-class", guard_key, obj), (assigned,), forward
+                    )
+                    if not self.state.get_points_to(assigned) and not any(
+                        isinstance(ref.target, ClassObject)
+                        and {"__class__", "__getattribute__"}.intersection(
+                            ref.target.ir.get_definitely_declared_names()
+                        )
+                        for variant in self.state.class_variants(obj.class_obj)
+                        for ref in variant.mro
+                    ):
+                        continue
                 seen_forwarded.add(obj)
                 batch.append(obj)
             if batch:

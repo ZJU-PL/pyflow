@@ -172,7 +172,26 @@ def connect_awaitable_variable(
         )
 
     def handle_awaitable(awaitable_obj: "AbstractObject") -> None:
-        if is_suspendable_object(awaitable_obj):
+        is_task = (
+            isinstance(awaitable_obj, InstanceObject)
+            and solver.calls._configured_access_path(awaitable_obj.class_obj)
+            == "asyncio.tasks.Task"
+        )
+        if is_task:
+            # Task construction and awaiting can be processed in either order.
+            # Mirror the wrapped frame onto the task without merging their identities.
+            state = solver.state
+            wrapped = state.raw_field(scope, context, awaitable_obj, attr("_coro"))
+
+            def forward_frame(coro):
+                for name in (AWAIT_RESULT_FIELD, RAISED_EXC_FIELD):
+                    state._add_var_points_flow(
+                        state.raw_field(scope, context, coro, attr(name)),
+                        state.raw_field(scope, context, awaitable_obj, attr(name)),
+                    )
+
+            state.on_each_object(("asyncio-task-frame", awaitable_obj), wrapped, forward_frame)
+        if is_task or is_suspendable_object(awaitable_obj):
             connect_suspendable_object_effects(
                 solver,
                 scope,

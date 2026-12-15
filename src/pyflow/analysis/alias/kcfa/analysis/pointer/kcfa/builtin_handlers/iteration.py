@@ -19,6 +19,7 @@ from ..object import (
     AbstractObject,
     AllocKind,
     AllocSite,
+    BuiltinInstanceObject,
     ClassObject,
     ConstantObject,
     DictObject,
@@ -67,7 +68,7 @@ class _IterationBuiltinsMixin:
         if len(call.args) >= 2:
             # ``iter(callable, sentinel)`` invokes ``callable()`` repeatedly and
             # compares each yielded value with ``sentinel`` until equal.
-            alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.OBJECT)
+            alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.ITERATOR)
             elem_var = self._make_temp_var("iter_sentinel_elem", call)
             self._install_user_special_method_call(
                 scope, context, call, call.args[1], "__eq__", call_args=(elem_var,)
@@ -89,7 +90,7 @@ class _IterationBuiltinsMixin:
             ]
 
         iterable_var = call.args[0]
-        alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.OBJECT)
+        alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.ITERATOR)
         constraints.append(AllocConstraint(target=call.target, alloc_site=alloc_site))
 
         solver = self._solver
@@ -127,13 +128,21 @@ class _IterationBuiltinsMixin:
                 )
             needs_dunder_iter = False
             needs_getitem_iter = False
-            gen_objs = [obj for obj in points if isinstance(obj, GeneratorObject)]
-            if gen_objs:
+            iterators = [
+                obj
+                for obj in points
+                if isinstance(obj, GeneratorObject)
+                or (
+                    isinstance(obj, BuiltinInstanceObject)
+                    and obj.builtin_type in {"iterator", "file"}
+                )
+            ]
+            if iterators:
                 target_ctx = self.state.get_variable(scope, context, call.target)
                 solver.handle_new_points_to(
                     target_ctx,
                     scope,
-                    PointsToSet.from_objects(gen_objs, arena=self.state.arena),
+                    PointsToSet.from_objects(iterators, arena=self.state.arena),
                 )
             for obj in points:
                 if isinstance(obj, ClassObject):
@@ -580,7 +589,7 @@ class _IterationBuiltinsMixin:
 
         if call.target and len(call.args) >= 1:
             # Create enumerate iterator
-            alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.OBJECT)
+            alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.ITERATOR)
             constraints.append(AllocConstraint(target=call.target, alloc_site=alloc_site))
             tuple_var = self._make_temp_var("enumerate_tuple", call)
             alloc_constraint = self._alloc_precise_tuple(scope, context, tuple_var, call.stmt)
@@ -653,7 +662,7 @@ class _IterationBuiltinsMixin:
 
         if call.target:
             # Create zip iterator
-            alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.OBJECT)
+            alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.ITERATOR)
             constraints.append(AllocConstraint(target=call.target, alloc_site=alloc_site))
             tuple_var = self._make_temp_var("zip_tuple", call)
             has_starred = any(call.starred)
@@ -747,7 +756,7 @@ class _IterationBuiltinsMixin:
 
         if call.target and len(call.args) > 1:
             # Create map iterator
-            alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.OBJECT)
+            alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.ITERATOR)
             constraints.append(AllocConstraint(target=call.target, alloc_site=alloc_site))
             func_var = call.args[0]
             elem_vars = []
@@ -846,7 +855,7 @@ class _IterationBuiltinsMixin:
             iterable_var = call.args[1]
 
             # Create filter iterator
-            alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.OBJECT)
+            alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.ITERATOR)
             constraints.append(AllocConstraint(target=call.target, alloc_site=alloc_site))
 
             # Link to iterable elements
@@ -935,7 +944,7 @@ class _IterationBuiltinsMixin:
             sequence_var = call.args[0]
 
             # Create reverse iterator
-            alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.OBJECT)
+            alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.ITERATOR)
             constraints.append(AllocConstraint(target=call.target, alloc_site=alloc_site))
 
             # Link to sequence elements and custom __reversed__ protocol
@@ -971,6 +980,7 @@ class _IterationBuiltinsMixin:
                     call_site=call.call_site,
                 )
             )
+            constraints.append(CopyConstraint(source=rev_iter, target=call.target))
             constraints.extend(
                 self._emit_iterable_elem_reads(
                     scope,

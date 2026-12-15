@@ -18,6 +18,10 @@ class _MissingSentinel:
 _MISSING = _MissingSentinel()
 
 
+def _initialize_fields(instance, data):
+    pass
+
+
 class ValidationError(ValueError):
     def errors(self):
         return []
@@ -31,10 +35,6 @@ class FieldInfo:
         self.metadata = {}
 
     def __get__(self, instance, owner=None):
-        if instance is None:
-            return self.default
-        if self.default_factory is not _MISSING:
-            return self.default_factory()
         return self.default
 
 
@@ -46,12 +46,13 @@ class BaseModel:
 
     def __init__(self, *args, **data):
         self.__dict__.update(data)
+        _initialize_fields(self, self.__dict__)
 
     def model_dump(self, *args, **kwargs):
         return dict(self.__dict__)
 
     def dict(self, *args, **kwargs):
-        return dict(self.__dict__)
+        return self.model_dump(*args, **kwargs)
 
     def model_dump_json(self, *args, **kwargs):
         return ""
@@ -60,10 +61,14 @@ class BaseModel:
         return ""
 
     def model_copy(self, *, update=None, deep=False):
-        return self
+        clone = type(self).__new__(type(self))
+        clone.__dict__.update(self.__dict__)
+        if update is not None:
+            clone.__dict__.update(update)
+        return clone
 
     def copy(self, *, include=None, exclude=None, update=None, deep=False):
-        return self
+        return self.model_copy(update=update, deep=deep)
 
     @classmethod
     def model_validate(cls, obj, *args, **kwargs):

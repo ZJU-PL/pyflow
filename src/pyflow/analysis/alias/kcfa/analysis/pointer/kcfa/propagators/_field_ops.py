@@ -40,9 +40,11 @@ from ..object import (
     ConstantObject,
     CoroutineObject,
     DictObject,
+    FrozenSetObject,
     DictViewObject,
     GeneratorObject,
     InstanceObject,
+    ByteArrayObject,
     ListObject,
     ModuleObject,
     NativeObject,
@@ -154,6 +156,17 @@ class _FieldOperationsMixin:
             self.state.record_semantic_event(
                 PointerEvent(PointerEventKind.LOAD, scope, context, c, base_obj)
             )
+            if c.field == attr("__class__"):
+                builtin = self.state.types.runtime_builtin_class(
+                    base_obj,
+                    self.context_selector.empty_context() if self.context_selector else context,
+                )
+                if builtin is not None:
+                    self.solver.handle_new_points_to(
+                        target_var, scope, PointsToSet.singleton(builtin, arena=self.state.arena)
+                    )
+                    if not isinstance(base_obj, BuiltinInstanceObject):
+                        continue
 
             if (
                 c.field is not None
@@ -241,6 +254,16 @@ class _FieldOperationsMixin:
                 module_scope = self.state.get_internal_scope(base_obj)
                 if module_scope:
                     imported_var_name = c.field.name  # e.g., "foo" from module.foo
+                    if imported_var_name == "__dict__" and self.builtin_manager is not None:
+                        namespace = self.builtin_manager.get_handler().module_namespace(
+                            module_scope
+                        )
+                        self.solver.handle_new_points_to(
+                            target_var,
+                            scope,
+                            PointsToSet.singleton(namespace, arena=self.state.arena),
+                        )
+                        continue
                     if imported_var_name == "__path__":
                         mod_file = getattr(getattr(base_obj, "ir", None), "filename", None)
                         if isinstance(mod_file, str) and mod_file.endswith("__init__.py"):
@@ -279,7 +302,7 @@ class _FieldOperationsMixin:
                                 PointsToSet.singleton(path_list, arena=self.state.arena),
                             )
                             continue
-                    if imported_var_name == "*":
+                    if imported_var_name == "*" or c.field == self._DYNAMIC_ATTR_FIELD:
                         # Reflective ``getattr(module, dynamic_name)`` reads
                         # from the module's exported globals/subscopes instead
                         # of failing on the literal synthetic name ``"*"``.
@@ -305,6 +328,17 @@ class _FieldOperationsMixin:
                                 Variable(name=export_name, kind=VariableKind.GLOBAL),
                             )
                             self.state._add_var_points_flow(mod_global, target_var)
+                        self.state.register_dynamic_attr_wildcard_reader(base_obj, target_var)
+                        if self.builtin_manager is not None:
+                            namespace = self.builtin_manager.get_handler().module_namespace(
+                                module_scope
+                            )
+                            self.state._add_var_points_flow(
+                                self.state.raw_field(scope, context, namespace, elem()), target_var
+                            )
+                        self._install_module_getattr(
+                            scope, context, base_obj, module_scope, imported_var_name, c.target
+                        )
                         continue
                     # Create variable in module scope for the imported name
                     imported_var = Variable(name=imported_var_name, kind=VariableKind.GLOBAL)
@@ -333,13 +367,13 @@ class _FieldOperationsMixin:
             if c.field and c.field.kind == FieldKind.ATTRIBUTE and c.field.name:
                 builtin_type = None
                 if isinstance(base_obj, ListObject):
-                    builtin_type = "list"
+                    builtin_type = "bytearray" if isinstance(base_obj, ByteArrayObject) else "list"
                 elif isinstance(base_obj, DictObject):
                     builtin_type = "dict"
                 elif isinstance(base_obj, TupleObject):
                     builtin_type = "tuple"
                 elif isinstance(base_obj, SetObject):
-                    builtin_type = "set"
+                    builtin_type = "frozenset" if isinstance(base_obj, FrozenSetObject) else "set"
                 elif isinstance(base_obj, BuiltinInstanceObject):
                     builtin_type = base_obj.builtin_type
                 elif isinstance(base_obj, InstanceObject):
@@ -408,7 +442,7 @@ class _FieldOperationsMixin:
                             and c.field.name == "__getitem__"
                         )
                         or (
-                            base_obj.function_name == "object"
+                            base_obj.function_name in {"object", "type"}
                             and c.field.name
                             in {
                                 "__getattribute__",
@@ -431,7 +465,7 @@ class _FieldOperationsMixin:
                     isinstance(base_obj, BuiltinClassObject)
                     and (
                         (
-                            base_obj.builtin_name == "object"
+                            base_obj.builtin_name in {"object", "type"}
                             and c.field.name
                             in {
                                 "__new__",
@@ -599,12 +633,25 @@ class _FieldOperationsMixin:
             ):
                 module_scope = self.state.get_internal_scope(base_obj)
                 if module_scope is not None:
+                    if c.field == self._DYNAMIC_ATTR_FIELD:
+                        if self.builtin_manager is not None:
+                            self.builtin_manager.get_handler().module_namespace(module_scope)
+                        self.state._add_var_points_flow(
+                            source_var,
+                            self.state.activate_dynamic_attr_writer(scope, context, base_obj),
+                        )
+                        continue
                     module_var = self.state.get_variable(
                         module_scope,
                         module_scope.context,
                         Variable(name=c.field.name, kind=VariableKind.GLOBAL),
                     )
                     self.state._add_var_points_flow(source_var, module_var)
+                    self.state.register_named_attr_writer(base_obj, module_var)
+                    if self.builtin_manager is not None:
+                        handler = self.builtin_manager.get_handler()
+                        namespace = handler.module_namespace(module_scope)
+                        handler.publish_module_key(module_scope, namespace, c.field.name)
                     continue
             if isinstance(base_obj, DictViewObject):
                 view_field = self._dict_view_field(c.field)

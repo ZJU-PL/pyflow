@@ -23,9 +23,13 @@ from ..object import (
     AbstractObject,
     AllocKind,
     AllocSite,
+    BuiltinClassObject,
+    BuiltinFunctionObject,
+    BuiltinMethodObject,
     ClassObject,
     ConstantObject,
     DictObject,
+    FrozenSetObject,
     FunctionObject,
     InstanceObject,
     ListObject,
@@ -281,6 +285,58 @@ class _DataclassesMixin:
             stmt.class_meta and stmt.class_meta.is_namedtuple
         )
 
+    def _install_namedtuple_metadata(self, cls, scope, context):
+        """Publish field names and defaults even before the first constructor call."""
+        specs = [s for s in cls.ir.class_meta.fields if s.has_annotation and not s.is_classvar]
+        token = stable_token(cls)
+        fields = TupleObject(
+            context,
+            AllocSite.synthetic(
+                AllocKind.TUPLE,
+                ("namedtuple-fields", token),
+                site=cls.ir,
+                literal_length=len(specs),
+                positions_complete=True,
+            ),
+        )
+        defaults = DictObject(
+            context,
+            AllocSite.synthetic(
+                AllocKind.DICT,
+                ("namedtuple-defaults", token),
+                site=cls.ir,
+            ),
+        )
+        self.state._precise_container_objects.update((fields, defaults))
+
+        def publish(obj, field, item):
+            self.solver.handle_new_points_to(
+                self.state.raw_field(scope, context, obj, field),
+                scope,
+                PointsToSet.singleton(item, arena=self.state.arena),
+            )
+
+        publish(cls, attr("_fields"), fields)
+        publish(cls, attr("__match_args__"), fields)
+        publish(cls, attr("_field_defaults"), defaults)
+        for index, spec in enumerate(specs):
+            name = ConstantObject(
+                context,
+                AllocSite.constant(
+                    spec.name, token=("namedtuple-field", token, index), site=cls.ir
+                ),
+                spec.name,
+            )
+            publish(fields, key(index), name)
+            publish(fields, elem(), name)
+            if spec.has_default:
+                publish(defaults, dict_keys(), name)
+                source = self.state.raw_field(scope, context, cls, attr(spec.name))
+                for field in (key(spec.name), elem()):
+                    self.state._add_var_points_flow(
+                        source, self.state.raw_field(scope, context, defaults, field)
+                    )
+
     def _class_defines_init(self, class_obj: ClassObject) -> bool:
         """Whether the class or a base declares a Python-level ``__init__``."""
         owners = [class_obj]
@@ -484,7 +540,7 @@ class _DataclassesMixin:
             "dict": (DictObject, AllocKind.DICT),
             "set": (SetObject, AllocKind.SET),
             "tuple": (TupleObject, AllocKind.TUPLE),
-            "frozenset": (SetObject, AllocKind.SET),
+            "frozenset": (FrozenSetObject, AllocKind.SET),
         }.get(factory_name or "")
         if kind is not None:
             object_type, alloc_kind = kind
@@ -526,25 +582,8 @@ class _DataclassesMixin:
         """
         state = self.state
         factory_name = spec.get("factory_name")
-        object_type = {
-            "list": (ListObject, AllocKind.LIST),
-            "dict": (DictObject, AllocKind.DICT),
-            "set": (SetObject, AllocKind.SET),
-            "tuple": (TupleObject, AllocKind.TUPLE),
-            "frozenset": (SetObject, AllocKind.SET),
-        }.get(factory_name or "")
-        if object_type is not None:
-            obj_type, alloc_kind = object_type
-            return PointsToSet.singleton(
-                obj_type(
-                    instance_ctx,
-                    AllocSite(
-                        f"<dataclass-factory:{stable_token(class_obj)}:{name}>",
-                        alloc_kind,
-                    ),
-                ),
-                state.arena,
-            )
+        # A name such as "list" may be shadowed. Only specialize factories
+        # after resolving the actual callable in the definition scope.
         default_owner = spec.get("owner", class_obj)
         class_scope = state.get_internal_scope(default_owner)
         is_field_call = bool(spec.get("is_field_call"))
@@ -564,7 +603,7 @@ class _DataclassesMixin:
                     "dict": (DictObject, AllocKind.DICT),
                     "set": (SetObject, AllocKind.SET),
                     "tuple": (TupleObject, AllocKind.TUPLE),
-                    "frozenset": (SetObject, AllocKind.SET),
+                    "frozenset": (FrozenSetObject, AllocKind.SET),
                 }.get(f_name or "")
                 if obj_type_pair is not None:
                     obj_type, alloc_kind = obj_type_pair
@@ -585,6 +624,9 @@ class _DataclassesMixin:
                         (
                             FunctionObject,
                             MethodObject,
+                            BuiltinClassObject,
+                            BuiltinFunctionObject,
+                            BuiltinMethodObject,
                             ClassObject,
                             InstanceObject,
                             NativeObject,
@@ -835,8 +877,8 @@ class _DataclassesMixin:
                             kwargs=(),
                             target=None,
                             call_site=CallSite(
-                                statement=class_obj.ir,
-                                scope_name=class_obj.ir.get_qualname(),
+                                statement=call.call_site.statement,
+                                scope_name=call.call_site.scope_name,
                                 index=40,
                             ),
                         ),
@@ -864,123 +906,49 @@ class _DataclassesMixin:
         self._dataclass_field_names[class_obj].update(
             spec["name"] for spec in specs if not spec.get("initvar")
         )
-        positional = [
-            (self.state.get_variable(scope, context, arg), starred)
-            for arg, starred in call.iter_args()
-        ]
-        starred_args = [arg for arg, starred in call.iter_args() if starred]
+        binder = self.solver.calls.call_service
+        if any(call.starred) and binder._defer_unpack_dependent_call(
+            self.solver,
+            scope,
+            context,
+            call,
+            instance_obj,
+            lambda: self._install_dataclass_fields(
+                scope, context, call, class_obj, instance_obj, instance_scope, instance_ctx
+            ),
+        ):
+            return
+        positional_names = [spec["name"] for spec in specs if spec["init"] and not spec["kw_only"]]
+        slots, minimum, _ = binder._positional_sources(
+            self.solver, scope, context, call, None, len(positional_names), 0, False
+        )
+        positional = dict(zip(positional_names, slots))
+        guaranteed = set(positional_names[:minimum])
         keywords = {
             name: self.state.get_variable(scope, context, arg)
             for name, arg in call.kwargs
             if name is not None
         }
         dstar_args = [arg for name, arg in call.kwargs if name is None]
-        arg_index = 0
-        saw_starred = False
         tuple_index = 0
         is_namedtuple = self._is_namedtuple_class(class_obj)
         initvar_vars = []
         for spec in specs:
             name = spec["name"]
-            source = None
-            from_starred = False
-            if (
-                spec["init"]
-                and not spec["kw_only"]
-                and not saw_starred
-                and arg_index < len(positional)
-            ):
-                candidate, starred = positional[arg_index]
-                arg_index += 1
-                if not starred:
-                    source = candidate
-                else:
-                    saw_starred = True
-            if spec["init"] and not spec["kw_only"] and saw_starred:
-                from_starred = True
-            if source is None and name in keywords:
-                source = keywords[name]
+            # InitVars participate in normal binding but are passed directly
+            # to __post_init__ instead of becoming instance attributes.
             if spec.get("initvar"):
                 temp = Variable(
-                    name=f"$dataclass_initvar@{stable_token(class_obj)}:{name}",
+                    name=f"$dataclass_initvar@{stable_token(instance_obj)}:{name}",
                     kind=VariableKind.TEMPORARY,
                 )
-                temp_ctx = self.state.get_variable(instance_scope, instance_ctx, temp)
+                field_ctx = self.state.get_variable(instance_scope, instance_ctx, temp)
                 initvar_vars.append(temp)
-                if source is not None:
-                    self.state._add_var_points_flow(source, temp_ctx)
-                else:
-                    defaults = self._dataclass_state_defaults(
-                        class_obj,
-                        name,
-                        spec,
-                        instance_ctx,
-                        target_vars=(temp_ctx,),
-                        target_scope=instance_scope,
-                    )
-                    if defaults is not None:
-                        self.solver.handle_new_points_to(temp_ctx, instance_scope, defaults)
-                    else:
-                        default_owner = spec.get("owner", class_obj)
-                        class_scope = self.state.get_internal_scope(default_owner)
-                        source_cells = []
-                        if spec.get("default_name"):
-                            source_scope = class_scope or default_owner.container_scope
-                            source_cells.append(
-                                self.state.get_variable(
-                                    source_scope,
-                                    source_scope.context,
-                                    Variable(
-                                        spec["default_name"],
-                                        (
-                                            VariableKind.TEMPORARY
-                                            if spec["default_name"].startswith("$")
-                                            else VariableKind.GLOBAL
-                                        ),
-                                    ),
-                                )
-                            )
-                        if class_scope is not None:
-                            source_cells.append(
-                                self.state.raw_field(
-                                    class_scope, default_owner.context, default_owner, attr(name)
-                                )
-                            )
-
-                        def _make_fill_initvar(
-                            field_name: str,
-                            field_spec: dict,
-                            target_ctx,
-                        ):
-                            def _fill_initvar() -> None:
-                                values = self._dataclass_state_defaults(
-                                    class_obj,
-                                    field_name,
-                                    field_spec,
-                                    instance_ctx,
-                                    target_vars=(target_ctx,),
-                                    target_scope=instance_scope,
-                                    instance_obj=instance_obj,
-                                    on_field_change=_fill_initvar,
-                                )
-                                if values is not None:
-                                    self.solver.handle_new_points_to(
-                                        target_ctx, instance_scope, values
-                                    )
-
-                            return _fill_initvar
-
-                        self.state.dependencies.subscribe(
-                            ("dataclass-initvar", class_obj, name, instance_obj),
-                            tuple(source_cells),
-                            _make_fill_initvar(name, spec, temp_ctx),
-                            run_initial=True,
-                        )
-                continue
-            field_ctx = self.state.get_field(instance_scope, instance_ctx, instance_obj, attr(name))
+            else:
+                field_ctx = self.state.get_field(
+                    instance_scope, instance_ctx, instance_obj, attr(name)
+                )
             if is_namedtuple:
-                # Mirror positional NamedTuple fields into tuple indexing and
-                # iteration cells so ``p[i]``, ``for x in p``, and unpacking work.
                 key_ctx = self.state.get_field(
                     instance_scope, instance_ctx, instance_obj, key(tuple_index)
                 )
@@ -988,45 +956,36 @@ class _DataclassesMixin:
                 self.state._add_var_points_flow(field_ctx, key_ctx)
                 self.state._add_var_points_flow(field_ctx, elem_ctx)
                 tuple_index += 1
-            if source is not None:
+            for source in positional.get(name, ()):
                 self.state._add_var_points_flow(source, field_ctx)
+            if name in guaranteed:
                 continue
-            if from_starred and starred_args:
-                for star_idx, star_arg in enumerate(starred_args):
-                    star_elem = Variable(
-                        name=(
-                            f"$dataclass_star@{stable_token(class_obj)}:{name}"
-                            f"@{stable_token(instance_obj)}@{star_idx}"
-                        ),
-                        kind=VariableKind.TEMPORARY,
-                    )
-                    self.add_constraint(
-                        scope,
-                        context,
-                        LoadConstraint(base=star_arg, field=elem(), target=star_elem),
-                    )
+            if spec["init"] and name in keywords:
+                self.state._add_var_points_flow(keywords[name], field_ctx)
+                continue
+            if spec["init"] and dstar_args and self.builtin_manager is not None:
+                handler = self.builtin_manager.get_handler()
+                value_var, _, reads = handler._extract_keyword_arg(
+                    scope, context, call, name, "dataclass"
+                )
+                for read in reads:
+                    self.add_constraint(scope, context, read)
+                if value_var is not None:
                     self.state._add_var_points_flow(
-                        self.state.get_variable(scope, context, star_elem), field_ctx
+                        self.state.get_variable(scope, context, value_var), field_ctx
                     )
-            if spec["init"] and dstar_args:
+            elif spec["init"]:
                 for dstar_idx, dstar_arg in enumerate(dstar_args):
                     dstar_val = Variable(
-                        name=(
-                            f"$dataclass_dstar@{stable_token(class_obj)}:{name}"
-                            f"@{stable_token(instance_obj)}@{dstar_idx}"
-                        ),
+                        name=f"$dataclass_dstar@{stable_token(instance_obj)}:{name}@{dstar_idx}",
                         kind=VariableKind.TEMPORARY,
                     )
-                    self.add_constraint(
-                        scope,
-                        context,
-                        LoadConstraint(base=dstar_arg, field=key(name), target=dstar_val),
-                    )
-                    self.add_constraint(
-                        scope,
-                        context,
-                        LoadConstraint(base=dstar_arg, field=elem_only(), target=dstar_val),
-                    )
+                    for field in (key(name), elem_only()):
+                        self.add_constraint(
+                            scope,
+                            context,
+                            LoadConstraint(base=dstar_arg, field=field, target=dstar_val),
+                        )
                     self.state._add_var_points_flow(
                         self.state.get_variable(scope, context, dstar_val), field_ctx
                     )
@@ -1091,7 +1050,7 @@ class _DataclassesMixin:
                 _make_fill_default(name, spec, field_ctx),
                 run_initial=True,
             )
-            if not source_cells and spec.get("init"):
+            if not source_cells and spec.get("init") and not (positional.get(name) or dstar_args):
                 self._unknown_tracker.record(
                     UnknownKind.MISSING_ARGUMENT,
                     str(call.call_site),

@@ -3,14 +3,23 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from fnmatch import fnmatchcase
 from typing import Tuple, TYPE_CHECKING
 
+from pyflow.ir.canonical import ConstOperand
+
 from ..builtin_types import BUILTIN_EXCEPTION_NAMES
-from ..constraints import AllocConstraint, CallConstraint, LoadConstraint, StoreConstraint
-from ..context import AbstractContext, Ctx, Scope
+from ..constraints import (
+    AllocConstraint,
+    AttrWriteConstraint,
+    CallConstraint,
+    LoadConstraint,
+    StoreConstraint,
+)
+from ..context import AbstractContext, CallSite, Ctx, Scope
 from ..events import PointerEvent, PointerEventKind
-from ..heap_model import attr, dict_keys, elem, key
+from ..heap_model import attr, dict_keys, elem, elem_only, key, unknown
 from ..object import (
     AbstractObject,
     AllocKind,
@@ -31,7 +40,11 @@ from ..object import (
     canonicalize_native_access_path,
 )
 from ..points_to_set import PointsToSet
-from ..processor.calls.frame_channels import AWAIT_RESULT_FIELD, connect_awaitable_variable
+from ..processor.calls.frame_channels import (
+    AWAIT_RESULT_FIELD,
+    RAISED_EXC_FIELD,
+    connect_awaitable_variable,
+)
 from ..stable_key import stable_token
 from ..unknown_tracker import UnknownKind
 from ..variable import Variable, VariableKind
@@ -45,6 +58,7 @@ class _CallEffectsMixin:
     _SOLVER_SPECIAL_FUNCTION_HANDLERS = {
         "dataclasses.asdict": "_handle_dataclass_conversion",
         "dataclasses.astuple": "_handle_dataclass_conversion",
+        "pydantic._initialize_fields": "_handle_pydantic_fields",
         "sys.exc_info": "_handle_sys_exc_query",
         "sys.exception": "_handle_sys_exc_query",
         "inspect.signature": "_handle_inspect_signature",
@@ -185,24 +199,133 @@ class _CallEffectsMixin:
                 if self.config.verbose:
                     logger.warning(f"[UNKNOWN] Non-callable at {c.call_site}: {callee_obj}")
 
-                """
-                if c.target:
-                    unknown_alloc = AllocSite(
-                        file=c.call_site,
-                        line=0,
-                        col=0,
-                        kind=AllocKind.UNKNOWN,
-                        scope=scope,
-                        name=f"unknown_noncallable_{c.call_site}",
-                        stmt=None
-                    )
-                    target_var = self.state.get_variable(scope, context, c.target)
-                    unknown_obj = AbstractObject(unknown_alloc, scope.context)
-                    self.state._worklist.add((scope, target_var, PointsToSet.singleton(unknown_obj)))
-                    changed = True
-                """
-
         return changed
+
+    def _handle_pydantic_fields(self, scope, context, call, callee):
+        """Populate defaults on the model instance, not on every descriptor read."""
+        if (
+            len(call.args) != 2
+            or self._configured_access_path(callee) != "pydantic._initialize_fields"
+        ):
+            return False
+        instance, data = call.args
+        state = self.state
+
+        def is_missing(obj):
+            return (
+                isinstance(obj, InstanceObject)
+                and self._configured_access_path(obj.class_obj) == "pydantic._MissingSentinel"
+            )
+
+        def arguments(obj):
+            ir = None
+            bound = 0
+            if isinstance(obj, FunctionObject):
+                ir = obj.ir
+                bound = int(
+                    isinstance(obj, MethodObject)
+                    and (obj.instance_obj is not None or ir.is_class_method)
+                )
+            elif isinstance(obj, (InstanceObject, ClassObject)):
+                cls = obj.class_obj if isinstance(obj, InstanceObject) else obj
+                method = "__call__" if isinstance(obj, InstanceObject) else "__init__"
+                for ref in self.state.types.mro(self.state.types.ref(cls)):
+                    if not isinstance(ref.target, ClassObject):
+                        continue
+                    ir = next(
+                        (
+                            fn
+                            for fn in ref.target.ir.subscopes
+                            if fn.lexical.kind == "function" and fn.name == method
+                        ),
+                        None,
+                    )
+                    if ir is not None:
+                        bound = int(not ir.is_static_method)
+                        break
+            if ir is not None:
+                args = ir.args
+                if len(args.posonlyargs) + len(args.args) - bound == 1 and not (
+                    args.defaults or args.kwonlyargs or args.vararg or args.kwarg
+                ):
+                    return (data,)
+            return ()
+
+        def bind_field(model, spec, field):
+            dst = state.raw_field(scope, context, model, attr(spec.name))
+            site = ("pydantic-field", scope, context, call, model, spec.name, field)
+            state.register_named_attr_writer(model, dst)
+            field_name = ConstantObject(
+                context, AllocSite.constant(spec.name, token=("pydantic", spec.name)), spec.name
+            )
+            self.solver.handle_new_points_to(
+                state.raw_field(scope, context, model, dict_keys()),
+                scope,
+                PointsToSet.singleton(field_name, arena=state.arena),
+            )
+
+            def store(obj):
+                if not is_missing(obj):
+                    self.solver.handle_new_points_to(
+                        dst, scope, PointsToSet.singleton(obj, arena=state.arena)
+                    )
+
+            if not isinstance(field, InstanceObject) or self._configured_access_path(
+                field.class_obj
+            ) not in {"pydantic.FieldInfo", "pydantic.Field", "pydantic.PrivateAttr"}:
+                if spec.has_annotation:
+                    store(field)
+                return
+            state.on_each_object(
+                ("pydantic-default", site),
+                state.raw_field(scope, context, field, attr("default")),
+                store,
+            )
+            result = Variable(f"$field_factory@{stable_token(site)}", VariableKind.TEMPORARY)
+            state._add_var_points_flow(state.get_variable(scope, context, result), dst)
+            self.solver._schedule_optional_call(
+                scope,
+                context,
+                state.raw_field(scope, context, field, attr("default_factory")),
+                site,
+                arguments,
+                (),
+                result,
+                CallSite(
+                    statement=field.alloc_site.stmt,
+                    scope_name=model.class_obj.ir.get_qualname(),
+                    index=41,
+                ),
+                callee_filter=lambda obj: not is_missing(obj)
+                and not (isinstance(obj, ConstantObject) and obj.value is None),
+            )
+
+        def bind_model(model):
+            state.dependencies.subscribe(
+                ("pydantic-bases", scope, context, call, model),
+                (("class-variants", model.class_obj),),
+                lambda: bind_model(model),
+            )
+            for ref in state.types.mro(state.types.ref(model.class_obj)):
+                owner = ref.target
+                if not isinstance(owner, ClassObject) or owner.ir.class_meta is None:
+                    continue
+                for spec in owner.ir.class_meta.fields:
+                    if spec.is_classvar or not spec.has_default:
+                        continue
+                    state.on_each_object(
+                        ("pydantic-model", scope, context, call, model, owner, spec.name),
+                        state.raw_field(scope, context, owner, attr(spec.name)),
+                        lambda field, spec=spec: bind_field(model, spec, field),
+                    )
+
+        state.on_each_object(
+            ("pydantic-init", scope, context, call),
+            state.get_variable(scope, context, instance),
+            bind_model,
+            obj_types=InstanceObject,
+        )
+        return True
 
     def _handle_sys_exc_query(
         self,
@@ -510,11 +633,39 @@ class _CallEffectsMixin:
         cached = self._native_exhaustive_cache.get(access_path)
         if cached is not None:
             return cached
-        result = any(
-            effect.get("exhaustive", False) for effect in self._matching_native_effects(access_path)
+        from pyflow.analysis.alias.kcfa.stubs.generator import _SOLVER_NATIVE_EFFECT_KINDS
+
+        effects_for_path = self._matching_native_effects(access_path)
+        result = any(effect.get("exhaustive", False) for effect in effects_for_path) and all(
+            effect.get("kind") in _SOLVER_NATIVE_EFFECT_KINDS for effect in effects_for_path
         )
         self._native_exhaustive_cache[access_path] = result
         return result
+
+    def _collect_gather_exceptions(self, scope, context, call: CallConstraint) -> None:
+        """Include child exceptions in the awaited list for both stub and native gather."""
+        if not any(name in (None, "return_exceptions") for name, _ in call.kwargs):
+            return
+        # A dynamic flag or **mapping can enable collection. Keep the exception
+        # channel intact as well; the flag may be false and gather can be cancelled.
+        flag = dict(getattr(call.stmt, "kw_args", ())).get("return_exceptions")
+        if isinstance(flag, ConstOperand) and flag.value is False:
+            return
+        results = self.variable_factory.make_variable(
+            f"$gather_results@{call.call_site.short_id()}", VariableKind.TEMPORARY
+        )
+        error = self.variable_factory.make_variable(
+            f"$gather_error@{call.call_site.short_id()}", VariableKind.TEMPORARY
+        )
+        for field, target in ((AWAIT_RESULT_FIELD, results), (RAISED_EXC_FIELD, error)):
+            self.add_constraint(
+                scope, context, LoadConstraint(base=call.target, field=attr(field), target=target)
+            )
+        # The list allocated by the stub uses elem_only for indexed reads.
+        for field in (elem(), elem_only()):
+            self.add_constraint(
+                scope, context, StoreConstraint(base=results, field=field, source=error)
+            )
 
     def _apply_configured_return_effects(
         self,
@@ -610,6 +761,9 @@ class _CallEffectsMixin:
                 obj_types=InstanceObject,
             )
 
+        if access_path in ("asyncio.gather", "asyncio.tasks.gather") and call.target is not None:
+            self._collect_gather_exceptions(scope, context, call)
+
         matched_effects = self._matching_native_effects(access_path)
         if not matched_effects:
             return
@@ -623,7 +777,9 @@ class _CallEffectsMixin:
                 continue
             kind = effect.get("kind")
             if kind == "return_argument" and target is not None:
-                for argument in self._native_effect_variables(call, effect):
+                for argument in self._effect_variables(
+                    scope, context, call, effect.get("arguments", ())
+                ):
                     source = self.state.get_variable(scope, context, argument)
                     self.state._add_var_points_flow(source, target)
             elif kind == "await_sequence" and call.target is not None:
@@ -654,12 +810,16 @@ class _CallEffectsMixin:
                 selectors = effect.get("arguments", ())
                 if "*" in selectors:
                     seq_args.extend(call.iter_args())
-                    seq_args.extend(
-                        (variable, kw_name is None) for kw_name, variable in call.kwargs
-                    )
+                    if access_path != "asyncio.gather":
+                        seq_args.extend(
+                            (variable, kw_name is None) for kw_name, variable in call.kwargs
+                        )
                 else:
                     seq_args.extend(
-                        (arg, False) for arg in self._native_effect_variables(call, effect)
+                        (arg, False)
+                        for arg in self._effect_variables(
+                            scope, context, call, effect.get("arguments", ())
+                        )
                     )
                 for index, (argument, is_starred) in enumerate(seq_args):
                     elem_var = self.variable_factory.make_variable(
@@ -722,7 +882,9 @@ class _CallEffectsMixin:
                         alloc_site=AllocSite(call.call_site.statement, AllocKind.COROUTINE),
                     ),
                 )
-                for index, argument in enumerate(self._native_effect_variables(call, effect)):
+                for index, argument in enumerate(
+                    self._effect_variables(scope, context, call, effect.get("arguments", ()))
+                ):
                     wrapped_var = self.variable_factory.make_variable(
                         f"$wrap_await@{call.call_site.short_id()}@{index}",
                         VariableKind.TEMPORARY,
@@ -805,7 +967,9 @@ class _CallEffectsMixin:
                     )
             elif kind == "await_argument" and target is not None:
                 # ``asyncio.run(coro)`` returns the awaited coroutine value.
-                for argument in self._native_effect_variables(call, effect):
+                for argument in self._effect_variables(
+                    scope, context, call, effect.get("arguments", ())
+                ):
                     self.add_constraint(
                         scope,
                         context,
@@ -833,17 +997,21 @@ class _CallEffectsMixin:
             elif kind == "return_fresh" and target is not None:
                 fresh_kind_name = str(effect.get("alloc_kind", "unknown")).upper()
                 fresh_kind = getattr(AllocKind, fresh_kind_name, AllocKind.UNKNOWN)
-                fresh = AbstractObject(
-                    context=context,
-                    alloc_site=AllocSite(call.call_site.statement, fresh_kind),
-                )
-                self.state._worklist.add(
-                    (
+                if fresh_kind in (AllocKind.LIST, AllocKind.TUPLE, AllocKind.DICT, AllocKind.SET):
+                    self.add_constraint(
                         scope,
-                        self.state.normal_node(target),
-                        PointsToSet.singleton(fresh, arena=self.state.arena),
+                        context,
+                        AllocConstraint(
+                            target=call.target, alloc_site=AllocSite(call.stmt, fresh_kind)
+                        ),
                     )
-                )
+                else:
+                    fresh = AbstractObject(
+                        context=context, alloc_site=AllocSite(call.stmt, fresh_kind)
+                    )
+                    self.solver.handle_new_points_to(
+                        target, scope, PointsToSet.singleton(fresh, arena=self.state.arena)
+                    )
             elif kind == "return_native" and call.target is not None:
                 result_path = canonicalize_native_access_path(f"{access_path}.<return>")
                 result = NativeObject(
@@ -867,16 +1035,12 @@ class _CallEffectsMixin:
                         alloc_site=AllocSite(call.call_site.statement, AllocKind.LIST),
                     ),
                 )
-                for index, argument in enumerate(self._native_effect_variables(call, effect)):
-                    elem_var = self.variable_factory.make_variable(
-                        f"$effect_elem@{call.call_site.short_id()}@{index}",
-                        VariableKind.TEMPORARY,
-                    )
-                    self.add_constraint(
-                        scope,
-                        context,
-                        LoadConstraint(base=argument, field=elem(), target=elem_var),
-                    )
+                for index, argument in enumerate(
+                    self._effect_variables(scope, context, call, effect.get("arguments", ()))
+                ):
+                    elem_var = self.call_service._expanded_argument(
+                        self.solver, scope, context, call, argument, f"sequence:{index}", elem()
+                    ).content
                     self.add_constraint(
                         scope,
                         context,
@@ -892,27 +1056,31 @@ class _CallEffectsMixin:
                 continue
             kind = effect.get("kind")
             if kind == "write_argument_field":
-                receivers = self._effect_variables(call, effect.get("arguments", ()))
-                values = self._effect_variables(call, effect.get("values", ("*",)))
-                field_name = effect.get("field")
-                field = (
-                    attr(field_name)
-                    if isinstance(field_name, str) and field_name != "*"
-                    else unknown()
+                receivers = self._effect_variables(
+                    scope, context, call, effect.get("arguments", ())
                 )
+                values = self._effect_variables(scope, context, call, effect.get("values", ("*",)))
+                field_name = effect.get("field")
                 for receiver in receivers:
                     for value_var in values:
                         self.add_constraint(
                             scope,
                             context,
-                            StoreConstraint(
+                            AttrWriteConstraint(
                                 base=receiver,
-                                field=field,
+                                attr=(
+                                    field_name
+                                    if isinstance(field_name, str) and field_name != "*"
+                                    else unknown()
+                                ),
                                 source=value_var,
+                                call_site=call.call_site,
                             ),
                         )
             elif kind == "escape_argument":
-                for argument in self._effect_variables(call, effect.get("arguments", ("*",))):
+                for argument in self._effect_variables(
+                    scope, context, call, effect.get("arguments", ("*",))
+                ):
                     argument_ctx = self.state.get_variable(scope, context, argument)
                     self.state.dependencies.subscribe(
                         ("native-escape", call, effect.get("access_path"), argument_ctx),
@@ -920,6 +1088,7 @@ class _CallEffectsMixin:
                         lambda argument_ctx=argument_ctx: self.state.mark_escaped(
                             self.state.get_points_to(argument_ctx)
                         ),
+                        run_initial=True,
                     )
 
     @staticmethod
@@ -946,24 +1115,94 @@ class _CallEffectsMixin:
             )
         return None
 
-    @classmethod
-    def _native_effect_variables(cls, call: "CallConstraint", effect: dict):
-        """Resolve positional, keyword, and wildcard effect selectors."""
-        return cls._effect_variables(call, effect.get("arguments", ()))
+    def _effect_mapping_values(self, scope, context, call, source, index):
+        values = self.variable_factory.make_variable(
+            f"$native_values@{call.call_site.short_id()}:{index}", VariableKind.TEMPORARY
+        )
+        self.add_constraint(scope, context, LoadConstraint(source, elem(), values))
+        handler = self.builtin_manager.get_handler() if self.builtin_manager else None
+        if handler is not None:
 
-    @staticmethod
-    def _effect_variables(call: "CallConstraint", selectors):
+            def custom_mapping(obj):
+                if self.state.builtin_base_name(
+                    obj.class_obj
+                ) == "dict" and not handler._instance_has_mapping_keys(obj):
+                    return
+                _, value = handler._install_custom_mapping_kv(
+                    scope, context, call, source, tag=f"native-dstar-{index}"
+                )
+                self.state._add_var_points_flow(
+                    self.state.get_variable(scope, context, value),
+                    self.state.get_variable(scope, context, values),
+                )
+
+            self.state.on_each_object(
+                ("native-dstar", scope, context, call, index),
+                self.state.get_variable(scope, context, source),
+                custom_mapping,
+                obj_types=InstanceObject,
+            )
+        return values
+
+    def _effect_variables(self, scope, context, call, selectors):
+        """Select actual values after unpacking, not the *args/**kwargs containers."""
         selected = []
         keyword_map = {name: variable for name, variable in call.kwargs if name is not None}
+        handler = self.builtin_manager.get_handler() if self.builtin_manager else None
         for selector in selectors:
             if selector == "*":
-                selected.extend(call.args)
-                selected.extend(variable for _, variable in call.kwargs)
-            elif isinstance(selector, int) and 0 <= selector < len(call.args):
-                selected.append(call.args[selector])
-            elif isinstance(selector, str) and selector in keyword_map:
-                selected.append(keyword_map[selector])
+                for index, (arg, starred) in enumerate(call.iter_args()):
+                    if starred:
+                        arg = self.call_service._expanded_argument(
+                            self.solver, scope, context, call, arg, f"native:{index}", elem()
+                        ).content
+                    selected.append(arg)
+                for index, (name, arg) in enumerate(call.kwargs):
+                    if name is None:
+                        arg = self._effect_mapping_values(scope, context, call, arg, index)
+                    selected.append(arg)
+            elif isinstance(selector, int) and selector >= 0:
+                if any(call.starred[: selector + 1]):
+                    selected.append(self._effect_positional(scope, context, call, selector))
+                elif selector < len(call.args):
+                    selected.append(call.args[selector])
+            elif isinstance(selector, str):
+                if selector in keyword_map:
+                    selected.append(keyword_map[selector])
+                elif handler is not None:
+                    arg, _, reads = handler._extract_keyword_arg(
+                        scope, context, call, selector, "native"
+                    )
+                    for read in reads:
+                        self.add_constraint(scope, context, read)
+                    if arg is not None:
+                        selected.append(arg)
         return tuple(selected)
+
+    def _effect_positional(self, scope, context, call, index):
+        target = self.variable_factory.make_variable(
+            f"$native_arg@{call.call_site.short_id()}:{index}", VariableKind.TEMPORARY
+        )
+        target_ctx = self.state.get_variable(scope, context, target)
+        stars = tuple(
+            self.state.get_variable(scope, context, arg)
+            for arg, starred in call.iter_args()
+            if starred
+        )
+
+        def bind():
+            if any(self.state.get_points_to(source).is_empty() for source in stars):
+                return
+            slots, _, _ = self.call_service._positional_sources(
+                self.solver, scope, context, call, None, index + 1, 0, True
+            )
+            for source in slots[index]:
+                self.state._add_var_points_flow(source, target_ctx)
+
+        self.state.dependencies.subscribe(
+            ("native-arg", scope, context, call, index), stars, bind, run_initial=True
+        )
+        return target
 
     def _handle_builtin_call(
         self,
@@ -988,6 +1227,26 @@ class _CallEffectsMixin:
         if not handler:
             logger.debug("Builtin handler not initialized")
             return False
+
+        if isinstance(builtin_obj, BuiltinMethodObject) and not isinstance(
+            builtin_obj.receiver, (BuiltinFunctionObject, BuiltinClassObject, ClassObject)
+        ):
+            # A bound method may escape the scope where its attribute was read.
+            # Its original receiver variable is not a binding in the caller.
+            receiver = builtin_obj.receiver
+            var = builtin_obj.receiver_var
+            if var is None or receiver not in self.state.get_points_to(
+                self.state.get_variable(scope, context, var)
+            ):
+                holder = self.variable_factory.make_variable(
+                    f"$bound_receiver@{stable_token(receiver)}", VariableKind.TEMPORARY
+                )
+                self.solver.handle_new_points_to(
+                    self.state.get_variable(scope, context, holder),
+                    scope,
+                    PointsToSet.singleton(receiver, arena=self.state.arena),
+                )
+                builtin_obj = replace(builtin_obj, receiver_var=holder)
 
         if (
             isinstance(builtin_obj, BuiltinMethodObject)
@@ -1149,6 +1408,15 @@ class _CallEffectsMixin:
         builtin_name = getattr(builtin_obj, "function_name", None) or getattr(
             builtin_obj, "builtin_name", None
         )
+        if call.target is not None and (
+            builtin_name in BUILTIN_EXCEPTION_NAMES
+            or builtin_name in {"object", "complex", "range", "enumerate", "map", "filter", "zip"}
+        ):
+            # These constructors share opaque/iterator heap representations.
+            # Retain the constructor identity for type(x) and x.__class__.
+            self.add_constraint(
+                scope, context, StoreConstraint(call.target, attr("__class__"), call.callee)
+            )
         if builtin_name in {"exec", "eval", "compile"}:
             return self.dynamic._handle_dynamic_code_builtin(scope, context, call, builtin_name)
         if builtin_name == "type" and len(call.args) >= 3:

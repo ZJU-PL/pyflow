@@ -50,7 +50,7 @@ from ..points_to_set import PointsToSet
 from ..stable_key import stable_token
 from ..type_ref import TypeRef
 from ..unknown_tracker import UnknownKind
-from ..variable import VariableKind
+from ..variable import Variable, VariableKind
 
 logger = logging.getLogger(__name__)
 

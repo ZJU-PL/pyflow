@@ -32,14 +32,10 @@ from ..object import (
     ConstantObject,
     DictObject,
     DictViewObject,
-    FunctionObject,
     InstanceObject,
     ListObject,
-    MethodObject,
     ModuleObject,
     NativeObject,
-    ObjectFactory,
-    SetObject,
     TupleObject,
 )
 from ..pointer_flow_graph import NormalNode
@@ -351,6 +347,17 @@ class _ReflectionBuiltinsMixin:
             constraints.append(AllocConstraint(target=call.target, alloc_site=alloc_site))
 
         self._dispatch_type_check_hooks(scope, context, call, is_subclass=False)
+        # A failed direct type check can consult a proxy's __class__
+        # descriptor. The result is boolean but the getter can have effects.
+        if call.args:
+            constraints.append(
+                AttrReadConstraint(
+                    base=call.args[0],
+                    attr="__class__",
+                    target=self._make_temp_var("isinstance_class", call),
+                    call_site=call.call_site,
+                )
+            )
         return constraints
 
     def _handle_issubclass(
@@ -378,54 +385,33 @@ class _ReflectionBuiltinsMixin:
             target_ctx = self.state.get_variable(scope, context, call.target)
 
             def emit_type_of(obj: "AbstractObject") -> None:
-                resolved_type = None
                 if isinstance(obj, InstanceObject):
-                    resolved_type = obj.class_obj
-                elif isinstance(obj, (ClassObject, BuiltinClassObject)):
-                    resolved_type = obj
-                elif isinstance(obj, BuiltinInstanceObject):
-                    resolved_type = ObjectFactory.create_builtin_class(obj.builtin_type, context)
-                elif isinstance(obj, ListObject):
-                    resolved_type = ObjectFactory.create_builtin_class("list", context)
-                elif isinstance(obj, DictObject):
-                    resolved_type = ObjectFactory.create_builtin_class("dict", context)
-                elif isinstance(obj, TupleObject):
-                    resolved_type = ObjectFactory.create_builtin_class("tuple", context)
-                elif isinstance(obj, SetObject):
-                    resolved_type = ObjectFactory.create_builtin_class("set", context)
-                elif isinstance(obj, ConstantObject):
-                    resolved_type = ObjectFactory.create_builtin_class(
-                        type(obj.value).__name__, context
+                    # type(x) reads the real type, bypassing a spoofed
+                    # __class__ property, but follows actual reassignment.
+                    self._solver.handle_new_points_to(
+                        target_ctx,
+                        scope,
+                        PointsToSet.singleton(obj.class_obj, arena=self.state.arena),
                     )
-                elif isinstance(obj, MethodObject):
-                    resolved_type = ObjectFactory.create_builtin_class("method", context)
-                elif isinstance(obj, FunctionObject):
-                    resolved_type = ObjectFactory.create_builtin_class("function", context)
-                if resolved_type is not None:
-                    self.state._worklist.add(
-                        (
-                            scope,
-                            self.state.normal_node(target_ctx),
-                            PointsToSet.singleton(resolved_type, arena=self.state.arena),
-                        )
+                    self.state._add_var_points_flow(
+                        self.state.raw_field(scope, context, obj, attr("__class__")), target_ctx
+                    )
+                else:
+                    self._solver._apply_load(
+                        scope,
+                        arg_ctx,
+                        LoadConstraint(arg_var, attr("__class__"), call.target),
+                        PointsToSet.singleton(obj, arena=self.state.arena),
                     )
 
-            self.state.on_each_object(
-                ("builtin-type-arg", scope, context, call, arg_ctx),
-                arg_ctx,
-                emit_type_of,
-            )
-            # Keep lazy ``__class__`` read so custom metaclasses / overridden
-            # ``__class__`` descriptors also contribute.
-            constraints.append(
-                AttrReadConstraint(
-                    base=arg_var,
-                    attr="__class__",
-                    target=call.target,
-                    call_site=call.call_site,
+            if self._solver is not None:
+                self.state.on_each_object(
+                    ("builtin-type-arg", scope, context, call, arg_ctx),
+                    arg_ctx,
+                    emit_type_of,
                 )
-            )
-
+            else:
+                constraints.append(LoadConstraint(arg_var, attr("__class__"), call.target))
         return constraints
 
     def _handle_object(
@@ -793,11 +779,12 @@ class _ReflectionBuiltinsMixin:
     ) -> Optional[Tuple["Variable", Tuple["Variable", ...]]]:
         """Resolve ``(base_var, hook_args)`` for ``object.__*attr__`` or ``super()`` hooks."""
         recv = method_obj.receiver
-        if (
-            isinstance(recv, BuiltinFunctionObject) and recv.function_name == "object" and call.args
-        ) or (isinstance(recv, BuiltinClassObject) and recv.builtin_name == "object" and call.args):
-            return call.args[0], tuple(call.args[1:])
         if isinstance(recv, (BuiltinFunctionObject, BuiltinClassObject)):
+            name = (
+                recv.function_name if isinstance(recv, BuiltinFunctionObject) else recv.builtin_name
+            )
+            if name in {"object", "type"} and call.args:
+                return call.args[0], tuple(call.args[1:])
             return None
         if method_obj.receiver_var is not None:
             return method_obj.receiver_var, tuple(call.args)
@@ -861,6 +848,7 @@ class _ReflectionBuiltinsMixin:
                 attr=attr_name,
                 target=call.target,
                 call_site=call.call_site,
+                direct=True,
             ),
             op_tag="object-getattribute",
         )
@@ -885,6 +873,7 @@ class _ReflectionBuiltinsMixin:
                 attr=attr_name,
                 source=hook_args[1],
                 call_site=call.call_site,
+                direct=True,
             ),
             op_tag="object-setattr",
         )
@@ -908,6 +897,7 @@ class _ReflectionBuiltinsMixin:
                 base=base_var,
                 attr=attr_name,
                 call_site=call.call_site,
+                direct=True,
             ),
             op_tag="object-delattr",
         )
@@ -936,6 +926,70 @@ class _ReflectionBuiltinsMixin:
                 names.update(sub.lexical.globals)
         return {name for name in names if name.isidentifier() and not name.startswith("$")}
 
+    def module_namespace(self, module_scope):
+        """Share one live mapping between globals(), vars(module) and module.__dict__."""
+        state = self.state
+        context = module_scope.context
+        namespace = state._module_globals_dicts.get(module_scope)
+        if namespace is not None:
+            return namespace
+        namespace = DictObject(context, AllocSite(module_scope.stmt, AllocKind.DICT))
+        state._module_globals_dicts[module_scope] = namespace
+        state.obj_scope[namespace] = module_scope
+        state._precise_container_objects.add(namespace)
+        self.connect_module_namespace(module_scope, namespace)
+        return namespace
+
+    def connect_module_namespace(self, module_scope, namespace):
+        """Wire both existing globals and keys created later by another module."""
+        state = self.state
+        context = module_scope.context
+        keys = state.raw_field(module_scope, context, namespace, dict_keys())
+        values = state.raw_field(module_scope, context, namespace, elem())
+        dynamic = state.raw_field(module_scope, context, namespace, elem_only())
+        if module_scope.obj is not None:
+            unknown_name = state.raw_field(module_scope, context, module_scope.obj, dynamic_attr())
+            state._add_var_points_flow(dynamic, unknown_name)
+            state._add_var_points_flow(unknown_name, dynamic)
+        state._add_var_points_flow(dynamic, values)
+
+        def bind(name):
+            source = state.get_variable(module_scope, context, Variable(name, VariableKind.GLOBAL))
+            cell = state.raw_field(module_scope, context, namespace, key(name))
+            state._add_var_points_flow(source, cell)
+            state._add_var_points_flow(cell, source)
+            state._add_var_points_flow(source, values)
+            # Unknown-key writes can also supply a later bare global load.
+            state._add_var_points_flow(dynamic, source)
+
+        declared = self._collect_scope_names(module_scope)
+        for name in sorted(declared):
+            bind(name)
+            self.publish_module_key(module_scope, namespace, name)
+
+        def bind_new_key(item):
+            if (
+                isinstance(item, ConstantObject)
+                and isinstance(item.value, str)
+                and item.value not in declared
+            ):
+                bind(item.value)
+
+        state.on_each_object(("module-namespace-keys", module_scope), keys, bind_new_key)
+
+    def publish_module_key(self, module_scope, namespace, name):
+        context = module_scope.context
+        name_obj = ConstantObject(
+            context,
+            AllocSite.constant(name, token=("module-key", name), site=module_scope.stmt),
+            name,
+        )
+        self._solver.handle_new_points_to(
+            self.state.raw_field(module_scope, context, namespace, dict_keys()),
+            module_scope,
+            PointsToSet.singleton(name_obj, arena=self.state.arena),
+        )
+
     def _scope_dict(
         self,
         scope: "Scope",
@@ -948,58 +1002,9 @@ class _ReflectionBuiltinsMixin:
             return []
         target_scope = scope.module if globals_only else scope
         solver = self._solver
-        if globals_only and solver is not None and target_scope is not None:
+        if solver is not None and target_scope is not None and target_scope is scope.module:
             state = solver.state
-            globals_dict = state._module_globals_dicts.get(target_scope)
-            if globals_dict is None:
-                globals_dict = DictObject(
-                    target_scope.context,
-                    AllocSite(stmt=target_scope.stmt, kind=AllocKind.DICT),
-                )
-                state._module_globals_dicts[target_scope] = globals_dict
-                state.obj_scope[globals_dict] = target_scope
-                state._precise_container_objects.add(globals_dict)
-                mod_dict_var = Variable("$module_globals_dict", VariableKind.TEMPORARY)
-                mod_dict_ctx = state.get_variable(target_scope, target_scope.context, mod_dict_var)
-                solver.handle_new_points_to(
-                    mod_dict_ctx,
-                    target_scope,
-                    PointsToSet.singleton(globals_dict, arena=state.arena),
-                )
-                for name in sorted(self._collect_scope_names(target_scope)):
-                    source = Variable(name, VariableKind.GLOBAL)
-                    key_name = f"$scope_key@module@{name}"
-                    key_var = Variable(key_name, VariableKind.TEMPORARY)
-                    solver.add_constraint(
-                        target_scope,
-                        target_scope.context,
-                        AllocConstraint(
-                            target=key_var,
-                            alloc_site=AllocSite.constant(name, token=key_name, site=call.stmt),
-                        ),
-                    )
-                    solver.add_constraint(
-                        target_scope,
-                        target_scope.context,
-                        StoreConstraint(base=mod_dict_var, field=key(name), source=source),
-                    )
-                    # Mirror writes to ``globals()['name'] = val`` back into the
-                    # module's global variable ``name``.
-                    solver.add_constraint(
-                        target_scope,
-                        target_scope.context,
-                        LoadConstraint(base=mod_dict_var, field=key(name), target=source),
-                    )
-                    solver.add_constraint(
-                        target_scope,
-                        target_scope.context,
-                        StoreConstraint(base=mod_dict_var, field=elem(), source=source),
-                    )
-                    solver.add_constraint(
-                        target_scope,
-                        target_scope.context,
-                        StoreConstraint(base=mod_dict_var, field=dict_keys(), source=key_var),
-                    )
+            globals_dict = self.module_namespace(target_scope)
             target_ctx = state.get_variable(scope, context, call.target)
             solver.handle_new_points_to(
                 target_ctx,
@@ -1061,9 +1066,6 @@ class _ReflectionBuiltinsMixin:
 
         plain_dict = DictObject(context, AllocSite(stmt=call.stmt, kind=AllocKind.DICT))
         target_ctx = self.state.get_variable(scope, context, call.target)
-        solver.handle_new_points_to(
-            target_ctx, scope, PointsToSet.singleton(plain_dict, arena=self.state.arena)
-        )
         plain_elem = self.state.raw_field(scope, context, plain_dict, elem())
         plain_keys = self.state.raw_field(scope, context, plain_dict, dict_keys())
         base_ctx = self.state.get_variable(scope, context, base_var)
@@ -1105,6 +1107,17 @@ class _ReflectionBuiltinsMixin:
                 )
 
         def on_base_obj(obj: "AbstractObject") -> None:
+            if isinstance(obj, ModuleObject):
+                mod_scope = self.state.get_internal_scope(obj)
+                if mod_scope is not None:
+                    namespace = self.module_namespace(mod_scope)
+                    solver.handle_new_points_to(
+                        target_ctx, scope, PointsToSet.singleton(namespace, arena=self.state.arena)
+                    )
+                    return
+            solver.handle_new_points_to(
+                target_ctx, scope, PointsToSet.singleton(plain_dict, arena=self.state.arena)
+            )
             if isinstance(obj, InstanceObject):
                 # ``vars(inst)`` is a live view of the instance's own
                 # ``__dict__``; writes through ``vars(inst)`` reach the
@@ -1138,21 +1151,6 @@ class _ReflectionBuiltinsMixin:
                     lambda o=obj: sync_own_attrs(o),
                     run_initial=True,
                 )
-            elif isinstance(obj, ModuleObject):
-                mod_scope = self.state.get_internal_scope(obj)
-                if mod_scope is not None:
-                    for name in sorted(solver._module_bound_names(mod_scope)):
-                        if not name or name.startswith("$"):
-                            continue
-                        mod_var = self.state.get_variable(
-                            mod_scope,
-                            mod_scope.context,
-                            Variable(name=name, kind=VariableKind.GLOBAL),
-                        )
-                        dst_key = self.state.raw_field(scope, context, plain_dict, key(name))
-                        self.state._add_var_points_flow(mod_var, dst_key)
-                        self.state._add_var_points_flow(mod_var, plain_elem)
-                        emit_key_name(name)
             elif isinstance(obj, NativeObject):
                 solver.handle_new_points_to(
                     plain_elem,
