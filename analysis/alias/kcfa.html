@@ -309,6 +309,21 @@ cells or otherwise mutate analysis state</p></li>
 <li><p><strong>Self-Contained</strong>: Operates independently of other pyflow analysis modules</p></li>
 </ul>
 </section>
+<section id="extending-protocol-and-summary-handling">
+<h2>Extending protocol and summary handling<a class="headerlink" href="#extending-protocol-and-summary-handling" title="Link to this heading"></a></h2>
+<p>For an implicit operation, use a type-only attribute read or the
+<code class="docutils literal notranslate"><span class="pre">SpecialMethods</span></code> dispatcher in <code class="docutils literal notranslate"><span class="pre">processor/special_methods.py</span></code>. Both use
+<code class="docutils literal notranslate"><span class="pre">AttributeResolver.resolve_special</span></code>: instances look up methods on their
+type, while classes look on their metaclass. For example, <code class="docutils literal notranslate"><span class="pre">C[key]</span></code> can
+invoke the metaclass’s <code class="docutils literal notranslate"><span class="pre">__getitem__</span></code> or fall back to <code class="docutils literal notranslate"><span class="pre">C.__class_getitem__</span></code>.
+An explicit <code class="docutils literal notranslate"><span class="pre">C.__getitem__</span></code> remains an ordinary attribute lookup.</p>
+<p>When a model watches mutable state beyond the identities of its arguments,
+register the call with <code class="docutils literal notranslate"><span class="pre">SummaryDependencies.watch_call</span></code>. For a dependency
+that cannot be restored by replaying the call, pair its registration with
+a restore function in <code class="docutils literal notranslate"><span class="pre">processor/summary_dependencies.py</span></code>. Store the
+arguments in the summary, never a callback bound to the source solver.
+Test both import orders and compare with <code class="docutils literal notranslate"><span class="pre">modular_summaries=False</span></code>.</p>
+</section>
 <section id="quick-start">
 <h2>Quick Start<a class="headerlink" href="#quick-start" title="Link to this heading"></a></h2>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">pyflow.analysis.alias.kcfa</span><span class="w"> </span><span class="kn">import</span> <span class="n">PointerAnalysis</span>
