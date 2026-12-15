@@ -36,7 +36,7 @@ A partial list:
   and type-analysis infrastructure
 - **Optimization pipeline**: modular passes such as simplify, method-call
   optimization, cloning, argument normalization, and load/store elimination
-- **Security checking**: ast pattern, ast-dataflow, cpg, and ifds security analysis
+- **Security checking**: ast pattern, legacy-dataflow, cpg, and ifds security analysis
 - **Supply-chain analysis**: local SBOM generation, distribution integrity
   auditing, and dependency metadata extraction
 - **CLI tooling**: commands for optimization, call graph generation, IR dumps,
@@ -61,7 +61,7 @@ Security engines evaluated on the 240-file PySASTBench microbenchmark (960 runs)
 | Engine | Precision | Recall | F1 | Accuracy | Partial / 240 |
 |---|---:|---:|---:|---:|---:|
 | ast-scanner | 0.636 | 0.350 | 0.452 | 0.575 | 0 |
-| ast-dataflow | 0.857 | 0.450 | 0.590 | 0.688 | 238 |
+| legacy-dataflow | 0.857 | 0.450 | 0.590 | 0.688 | 238 |
 | cpg | 0.828 | 0.683 | 0.749 | 0.771 | 240 |
 | ifds | 0.837 | 0.858 | 0.848 | 0.846 | 0 |
 
@@ -106,8 +106,8 @@ pyflow callgraph input.py --algorithm pycg
 # Run security analysis (fast AST scan)
 pyflow security input.py
 
-# Run AST-based interprocedural taint dataflow
-pyflow security input.py --engine ast-dataflow
+# Run interprocedural taint dataflow over canonical IR
+pyflow security input.py --engine legacy-dataflow
 
 # Run IFDS-backed interprocedural security analysis
 pyflow security input.py --engine ifds --sources input --sinks eval

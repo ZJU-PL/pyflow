@@ -4,7 +4,7 @@
 checker/
 ├── common/          # Shared findings, CWE types, rankings, and scan metrics
 ├── ast_rules/       # AST rule execution and registered security rules
-├── ast_dataflow/    # Complete AST dataflow analysis and detection
+├── legacy_dataflow/ # Canonical-IR legacy dataflow taint analysis and detection
 ├── ifds/            # IFDS taint analysis, entry points, and shadow scanning
 │   └── class_pollution/  # Reflective object-write analysis using IFDS
 ├── cpg/             # Complete CPG security analysis, rules, and profiles
@@ -25,8 +25,8 @@ queries, persistence, and export remain in `pyflow.ir.cpg` and `pyflow.ir.pdg`.
 The checker implementations use these foundations directly.
 
 `common/` owns the finding types and scan metrics shared by the AST rule and
-AST dataflow subsystems. Engine-neutral taint policies remain in
-`pyflow.analysis.taint_policy`; existing shared AST dataflow semantics stay
+legacy dataflow subsystems. Engine-neutral taint policies remain in
+`pyflow.analysis.taint_policy`; existing shared legacy dataflow semantics stay
 intact.
 
 Use `pyflow.checker.ast_rules`, `pyflow.checker.ifds`,

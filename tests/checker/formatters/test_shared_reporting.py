@@ -8,10 +8,10 @@ import pytest
 
 from pyflow.checker.common.diagnostics import CheckerDiagnostic, diagnostics_to_dicts
 from pyflow.checker.common.issue import Issue
-from pyflow.checker.ast_dataflow.core.manager import ASTDataflowManager
-from pyflow.checker.ast_dataflow.detectors.taint import (
-    ASTDataflowTaintFinding,
-    ASTDataflowTaintResult,
+from pyflow.checker.legacy_dataflow.core.manager import LegacyDataflowManager
+from pyflow.checker.legacy_dataflow.detectors.taint import (
+    LegacyDataflowTaintFinding,
+    LegacyDataflowTaintResult,
 )
 from pyflow.checker.cpg.taint.model import TaintFinding
 from pyflow.checker.formatters import json as json_formatter
@@ -34,12 +34,12 @@ def test_engines_use_the_same_sarif_severity_mapping(severity, level):
 
     cpg = TaintFinding("CWE-89", severity.lower(), "external", "database", None, None)
     assert finding_to_sarif(cpg)["level"] == level
-    ast_finding = ASTDataflowTaintFinding(
+    ast_finding = LegacyDataflowTaintFinding(
         "f", "sample.py", "sink", 3, frozenset({"input"}), "TEST", "A finding", severity.lower()
     )
-    ast_result = ASTDataflowTaintResult((ast_finding,))
+    ast_result = LegacyDataflowTaintResult((ast_finding,))
     ast_manager = SimpleNamespace(analysis_result=ast_result)
-    ast_doc = security_sarif("ast-dataflow", ast_manager)
+    ast_doc = security_sarif("legacy-dataflow", ast_manager)
     ifds_doc = security_sarif(
         "ifds", {"status": "partial", "findings": [{"rule_id": "TEST", "severity": severity}]}
     )
@@ -53,8 +53,8 @@ def test_shared_diagnostics_preserve_source_and_precision_information():
     diagnostic = CheckerDiagnostic(
         "Incomplete graph", "graph-partial", True, "f", "graph", "sample.py", 3, "call"
     )
-    result = ASTDataflowTaintResult((), status="partial", diagnostics=(diagnostic,))
-    report = security_json("ast-dataflow", SimpleNamespace(analysis_result=result))
+    result = LegacyDataflowTaintResult((), status="partial", diagnostics=(diagnostic,))
+    report = security_json("legacy-dataflow", SimpleNamespace(analysis_result=result))
     serialized = report["diagnostics"][0]
     assert serialized["filename"] == "sample.py"
     assert serialized["line"] == 3
@@ -64,10 +64,10 @@ def test_shared_diagnostics_preserve_source_and_precision_information():
 
 
 def test_missing_analysis_result_is_a_failed_report():
-    report = security_json("ast-dataflow", SimpleNamespace())
+    report = security_json("legacy-dataflow", SimpleNamespace())
     assert report["status"] == "failed"
     assert report["findings"] == []
-    assert report["diagnostics"][0]["code"] == "ast-dataflow-missing-result"
+    assert report["diagnostics"][0]["code"] == "legacy-dataflow-missing-result"
 
 
 def test_cpg_formatter_preserves_full_code_flow_with_unknown_source_lines():
@@ -110,7 +110,7 @@ def test_json_and_yaml_share_baseline_candidates_and_order():
 def test_manager_metrics_are_fresh_for_each_analysis(tmp_path, monkeypatch):
     sample = tmp_path / "sample.py"
     sample.write_text("first\nsecond\n")
-    manager = ASTDataflowManager()
+    manager = LegacyDataflowManager()
     issue = Issue("MEDIUM", confidence="HIGH", lineno=1, text="A finding")
     monkeypatch.setattr(manager.finder, "analyze", lambda _: [issue])
     for _ in range(2):

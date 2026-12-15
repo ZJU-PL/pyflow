@@ -19,9 +19,11 @@ lowering self-contained without retaining CPython AST nodes inside instructions:
   imports, exceptions, and path-sensitivity guards (``GuardNarrow``) map to
   uniform instruction nodes.
 - **Lazy Per-Function Lowering**: ``pyflow.frontend.canonical`` exposes
-  ``CanonicalLoweringSession`` and ``lower_function_to_graph`` so whole-module
-  analyses lower scopes on demand (with either ``flow_sensitive_ssa=True`` for
-  pointer analysis or ``flow_sensitive_ssa=False`` for block-level dataflow).
+  ``prepare_module_lowering``, ``CanonicalLoweringSession``,
+  ``lower_function_to_graph``, and ``lower_code_string_to_graph`` so whole-module
+  and dynamic analyses lower scopes on demand (with either
+  ``flow_sensitive_ssa=True`` for pointer/call-graph analysis or
+  ``flow_sensitive_ssa=False`` for block-level dataflow).
 
 Consumers
 ---------
@@ -29,7 +31,7 @@ Consumers
 - **k-CFA Pointer Analysis** (``pyflow.analysis.alias.kcfa``)
 - **Constraint Call Graph** (``pyflow.analysis.callgraph.constraint_based``)
 - **Capability Checker** (``pyflow.checker.capability``)
-- **AST-Dataflow Taint Checker** (``pyflow.checker.ast_dataflow``)
+- **Legacy-Dataflow Taint Checker** (``pyflow.checker.legacy_dataflow``)
 
 See Also
 --------

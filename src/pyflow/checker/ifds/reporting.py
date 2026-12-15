@@ -102,7 +102,7 @@ def _source_procedure(adapter, node):
     catalog = catalog_map.get(getattr(node, "procedure", None)) if catalog_map else None
     metadata = catalog.source_metadata_for(span.uri) if catalog is not None else None
     if metadata is None:
-        from pyflow.ir.core.source_metadata import load_source_metadata
+        from pyflow.frontend.source_metadata import load_source_metadata
 
         metadata = load_source_metadata(span.uri)
         if metadata is not None and catalog is not None:

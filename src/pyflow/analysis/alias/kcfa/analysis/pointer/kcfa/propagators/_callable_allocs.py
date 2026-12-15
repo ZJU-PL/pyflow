@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import ast
 import logging
 from typing import Any, Optional, Set, TYPE_CHECKING
 
 from pyflow.ir.canonical import IRScopeGraph, ImportModule, Reg, StorageKind
-from pyflow.analysis.alias.kcfa.ir.ir_statements import IRClass, IRFunc, IRModule
+from pyflow.analysis.alias.kcfa.ir import IRModule
 
 from ..constraints import AllocConstraint
 from ..context import AbstractContext, Ctx, Scope
@@ -48,10 +47,7 @@ class _CallableAllocMixin:
                 for name in (ir_func.get_locals() | ir_func.get_arg_names())
                 if name and name.isidentifier()
             }
-        binders = set(ir_func.get_arg_names())
-        binders.difference_update(ir_func.get_global_vars())
-        binders.difference_update(ir_func.get_nonlocal_vars())
-        return {name for name in binders if name and name.isidentifier()}
+        return set()
 
     def _resolve_outer_var_kind(self, scope: "Scope", var_name: str) -> VariableKind:
         stmt = getattr(scope, "stmt", None)
@@ -59,9 +55,7 @@ class _CallableAllocMixin:
             isinstance(stmt, IRScopeGraph) and stmt.lexical.kind == "module"
         ):
             return VariableKind.GLOBAL
-        if isinstance(stmt, IRFunc) or (
-            isinstance(stmt, IRScopeGraph) and stmt.lexical.kind == "function"
-        ):
+        if isinstance(stmt, IRScopeGraph) and stmt.lexical.kind == "function":
             if var_name in stmt.get_global_vars():
                 return VariableKind.GLOBAL
             if var_name in stmt.get_nonlocal_vars():
@@ -87,9 +81,7 @@ class _CallableAllocMixin:
         while current is not None and current not in visited:
             visited.add(current)
             cur_stmt = current.stmt
-            if isinstance(cur_stmt, IRFunc) or (
-                isinstance(cur_stmt, IRScopeGraph) and cur_stmt.lexical.kind == "function"
-            ):
+            if isinstance(cur_stmt, IRScopeGraph) and cur_stmt.lexical.kind == "function":
                 if first_func is None:
                     first_func = current
                 func_obj = getattr(current, "obj", None)
@@ -131,9 +123,7 @@ class _CallableAllocMixin:
         current = scope
         while current.parent is not None:
             cur_stmt = getattr(current, "stmt", None)
-            if isinstance(cur_stmt, IRClass) or (
-                isinstance(cur_stmt, IRScopeGraph) and cur_stmt.lexical.kind == "class"
-            ):
+            if isinstance(cur_stmt, IRScopeGraph) and cur_stmt.lexical.kind == "class":
                 current = current.parent
             else:
                 break
@@ -248,8 +238,8 @@ class _CallableAllocMixin:
     ) -> "MethodObject":
         ir_func = c.alloc_site.stmt
         assert isinstance(
-            ir_func, (IRFunc, IRScopeGraph)
-        ), f"AllocSite to be allocated as function {c.alloc_site} should be IRFunc, {type(ir_func)} got!"
+            ir_func, IRScopeGraph
+        ), f"AllocSite to be allocated as function {c.alloc_site} should be IRScopeGraph, {type(ir_func)} got!"
 
         lexical_scope = self._enclosing_lexical_scope(scope)
         obj = MethodObject(
@@ -270,8 +260,8 @@ class _CallableAllocMixin:
         ir_func = c.alloc_site.stmt
         # logger.info(f"alloc function {c}")
         assert isinstance(
-            ir_func, (IRFunc, IRScopeGraph)
-        ), f"AllocSite to be allocated as function {c.alloc_site} should be IRFunc, {type(ir_func)} got!"
+            ir_func, IRScopeGraph
+        ), f"AllocSite to be allocated as function {c.alloc_site} should be IRScopeGraph, {type(ir_func)} got!"
 
         lexical_scope = self._enclosing_lexical_scope(scope)
         obj = FunctionObject(

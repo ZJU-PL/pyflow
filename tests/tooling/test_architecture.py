@@ -125,7 +125,7 @@ import pyflow.checker.formatters.security
 import pyflow.checker.formatters.cpg
 import pyflow.checker.formatters.capability
 assert not any(name.startswith((
-    'pyflow.checker.ast_rules', 'pyflow.checker.ast_dataflow',
+    'pyflow.checker.ast_rules', 'pyflow.checker.legacy_dataflow',
     'pyflow.checker.ifds', 'pyflow.checker.cpg',
     'pyflow.checker.capability', 'pyflow.checker.supply_chain',
     'pyflow.cli', 'pyflow.lsp',
@@ -136,3 +136,26 @@ assert not any(name.startswith((
         capture_output=True,
         text=True,
     )
+
+
+def test_canonical_ir_subsystems_do_not_depend_on_cpython_ast_or_extractor():
+    violations = set()
+    legacy_core = SOURCE / "checker" / "legacy_dataflow"
+    kcfa_pointer = SOURCE / "analysis" / "alias" / "kcfa" / "analysis" / "pointer" / "kcfa"
+    for package_root in (SOURCE / "analysis" / "taint_policy", legacy_core, kcfa_pointer):
+        for path in package_root.rglob("*.py"):
+            relative = path.relative_to(SOURCE)
+            if relative.parts[:4] == ("checker", "legacy_dataflow", "frontend", "canonical"):
+                continue
+            if relative.name == "canonical.py" and relative.parts[:3] == (
+                "checker",
+                "legacy_dataflow",
+                "frontend",
+            ):
+                continue
+            for line, dependency in _imports(path):
+                if dependency == "ast" or dependency.startswith(
+                    ("ast.", "pyflow.frontend.extractor")
+                ):
+                    violations.add(f"{relative}:{line} imports {dependency}")
+    assert not violations, "\n".join(sorted(violations))

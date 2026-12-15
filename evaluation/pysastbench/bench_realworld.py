@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 
-ENGINES = ("ast-scanner", "ast-dataflow", "cpg", "ifds")
+ENGINES = ("ast-scanner", "legacy-dataflow", "cpg", "ifds")
 _CVE_RE = re.compile(r"CVE-\d{4}-\d+", re.IGNORECASE)
 _ACTIVE_LOCK = threading.Lock()
 _ACTIVE: dict[int, subprocess.Popen[str]] = {}
@@ -264,7 +264,7 @@ def _finding_location(
             int(finding.get("line_number") or finding.get("line") or 0),
             finding.get("cwe") or finding.get("issue_cwe"),
         )
-    if engine == "ast-dataflow":
+    if engine == "legacy-dataflow":
         return (
             str(finding.get("filename", "")),
             str(finding.get("function", "")),

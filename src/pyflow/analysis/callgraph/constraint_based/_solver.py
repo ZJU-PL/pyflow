@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import ast
 import heapq
-import operator
 import warnings
 from collections import deque
 from typing import Dict, Mapping, Sequence, Set, Tuple, List
@@ -19,7 +17,6 @@ from .model import (
     ScopeResult,
     UNKNOWN_VALUE,
     copy_env,
-    join_envs,
     make_class,
     make_instance,
 )
@@ -27,27 +24,6 @@ from .model import (
 
 class _FixpointSolverMixin:
     """Fixpoint iteration and per-scope/block analysis."""
-
-    def _is_stub_like_body(self, body: Sequence[ast.stmt]) -> bool:
-        """Return whether a function body is only ``...``/``pass`` placeholders."""
-        if not body:
-            return False
-        for stmt in body:
-            if isinstance(stmt, ast.Pass):
-                continue
-            if (
-                isinstance(stmt, ast.Expr)
-                and isinstance(stmt.value, ast.Constant)
-                and stmt.value.value is Ellipsis
-            ):
-                continue
-            return False
-        return True
-
-    def _return_annotation_is_type_object(self, annotation: ast.expr | None) -> bool:
-        from pyflow.language.annotations import is_type_object_annotation, parse_annotation_ast
-
-        return is_type_object_annotation(parse_annotation_ast(annotation))
 
     def _stub_return_values_from_annotation(
         self,
@@ -57,16 +33,18 @@ class _FixpointSolverMixin:
         function_info = self.functions.get(scope.name)
         if (
             function_info is None
-            or function_info.return_annotation is None
-            or not self._is_stub_like_body(scope.body)
+            or not function_info.return_annotation
+            or not function_info.is_stub_body
         ):
             return set()
 
-        type_values = self._resolve_type_expression_values(
+        type_values = self._resolve_type_expression_text(
             function_info.return_annotation,
             function_info.module,
         )
-        if self._return_annotation_is_type_object(function_info.return_annotation):
+        if self._annotation_text_is_type_object(
+            function_info.return_annotation, function_info.module
+        ):
             return set(type_values)
 
         out: Set[AbstractValue] = set()
@@ -76,37 +54,6 @@ class _FixpointSolverMixin:
             else:
                 out.add(value)
         return out
-
-    def _evaluate_function_header(
-        self,
-        scope: ScopeInfo,
-        scope_context: ContextKey,
-        node: ast.FunctionDef | ast.AsyncFunctionDef,
-        env: Dict[str, Set[AbstractValue]],
-        callees: Set[str],
-        input_changed_scope_contexts: Set[Tuple[str, ContextKey]],
-    ) -> None:
-        """Evaluate definition-time expressions for a function header."""
-        expressions: List[ast.AST] = list(node.args.defaults)
-        expressions.extend(default for default in node.args.kw_defaults if default is not None)
-        for arg in list(node.args.posonlyargs) + list(node.args.args) + list(node.args.kwonlyargs):
-            if arg.annotation is not None:
-                expressions.append(arg.annotation)
-        if node.args.vararg and node.args.vararg.annotation is not None:
-            expressions.append(node.args.vararg.annotation)
-        if node.args.kwarg and node.args.kwarg.annotation is not None:
-            expressions.append(node.args.kwarg.annotation)
-        if node.returns is not None:
-            expressions.append(node.returns)
-        for expression in expressions:
-            self._eval_expr(
-                scope,
-                scope_context,
-                expression,
-                env,
-                callees,
-                input_changed_scope_contexts,
-            )
 
     def _update_runtime_class_bases(
         self,
@@ -145,37 +92,6 @@ class _FixpointSolverMixin:
             self._is_protocol_class_cache.clear()
             if self._active_changed_class_fields is not None:
                 self._active_changed_class_fields.add((class_name, "*"))
-
-    def _pattern_bound_names(self, pattern: ast.pattern) -> Set[str]:
-        if isinstance(pattern, ast.MatchAs):
-            return {pattern.name} if pattern.name else set()
-        if isinstance(pattern, ast.MatchStar):
-            return {pattern.name} if pattern.name else set()
-        if isinstance(pattern, ast.MatchMapping):
-            names: Set[str] = set()
-            for inner in pattern.patterns:
-                names.update(self._pattern_bound_names(inner))
-            if pattern.rest:
-                names.add(pattern.rest)
-            return names
-        if isinstance(pattern, ast.MatchSequence):
-            names: Set[str] = set()
-            for inner in pattern.patterns:
-                names.update(self._pattern_bound_names(inner))
-            return names
-        if isinstance(pattern, ast.MatchClass):
-            names: Set[str] = set()
-            for inner in pattern.patterns:
-                names.update(self._pattern_bound_names(inner))
-            for inner in pattern.kwd_patterns:
-                names.update(self._pattern_bound_names(inner))
-            return names
-        if isinstance(pattern, ast.MatchOr):
-            names: Set[str] = set()
-            for inner in pattern.patterns:
-                names.update(self._pattern_bound_names(inner))
-            return names
-        return set()
 
     def _merge_value_maps(
         self,
@@ -217,499 +133,6 @@ class _FixpointSolverMixin:
                 self._global_return_stamp,
             )
         )
-
-    def _refine_name_binding(
-        self,
-        env: Mapping[str, Set[AbstractValue]],
-        name: str,
-        refined_values: Set[AbstractValue],
-    ) -> Dict[str, Set[AbstractValue]]:
-        updated = copy_env(env)
-        updated[name] = set(refined_values)
-        return updated
-
-    def _refine_env_for_pattern(
-        self,
-        scope: ScopeInfo,
-        scope_context: ContextKey,
-        subject_values: Set[AbstractValue],
-        pattern: ast.pattern,
-        env: Mapping[str, Set[AbstractValue]],
-    ) -> Dict[str, Set[AbstractValue]]:
-        case_env = copy_env(env)
-
-        if isinstance(pattern, ast.MatchAs):
-            if pattern.pattern is not None:
-                case_env = self._refine_env_for_pattern(
-                    scope, scope_context, subject_values, pattern.pattern, case_env
-                )
-            if pattern.name:
-                case_env[pattern.name] = set(
-                    case_env.get("__match_subject__", subject_values or {UNKNOWN_VALUE})
-                )
-            return case_env
-
-        if isinstance(pattern, ast.MatchOr):
-            merged = copy_env(env)
-            for inner in pattern.patterns:
-                inner_env = self._refine_env_for_pattern(
-                    scope, scope_context, subject_values, inner, env
-                )
-                merged = join_envs(merged, inner_env)
-            return merged
-
-        if isinstance(pattern, ast.MatchValue):
-            expected = self._eval_expr(
-                scope,
-                scope_context,
-                pattern.value,
-                case_env,
-                set(),
-                set(),
-            )
-            return self._refine_name_binding(
-                case_env,
-                "__match_subject__",
-                self._refine_values_with_type_filter(subject_values, expected, True),
-            )
-
-        if isinstance(pattern, ast.MatchSingleton):
-            expected = {NONE_VALUE} if pattern.value is None else set()
-            if expected:
-                return self._refine_name_binding(
-                    case_env,
-                    "__match_subject__",
-                    self._refine_values_with_type_filter(subject_values, expected, True),
-                )
-            return case_env
-
-        if isinstance(pattern, ast.MatchClass):
-            type_values = self._resolve_type_expression_values(
-                pattern.cls, scope.module, env=case_env
-            )
-            refined_subject = self._refine_values_with_type_filter(
-                subject_values, type_values, True
-            )
-            case_env["__match_subject__"] = set(refined_subject)
-            for index, inner in enumerate(pattern.patterns):
-                attr_name = f"#{index}"
-                attr_values = {
-                    value
-                    for subject in refined_subject
-                    if subject.kind == "container"
-                    for value in self.container_key_values.get(subject.name, {}).get(
-                        attr_name, set()
-                    )
-                }
-                case_env = self._refine_env_for_pattern(
-                    scope,
-                    scope_context,
-                    attr_values or {UNKNOWN_VALUE},
-                    inner,
-                    case_env,
-                )
-            for attr_name, inner in zip(pattern.kwd_attrs, pattern.kwd_patterns):
-                attr_values: Set[AbstractValue] = set()
-                for subject in refined_subject:
-                    attr_values.update(self._resolve_attribute({subject}, attr_name))
-                case_env = self._refine_env_for_pattern(
-                    scope,
-                    scope_context,
-                    attr_values or {UNKNOWN_VALUE},
-                    inner,
-                    case_env,
-                )
-            return case_env
-
-        if isinstance(pattern, ast.MatchSequence):
-            for index, inner in enumerate(pattern.patterns):
-                element_values: Set[AbstractValue] = set()
-                for subject in subject_values:
-                    if subject.kind == "container":
-                        element_values.update(
-                            self.container_key_values.get(subject.name, {}).get(f"#{index}", set())
-                        )
-                case_env = self._refine_env_for_pattern(
-                    scope,
-                    scope_context,
-                    element_values or {UNKNOWN_VALUE},
-                    inner,
-                    case_env,
-                )
-            return case_env
-
-        if isinstance(pattern, ast.MatchMapping):
-            for key_node, inner in zip(pattern.keys, pattern.patterns):
-                key_names = self._resolve_string_expression_values(
-                    key_node, scope.module, env=case_env
-                )
-                value_set: Set[AbstractValue] = set()
-                for subject in subject_values:
-                    if subject.kind != "container":
-                        continue
-                    key_map = self.container_key_values.get(subject.name, {})
-                    for key_name in key_names:
-                        value_set.update(key_map.get(key_name, set()))
-                case_env = self._refine_env_for_pattern(
-                    scope, scope_context, value_set or {UNKNOWN_VALUE}, inner, case_env
-                )
-            if pattern.rest:
-                case_env[pattern.rest] = set(subject_values or {UNKNOWN_VALUE})
-            return case_env
-
-        if isinstance(pattern, ast.MatchStar):
-            if pattern.name:
-                case_env[pattern.name] = set(subject_values or {UNKNOWN_VALUE})
-            return case_env
-
-        return case_env
-
-    def _exception_handler_values(
-        self,
-        scope: ScopeInfo,
-        scope_context: ContextKey,
-        handler: ast.ExceptHandler,
-        env: Mapping[str, Set[AbstractValue]],
-        callees: Set[str],
-        input_changed_scope_contexts: Set[Tuple[str, ContextKey]],
-    ) -> Set[AbstractValue]:
-        if handler.type is None:
-            return {UNKNOWN_VALUE}
-        type_values = self._resolve_type_expression_values(
-            handler.type,
-            scope.module,
-            env=env,
-        )
-        out: Set[AbstractValue] = set()
-        for value in type_values:
-            if value.kind == CLASS_KIND:
-                out.add(make_instance(value.name))
-        return out or {UNKNOWN_VALUE}
-
-    def _static_truthiness(
-        self,
-        expr: ast.AST,
-        env: Mapping[str, Set[AbstractValue]],
-    ) -> bool | None:
-        """Best-effort static truthiness for simple boolean guards."""
-        if isinstance(expr, ast.Constant):
-            return bool(expr.value)
-        if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
-            return bool(expr.elts)
-        if isinstance(expr, ast.Dict):
-            return bool(expr.keys)
-        if isinstance(expr, ast.Compare) and len(expr.ops) == 1 and len(expr.comparators) == 1:
-            try:
-                left = ast.literal_eval(expr.left)
-                right = ast.literal_eval(expr.comparators[0])
-            except (TypeError, ValueError):
-                return None
-            comparisons = {
-                ast.Eq: operator.eq,
-                ast.NotEq: operator.ne,
-                ast.Lt: operator.lt,
-                ast.LtE: operator.le,
-                ast.Gt: operator.gt,
-                ast.GtE: operator.ge,
-                ast.Is: operator.is_,
-                ast.IsNot: operator.is_not,
-                ast.In: lambda left, right: operator.contains(right, left),
-                ast.NotIn: lambda left, right: not operator.contains(right, left),
-            }
-            operation = next(
-                (fn for kind, fn in comparisons.items() if isinstance(expr.ops[0], kind)),
-                None,
-            )
-            if operation is None:
-                return None
-            try:
-                return bool(operation(left, right))
-            except (TypeError, ValueError):
-                return None
-        if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not):
-            inner = self._static_truthiness(expr.operand, env)
-            return None if inner is None else not inner
-        if isinstance(expr, ast.BoolOp):
-            values = [self._static_truthiness(value, env) for value in expr.values]
-            if isinstance(expr.op, ast.And):
-                if any(value is False for value in values):
-                    return False
-                if values and all(value is True for value in values):
-                    return True
-                return None
-            if isinstance(expr.op, ast.Or):
-                if any(value is True for value in values):
-                    return True
-                if values and all(value is False for value in values):
-                    return False
-                return None
-        return None
-
-    def _refine_env_for_test(
-        self,
-        scope: ScopeInfo,
-        scope_context: ContextKey,
-        test: ast.AST,
-        env: Mapping[str, Set[AbstractValue]],
-        positive: bool,
-    ) -> Dict[str, Set[AbstractValue]]:
-        if not self.options.refine_type_guards:
-            return copy_env(env)
-
-        if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
-            return self._refine_env_for_test(scope, scope_context, test.operand, env, not positive)
-
-        if isinstance(test, ast.BoolOp):
-            if positive and isinstance(test.op, ast.And):
-                refined = copy_env(env)
-                for value in test.values:
-                    refined = self._refine_env_for_test(scope, scope_context, value, refined, True)
-                return refined
-            if not positive and isinstance(test.op, ast.Or):
-                refined = copy_env(env)
-                for value in test.values:
-                    refined = self._refine_env_for_test(scope, scope_context, value, refined, False)
-                return refined
-            return copy_env(env)
-
-        if (
-            isinstance(test, ast.Call)
-            and isinstance(test.func, ast.Name)
-            and test.func.id in {"isinstance", "issubclass"}
-            and len(test.args) >= 2
-            and isinstance(test.args[0], ast.Name)
-        ):
-            target_name = test.args[0].id
-            current = set(env.get(target_name, set()))
-            if not current:
-                return copy_env(env)
-            type_values = self._resolve_type_expression_values(test.args[1], scope.module, env=env)
-            refined = self._refine_values_with_type_filter(current, type_values, positive)
-            return self._refine_name_binding(env, target_name, refined)
-
-        if (
-            isinstance(test, ast.Call)
-            and len(test.args) >= 1
-            and isinstance(test.args[0], ast.Name)
-        ):
-            target_name = test.args[0].id
-            guard_targets = self._eval_expr(
-                scope,
-                scope_context,
-                test.func,
-                copy_env(env),
-                set(),
-                set(),
-            )
-            current = set(env.get(target_name, set()))
-            refinements: Set[AbstractValue] = set()
-            for guard_target in guard_targets:
-                if guard_target.kind != FUNC_KIND:
-                    continue
-                function_info = self.functions.get(guard_target.name)
-                if function_info is None:
-                    continue
-                refinements.update(
-                    self._type_guard_refinement(
-                        function_info.return_annotation,
-                        function_info.module,
-                        env=env,
-                    )
-                )
-            if positive and refinements:
-                refined = self._refine_values_with_type_filter(current, refinements, True)
-                return self._refine_name_binding(env, target_name, refined)
-
-        if (
-            isinstance(test, ast.Call)
-            and isinstance(test.func, ast.Name)
-            and test.func.id == "callable"
-            and len(test.args) >= 1
-            and isinstance(test.args[0], ast.Name)
-        ):
-            target_name = test.args[0].id
-            current = set(env.get(target_name, set()))
-            refined = {
-                value
-                for value in current
-                if self._is_callable_value(value) == positive or value.kind == UNKNOWN_VALUE.kind
-            }
-            return self._refine_name_binding(env, target_name, refined)
-
-        if (
-            isinstance(test, ast.Call)
-            and isinstance(test.func, ast.Name)
-            and test.func.id == "hasattr"
-            and len(test.args) >= 2
-            and isinstance(test.args[0], ast.Name)
-        ):
-            target_name = test.args[0].id
-            attr_names = self._resolve_string_expression_values(test.args[1], scope.module, env=env)
-            if not attr_names:
-                return copy_env(env)
-            current = set(env.get(target_name, set()))
-            refined: Set[AbstractValue] = set()
-            for value in current:
-                if value.kind == UNKNOWN_VALUE.kind:
-                    refined.add(value)
-                    continue
-                if positive:
-                    has_attr = any(
-                        self._resolve_attribute({value}, attr_name) for attr_name in attr_names
-                    )
-                    if has_attr:
-                        refined.add(value)
-                else:
-                    # Only exclude a receiver from the negative ``hasattr`` branch
-                    # when every candidate name is a static class definition (never
-                    # solely a flow-insensitive dynamic attribute assignment).
-                    definitely_present = all(
-                        self._has_definite_static_attribute(value, attr_name)
-                        for attr_name in attr_names
-                    )
-                    if not definitely_present:
-                        refined.add(value)
-            return self._refine_name_binding(env, target_name, refined)
-
-        if (
-            isinstance(test, ast.Compare)
-            and len(test.ops) == 1
-            and len(test.comparators) == 1
-            and isinstance(test.left, ast.Name)
-            and isinstance(test.comparators[0], ast.Constant)
-            and test.comparators[0].value is None
-        ):
-            op = test.ops[0]
-            if isinstance(op, ast.Is):
-                target_name = test.left.id
-                current = set(env.get(target_name, set()))
-                refined = self._refine_values_with_type_filter(current, {NONE_VALUE}, positive)
-                return self._refine_name_binding(env, target_name, refined)
-            if isinstance(op, ast.IsNot):
-                target_name = test.left.id
-                current = set(env.get(target_name, set()))
-                refined = self._refine_values_with_type_filter(current, {NONE_VALUE}, not positive)
-                return self._refine_name_binding(env, target_name, refined)
-
-        return copy_env(env)
-
-    def _apply_decorators(
-        self,
-        scope: ScopeInfo,
-        scope_context: ContextKey,
-        name: str,
-        initial_values: Set[AbstractValue],
-        decorators: Sequence[ast.expr],
-        env: Dict[str, Set[AbstractValue]],
-        callees: Set[str],
-        input_changed_scope_contexts: Set[Tuple[str, ContextKey]],
-    ) -> Set[AbstractValue]:
-        """
-        Apply decorator chain and return the final bound value set for `name`.
-
-        Decorators are evaluated left-to-right but applied right-to-left, so we
-        pre-evaluate expressions and then invoke targets in reverse order.
-        """
-        if not decorators:
-            return set(initial_values)
-
-        env[name] = set(initial_values)
-        for decorator in decorators:
-            for node in ast.walk(decorator):
-                if isinstance(node, ast.Call):
-                    node._decorator_call = True
-        evaluated = [
-            self._eval_expr(
-                scope,
-                scope_context,
-                decorator,
-                env,
-                callees,
-                input_changed_scope_contexts,
-            )
-            for decorator in decorators
-        ]
-        for decorator, targets in reversed(list(zip(decorators, evaluated))):
-            is_singledispatch = any(
-                target.kind == FUNC_KIND and target.name == "functools.singledispatch"
-                for target in targets
-            ) or self._expr_qualname(decorator) in {
-                "singledispatch",
-                "functools.singledispatch",
-            }
-            if is_singledispatch:
-                for value in env.get(name, initial_values):
-                    if value.kind == FUNC_KIND:
-                        self.singledispatch_functions.add(value.name)
-
-            generic_names, dispatch_types = self._singledispatch_registration_payload(
-                decorator,
-                scope,
-                scope_context,
-                env,
-                callees,
-                input_changed_scope_contexts,
-            )
-            if generic_names:
-                for generic_name in generic_names:
-                    for callback in env.get(name, initial_values):
-                        if callback.kind != FUNC_KIND:
-                            continue
-                        resolved_types = dispatch_types or self._singledispatch_registration_types(
-                            callback.name
-                        )
-                        self._register_singledispatch_implementation(
-                            generic_name,
-                            callback.name,
-                            resolved_types,
-                        )
-
-            registry_owner_values, registry_keys = self._registry_binding_payload(
-                decorator,
-                scope,
-                scope_context,
-                env,
-                callees,
-                input_changed_scope_contexts,
-            )
-            if registry_owner_values and registry_keys:
-                self._assign_reflective_attribute(
-                    registry_owner_values,
-                    registry_keys,
-                    set(env.get(name, initial_values)),
-                )
-            synthetic_call = ast.copy_location(
-                ast.Call(
-                    func=decorator,
-                    args=[ast.Name(id=name, ctx=ast.Load())],
-                    keywords=[],
-                ),
-                decorator,
-            )
-            synthetic_call._decorator_call = True
-            if not targets:
-                # A local factory's return has not reached this site yet.
-                # Bottom must not become a permanent unknown class binding.
-                env[name] = set()
-                continue
-            decorated_values = self._invoke_targets(
-                caller_scope=scope,
-                caller_context=scope_context,
-                target_values=targets or {UNKNOWN_VALUE},
-                call_node=synthetic_call,
-                env=env,
-                callees=callees,
-                input_changed_scope_contexts=input_changed_scope_contexts,
-            )
-            if is_singledispatch or generic_names:
-                env[name] = set(initial_values)
-            elif registry_owner_values and registry_keys:
-                env[name] = set(decorated_values or set()) | set(initial_values)
-                if not env[name]:
-                    env[name] = {UNKNOWN_VALUE}
-            else:
-                env[name] = set(decorated_values)
-        return set(env.get(name, initial_values))
 
     def _run_fixpoint(self) -> None:
         """
@@ -1083,23 +506,20 @@ class _FixpointSolverMixin:
             returns: Set[AbstractValue] = set()
             input_changed_scope_contexts: Set[Tuple[str, ContextKey]] = set()
 
-            (
-                env,
-                block_returns,
-                block_callees,
-                block_inputs,
-                changed_instance_fields,
-                changed_class_fields,
-                block_global_writes,
-                block_nonlocal_writes,
-                _,
-            ) = self._process_block(
+            ir_result = self._evaluate_ir_scope(
                 scope=scope,
                 scope_context=scope_context,
-                statements=scope.body,
-                env=env,
+                entry_env=env,
                 class_definition_env=class_definition_env,
             )
+            env = ir_result.env
+            block_returns = ir_result.returns
+            block_callees = ir_result.callees
+            block_inputs = ir_result.input_changed_scope_contexts
+            changed_instance_fields = ir_result.changed_instance_fields
+            changed_class_fields = ir_result.changed_class_fields
+            block_global_writes = ir_result.global_writes
+            block_nonlocal_writes = ir_result.nonlocal_writes
             returns.update(block_returns)
             if not returns:
                 returns.update(self._stub_return_values_from_annotation(scope))

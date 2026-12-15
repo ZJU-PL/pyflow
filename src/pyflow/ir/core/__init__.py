@@ -40,8 +40,7 @@ from .semantics import CallSite, ControlEffects, IRSemantics, OperationSemantics
 from .source_metadata import (
     SourceModuleMetadata,
     SourceScope,
-    extract_module_source_metadata,
-    load_source_metadata,
+    extract_canonical_source_metadata,
     source_metadata_keys,
 )
 from .source import (
@@ -112,8 +111,7 @@ __all__ = [
     "SourceOrigin",
     "SourceScope",
     "SourceSpan",
-    "extract_module_source_metadata",
-    "load_source_metadata",
+    "extract_canonical_source_metadata",
     "source_metadata_keys",
     "StorageLocation",
     "SubscriptStorage",

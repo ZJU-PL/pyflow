@@ -61,7 +61,7 @@ def test_alloc_site_synthetic_and_constant_decoupled_from_ast(ir_stmt_factory):
     assert c_false.has_constant_value and c_false.constant_value is False
     assert c_zero != c_false
     assert c_false != c_true
-    assert c_zero.line == ir_node.get_ast().lineno
+    assert c_zero.line == ir_node.span.lineno
 
     b_site = AllocSite.builtin(
         "iter", token="lit", span=SourceSpan(filename="mod.py", lineno=12, col_offset=4)

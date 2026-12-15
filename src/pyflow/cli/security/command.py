@@ -4,7 +4,7 @@ Unified security analysis CLI — ``pyflow security``.
 Dispatches to one of four engine backends:
 
 - ``ast-scanner`` — fast AST pattern matching (Bandit-style), no analysis pipeline
-- ``ast-dataflow`` — interprocedural taint dataflow over the Python AST
+- ``legacy-dataflow`` — interprocedural taint dataflow over canonical IR
 - ``ifds`` — IFDS solver over CFG supergraphs (interprocedural, flow-sensitive)
 - ``cpg`` — CPG-based context-sensitive security analysis with heap-aware alias tracking
 """
@@ -27,7 +27,7 @@ from pyflow.analysis.entrypoints import EntryPointDefaults
 from pyflow.checker.ast_rules.core.manager import SecurityManager
 from pyflow.checker.ast_rules.core.config import SecurityConfig
 from pyflow.checker.common import constants as b_constants
-from pyflow.checker.ast_dataflow import ASTDataflowManager, BugFinderConfig
+from pyflow.checker.legacy_dataflow import BugFinderConfig, LegacyDataflowManager
 from pyflow.frontend.entry_discovery import discover_entry_files, resolve_entry_file
 from .reporting import _output_results
 from .filters import filter_report, load_baseline, has_failing_findings, rule_ids
@@ -251,17 +251,17 @@ def _run_ast_scanner(
     return manager
 
 
-def _run_ast_dataflow(
+def _run_legacy_dataflow(
     targets: List[str],
     args,
     *,
     exclude: str = "",
     recursive: bool = False,
-) -> ASTDataflowManager:
-    """Run the AST-based interprocedural taint detector."""
+) -> LegacyDataflowManager:
+    """Run the canonical-IR legacy-dataflow interprocedural taint detector."""
     config = BugFinderConfig(
-        unknown_call_policy=getattr(args, "ast_unknown_call_policy", "preserve"),
-        entry_parameter_kinds=getattr(args, "ast_entry_source_kind", None) or (),
+        unknown_call_policy=getattr(args, "legacy_unknown_call_policy", "preserve"),
+        entry_parameter_kinds=getattr(args, "entry_source_kind", None) or (),
         verbose=getattr(args, "verbose", False),
         recursive=recursive,
         exclude=_parse_exclude_tuple(exclude)
@@ -272,24 +272,26 @@ def _run_ast_dataflow(
         frameworks=getattr(args, "framework", None),
         registry_paths=tuple(getattr(args, "registry_path", ()) or ()),
     )
-    manager = ASTDataflowManager(
+    manager = LegacyDataflowManager(
         config=config,
         debug=getattr(args, "debug", False),
         verbose=getattr(args, "verbose", False),
         quiet=False,
     )
     from pyflow.cli.analysis_budget import analysis_time_budget, AnalysisBudgetExceeded
-    from pyflow.checker.ast_dataflow.detectors._taint_models import ASTDataflowTaintResult
+    from pyflow.checker.legacy_dataflow.detectors._taint_models import (
+        LegacyDataflowTaintResult,
+    )
     from pyflow.checker.common.diagnostics import CheckerDiagnostic
 
     try:
-        with analysis_time_budget(getattr(args, "ast_max_seconds", 30.0)):
+        with analysis_time_budget(getattr(args, "legacy_max_seconds", 30.0)):
             manager.analyze(targets)
     except AnalysisBudgetExceeded as error:
-        manager.analysis_result = ASTDataflowTaintResult(
+        manager.analysis_result = LegacyDataflowTaintResult(
             findings=(),
             status="partial",
-            diagnostics=(CheckerDiagnostic(str(error), "ast-time-budget", True),),
+            diagnostics=(CheckerDiagnostic(str(error), "legacy-time-budget", True),),
         )
     return manager
 
@@ -658,7 +660,7 @@ def _run_ifds_entry(targets: List[str], args) -> Dict[str, Any]:
             call_models=call_models,
             rules=taint_rules,
             entry_point_defaults=entry_point_defaults,
-            entry_parameter_kinds=getattr(args, "ast_entry_source_kind", None) or (),
+            entry_parameter_kinds=getattr(args, "entry_source_kind", None) or (),
             collection_mutator_names=getattr(args, "collection_mutators", None),
             collection_accessor_names=getattr(args, "collection_accessors", None),
             unknown_call_policy=getattr(args, "ifds_unknown_call_policy", "drop"),
@@ -1129,8 +1131,8 @@ def run_security(args) -> int:
                 missing_target = any(
                     target != "-" and not Path(target).exists() for target in targets
                 )
-            elif engine == "ast-dataflow":
-                result = _run_ast_dataflow(targets, args, exclude=exclude, recursive=recursive)
+            elif engine == "legacy-dataflow":
+                result = _run_legacy_dataflow(targets, args, exclude=exclude, recursive=recursive)
                 missing_target = False
             elif engine == "ifds":
                 result = _run_ifds(targets, args)

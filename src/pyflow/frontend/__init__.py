@@ -9,7 +9,7 @@ PyFlow parses Python modules once and exposes two intentional lowering paths:
 - **Canonical SSA frontend** (:mod:`pyflow.frontend.canonical`) producing
   :class:`pyflow.ir.canonical.IRScopeGraph` / :class:`IRModule` representations
   with lazy per-function lowering for k-CFA, callgraph, capability, and
-  ast_dataflow analyses.
+  legacy_dataflow analyses.
 
 Shared resolution, dependency, stub, and parsed module source metadata live under
 :mod:`pyflow.frontend.resolution` and :mod:`pyflow.ir.core`.

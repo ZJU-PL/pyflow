@@ -215,6 +215,7 @@ class ParamSpec:
     has_default: bool = False
     default: Optional[Operand] = None
     annotation: Optional[Operand] = None
+    annotation_text: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -243,6 +244,9 @@ class ScopeLexicalInfo:
     single_write_globals: FrozenSet[str] = frozenset()
     implicit_globals: FrozenSet[str] = frozenset()
     has_dynamic_exec: bool = False
+    docstring: Optional[str] = None
+    loaded_names: FrozenSet[str] = frozenset()
+    non_descriptor_loaded_names: FrozenSet[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -250,6 +254,7 @@ class FuncMetadata:
     params: Tuple[ParamSpec, ...] = ()
     type_params: Tuple[TypeParamSpec, ...] = ()
     return_annotation: Optional[Operand] = None
+    return_annotation_text: Optional[str] = None
     decorators: Tuple[Operand, ...] = ()
     decorator_labels: Tuple[str, ...] = ()
     is_async: bool = False
@@ -262,6 +267,7 @@ class FuncMetadata:
     is_property_setter: bool = False
     is_property_deleter: bool = False
     is_overload: bool = False
+    is_stub_body: bool = False
 
 
 @dataclass(frozen=True)
@@ -287,7 +293,9 @@ class ClassFieldSpec:
 @dataclass(frozen=True)
 class ClassMetadata:
     bases: Tuple[Tuple[Operand, bool], ...] = ()
+    raw_base_texts: Tuple[str, ...] = ()
     keywords: Tuple[Tuple[Optional[str], Operand], ...] = ()
+    metaclass_text: Optional[str] = None
     decorators: Tuple[Operand, ...] = ()
     decorator_labels: Tuple[str, ...] = ()
     type_params: Tuple[TypeParamSpec, ...] = ()
@@ -421,6 +429,7 @@ class StoreAttr(IRInstr):
     base: Operand
     attr: str
     value: Operand
+    annotation_text: Optional[str] = None
     span: SourceSpan = _EMPTY_SPAN
 
 
@@ -444,6 +453,7 @@ class StoreSubscr(IRInstr):
     base: Operand
     index: Operand
     value: Operand
+    annotation_text: Optional[str] = None
     span: SourceSpan = _EMPTY_SPAN
 
 
@@ -494,6 +504,7 @@ class Call(IRInstr):
     kw_args: Tuple[Tuple[Optional[str], Operand], ...] = ()
     target: Optional[Reg] = None
     is_optional: bool = False
+    is_synthetic: bool = False
     span: SourceSpan = _EMPTY_SPAN
 
 
@@ -534,6 +545,8 @@ class ImportModule(IRInstr):
 class Annotate(IRInstr):
     target: Reg
     annotation: Optional[Operand] = None
+    annotation_text: Optional[str] = None
+    has_value: bool = False
     span: SourceSpan = _EMPTY_SPAN
 
 

@@ -19,7 +19,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-ALL_TAINT_ENGINES = ("ast-dataflow", "cpg", "ifds")
+ALL_TAINT_ENGINES = ("legacy-dataflow", "cpg", "ifds")
 
 
 @dataclass(frozen=True)

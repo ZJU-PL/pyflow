@@ -87,7 +87,7 @@ PyFlow provides several CLI commands for running analyses:
 * ``pyflow ir`` - Dump intermediate representations (AST, CFG, SSA, CDG, DDG)
 * ``pyflow alias`` - Run alias analysis (flow-sensitive heap or k-CFA pointer)
 * ``pyflow security`` - Unified security analysis dispatching to
-  ast-scanner, ast-dataflow, ifds, or cpg engines
+  ast-scanner, legacy-dataflow, ifds, or cpg engines
 * ``pyflow supply-chain`` - Generate CycloneDX SBOMs and audit distribution metadata
 
 Programmatic Usage

@@ -1,20 +1,14 @@
 from dataclasses import fields
-from typing import Set, Union
+from typing import Set
 
-from pyflow.analysis.alias.kcfa.graph.cfg import BaseBlock, ControlFlowGraph
 from pyflow.ir.canonical import (
     BasicBlock,
     ConstOperand,
-    IRInstr,
     IRScopeGraph,
     MakeClass,
     MakeFunc,
-    Phi,
     Reg,
-    StorageKind,
-    Terminator,
 )
-from pyflow.analysis.alias.kcfa.ir import IRScope
 from . import DataflowAnalysis
 
 
@@ -35,7 +29,7 @@ def _collect_regs(value, out: Set[str]) -> None:
 
 
 class LivenessAnalysis(DataflowAnalysis[Set[str]]):
-    def __init__(self, scope, cfg: Union[ControlFlowGraph, IRScopeGraph], config):
+    def __init__(self, scope, cfg: IRScopeGraph, config):
         self.is_forward = False
         self.inter_procedure = False
         self._subscope_map = (
@@ -74,24 +68,5 @@ class LivenessAnalysis(DataflowAnalysis[Set[str]]):
                     fact_out.update(sub.get_free_vars())
         return fact_out
 
-    def transfer_node(self, node: Union[BaseBlock, BasicBlock], fact: Set[str]) -> Set[str]:
-        if isinstance(node, BasicBlock):
-            return self._transfer_canonical_block(node, fact)
-        fact_out = fact.copy()
-        for stmt in reversed(node.stmts):
-            stores = set(stmt.get_stores() or ())
-            if getattr(stmt, "_is_ir_scope", False) and getattr(stmt, "name", None):
-                stores.add(stmt.name)
-            if stores:
-                fact_out.difference_update(stores)
-            nostores = stmt.get_nostores()
-            if nostores:
-                fact_out.update(nostores)
-            if getattr(stmt, "_is_ir_scope", False):
-                cell_vars = stmt.get_cell_vars()
-                if cell_vars:
-                    fact_out.update(cell_vars)
-                nonlocal_vars = stmt.get_nonlocal_vars()
-                if nonlocal_vars:
-                    fact_out.update(nonlocal_vars)
-        return fact_out
+    def transfer_node(self, node: BasicBlock, fact: Set[str]) -> Set[str]:
+        return self._transfer_canonical_block(node, fact)

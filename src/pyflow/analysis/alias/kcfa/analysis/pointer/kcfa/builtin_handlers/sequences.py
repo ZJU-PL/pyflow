@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import logging
 from typing import TYPE_CHECKING, List, Optional, Set
 
@@ -34,7 +33,6 @@ from ..object import (
 from ..pointer_flow_graph import NormalNode
 from ..points_to_set import PointsToSet
 from ..variable import Variable
-from pyflow.analysis.alias.kcfa.ir.ir_statements import IRAssign
 
 if TYPE_CHECKING:
     from ..config import Config

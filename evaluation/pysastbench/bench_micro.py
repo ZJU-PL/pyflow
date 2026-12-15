@@ -28,7 +28,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
-ENGINES = ("ast-scanner", "ast-dataflow", "cpg", "ifds")
+ENGINES = ("ast-scanner", "legacy-dataflow", "cpg", "ifds")
 CWE_ALIASES = {"77": frozenset({"77", "78"}), "94": frozenset({"94", "95"})}
 
 
@@ -144,7 +144,7 @@ def _run_one(
     command = [str(pyflow), "security", str(path), "--engine", engine]
     if engine != "ast-scanner":
         command.append("--framework")
-    if engine in {"ast-dataflow", "ifds"} and entry_source_kind != "none":
+    if engine in {"legacy-dataflow", "ifds"} and entry_source_kind != "none":
         command += ["--entry-source-kind", entry_source_kind]
     command += ["--format", "json", "--exit-code-policy", "report"]
     try:
@@ -236,7 +236,7 @@ def _is_relevant(
             function = _enclosing_function(path, int(line)) if line else None
             if function is None or function == target or function.endswith("." + target):
                 matches.append(finding)
-        elif engine == "ast-dataflow":
+        elif engine == "legacy-dataflow":
             function = str(finding.get("function") or "")
             if not function or function == target or function.endswith("." + target):
                 matches.append(finding)

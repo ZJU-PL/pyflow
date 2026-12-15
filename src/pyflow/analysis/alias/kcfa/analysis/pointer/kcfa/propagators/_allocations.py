@@ -2,19 +2,10 @@
 
 from __future__ import annotations
 
-import ast
 import logging
 from typing import Any, Optional, Set, TYPE_CHECKING
 
 from pyflow.ir.canonical import IRScopeGraph, ImportModule, Reg, StorageKind
-from pyflow.analysis.alias.kcfa.ir.ir_statements import (
-    IRAssign,
-    IRClass,
-    IRFunc,
-    IRImport,
-    IRModule,
-    IRStoreSubscr,
-)
 
 from ..constraints import AllocConstraint
 from ..context import AbstractContext, Ctx, Scope
@@ -132,17 +123,15 @@ class _AllocationsMixin:
             self.state.obj_scope[obj] = scope
             self._bind_allocated_object(obj, scope, target)
             if c.alloc_site.kind in {AllocKind.MODULE, AllocKind.NATIVE} and isinstance(
-                c.alloc_site.stmt, (IRImport, ImportModule)
+                c.alloc_site.stmt, ImportModule
             ):
                 stmt = c.alloc_site.stmt
                 sys_mod_name = stmt.module or stmt.name
-                is_from_import = isinstance(getattr(stmt, "stmt", None), ast.ImportFrom) or (
-                    isinstance(stmt, ImportModule) and (stmt.module is not None or stmt.level > 0)
-                )
-                is_direct_target = c.target.name in {stmt.name, stmt.asname} or (
-                    isinstance(stmt, ImportModule)
-                    and not c.target.name.startswith("$import_module@")
-                )
+                is_from_import = stmt.module is not None or stmt.level > 0
+                is_direct_target = c.target.name in {
+                    stmt.name,
+                    stmt.asname,
+                } or not c.target.name.startswith("$import_module@")
                 if (
                     is_from_import
                     and stmt.module
@@ -268,7 +257,7 @@ class _AllocationsMixin:
         assert (
             c.alloc_site.kind == AllocKind.MODULE
         ), "AllocSite kind in module allocation should be Module"
-        assert c.alloc_site.stmt is not None, "AllocSite should have IRImport as stmt"
+        assert c.alloc_site.stmt is not None, "AllocSite should have ImportModule as stmt"
 
         module_ir = self.state.scope_manager.module_graph.get_succ_module(
             scope.module.stmt, c.alloc_site.stmt

@@ -15,7 +15,7 @@ from pyflow.analysis.ifds.modeling.calls import (
 )
 from pyflow.analysis.ifds.modeling.registry import load_registry
 from pyflow.analysis.taint_policy import TaintPolicy, TaintRule
-from pyflow.checker.ast_dataflow.detectors.taint import ASTDataflowTaintDetector
+from pyflow.checker.legacy_dataflow.detectors.taint import LegacyDataflowTaintDetector
 from pyflow.application.cpg import build_cpg
 from pyflow.checker.cpg.taint import CPGTaintEngine
 
@@ -77,13 +77,13 @@ def _run_taint_case(case: TaintCase, engine: str, tmp_path) -> frozenset[str]:
     target = tmp_path / f"{case.name}.py"
     target.write_text(case.source, encoding="utf-8")
 
-    if engine == "ast-dataflow":
+    if engine == "legacy-dataflow":
         session = SimpleNamespace(
             sources_by_name={"main": case.source},
             func_to_file={"main": str(target)},
             queries=_NoQueries(),
         )
-        result = ASTDataflowTaintDetector(policy=policy).analyze(session)
+        result = LegacyDataflowTaintDetector(policy=policy).analyze(session)
         return frozenset(finding.rule_id for finding in result.findings)
 
     if engine == "cpg":
@@ -135,7 +135,7 @@ def test_pyspector_disabled_generic_sinks_remain_non_sinks(case, tmp_path):
         func_to_file={"main": str(target)},
         queries=_NoQueries(),
     )
-    ast_result = ASTDataflowTaintDetector(policy=policy).analyze(session)
+    ast_result = LegacyDataflowTaintDetector(policy=policy).analyze(session)
     cpg_result = CPGTaintEngine(build_cpg(source), policy=policy).analyze()
     _session, ifds_result, _adapter = run_taint_analysis(
         [target],

@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
-import ast
+from dataclasses import replace
 from typing import Dict, List, Optional, Set, Tuple
+
+from pyflow.frontend.canonical import lower_code_string_to_graph
 
 from .model import (
     AbstractValue,
     BOUND_CLASS_METHOD_KIND,
     BOUND_METHOD_KIND,
     BOOL_KIND,
+    BOOL_VALUE,
     CLASS_KIND,
     CONTAINER_KIND,
     COROUTINE_KIND,
+    CallSpec,
     ContextKey,
     FUNC_KIND,
     GENERATOR_KIND,
@@ -47,7 +51,7 @@ class _CallTargetMixin:
         caller_scope: ScopeInfo,
         caller_context: ContextKey,
         target_values: Set[AbstractValue],
-        call_node: ast.Call,
+        call_spec: CallSpec,
         env: Dict[str, Set[AbstractValue]],
         callees: Set[str],
         input_changed_scope_contexts: Set[Tuple[str, ContextKey]],
@@ -65,77 +69,21 @@ class _CallTargetMixin:
             caller_scope.name,
             self._normalize_context_for_scope(caller_scope.name, caller_context),
         )
-        arg_values: List[Set[AbstractValue]] = []
-        star_arg_values: List[Set[AbstractValue]] = []
-        for arg in call_node.args:
-            if isinstance(arg, ast.Starred):
-                unpacked = self._eval_expr(
-                    caller_scope,
-                    caller_context,
-                    arg.value,
-                    env,
-                    callees,
-                    input_changed_scope_contexts,
-                )
-                expanded = self._iterable_members(
-                    unpacked,
-                    scope=caller_scope,
-                    scope_context=caller_context,
-                    env=env,
-                    callees=callees,
-                    input_changed_scope_contexts=input_changed_scope_contexts,
-                )
-                star_arg_values.append(expanded or {UNKNOWN_VALUE})
-                continue
-            arg_values.append(
-                self._eval_expr(
-                    caller_scope,
-                    caller_context,
-                    arg,
-                    env,
-                    callees,
-                    input_changed_scope_contexts,
-                )
-            )
+        arg_values: List[Set[AbstractValue]] = [set(values) for values in call_spec.arg_values]
+        star_arg_values: List[Set[AbstractValue]] = [
+            set(values) for values in call_spec.star_arg_values
+        ]
+        kwarg_values: Dict[str, Set[AbstractValue]] = (
+            {key: set(values) for key, values in call_spec.kwarg_values.items()}
+            if call_spec.kwarg_values
+            else {}
+        )
+        dynamic_kwarg_values: Set[AbstractValue] = (
+            set(call_spec.dynamic_kwarg_values) if call_spec.dynamic_kwarg_values else set()
+        )
 
-        kwarg_values: Dict[str, Set[AbstractValue]] = {}
-        dynamic_kwarg_values: Set[AbstractValue] = set()
-        for keyword in call_node.keywords:
-            values = self._eval_expr(
-                caller_scope,
-                caller_context,
-                keyword.value,
-                env,
-                callees,
-                input_changed_scope_contexts,
-            )
-            if keyword.arg is not None:
-                kwarg_values.setdefault(keyword.arg, set()).update(values)
-                continue
-
-            if not values:
-                dynamic_kwarg_values.add(UNKNOWN_VALUE)
-                continue
-
-            for unpacked in values:
-                if unpacked.kind == CONTAINER_KIND:
-                    self._register_container_read(unpacked.name)
-                    key_map = self.container_key_values.get(unpacked.name, {})
-                    if key_map:
-                        for key_name, key_values in key_map.items():
-                            kwarg_values.setdefault(key_name, set()).update(key_values)
-                    element_values = self.container_elements.get(unpacked.name, set())
-                    if element_values:
-                        dynamic_kwarg_values.update(element_values)
-                    else:
-                        dynamic_kwarg_values.add(UNKNOWN_VALUE)
-                else:
-                    dynamic_kwarg_values.add(unpacked)
-
-        if not target_values and isinstance(call_node.func, ast.Name):
-            maybe_builtin = call_node.func.id
-            if maybe_builtin in self._builtin_callable_names:
-                target_values = {make_func(f"<builtin>.{maybe_builtin}")}
+        if not target_values and call_spec.callee_name in self._builtin_callable_names:
+            target_values = {make_func(f"<builtin>.{call_spec.callee_name}")}
 
         out: Set[AbstractValue] = set()
         # All receivers of the same bound method enter the same call-string
@@ -154,11 +102,13 @@ class _CallTargetMixin:
         invoked_methods: Set[Tuple[str, str]] = set()
 
         def add_direct_callee(callee_name: str) -> None:
+            if call_spec.is_synthetic and callee_name not in self.scopes:
+                return
             callees.add(callee_name)
             self._record_callsite_callee(
                 caller_scope,
                 caller_context,
-                call_node,
+                call_spec,
                 callee_name,
             )
 
@@ -167,7 +117,7 @@ class _CallTargetMixin:
             self._discard_callsite_callee(
                 caller_scope,
                 caller_context,
-                call_node,
+                call_spec,
                 callee_name,
             )
 
@@ -176,17 +126,17 @@ class _CallTargetMixin:
         deferred_parameter_call = False
         if unresolved_dynamic:
             unresolved_reasons.add("missing_target")
-            if isinstance(call_node.func, ast.Name):
-                unresolved_name = call_node.func.id
+            caller_is_root_context = self._normalize_context_for_scope(
+                caller_scope.name, caller_context
+            ) == ("<global>",)
+            if call_spec.callee_name:
+                unresolved_name = call_spec.callee_name
                 is_parameter_name = (
                     unresolved_name in caller_scope.params
                     or unresolved_name in caller_scope.closure_vars
                     or unresolved_name == caller_scope.method_self_param
                     or unresolved_name == caller_scope.method_cls_param
                 )
-                caller_is_root_context = self._normalize_context_for_scope(
-                    caller_scope.name, caller_context
-                ) == ("<global>",)
                 if (
                     caller_is_root_context
                     and is_parameter_name
@@ -195,13 +145,8 @@ class _CallTargetMixin:
                     # In root/unbound contexts, parameter call targets are not
                     # known yet. Defer emitting dynamic edges until bindings arrive.
                     deferred_parameter_call = True
-            elif isinstance(call_node.func, ast.Subscript) and isinstance(
-                call_node.func.value, ast.Name
-            ):
-                unresolved_name = call_node.func.value.id
-                caller_is_root_context = self._normalize_context_for_scope(
-                    caller_scope.name, caller_context
-                ) == ("<global>",)
+            elif call_spec.subscript_root:
+                unresolved_name = call_spec.subscript_root
                 if (
                     caller_is_root_context
                     and unresolved_name in caller_scope.params
@@ -209,13 +154,8 @@ class _CallTargetMixin:
                     and not env[unresolved_name]
                 ):
                     deferred_parameter_call = True
-            elif isinstance(call_node.func, ast.Attribute) and isinstance(
-                call_node.func.value, ast.Name
-            ):
-                unresolved_name = call_node.func.value.id
-                caller_is_root_context = self._normalize_context_for_scope(
-                    caller_scope.name, caller_context
-                ) == ("<global>",)
+            elif call_spec.attr_receiver_root:
+                unresolved_name = call_spec.attr_receiver_root
                 if (
                     caller_is_root_context
                     and unresolved_name in caller_scope.params
@@ -238,48 +178,201 @@ class _CallTargetMixin:
                         elif callee_name == "<builtin>.delattr":
                             self._mark_attribute_maybe_missing(arg_values[0], attr_names)
                     out.add(NONE_VALUE)
-                elif callee_name in {
-                    "<builtin>.hasattr",
-                    "<builtin>.getattr",
-                }:
+                elif callee_name == "<builtin>.hasattr":
                     out.add(UNKNOWN_VALUE)
+                elif callee_name in {"typing.cast", "cast"}:
+                    if len(arg_values) >= 2:
+                        cast_values = set(arg_values[1])
+                        target_types = (
+                            self._resolve_type_expression_text(
+                                call_spec.first_arg_annotation_text,
+                                caller_scope.module,
+                                env=env,
+                            )
+                            if call_spec.first_arg_annotation_text
+                            else set()
+                        )
+                        if target_types:
+                            out.update(
+                                self._refine_values_with_type_filter(
+                                    cast_values, target_types, True
+                                )
+                            )
+                        else:
+                            out.update(cast_values or {UNKNOWN_VALUE})
+                    else:
+                        out.add(UNKNOWN_VALUE)
+                elif callee_name == "<builtin>.getattr":
+                    resolved_attrs: Set[AbstractValue] = set()
+                    default_values = set(arg_values[2]) if len(arg_values) >= 3 else set()
+                    maybe_missing = False
+                    if arg_values:
+                        obj_values = arg_values[0]
+                        attr_names = (
+                            self._string_constants(arg_values[1]) if len(arg_values) >= 2 else set()
+                        )
+                        for attr_name in attr_names:
+                            resolved_attrs.update(self._resolve_attribute(obj_values, attr_name))
+                            maybe_missing = (
+                                maybe_missing
+                                or self._attribute_maybe_missing(obj_values, attr_name)
+                                or any(
+                                    not self._resolve_attribute({obj_value}, attr_name)
+                                    for obj_value in obj_values
+                                )
+                            )
+                        if len(arg_values) >= 3 and not attr_names:
+                            maybe_missing = True
+                    if resolved_attrs:
+                        out.update(resolved_attrs)
+                        if default_values and maybe_missing:
+                            out.update(default_values)
+                    elif default_values:
+                        out.update(default_values)
+                    else:
+                        out.add(UNKNOWN_VALUE)
+                elif callee_name == "<builtin>.super":
+                    owner_class = self._owner_class_for_scope(caller_scope.name)
+                    resolved_super: Set[AbstractValue] = set()
+                    if len(arg_values) >= 2:
+                        candidate_classes = [
+                            value.name for value in arg_values[0] if value.kind == CLASS_KIND
+                        ]
+                        obj_values = arg_values[1]
+                        if obj_values:
+                            for candidate in candidate_classes:
+                                receiver = self._super_receiver_value(candidate, obj_values)
+                                if receiver:
+                                    resolved_super = receiver
+                                    break
+                        out.update(resolved_super or {UNKNOWN_VALUE})
+                    else:
+                        receiver_vals: Set[AbstractValue] = set()
+                        if caller_scope.method_self_param:
+                            receiver_vals.update(env.get(caller_scope.method_self_param, set()))
+                        if caller_scope.method_cls_param:
+                            receiver_vals.update(env.get(caller_scope.method_cls_param, set()))
+                        if owner_class and receiver_vals:
+                            resolved_super = self._super_receiver_value(owner_class, receiver_vals)
+                        if not resolved_super and owner_class:
+                            class_order = self._class_lookup_order(owner_class)
+                            if len(class_order) >= 2:
+                                resolved_super = {make_class(class_order[1])}
+                        out.update(resolved_super or {UNKNOWN_VALUE})
+                elif callee_name == "<builtin>.isinstance":
+                    out.add(BOOL_VALUE)
+                elif callee_name == "_match_class_attr" and call_spec.is_synthetic:
+                    matched_attr_vals: Set[AbstractValue] = set()
+                    if len(arg_values) >= 3:
+                        subj_values = arg_values[0]
+                        idx_tokens = {
+                            v.name
+                            for v in arg_values[2]
+                            if v.kind == STRING_KIND and v.name.startswith("#")
+                        }
+                        for subj in subj_values:
+                            if subj.kind != INSTANCE_KIND:
+                                continue
+                            cls_name = instance_class_name(subj)
+                            match_args_containers = self.class_fields.get(cls_name, {}).get(
+                                "__match_args__", set()
+                            )
+                            for ma_val in match_args_containers:
+                                if ma_val.kind != CONTAINER_KIND:
+                                    continue
+                                key_map = self.container_key_values.get(ma_val.name, {})
+                                for idx_tok in idx_tokens:
+                                    for attr_v in key_map.get(idx_tok, ()):
+                                        if attr_v.kind == STRING_KIND:
+                                            matched_attr_vals.update(
+                                                self._resolve_attribute({subj}, attr_v.name)
+                                            )
+                    out.update(matched_attr_vals or {UNKNOWN_VALUE})
+                elif callee_name == "<builtin>.iter":
+                    iter_container = self._new_container(
+                        "iter",
+                        caller_scope,
+                        caller_context,
+                        call_spec,
+                    )
+                    if arg_values:
+                        members = self._iterable_members(
+                            arg_values[0],
+                            scope=caller_scope,
+                            scope_context=caller_context,
+                            env=env,
+                            callees=callees,
+                            input_changed_scope_contexts=input_changed_scope_contexts,
+                        )
+                        if members and self._merge_value_set(
+                            self.container_elements[iter_container.name],
+                            members,
+                            preserve_callables=True,
+                        ):
+                            self._note_container_state_changed(iter_container.name, "*")
+                    out.add(iter_container)
+                elif callee_name == "<builtin>.next":
+                    iter_items: Set[AbstractValue] = set()
+                    if arg_values:
+                        other_iterables: Set[AbstractValue] = set()
+                        for val in arg_values[0]:
+                            if val.kind == CONTAINER_KIND and val.name.startswith("iter:"):
+                                self._register_container_read(val.name)
+                                iter_items.update(self.container_elements.get(val.name, set()))
+                            else:
+                                other_iterables.add(val)
+                        if other_iterables:
+                            iter_items.update(
+                                self._iterable_members(
+                                    other_iterables,
+                                    scope=caller_scope,
+                                    scope_context=caller_context,
+                                    env=env,
+                                    callees=callees,
+                                    input_changed_scope_contexts=input_changed_scope_contexts,
+                                )
+                            )
+                    if len(arg_values) >= 2:
+                        iter_items.update(arg_values[1])
+                    out.update(iter_items or {UNKNOWN_VALUE})
                 elif callee_name == "<builtin>.exec":
                     if arg_values:
                         merged_env = copy_env(env)
                         for code_value in arg_values[0]:
                             if code_value.kind != STRING_KIND:
                                 continue
-                            try:
-                                parsed = ast.parse(code_value.name)
-                            except SyntaxError:
+                            exec_graph = lower_code_string_to_graph(
+                                code_value.name,
+                                mode="exec",
+                                qualname=f"{caller_scope.name}.<exec>",
+                                parent_lexical=(
+                                    caller_scope.graph.lexical
+                                    if caller_scope.graph is not None
+                                    else None
+                                ),
+                            )
+                            if exec_graph is None:
                                 continue
-                            (
-                                branch_env,
-                                _branch_returns,
-                                branch_calls,
-                                branch_inputs,
-                                _branch_instance_changed,
-                                _branch_class_changed,
-                                branch_globals,
-                                branch_nonlocals,
-                                _branch_fallthrough,
-                            ) = self._process_block(
+                            eval_res = self._evaluate_ir_graph(
                                 caller_scope,
                                 caller_context,
-                                parsed.body,
+                                exec_graph,
                                 copy_env(env),
+                                collect_all_targets=False,
                             )
-                            merged_env = join_envs(merged_env, branch_env)
-                            callees.update(branch_calls)
-                            input_changed_scope_contexts.update(branch_inputs)
-                            for name, values in branch_globals.items():
+                            merged_env = join_envs(merged_env, eval_res.env)
+                            callees.update(eval_res.callees)
+                            input_changed_scope_contexts.update(
+                                eval_res.input_changed_scope_contexts
+                            )
+                            for name, values in eval_res.global_writes.items():
                                 if values:
                                     self._merge_value_set(
                                         merged_env.setdefault(name, set()),
                                         set(values),
                                         preserve_callables=True,
                                     )
-                            for name, values in branch_nonlocals.items():
+                            for name, values in eval_res.nonlocal_writes.items():
                                 if values:
                                     self._merge_value_set(
                                         merged_env.setdefault(name, set()),
@@ -294,20 +387,30 @@ class _CallTargetMixin:
                         for code_value in arg_values[0]:
                             if code_value.kind != STRING_KIND:
                                 continue
-                            try:
-                                parsed = ast.parse(code_value.name, mode="eval")
-                            except SyntaxError:
-                                continue
-                            out.update(
-                                self._eval_expr(
-                                    caller_scope,
-                                    caller_context,
-                                    parsed.body,
-                                    env,
-                                    callees,
-                                    input_changed_scope_contexts,
-                                )
+                            eval_graph = lower_code_string_to_graph(
+                                code_value.name,
+                                mode="eval",
+                                qualname=f"{caller_scope.name}.<eval>",
+                                parent_lexical=(
+                                    caller_scope.graph.lexical
+                                    if caller_scope.graph is not None
+                                    else None
+                                ),
                             )
+                            if eval_graph is None:
+                                continue
+                            eval_res = self._evaluate_ir_graph(
+                                caller_scope,
+                                caller_context,
+                                eval_graph,
+                                copy_env(env),
+                                collect_all_targets=False,
+                            )
+                            callees.update(eval_res.callees)
+                            input_changed_scope_contexts.update(
+                                eval_res.input_changed_scope_contexts
+                            )
+                            out.update(eval_res.returns)
                     if not out:
                         out.add(UNKNOWN_VALUE)
                 elif callee_name in {
@@ -328,9 +431,11 @@ class _CallTargetMixin:
                         container_kind,
                         caller_scope,
                         caller_context,
-                        call_node,
+                        call_spec,
                     )
                     if arg_values:
+                        if container_kind in {"list", "tuple"}:
+                            self._copy_sequence_positions_if_unique(container.name, arg_values[0])
                         members = self._iterable_members(
                             arg_values[0],
                             scope=caller_scope,
@@ -363,16 +468,7 @@ class _CallTargetMixin:
                     "<**PyDeque**>.pop",
                     "<**PyDeque**>.popleft",
                 }:
-                    receiver_values: Set[AbstractValue] = set()
-                    if isinstance(call_node.func, ast.Attribute):
-                        receiver_values = self._eval_expr(
-                            caller_scope,
-                            caller_context,
-                            call_node.func.value,
-                            env,
-                            callees,
-                            input_changed_scope_contexts,
-                        )
+                    receiver_values = set(call_spec.receiver_values)
                     method_name = callee_name.rsplit(".", 1)[-1]
                     incoming_values: Set[AbstractValue] = set()
                     if method_name in {"append", "appendleft", "add"}:
@@ -403,7 +499,7 @@ class _CallTargetMixin:
                             self._invoke_callback_values(
                                 caller_scope=caller_scope,
                                 caller_context=caller_context,
-                                call_node=call_node,
+                                call_spec=call_spec,
                                 env=env,
                                 callees=callees,
                                 input_changed_scope_contexts=(input_changed_scope_contexts),
@@ -467,7 +563,7 @@ class _CallTargetMixin:
                         self._invoke_callback_values(
                             caller_scope=caller_scope,
                             caller_context=caller_context,
-                            call_node=call_node,
+                            call_spec=call_spec,
                             env=env,
                             callees=callees,
                             input_changed_scope_contexts=input_changed_scope_contexts,
@@ -507,7 +603,7 @@ class _CallTargetMixin:
                         self._invoke_callback_values(
                             caller_scope=caller_scope,
                             caller_context=caller_context,
-                            call_node=call_node,
+                            call_spec=call_spec,
                             env=env,
                             callees=callees,
                             input_changed_scope_contexts=input_changed_scope_contexts,
@@ -553,7 +649,7 @@ class _CallTargetMixin:
                         self._invoke_callback_values(
                             caller_scope=caller_scope,
                             caller_context=caller_context,
-                            call_node=call_node,
+                            call_spec=call_spec,
                             env=env,
                             callees=callees,
                             input_changed_scope_contexts=input_changed_scope_contexts,
@@ -588,7 +684,7 @@ class _CallTargetMixin:
                         self._invoke_callback_values(
                             caller_scope=caller_scope,
                             caller_context=caller_context,
-                            call_node=call_node,
+                            call_spec=call_spec,
                             env=env,
                             callees=callees,
                             input_changed_scope_contexts=input_changed_scope_contexts,
@@ -611,7 +707,7 @@ class _CallTargetMixin:
                             self._invoke_callback_values(
                                 caller_scope=caller_scope,
                                 caller_context=caller_context,
-                                call_node=call_node,
+                                call_spec=call_spec,
                                 env=env,
                                 callees=callees,
                                 input_changed_scope_contexts=(input_changed_scope_contexts),
@@ -666,7 +762,7 @@ class _CallTargetMixin:
                                 matched_target.name,
                                 caller_scope,
                                 caller_context,
-                                call_node,
+                                call_spec,
                                 env,
                                 callees,
                                 input_changed_scope_contexts,
@@ -682,7 +778,7 @@ class _CallTargetMixin:
                                 callee_name,
                                 caller_scope,
                                 caller_context,
-                                call_node,
+                                call_spec,
                                 env,
                                 callees,
                                 input_changed_scope_contexts,
@@ -698,7 +794,7 @@ class _CallTargetMixin:
                             callee_name,
                             caller_scope,
                             caller_context,
-                            call_node,
+                            call_spec,
                             env,
                             callees,
                             input_changed_scope_contexts,
@@ -744,7 +840,7 @@ class _CallTargetMixin:
                         callback_results = self._invoke_callback_values(
                             caller_scope=caller_scope,
                             caller_context=caller_context,
-                            call_node=call_node,
+                            call_spec=call_spec,
                             env=env,
                             callees=callees,
                             input_changed_scope_contexts=input_changed_scope_contexts,
@@ -758,10 +854,8 @@ class _CallTargetMixin:
                     discard_direct_callee(callee_name)
                     # Update dict container contents when receiver and source
                     # dictionary literals are available in the environment.
-                    if isinstance(call_node.func, ast.Attribute) and isinstance(
-                        call_node.func.value, ast.Name
-                    ):
-                        receiver_values = env.get(call_node.func.value.id, set())
+                    receiver_values = set(call_spec.receiver_values)
+                    if receiver_values:
                         receiver_dicts = {
                             value.name
                             for value in receiver_values
@@ -799,16 +893,7 @@ class _CallTargetMixin:
                 }:
                     out.add(UNKNOWN_VALUE)
                 elif callee_name == "<**PyDict**>.get":
-                    receiver_values: Set[AbstractValue] = set()
-                    if isinstance(call_node.func, ast.Attribute):
-                        receiver_values = self._eval_expr(
-                            caller_scope,
-                            caller_context,
-                            call_node.func.value,
-                            env,
-                            callees,
-                            input_changed_scope_contexts,
-                        )
+                    receiver_values = set(call_spec.receiver_values)
                     key_names: Set[str] = set()
                     if arg_values:
                         key_names = self._string_constants(arg_values[0])
@@ -846,16 +931,7 @@ class _CallTargetMixin:
                     elif not matched_values:
                         out.add(UNKNOWN_VALUE)
                 elif callee_name == "<**PyDict**>.setdefault":
-                    receiver_values: Set[AbstractValue] = set()
-                    if isinstance(call_node.func, ast.Attribute):
-                        receiver_values = self._eval_expr(
-                            caller_scope,
-                            caller_context,
-                            call_node.func.value,
-                            env,
-                            callees,
-                            input_changed_scope_contexts,
-                        )
+                    receiver_values = set(call_spec.receiver_values)
                     key_names = self._string_constants(arg_values[0]) if arg_values else set()
                     default_values = arg_values[1] if len(arg_values) >= 2 else {UNKNOWN_VALUE}
                     matched_values: Set[AbstractValue] = set()
@@ -896,16 +972,7 @@ class _CallTargetMixin:
                     if maybe_missing or not matched_values:
                         out.update(default_values)
                 elif callee_name == "<**PyDict**>.pop":
-                    receiver_values: Set[AbstractValue] = set()
-                    if isinstance(call_node.func, ast.Attribute):
-                        receiver_values = self._eval_expr(
-                            caller_scope,
-                            caller_context,
-                            call_node.func.value,
-                            env,
-                            callees,
-                            input_changed_scope_contexts,
-                        )
+                    receiver_values = set(call_spec.receiver_values)
                     key_names = self._string_constants(arg_values[0]) if arg_values else set()
                     default_values = arg_values[1] if len(arg_values) >= 2 else set()
                     popped_values: Set[AbstractValue] = set()
@@ -967,7 +1034,7 @@ class _CallTargetMixin:
                             self._invoke_callback_values(
                                 caller_scope=caller_scope,
                                 caller_context=caller_context,
-                                call_node=call_node,
+                                call_spec=call_spec,
                                 env=env,
                                 callees=callees,
                                 input_changed_scope_contexts=input_changed_scope_contexts,
@@ -1001,8 +1068,8 @@ class _CallTargetMixin:
                 class_name = target.name
                 class_info = self.classes.get(class_name)
                 if self.options.allocation_site_sensitive_instances:
-                    line = getattr(call_node, "lineno", -1)
-                    col = getattr(call_node, "col_offset", -1)
+                    line = call_spec.lineno
+                    col = call_spec.col_offset
                     normalized_ctx = self._normalize_context_for_scope(
                         caller_scope.name, caller_context
                     )
@@ -1012,7 +1079,7 @@ class _CallTargetMixin:
                 else:
                     instance_value = make_instance(class_name)
                 raw_context = self._derive_callee_context(
-                    caller_scope.name, caller_context, call_node
+                    caller_scope.name, caller_context, call_spec
                 )
                 init_name: Optional[str] = None
                 new_name: Optional[str] = None
@@ -1032,7 +1099,7 @@ class _CallTargetMixin:
                                 {make_class(class_name)},
                                 caller_scope,
                                 caller_context,
-                                call_node,
+                                call_spec,
                                 env,
                                 callees,
                                 input_changed_scope_contexts,
@@ -1139,7 +1206,7 @@ class _CallTargetMixin:
                     continue
                 implicit_values = [method_receivers[method_name]] + arg_values
                 callee_context = self._derive_callee_context(
-                    caller_scope.name, caller_context, call_node
+                    caller_scope.name, caller_context, call_spec
                 )
                 callee_context = self._normalize_context_for_scope(method_name, callee_context)
                 changed = self._bind_call_arguments(
@@ -1179,7 +1246,7 @@ class _CallTargetMixin:
                     continue
                 implicit_values = [class_receivers[method_name]] + arg_values
                 callee_context = self._derive_callee_context(
-                    caller_scope.name, caller_context, call_node
+                    caller_scope.name, caller_context, call_spec
                 )
                 callee_context = self._normalize_context_for_scope(method_name, callee_context)
                 changed = self._bind_call_arguments(
@@ -1220,7 +1287,7 @@ class _CallTargetMixin:
                     add_direct_callee(call_name)
                     implicit_values = [{target}] + arg_values
                     callee_context = self._derive_callee_context(
-                        caller_scope.name, caller_context, call_node
+                        caller_scope.name, caller_context, call_spec
                     )
                     callee_context = self._normalize_context_for_scope(call_name, callee_context)
                     changed = self._bind_call_arguments(
@@ -1263,7 +1330,7 @@ class _CallTargetMixin:
                     caller_scope=caller_scope,
                     caller_context=caller_context,
                     target_values={forwarded_target},
-                    call_node=call_node,
+                    call_spec=call_spec,
                     env=env,
                     callees=callees,
                     input_changed_scope_contexts=input_changed_scope_contexts,
@@ -1282,11 +1349,16 @@ class _CallTargetMixin:
                     unresolved_reasons.add("unknown_callable")
                 out.add(UNKNOWN_VALUE)
 
-        if unresolved_dynamic and not deferred_parameter_call:
+        if (
+            unresolved_dynamic
+            and not deferred_parameter_call
+            and not call_spec.is_synthetic
+            and not call_spec.is_optional
+        ):
             reasons = unresolved_reasons or {"unresolved"}
             for reason in sorted(reasons):
                 add_direct_callee(
-                    self._dynamic_summary_node_with_reason(caller_scope, call_node, reason)
+                    self._dynamic_summary_node_with_reason(caller_scope, call_spec, reason)
                 )
                 self.solver_stats.dynamic_summary_edges += 1
             out.add(UNKNOWN_VALUE)

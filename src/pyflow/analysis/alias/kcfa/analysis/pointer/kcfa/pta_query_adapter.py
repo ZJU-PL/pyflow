@@ -9,9 +9,9 @@ Extended to support closure/scope queries:
 - get_function_global_vars: Get accessible global variable bindings
 """
 
-import ast
 from typing import Dict, FrozenSet, List, TYPE_CHECKING, Optional, Tuple
 
+from pyflow.ir.canonical import IRScopeGraph
 from pyflow.ir.canonical.source_span import SourceSpan
 from .context import CallSite
 
@@ -216,14 +216,11 @@ class PtaQueryAdapter:
         if scope is None:
             return result
 
-        # Try to get the IRFunc from the scope
+        # Try to get the canonical scope graph from the scope
         ir_func = None
         if hasattr(scope, "stmt"):
             ir_stmt = scope.stmt
-            from pyflow.ir.canonical import IRScopeGraph
-            from pyflow.analysis.alias.kcfa.ir.ir_statements import IRFunc
-
-            if isinstance(ir_stmt, (IRFunc, IRScopeGraph)):
+            if isinstance(ir_stmt, IRScopeGraph):
                 ir_func = ir_stmt
 
         if ir_func is None:
@@ -285,14 +282,11 @@ class PtaQueryAdapter:
         if scope is None:
             return result
 
-        # Try to get the IRFunc from the scope
+        # Try to get the canonical scope graph from the scope
         ir_func = None
         if hasattr(scope, "stmt"):
             ir_stmt = scope.stmt
-            from pyflow.ir.canonical import IRScopeGraph
-            from pyflow.analysis.alias.kcfa.ir.ir_statements import IRFunc
-
-            if isinstance(ir_stmt, (IRFunc, IRScopeGraph)):
+            if isinstance(ir_stmt, IRScopeGraph):
                 ir_func = ir_stmt
 
         if ir_func is None:

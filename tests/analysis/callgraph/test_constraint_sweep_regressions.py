@@ -11,6 +11,7 @@ from pyflow.analysis.callgraph.constraint_based import _types
 from pyflow.analysis.callgraph.constraint_based.engine import ConstraintCallGraphBuilder
 from pyflow.analysis.callgraph.constraint_based.model import (
     AnalysisOptions,
+    CallSpec,
     GLOBAL_CONTEXT,
     UNKNOWN_VALUE,
     make_class,
@@ -35,25 +36,31 @@ def test_solver_change_detection_distinguishes_closure_definition_contexts(bindi
     assert builder._scope_state_fingerprint(scope, GLOBAL_CONTEXT) != before
 
 
-@pytest.mark.parametrize("annotation", [NameAnnotation("Alias"), GenericAnnotation("Alias", ())])
-def test_annotation_syntax_is_cached_but_late_bindings_are_resolved(annotation, monkeypatch):
+@pytest.mark.parametrize("annotation_text", ["Alias", "Alias[int]"])
+def test_annotation_syntax_is_cached_but_late_bindings_are_resolved(annotation_text, monkeypatch):
+    import pyflow.language.annotations as annotations_mod
+
     builder = ConstraintCallGraphBuilder("")
-    _types._parse_type_expression.cache_clear()
-    original = ast.parse
+    _types._parse_annotation_cached.cache_clear()
+    original = annotations_mod.parse_annotation_str
     parses = 0
 
     def counted_parse(source, *args, **kwargs):
         nonlocal parses
-        if source == "Alias":
+        if source == annotation_text:
             parses += 1
         return original(source, *args, **kwargs)
 
-    monkeypatch.setattr(ast, "parse", counted_parse)
+    monkeypatch.setattr(annotations_mod, "parse_annotation_str", counted_parse)
     builder.module_bindings["main"] = {"Alias": {make_class("main.First")}}
     for _ in range(20):
-        assert builder._resolve_parsed_annotation(annotation, "main") == {make_class("main.First")}
+        assert builder._resolve_type_expression_text(
+            annotation_text, "main", env=builder.module_bindings["main"]
+        ) == {make_class("main.First")}
     builder.module_bindings["main"]["Alias"] = {make_class("main.Second")}
-    assert builder._resolve_parsed_annotation(annotation, "main") == {make_class("main.Second")}
+    assert builder._resolve_type_expression_text(
+        annotation_text, "main", env=builder.module_bindings["main"]
+    ) == {make_class("main.Second")}
     assert parses == 1
 
 
@@ -117,7 +124,7 @@ def test_equivalent_method_targets_bind_all_receivers_once(class_method, monkeyp
         builder.scopes["main.caller"],
         GLOBAL_CONTEXT,
         targets,
-        ast.parse("callee()").body[0].value,
+        CallSpec(lineno=1, col_offset=0, callee_name="callee"),
         {},
         set(),
         set(),
@@ -356,3 +363,17 @@ def test_post_import_annotated_export_propagates_and_primitive_hints_skip_bridge
     )
     plain_builder.build()
     assert plain_builder._typeinfo_bridge is None
+
+
+def test_constraint_based_subpackage_is_ast_free():
+    from pathlib import Path
+    import pyflow.analysis.callgraph.constraint_based as pkg
+
+    pkg_dir = Path(pkg.__file__).parent
+    for py_path in sorted(pkg_dir.glob("*.py")):
+        tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                assert all(alias.name != "ast" for alias in node.names), py_path
+            elif isinstance(node, ast.ImportFrom):
+                assert node.module != "ast", py_path

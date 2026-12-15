@@ -5,22 +5,16 @@ from pyflow.analysis.alias.kcfa.analysis.dataflow.liveness import (
 from pyflow.analysis.alias.kcfa.analysis.dataflow.solver import (
     WorklistSolver,
 )
-from pyflow.analysis.alias.kcfa.graph.cfg import (
-    BaseBlock,
-    ControlFlowGraph,
-    NormalEdge,
+from pyflow.ir.canonical import (
+    BasicBlock,
+    Exit,
+    IRScopeGraph,
+    Jump,
+    Reg,
+    ScopeLexicalInfo,
+    StorageKind,
+    TruthCheck,
 )
-
-
-class LoadStatement:
-    def __init__(self, name):
-        self.name = name
-
-    def get_stores(self):
-        return set()
-
-    def get_nostores(self):
-        return {self.name}
 
 
 class CountingLiveness(LivenessAnalysis):
@@ -34,22 +28,31 @@ class CountingLiveness(LivenessAnalysis):
 
 
 def test_backward_solver_uses_cfg_postorder_for_linear_graph():
-    entry = BaseBlock(0)
-    cfg = ControlFlowGraph(entry)
-    cfg.add_blk(entry)
-    previous = entry
     block_count = 100
+    blocks = [BasicBlock(block_id=0, instrs=(), terminator=Jump(target=1), label="entry")]
     for index in range(1, block_count + 1):
-        block = BaseBlock(index, [LoadStatement(f"value_{index}")])
-        cfg.add_blk(block)
-        cfg.add_edge(NormalEdge(previous, block))
-        previous = block
-    cfg.add_exit(previous)
-    cfg.add_super_exit_blk(BaseBlock(block_count + 1))
+        term = Exit() if index == block_count else Jump(target=index + 1)
+        blocks.append(
+            BasicBlock(
+                block_id=index,
+                instrs=(
+                    TruthCheck(
+                        value=Reg(name=f"value_{index}", storage=StorageKind.LOCAL_SSA, version=0)
+                    ),
+                ),
+                terminator=term,
+                label=f"b{index}",
+            )
+        )
+    graph = IRScopeGraph(
+        lexical=ScopeLexicalInfo(qualname="mod.fn", name="fn", kind="function"),
+        blocks=tuple(blocks),
+        entry_block=0,
+    )
 
     analysis = CountingLiveness(
-        None,
-        cfg,
+        graph,
+        graph,
         AnalysisConfig(
             name="liveness",
             id="LivenessAnalysis",

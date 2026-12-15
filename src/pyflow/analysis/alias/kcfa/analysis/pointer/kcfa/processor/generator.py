@@ -35,7 +35,6 @@ from ..unknown_tracker import UnknownKind
 from ..stable_key import stable_token
 from pyflow.analysis.alias.kcfa.graph.call_graph import CallEdge, CallKind
 from pyflow.ir.canonical import IRScopeGraph
-from pyflow.analysis.alias.kcfa.ir.ir_statements import IRFunc
 
 if TYPE_CHECKING:
     from ..solver import PointerSolver
@@ -57,8 +56,8 @@ class GeneratorProcessor(Processor):
     """
 
     # Cache for generator function detection
-    _generator_funcs: Set[IRFunc] = set()
-    _checked_funcs: Set[IRFunc] = set()
+    _generator_funcs: Set[IRScopeGraph] = set()
+    _checked_funcs: Set[IRScopeGraph] = set()
 
     def __init__(self, call_service=None) -> None:
         self._generator_funcs = set()
@@ -92,13 +91,13 @@ class GeneratorProcessor(Processor):
             return False
 
         call = constraint
-        func_ir: Optional[IRFunc] = None
+        func_ir: Optional[IRScopeGraph] = None
         func_obj: Optional[FunctionObject] = None
 
         # Extract function IR from different callable types
         if isinstance(callee_obj, (FunctionObject, MethodObject)):
             func_obj = callee_obj
-            if isinstance(callee_obj.alloc_site.stmt, (IRFunc, IRScopeGraph)):
+            if isinstance(callee_obj.alloc_site.stmt, IRScopeGraph):
                 func_ir = callee_obj.alloc_site.stmt
 
         if func_ir is None:
@@ -126,7 +125,7 @@ class GeneratorProcessor(Processor):
         context: "AbstractContext",
         call: "CallConstraint",
         func_obj: "FunctionObject",
-        func_ir: "IRFunc",
+        func_ir: "IRScopeGraph",
         *,
         is_coroutine: bool,
     ) -> bool:
@@ -267,7 +266,7 @@ class GeneratorProcessor(Processor):
         self,
         solver: "PointerSolver",
         func_obj: "FunctionObject",
-        func_ir: "IRFunc",
+        func_ir: "IRScopeGraph",
         callee_scope: "Scope",
         call_context: "AbstractContext",
     ) -> None:

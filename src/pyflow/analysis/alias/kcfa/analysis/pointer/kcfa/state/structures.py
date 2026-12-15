@@ -8,7 +8,6 @@ from dataclasses import dataclass
 from typing import Any, Callable, Deque, Dict, FrozenSet, Optional, Tuple, TYPE_CHECKING
 
 from pyflow.analysis.alias.kcfa.graph.call_graph import AbstractCallGraph, CallEdge
-from pyflow.analysis.alias.kcfa.ir.ir_statements import IRStatement
 from pyflow.analysis.alias.kcfa.utils.common import Box
 
 from ..context import CallSite, Ctx, Scope
@@ -378,11 +377,11 @@ class PointerCallGraph(AbstractCallGraph[Ctx[CallSite], Scope]):
         super().__init__()
         self.plain_edges = set()
 
-    def add_edge(self, edge: CallEdge[Ctx[IRStatement], Scope]):
+    def add_edge(self, edge: CallEdge[Ctx[CallSite], Scope]):
         super().add_edge(edge)
         self.plain_edges.add((edge.callsite.content, edge.callee.stmt))
 
-    def has_edge(self, edge: CallEdge[Ctx[IRStatement], Scope]):
+    def has_edge(self, edge: CallEdge[Ctx[CallSite], Scope]):
         return (edge.callsite.content, edge.callee.stmt) in self.plain_edges
 
     def num_plain_edges(self):

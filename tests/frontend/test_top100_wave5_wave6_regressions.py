@@ -17,9 +17,9 @@ from pyflow.analysis.typeinfo.query.service import TypeInfoService
 from pyflow.analysis.typeinfo.resolution.annotations import BuiltinTypeLookup
 from pyflow.application.context import CompilerContext
 from pyflow.application.program import Program
-from pyflow.checker.ast_dataflow.core.context import AnalysisSession
-from pyflow.checker.ast_dataflow.detectors.taint import ASTDataflowTaintDetector
-from pyflow.checker.ast_dataflow.solver.cfg import SolverOptions
+from pyflow.checker.legacy_dataflow.core.context import AnalysisSession
+from pyflow.checker.legacy_dataflow.detectors.taint import LegacyDataflowTaintDetector
+from pyflow.checker.legacy_dataflow.solver.cfg import SolverOptions
 from pyflow.checker.common.taint import (
     AccessSelector,
     AnalysisUncertainty,
@@ -355,8 +355,8 @@ def test_taint_state_fast_paths_and_batched_havoc_preserve_lattice():
     assert fact.provenance_node is fact.provenance_node
 
 
-def test_ast_dataflow_detector_interprocedural_summary_after_optimizations(tmp_path: Path):
-    """ASTDataflowTaintDetector preserves interprocedural taint flow across summary rounds."""
+def test_legacy_dataflow_detector_interprocedural_summary_after_optimizations(tmp_path: Path):
+    """LegacyDataflowTaintDetector preserves interprocedural taint flow across summary rounds."""
     src = (
         "import os\n"
         "\n"
@@ -379,7 +379,7 @@ def test_ast_dataflow_detector_interprocedural_summary_after_optimizations(tmp_p
         all_source_code=src_map,
         analysis_facts=None,
     )
-    result = ASTDataflowTaintDetector(
+    result = LegacyDataflowTaintDetector(
         solver_options=SolverOptions(max_steps=2000),
         max_summary_rounds=8,
     ).analyze(session)

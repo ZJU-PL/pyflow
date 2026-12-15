@@ -4,7 +4,6 @@ from abc import ABC, abstractmethod
 from collections import deque
 
 from .analysis import DataflowAnalysis
-from pyflow.analysis.alias.kcfa.graph.cfg import BaseBlock
 from pyflow.ir.canonical import BasicBlock, Exit, IRScopeGraph, Raise, Return
 
 Fact = TypeVar("Fact")
@@ -72,7 +71,7 @@ class Solver(Generic[Fact], ABC):
     @classmethod
     def init(
         cls, analysis: DataflowAnalysis[Fact]
-    ) -> Tuple[Dict[BaseBlock, Fact], Dict[BaseBlock, Fact]]:
+    ) -> Tuple[Dict[BasicBlock, Fact], Dict[BasicBlock, Fact]]:
         if analysis.is_forward:
             in_facts, out_facts = cls.init_forward(analysis)
         else:
@@ -82,7 +81,7 @@ class Solver(Generic[Fact], ABC):
     @classmethod
     def init_forward(
         cls, analysis: DataflowAnalysis[Fact]
-    ) -> Tuple[Dict[BaseBlock, Fact], Dict[BaseBlock, Fact]]:
+    ) -> Tuple[Dict[BasicBlock, Fact], Dict[BasicBlock, Fact]]:
         in_facts, out_facts = {}, {}
         cfg = _unwrap_cfg(analysis.get_cfg())
         for node in cfg.blks:
@@ -97,7 +96,7 @@ class Solver(Generic[Fact], ABC):
     @classmethod
     def init_backward(
         cls, analysis: DataflowAnalysis[Fact]
-    ) -> Tuple[Dict[BaseBlock, Fact], Dict[BaseBlock, Fact]]:
+    ) -> Tuple[Dict[BasicBlock, Fact], Dict[BasicBlock, Fact]]:
         in_facts, out_facts = {}, {}
         cfg = _unwrap_cfg(analysis.get_cfg())
         for node in cfg.blks:
@@ -123,8 +122,8 @@ class Solver(Generic[Fact], ABC):
     def solve_forward(
         cls,
         analysis: DataflowAnalysis[Fact],
-        in_facts: Dict[BaseBlock, Fact],
-        out_facts: Dict[BaseBlock, Fact],
+        in_facts: Dict[BasicBlock, Fact],
+        out_facts: Dict[BasicBlock, Fact],
     ):
         pass
 
@@ -133,15 +132,15 @@ class Solver(Generic[Fact], ABC):
     def solve_backward(
         cls,
         analysis: DataflowAnalysis[Fact],
-        in_facts: Dict[BaseBlock, Fact],
-        out_facts: Dict[BaseBlock, Fact],
+        in_facts: Dict[BasicBlock, Fact],
+        out_facts: Dict[BasicBlock, Fact],
     ):
         pass
 
 
 class WorklistSolver(Generic[Fact], Solver[Fact]):
     @classmethod
-    def _cfg_postorder(cls, cfg) -> list[BaseBlock]:
+    def _cfg_postorder(cls, cfg) -> list[BasicBlock]:
         """Return a successor DFS postorder covering every CFG block."""
         postorder = []
         visited = set()
@@ -172,7 +171,7 @@ class WorklistSolver(Generic[Fact], Solver[Fact]):
     @classmethod
     def init_forward(
         cls, analysis: DataflowAnalysis[Fact]
-    ) -> Tuple[Dict[BaseBlock, Fact], Dict[BaseBlock, Fact]]:
+    ) -> Tuple[Dict[BasicBlock, Fact], Dict[BasicBlock, Fact]]:
         in_facts, out_facts = {}, {}
         cfg = _unwrap_cfg(analysis.get_cfg())
         entry_blk = cfg.entry_blk
@@ -206,8 +205,8 @@ class WorklistSolver(Generic[Fact], Solver[Fact]):
     def solve_forward(
         cls,
         analysis: DataflowAnalysis[Fact],
-        in_facts: Dict[BaseBlock, Fact],
-        out_facts: Dict[BaseBlock, Fact],
+        in_facts: Dict[BasicBlock, Fact],
+        out_facts: Dict[BasicBlock, Fact],
     ):
         cfg = _unwrap_cfg(analysis.get_cfg())
         postorder = cls._cfg_postorder(cfg)
@@ -252,7 +251,7 @@ class WorklistSolver(Generic[Fact], Solver[Fact]):
     @classmethod
     def init_backward(
         cls, analysis: DataflowAnalysis[Fact]
-    ) -> Tuple[Dict[BaseBlock, Fact], Dict[BaseBlock, Fact]]:
+    ) -> Tuple[Dict[BasicBlock, Fact], Dict[BasicBlock, Fact]]:
         in_facts, out_facts = {}, {}
         cfg = _unwrap_cfg(analysis.get_cfg())
         super_exit_blk = cfg.super_exit_blk
@@ -282,8 +281,8 @@ class WorklistSolver(Generic[Fact], Solver[Fact]):
     def solve_backward(
         cls,
         analysis: DataflowAnalysis[Fact],
-        in_facts: Dict[BaseBlock, Fact],
-        out_facts: Dict[BaseBlock, Fact],
+        in_facts: Dict[BasicBlock, Fact],
+        out_facts: Dict[BasicBlock, Fact],
     ):
         cfg = _unwrap_cfg(analysis.get_cfg())
         postorder = cls._cfg_postorder(cfg)

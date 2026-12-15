@@ -40,12 +40,12 @@ def infer_document(path, module, text):
 @lru_cache(maxsize=64)
 def security_diagnostics(path, module, text):
     from pyflow.application.program import Program
-    from pyflow.checker.ast_dataflow.core.context import AnalysisSession
-    from pyflow.checker.ast_dataflow.detectors.taint import ASTDataflowTaintDetector
-    from pyflow.checker.ast_dataflow.solver.cfg import SolverOptions
+    from pyflow.checker.legacy_dataflow.detectors.taint import LegacyDataflowTaintDetector
+    from pyflow.checker.legacy_dataflow.frontend.canonical import collect_canonical_sources
+    from pyflow.checker.legacy_dataflow.solver.cfg import SolverOptions
 
     files = {path: text}
-    sources, filenames, imports = AnalysisSession._collect_sources_and_imports(Program(), files)
+    sources, filenames, imports, ir_graphs, declared_entries = collect_canonical_sources(files)
     session = SimpleNamespace(
         program=Program(),
         sources_by_name=sources,
@@ -53,8 +53,10 @@ def security_diagnostics(path, module, text):
         file_imports=imports,
         all_source_code=files,
         analysis_facts=None,
+        ir_graphs_by_name=ir_graphs,
+        declared_entries=declared_entries,
     )
-    detector = ASTDataflowTaintDetector(
+    detector = LegacyDataflowTaintDetector(
         unknown_call_policy="preserve",
         entry_parameter_kinds=(),
         solver_options=SolverOptions(max_steps=5000),

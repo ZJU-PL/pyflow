@@ -2,13 +2,12 @@
 
 from contextvars import ContextVar
 from typing import Any, List, Dict, Optional, Tuple, TYPE_CHECKING
-from pyflow.analysis.alias.kcfa.ir import IRModule, IRScope, IRImport
+from pyflow.analysis.alias.kcfa.ir import IRModule, IRScope
 
 if TYPE_CHECKING:
     from .namespace import Namespace, NamespaceManager
     from .scope_manager import ScopeManager
     from .config import Config
-    from .class_hierarchy import ClassHierarchy
     from .import_manager import ImportManager
 
 
@@ -22,13 +21,12 @@ class World:
 
     namespace_manager: "NamespaceManager"
     entry_module: IRModule
-    class_hierarchy: "ClassHierarchy"
     import_manager: "ImportManager"
     module2ns: Dict[IRModule, "Namespace"]
     module_depths: Dict[IRModule, int]
     pipeline: Any
-    truncated_imports: List[Tuple[IRModule, IRImport, int]]
-    unresolved_imports: List[Tuple[IRModule, IRImport]]
+    truncated_imports: List[Tuple[IRModule, Any, int]]
+    unresolved_imports: List[Tuple[IRModule, Any]]
 
     _current: ContextVar[Optional["World"]] = ContextVar("pyflow_kcfa_world", default=None)
 
@@ -52,15 +50,13 @@ class World:
         cls._current.set(world)
 
     def setup(self):
-        """Create fresh scope, namespace, hierarchy, and import managers."""
+        """Create fresh scope, namespace, and import managers."""
         from .scope_manager import ScopeManager
-        from .class_hierarchy import ClassHierarchy
         from .import_manager import ImportManager
         from .namespace import NamespaceManager
 
         self.scope_manager = ScopeManager()
         self.namespace_manager = NamespaceManager()
-        self.class_hierarchy = ClassHierarchy()
         self.import_manager = ImportManager()
 
         self.module2ns = {}

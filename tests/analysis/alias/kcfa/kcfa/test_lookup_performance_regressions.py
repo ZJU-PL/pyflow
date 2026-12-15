@@ -36,7 +36,37 @@ from pyflow.analysis.alias.kcfa.graph.call_graph import (
     CallEdge,
     CallKind,
 )
-from pyflow.analysis.alias.kcfa.ir.ir_statements import IRAssign, IRClass, IRFunc
+from pyflow.ir.canonical import (
+    AllocDict,
+    AssignConst,
+    BasicBlock,
+    ClassMetadata,
+    ConstOperand,
+    Exit,
+    FuncMetadata,
+    IRScopeGraph,
+    Reg,
+    ScopeLexicalInfo,
+    SourceSpan,
+)
+
+
+def _canon_class(qualname: str) -> IRScopeGraph:
+    return IRScopeGraph(
+        lexical=ScopeLexicalInfo(qualname=qualname, name=qualname.rsplit(".", 1)[-1], kind="class"),
+        blocks=(BasicBlock(block_id=0, instrs=(), terminator=Exit()),),
+        class_meta=ClassMetadata(),
+    )
+
+
+def _canon_func(qualname: str) -> IRScopeGraph:
+    return IRScopeGraph(
+        lexical=ScopeLexicalInfo(
+            qualname=qualname, name=qualname.rsplit(".", 1)[-1], kind="function"
+        ),
+        blocks=(BasicBlock(block_id=0, instrs=(), terminator=Exit()),),
+        func_meta=FuncMetadata(),
+    )
 
 
 @pytest.fixture
@@ -44,7 +74,7 @@ def lookup(module_scope, simple_context, alloc_site_factory):
     state = PointerAnalysisState()
     solver = PointerSolver(state, Config(), Processor())
     resolver = AttributeResolver()
-    cls_ir = IRClass("Box", ast.parse("class Box: pass").body[0])
+    cls_ir = _canon_class("Box")
     cls = ClassObject(simple_context, AllocSite(cls_ir, AllocKind.CLASS), module_scope, cls_ir)
     obj = InstanceObject(simple_context, alloc_site_factory(), cls)
     return solver, resolver, obj
@@ -88,7 +118,7 @@ def test_internal_instance_lookup_preserves_plain_function_identity(
     lookup, module_scope, simple_context
 ):
     solver, resolver, obj = lookup
-    fn_ir = IRFunc("callback", ast.parse("def callback(value): return value").body[0])
+    fn_ir = _canon_func("callback")
     function = FunctionObject(
         simple_context, AllocSite(fn_ir, AllocKind.FUNCTION), module_scope, fn_ir
     )
@@ -212,7 +242,7 @@ def test_immutable_object_hash_does_not_revisit_its_context(alloc_site_factory):
 def test_cached_method_hash_preserves_receiver_identity(lookup, module_scope, simple_context):
     _solver, _resolver, instance = lookup
     other = replace(instance, alloc_site=AllocSite("other", AllocKind.INSTANCE))
-    ir = IRFunc("read", ast.parse("def read(self): return self").body[0])
+    ir = _canon_func("read")
     method = MethodObject(
         simple_context,
         AllocSite(ir, AllocKind.METHOD),
@@ -378,9 +408,9 @@ def test_analysis_arena_summarize_caches_and_preserves_masks(module_scope, alloc
     )
 
     arena = AnalysisArena()
-    site_fn = AllocSite(IRFunc("f", ast.parse("def f(): pass").body[0]), AllocKind.FUNCTION)
-    site_m = AllocSite(IRFunc("m", ast.parse("def m(self): pass").body[0]), AllocKind.METHOD)
-    cls_ir = IRClass("C", ast.parse("class C:\n    pass").body[0])
+    site_fn = AllocSite(_canon_func("f"), AllocKind.FUNCTION)
+    site_m = AllocSite(_canon_func("m"), AllocKind.METHOD)
+    cls_ir = _canon_class("C")
     ctx = CallStringContext(call_sites=(CallSite(site_fn.stmt, scope_name="mod"),), k=1)
     cls_obj = ClassObject(ctx, AllocSite(cls_ir, AllocKind.CLASS), module_scope, cls_ir)
     fn_obj = FunctionObject(ctx, site_fn, module_scope, site_fn.stmt)
@@ -410,7 +440,11 @@ def test_mapping_key_hints_avoids_scanning_all_constraint_definitions(
     state = PointerAnalysisState()
     solver = PointerSolver(state, Config(), Processor())
 
-    key_stmt = IRAssign(ast.parse("key_name = 'alpha'").body[0])
+    key_stmt = AssignConst(
+        target=Reg("key_name"),
+        value=ConstOperand("alpha"),
+        span=SourceSpan(filename="test.py", lineno=1),
+    )
     key_var = Variable("key_name")
     solver.add_constraint(
         module_scope,
@@ -419,7 +453,11 @@ def test_mapping_key_hints_avoids_scanning_all_constraint_definitions(
     )
 
     for idx in range(200):
-        unrelated_stmt = IRAssign(ast.parse(f"x_{idx} = 'v_{idx}'").body[0])
+        unrelated_stmt = AssignConst(
+            target=Reg(f"x_{idx}"),
+            value=ConstOperand(f"v_{idx}"),
+            span=SourceSpan(filename="test.py", lineno=idx + 2),
+        )
         solver.add_constraint(
             module_scope,
             simple_context,
@@ -429,7 +467,11 @@ def test_mapping_key_hints_avoids_scanning_all_constraint_definitions(
             ),
         )
 
-    dict_stmt = IRAssign(ast.parse("payload = {key_name: 1}").body[0])
+    dict_stmt = AllocDict(
+        target=Reg("payload"),
+        entries=((Reg("key_name"), ConstOperand(1)),),
+        span=SourceSpan(filename="test.py", lineno=205),
+    )
     dict_obj = ObjectFactory.create_dict(simple_context, dict_stmt)
     source_cvar = state.get_variable(module_scope, simple_context, Variable("payload"))
     state.set_points_to(source_cvar, PointsToSet.singleton(dict_obj, arena=state.arena))
@@ -440,19 +482,3 @@ def test_mapping_key_hints_avoids_scanning_all_constraint_definitions(
     monkeypatch.setattr(PointerAnalysisState, "constraint_definitions", property(fail_on_full_scan))
 
     assert mapping_key_hints(state, source_cvar) == (frozenset({"alpha"}),)
-
-
-def test_irclass_get_definitely_declared_names_caches_ast_walk(monkeypatch):
-    cls_ir = IRClass(
-        "CachedBox", ast.parse("class CachedBox:\n    a = 1\n    def m(self): pass\n").body[0]
-    )
-    assert cls_ir.get_definitely_declared_names() == {"a", "m"}
-
-    def fail_walk(_node):
-        raise AssertionError("get_definitely_declared_names should be cached")
-
-    monkeypatch.setattr(ast, "walk", fail_walk)
-    # Also ensure mutating the returned set does not corrupt the cache.
-    returned = cls_ir.get_definitely_declared_names()
-    returned.add("mutated")
-    assert cls_ir.get_definitely_declared_names() == {"a", "m"}

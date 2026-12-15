@@ -6,7 +6,8 @@ import tokenize
 from typing import Set, List, Dict, Tuple, Any, Optional, FrozenSet
 
 from .namespace import Namespace
-from pyflow.analysis.alias.kcfa.ir import IRScope, IRFunc, IRClass, IRModule, IRImport
+from pyflow.analysis.alias.kcfa.ir import IRModule, IRScope
+from pyflow.ir.canonical import ImportModule
 
 
 class ModuleGraph:
@@ -14,7 +15,7 @@ class ModuleGraph:
 
     preds: Dict[IRModule, List[IRModule]]
     succs: Dict[IRModule, List[IRModule]]
-    succ_module_index: Dict[Tuple[IRModule, IRImport], IRModule]
+    succ_module_index: Dict[Tuple[IRModule, ImportModule], IRModule]
     succ_module_by_spec: Dict[Tuple[IRModule, Optional[str], str, int], IRModule]
     nodes = Set[IRModule]
 
@@ -132,28 +133,6 @@ class ScopeManager:
             scope.qualname,
             analysis_name,
         ) in self.scope_ir
-
-    def add_func(self, scope: IRScope, func: IRFunc):
-        """Register ``func`` as a lexical child of ``scope``."""
-        self.names2scope[func.get_qualname()] = func
-        self.scopes.add(func)
-        self.father[func] = scope
-        self.subscope_idx[(scope, func.name)] = func
-        if scope in self.subscopes:
-            self.subscopes[scope].append(func)
-        else:
-            self.subscopes[scope] = [func]
-
-    def add_class(self, scope: IRScope, cls: IRClass):
-        """Register ``cls`` as a lexical child of ``scope``."""
-        self.names2scope[cls.get_qualname()] = cls
-        self.scopes.add(cls)
-        self.father[cls] = scope
-        self.subscope_idx[(scope, cls.name)] = cls
-        if scope in self.subscopes:
-            self.subscopes[scope].append(cls)
-        else:
-            self.subscopes[scope] = [cls]
 
     def add_module(self, ns: Namespace, filename: str) -> Optional[IRModule]:
         """Parse and register a source module, returning ``None`` if absent."""

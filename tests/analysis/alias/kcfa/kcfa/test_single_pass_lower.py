@@ -8,11 +8,6 @@ from pathlib import Path
 import textwrap
 
 from pyflow.analysis.alias.kcfa.analysis import AnalysisConfig
-from pyflow.analysis.alias.kcfa.analysis.ai import (
-    AbstractInterpretationSolver,
-    ContextType,
-    FlowSensitivity,
-)
 from pyflow.analysis.alias.kcfa.analysis.dataflow import (
     LivenessAnalysis,
     ReachingDefinitionAnalysis,
@@ -304,7 +299,7 @@ def test_flow_insensitive_canonical_lower_and_comprehension_closure() -> None:
     )
 
 
-def test_ai_and_dataflow_operate_directly_on_canonical_scope_graph() -> None:
+def test_dataflow_operates_directly_on_canonical_scope_graph() -> None:
     source = """
     class Box:
         pass
@@ -321,15 +316,6 @@ def test_ai_and_dataflow_operate_directly_on_canonical_scope_graph() -> None:
     use = out
     """
     graph = _lower(source)
-
-    # AI Solver directly interprets IRScopeGraph.
-    solver = AbstractInterpretationSolver(
-        context_type=ContextType.CALL_SITE,
-        flow_sensitivity=FlowSensitivity.SENSITIVE,
-    )
-    state = solver.analyze_scope_graph(graph)
-    out_val = state.get_variable("out")
-    assert out_val is not None and out_val.objects
 
     # Dataflow Liveness and ReachingDefinitions directly analyze IRScopeGraph.
     live_cfg = AnalysisConfig(

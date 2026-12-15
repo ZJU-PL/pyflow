@@ -1600,8 +1600,11 @@ def evaluate_dynamic_recall(
         static_by_file_line[(caller_file, line)].add(callee_q)
         static_by_caller_qual[caller_q].add(callee_q)
 
-        # Class call edges target ClassObject IRClass or __init__ / __new__
-        if isinstance(callee_stmt, type) or getattr(type(callee_stmt), "__name__", "") == "IRClass":
+        # Class call edges target ClassObject (IRScopeGraph with kind == "class") or __init__ / __new__
+        if (
+            isinstance(callee_stmt, type)
+            or getattr(getattr(callee_stmt, "lexical", None), "kind", None) == "class"
+        ):
             static_by_file_line[(caller_file, line)].add(f"{callee_q}.__init__")
             static_by_caller_qual[caller_q].add(f"{callee_q}.__init__")
         if callee_q.endswith(".__init__"):

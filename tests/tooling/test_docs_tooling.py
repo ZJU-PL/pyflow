@@ -48,7 +48,7 @@ def test_cli_reference_matches_current_commands() -> None:
         "--dump-ddg [FUNCTION]",
         "--algorithm`, `-a`: `simple`, `constraint`, or `pycg`",
         "--engine ast-scanner",
-        "``--engine ast-dataflow``",
+        "``--engine legacy-dataflow``",
         "``--engine ifds``",
         "``--engine cpg``",
         "--entry PATH",

@@ -22,7 +22,8 @@ from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa import (
     VariableKind,
 )
 from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.object import ModuleObject
-from pyflow.analysis.alias.kcfa.ir.ir_statements import IRAssign, IRModule, IRAstStmt
+from pyflow.analysis.alias.kcfa.ir import IRModule
+from pyflow.ir.canonical import Call, Reg, SourceSpan
 
 
 @pytest.fixture
@@ -43,10 +44,15 @@ def ir_stmt_factory():
         counter["count"] += 1
         if source is None:
             source = f"x_{counter['count']} = object()"
-        node = ast.parse(source).body[0]
-        node.lineno = counter["count"]
-        node.col_offset = 0
-        return IRAstStmt(node)
+        return Call(
+            callee=Reg(name=f"fn_{counter['count']}"),
+            span=SourceSpan(
+                filename="test.py",
+                lineno=counter["count"],
+                col_offset=0,
+                label=source,
+            ),
+        )
 
     return _make_stmt
 

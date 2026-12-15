@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-import ast
+from dataclasses import replace
 from typing import Dict, Iterable, List, Mapping, Optional, Set, Tuple
 
 from .model import (
     AbstractValue,
     CLASS_KIND,
     COROUTINE_KIND,
+    CallSpec,
     ContextKey,
     GENERATOR_KIND,
     INSTANCE_KIND,
@@ -64,22 +65,31 @@ class _CallBindingMixin:
         caller_scope: ScopeInfo,
         caller_context: ContextKey,
         callback_values: Set[AbstractValue],
-        call_node: ast.Call,
+        call_spec: CallSpec,
         env: Dict[str, Set[AbstractValue]],
         callees: Set[str],
         input_changed_scope_contexts: Set[Tuple[str, ContextKey]],
     ) -> Set[AbstractValue]:
         if not callback_values:
             return set()
-        synthetic_call = ast.copy_location(
-            ast.Call(func=call_node.func, args=[], keywords=[]),
-            call_node,
+        synthetic_call = replace(
+            call_spec,
+            callee_name=None,
+            receiver_values=(),
+            receiver_root=None,
+            subscript_root=None,
+            attr_receiver_root=None,
+            first_arg_annotation_text=None,
+            arg_values=(),
+            star_arg_values=(),
+            kwarg_values=None,
+            dynamic_kwarg_values=None,
         )
         return self._invoke_targets(
             caller_scope=caller_scope,
             caller_context=caller_context,
             target_values=callback_values,
-            call_node=synthetic_call,
+            call_spec=synthetic_call,
             env=env,
             callees=callees,
             input_changed_scope_contexts=input_changed_scope_contexts,
@@ -154,7 +164,7 @@ class _CallBindingMixin:
         receiver_values: Set[AbstractValue],
         caller_scope: ScopeInfo,
         caller_context: ContextKey,
-        call_node: ast.Call,
+        call_spec: CallSpec,
         env: Dict[str, Set[AbstractValue]],
         callees: Set[str],
         input_changed_scope_contexts: Set[Tuple[str, ContextKey]],
@@ -172,7 +182,7 @@ class _CallBindingMixin:
         self._record_callsite_callee(
             caller_scope,
             caller_context,
-            call_node,
+            call_spec,
             callee_name,
         )
         if callee_name not in self.scopes:
@@ -180,7 +190,7 @@ class _CallBindingMixin:
             return out
         callee_context = self._normalize_context_for_scope(
             callee_name,
-            self._derive_callee_context(caller_scope.name, caller_context, call_node),
+            self._derive_callee_context(caller_scope.name, caller_context, call_spec),
         )
         changed = self._bind_call_arguments(
             callee_name,
@@ -243,7 +253,7 @@ class _CallBindingMixin:
         callee_name: str,
         caller_scope: ScopeInfo,
         caller_context: ContextKey,
-        call_node: ast.Call,
+        call_spec: CallSpec,
         env: Dict[str, Set[AbstractValue]],
         callees: Set[str],
         input_changed_scope_contexts: Set[Tuple[str, ContextKey]],
@@ -262,10 +272,10 @@ class _CallBindingMixin:
         self._record_callsite_callee(
             caller_scope,
             caller_context,
-            call_node,
+            call_spec,
             callee_name,
         )
-        raw_context = self._derive_callee_context(caller_scope.name, caller_context, call_node)
+        raw_context = self._derive_callee_context(caller_scope.name, caller_context, call_spec)
         callee_context = self._normalize_context_for_scope(
             callee_name, closure_context or raw_context
         )
@@ -309,12 +319,12 @@ class _CallBindingMixin:
     def _filter_values_by_annotation(
         self,
         module_name: str,
-        annotation: Optional[ast.AST],
+        annotation: Optional[str],
         values: Set[AbstractValue],
     ) -> Set[AbstractValue]:
-        if not self.options.use_type_hints or annotation is None or not values:
+        if not self.options.use_type_hints or not annotation or not values:
             return values
-        type_values = self._resolve_type_expression_values(annotation, module_name)
+        type_values = self._resolve_type_expression_text(annotation, module_name)
         if not type_values:
             return values
         return {value for value in values if self._matches_type_values(value, type_values)}

@@ -69,7 +69,7 @@ def test_ifds_resolves_sql_cursor_from_local_factory_wrapper(tmp_path, capsys, f
 def test_duplicate_definitions_keep_file_identity(tmp_path, capsys, definition, second):
     (tmp_path / "a.py").write_text("import os\n" + definition.replace("BODY", "os.system(input())"))
     (tmp_path / "b.py").write_text("import os\n" + definition.replace("BODY", second))
-    code, report = scan(tmp_path, capsys, "ast-dataflow")
+    code, report = scan(tmp_path, capsys, "legacy-dataflow")
     assert code == 0
     assert report["status"] == "complete"
     actual = {(f["location"]["filename"].split("/")[-1], f["cwe"]) for f in report["findings"]}
@@ -94,7 +94,7 @@ def test_colliding_summaries_resolve_local_and_imported_calls(
     (tmp_path / "main.py").write_text(
         imports + f"def run():\n    eval({tainted})\n    eval({safe})\n"
     )
-    code, report = scan(tmp_path, capsys, "ast-dataflow")
+    code, report = scan(tmp_path, capsys, "legacy-dataflow")
     assert code == 0
     assert {
         (f["location"]["filename"].split("/")[-1], f["location"]["line"])
@@ -108,7 +108,7 @@ def test_colliding_summaries_resolve_local_and_imported_calls(
 def test_ast_scans_module_execution(tmp_path, capsys, body):
     path = tmp_path / "main.py"
     path.write_text("import os\n" + body + "\n")
-    code, report = scan(path, capsys, "ast-dataflow")
+    code, report = scan(path, capsys, "legacy-dataflow")
     assert code == 0
     assert {f["cwe"] for f in report["findings"]} == {"CWE-78"}
 
@@ -127,7 +127,7 @@ def test_ast_preserves_chained_receiver_taint(tmp_path, capsys, expression):
     path.write_text(
         f"import os\nfrom flask import request\ndef handler():\n    os.system({expression})\n    os.system(' x '.strip().upper())\n"
     )
-    code, report = scan(path, capsys, "ast-dataflow")
+    code, report = scan(path, capsys, "legacy-dataflow")
     assert code == 0
     assert {f["location"]["line"] for f in report["findings"]} == {4}
 
@@ -171,7 +171,7 @@ def test_ifds_overwrites_preserve_other_paths_and_aliases(tmp_path, capsys, body
     assert any(f["cwe"] == "CWE-78" for f in report["findings"])
 
 
-@pytest.mark.parametrize("engine", ["ast-dataflow", "ifds"])
+@pytest.mark.parametrize("engine", ["legacy-dataflow", "ifds"])
 @pytest.mark.parametrize("framework", ["flask", "quart"])
 @pytest.mark.parametrize(
     "sink,cwe",
@@ -187,7 +187,7 @@ def test_request_body_methods_are_sources(tmp_path, capsys, engine, framework, s
     assert any(f["cwe"] == cwe and f["location"]["line"] == 5 for f in report["findings"])
 
 
-@pytest.mark.parametrize("engine", ["ast-dataflow", "ifds"])
+@pytest.mark.parametrize("engine", ["legacy-dataflow", "ifds"])
 def test_library_parameter_policy_is_explicit(tmp_path, capsys, engine):
     path = tmp_path / "library.py"
     path.write_text("def helper(value):\n    eval(value)\nhelper('1+1')\n")
@@ -199,7 +199,7 @@ def test_library_parameter_policy_is_explicit(tmp_path, capsys, engine):
     assert report["findings"]
 
 
-@pytest.mark.parametrize("engine", ["ast-dataflow", "ifds"])
+@pytest.mark.parametrize("engine", ["legacy-dataflow", "ifds"])
 def test_declared_http_handler_parameter_is_a_boundary(tmp_path, capsys, engine):
     path = tmp_path / "app.py"
     path.write_text(
@@ -226,7 +226,7 @@ def test_ifds_import_aliases_and_unrelated_leaf_names(tmp_path, capsys):
     assert all(f["procedure"] == "handler" for f in report["findings"])
 
 
-@pytest.mark.parametrize("engine", ["ast-dataflow", "ifds"])
+@pytest.mark.parametrize("engine", ["legacy-dataflow", "ifds"])
 @pytest.mark.parametrize("encoding", ["utf-8-sig", "latin-1"])
 def test_source_encodings_produce_json(tmp_path, capsys, engine, encoding):
     path = tmp_path / "app.py"
@@ -242,7 +242,7 @@ def test_source_encodings_produce_json(tmp_path, capsys, engine, encoding):
     assert any(f["cwe"] == "CWE-78" for f in report["findings"])
 
 
-@pytest.mark.parametrize("engine", ["ast-dataflow", "ifds"])
+@pytest.mark.parametrize("engine", ["legacy-dataflow", "ifds"])
 @pytest.mark.parametrize("bad_source", [b"def bad(:\n", b"# coding: utf-8\n# \xff\n"])
 def test_bad_file_does_not_hide_good_directory_results(tmp_path, capsys, engine, bad_source):
     (tmp_path / "good.py").write_text("import os\ndef run(): os.system(input())\n")
@@ -258,13 +258,13 @@ def test_bad_file_does_not_hide_good_directory_results(tmp_path, capsys, engine,
 def test_ast_parse_failures_disclose_incompleteness(tmp_path, capsys, source):
     path = tmp_path / "bad.py"
     path.write_text(source)
-    code, report = scan(path, capsys, "ast-dataflow")
+    code, report = scan(path, capsys, "legacy-dataflow")
     assert code == 0
     assert report["status"] == "partial"
     assert any(d["affects_completeness"] for d in report["diagnostics"])
 
 
-@pytest.mark.parametrize("engine", ["ast-dataflow", "ifds"])
+@pytest.mark.parametrize("engine", ["legacy-dataflow", "ifds"])
 @pytest.mark.parametrize("module", ["requests", "httpx"])
 def test_http_url_arguments_are_ssrf_sinks(tmp_path, capsys, engine, module):
     path = tmp_path / "app.py"
@@ -279,10 +279,10 @@ def test_http_url_arguments_are_ssrf_sinks(tmp_path, capsys, engine, module):
 def test_ast_invalid_source_encoding_is_a_structured_partial_report(tmp_path, capsys):
     path = tmp_path / "bad.py"
     path.write_bytes(b"# coding: utf-8\n# \xff\n")
-    code, report = scan(path, capsys, "ast-dataflow")
+    code, report = scan(path, capsys, "legacy-dataflow")
     assert code == 0
     assert report["status"] == "partial"
-    assert any(d["code"] == "ast-source-read-error" for d in report["diagnostics"])
+    assert any(d["code"] == "legacy-dataflow-source-read-error" for d in report["diagnostics"])
 
 
 def test_ifds_assignment_alias_keeps_the_qualified_sink(tmp_path, capsys):
@@ -293,7 +293,7 @@ def test_ifds_assignment_alias_keeps_the_qualified_sink(tmp_path, capsys):
     assert {(f["location"]["line"], f["cwe"]) for f in report["findings"]} == {(4, "CWE-78")}
 
 
-@pytest.mark.parametrize("engine", ["ast-dataflow", "ifds"])
+@pytest.mark.parametrize("engine", ["legacy-dataflow", "ifds"])
 def test_unified_reports_use_consistent_absolute_paths(tmp_path, capsys, monkeypatch, engine):
     path = tmp_path / "app.py"
     path.write_text("def handler(): eval(input())\n")

@@ -2,12 +2,9 @@
 
 from __future__ import annotations
 
-import ast
 import logging
 from fnmatch import fnmatchcase
 from typing import Tuple, TYPE_CHECKING
-
-from pyflow.analysis.alias.kcfa.ir.ir_statements import IRCall
 
 from ..builtin_types import BUILTIN_EXCEPTION_NAMES
 from ..constraints import AllocConstraint, CallConstraint, LoadConstraint, StoreConstraint

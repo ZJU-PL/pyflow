@@ -30,7 +30,7 @@ if TYPE_CHECKING:
     from .heap_model import Field
     from pyflow.analysis.alias.kcfa.world.scope_manager import ScopeManager
     from .constraints import ConstraintManager
-    from pyflow.analysis.alias.kcfa.ir.ir_statements import IRModule, IRStatement
+    from pyflow.analysis.alias.kcfa.ir import IRModule
     from .variable import VariableFactory, VariableKind
     from pyflow.analysis.alias.kcfa.graph.call_graph import AbstractCallGraph, CallEdge
     from .context import CallSite, AbstractContext, Scope

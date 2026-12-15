@@ -14,7 +14,7 @@ from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.object import (
     ModuleObject,
 )
 from pyflow.ir.canonical import IRInstr, IRScopeGraph
-from pyflow.analysis.alias.kcfa.ir.ir_statements import IRScope, IRModule, IRStatement
+from pyflow.analysis.alias.kcfa.ir import IRModule, IRScope
 from pyflow.ir.canonical.source_span import SourceSpan
 from .stable_key import stable_token
 
@@ -47,13 +47,13 @@ class CallSite:
     _cached_hash: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        if not isinstance(self.statement, (IRStatement, IRInstr, IRScopeGraph, SourceSpan, str)):
+        if not isinstance(self.statement, (IRModule, IRInstr, IRScopeGraph, SourceSpan, str)):
             raise ValueError(
-                "CallSite.statement must be IRStatement, IRInstr, IRScopeGraph, SourceSpan, or str, "
+                "CallSite.statement must be IRModule, IRInstr, IRScopeGraph, SourceSpan, or str, "
                 f"got {type(self.statement)}"
             )
         if self.span is None and isinstance(
-            self.statement, (IRStatement, IRInstr, IRScopeGraph, SourceSpan)
+            self.statement, (IRModule, IRInstr, IRScopeGraph, SourceSpan)
         ):
             object.__setattr__(self, "span", SourceSpan.from_node(self.statement))
         object.__setattr__(
@@ -559,8 +559,8 @@ class Scope:
     _cached_hash: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self):
-        if not isinstance(self.stmt, (IRScope, IRScopeGraph)):
-            raise ValueError(f"Scope must be an IRScope, {self.stmt} got")
+        if not isinstance(self.stmt, (IRModule, IRScopeGraph)):
+            raise ValueError(f"Scope must be an IRModule or IRScopeGraph, {self.stmt} got")
         is_module = isinstance(self.stmt, IRModule) or (
             isinstance(self.stmt, IRScopeGraph) and self.stmt.lexical.kind == "module"
         )
@@ -631,26 +631,9 @@ class Scope:
     def kind(
         self,
     ) -> Literal["function", "instance_method", "class_method", "static_method", "module", "class"]:
-        from pyflow.analysis.alias.kcfa.ir.ir_statements import (
-            IRFunc,
-            IRClass,
-            IRModule,
-        )
-
-        if isinstance(self.stmt, IRFunc):
-            if self.stmt.is_instance_method:
-                return "instance_method"
-            elif self.stmt.is_class_method:
-                return "class_method"
-            elif self.stmt.is_static_method:
-                return "static_method"
-            else:
-                return "function"
-        elif isinstance(self.stmt, IRClass):
-            return "class"
-        elif isinstance(self.stmt, IRModule):
+        if isinstance(self.stmt, IRModule):
             return "module"
-        elif isinstance(self.stmt, IRScopeGraph):
+        if isinstance(self.stmt, IRScopeGraph):
             kind = self.stmt.lexical.kind
             if kind == "function":
                 if self.stmt.is_instance_method:

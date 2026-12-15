@@ -9,13 +9,13 @@ call targets become resolvable.
 
 from __future__ import annotations
 
-import ast
 import builtins
 import json
 import os
 import time
 from collections import defaultdict
 from typing import (
+    Any,
     DefaultDict,
     Dict,
     Iterable,
@@ -38,6 +38,7 @@ from .model import (
     ClassInfo,
     CLASS_KIND,
     CallSiteEdgeIndex,
+    CallSpec,
     COROUTINE_KIND,
     ContextKey,
     ConstraintCallSite,
@@ -95,7 +96,7 @@ class ConstraintCallGraphBuilder(
     4. Materialize context-projected call edges.
 
     Sensitivity:
-    - Flow-insensitive within each scope-context state.
+    - Intra-scope canonical SSA/CFG flow sensitivity with monotone flow feedback.
     - Context-insensitive or call-site context-sensitive, depending on options.
     """
 
@@ -118,7 +119,7 @@ class ConstraintCallGraphBuilder(
             str(infer_regular_package_root(self.entry_path)) if self.entry_path else os.getcwd()
         )
         import_root = str(infer_regular_package_root(self.project_root))
-        self._source_trees: Dict[str, ast.Module | SyntaxError] = {}
+        self._source_trees: Dict[str, Any] = {}
         source_roots = self._discover_source_roots(import_root)
         self.project_context = ProjectContext(
             import_root,
@@ -162,6 +163,7 @@ class ConstraintCallGraphBuilder(
             lambda: defaultdict(set)
         )
         self.container_maybe_missing_keys: DefaultDict[str, Set[str]] = defaultdict(set)
+        self.container_lengths: Dict[str, Set[int]] = defaultdict(set)
         self.instance_maybe_missing_fields: DefaultDict[str, Set[str]] = defaultdict(set)
         self.class_maybe_missing_fields: DefaultDict[str, Set[str]] = defaultdict(set)
 
@@ -256,7 +258,7 @@ class ConstraintCallGraphBuilder(
         self._is_protocol_class_cache: Dict[str, bool] = {}
         self._annotation_aliases_cache: Dict[str, Tuple[int, int, int, Dict[str, str]]] = {}
         self._type_expr_cache: Dict[
-            Tuple[str, int], Tuple[Tuple[int, int, int], ast.AST, Set[AbstractValue]]
+            Tuple[str, str], Tuple[Tuple[int, int, int], Set[AbstractValue]]
         ] = {}
         self._bound_closure_contexts_by_scope: DefaultDict[str, Set[ContextKey]] = defaultdict(set)
         self._mro_epoch = 0
@@ -450,49 +452,26 @@ class ConstraintCallGraphBuilder(
         self._callsite_obj_cache.clear()
         self._callsite_ordinals_by_scope: Dict[str, Dict[int, int]] = {}
 
-    def _callsite_ordinal(self, caller_scope: ScopeInfo, call_node: ast.Call) -> int:
-        """Lazily assign and return the stable per-scope ordinal for *call_node*."""
+    def _callsite_ordinal(self, caller_scope: ScopeInfo, site_id: Optional[int]) -> int:
+        """Lazily assign and return the stable per-scope ordinal for *site_id*."""
+        if site_id is None:
+            return -1
         by_scope = getattr(self, "_callsite_ordinals_by_scope", None)
         if by_scope is None:
             by_scope = {}
             self._callsite_ordinals_by_scope = by_scope
         ordinals = by_scope.get(caller_scope.name)
         if ordinals is None:
-            ordinals = {}
-            ordinal = 0
-            iter_fields = ast.iter_fields
-            call_type = ast.Call
-            ast_type = ast.AST
-            leaf_types = (ast.Name, ast.Constant, ast.expr_context)
-            stack: List[Tuple[ast.AST, int]] = [(stmt, 0) for stmt in reversed(caller_scope.body)]
-            while stack:
-                node, phase = stack.pop()
-                if phase == 1:
-                    ordinals[id(node)] = ordinal
-                    ordinal += 1
-                    continue
-                if isinstance(node, call_type):
-                    stack.append((node, 1))
-                elif isinstance(node, leaf_types):
-                    continue
-                children: List[ast.AST] = []
-                for _field, value in iter_fields(node):
-                    if isinstance(value, ast_type):
-                        children.append(value)
-                    elif isinstance(value, list):
-                        for item in value:
-                            if isinstance(item, ast_type):
-                                children.append(item)
-                for child in reversed(children):
-                    stack.append((child, 0))
+            graph = self._materialize_ir_scope(caller_scope)
+            ordinals = self._ir_callsite_ordinals(graph)
             by_scope[caller_scope.name] = ordinals
-        return ordinals.get(id(call_node), -1)
+        return ordinals.get(site_id, -1)
 
     def _get_callsite_object(
         self,
         caller_scope: ScopeInfo,
         caller_context: ContextKey,
-        call_node: ast.Call,
+        call_spec: CallSpec,
     ) -> Tuple[ConstraintCallSite, ContextKey]:
         if (
             self._active_scope_context is not None
@@ -505,19 +484,20 @@ class ConstraintCallGraphBuilder(
                 caller_scope.name,
                 caller_context,
             )
-        cache_key = (caller_scope.name, normalized_context, id(call_node))
+        site_key = call_spec.site_id if call_spec.site_id is not None else id(call_spec)
+        cache_key = (caller_scope.name, normalized_context, site_key)
         site = self._callsite_obj_cache.get(cache_key)
         if site is None:
             site = ConstraintCallSite(
-                caller_scope=caller_scope.name,
+                caller_scope=self._public_symbol_name(caller_scope.name),
                 caller_context=normalized_context,
-                line=int(getattr(call_node, "lineno", -1) or -1),
-                column=int(getattr(call_node, "col_offset", -1) or -1),
-                ordinal=self._callsite_ordinal(caller_scope, call_node),
+                line=call_spec.lineno,
+                column=call_spec.col_offset,
+                ordinal=self._callsite_ordinal(caller_scope, call_spec.site_id),
                 source_path=self._scope_source_path(caller_scope),
                 is_module_scope=caller_scope.name in self.modules,
-                end_line=int(getattr(call_node, "end_lineno", -1) or -1),
-                end_column=int(getattr(call_node, "end_col_offset", -1) or -1),
+                end_line=call_spec.end_lineno,
+                end_column=call_spec.end_col_offset,
             )
             self._callsite_obj_cache[cache_key] = site
         return site, normalized_context
@@ -526,33 +506,34 @@ class ConstraintCallGraphBuilder(
         self,
         caller_scope: ScopeInfo,
         caller_context: ContextKey,
-        call_node: ast.Call,
+        call_spec: CallSpec,
         callee_name: str,
     ) -> None:
         """Record a direct callee for a source-level call site."""
         site, normalized_context = self._get_callsite_object(
-            caller_scope, caller_context, call_node
+            caller_scope, caller_context, call_spec
         )
+        public_callee = self._public_symbol_name(callee_name)
         bucket = self.callsite_callees[site]
-        if callee_name in bucket:
+        if public_callee in bucket:
             return
-        bucket.add(callee_name)
-        if callee_name.startswith("<dynamic>."):
+        bucket.add(public_callee)
+        if public_callee.startswith("<dynamic>."):
             self._dynamic_calls_by_scope[(caller_scope.name, normalized_context)].add(site)
 
     def _discard_callsite_callee(
         self,
         caller_scope: ScopeInfo,
         caller_context: ContextKey,
-        call_node: ast.Call,
+        call_spec: CallSpec,
         callee_name: str,
     ) -> None:
         """Remove a direct call-site edge when a specializer replaces it."""
-        site, _ = self._get_callsite_object(caller_scope, caller_context, call_node)
+        site, _ = self._get_callsite_object(caller_scope, caller_context, call_spec)
         callees = self.callsite_callees.get(site)
         if callees is None:
             return
-        callees.discard(callee_name)
+        callees.discard(self._public_symbol_name(callee_name))
         if not callees:
             self.callsite_callees.pop(site, None)
 
@@ -588,11 +569,11 @@ class ConstraintCallGraphBuilder(
         return context
 
     def _derive_callee_context(
-        self, caller_scope: str, caller_context: ContextKey, call_node: ast.Call
+        self, caller_scope: str, caller_context: ContextKey, call_spec: CallSpec
     ) -> ContextKey:
-        if getattr(call_node, "_decorator_call", False) or caller_context[0] == "<decorator>":
-            lineno = getattr(call_node, "lineno", -1)
-            col_offset = getattr(call_node, "col_offset", -1)
+        if call_spec.is_decorator_call or caller_context[0] == "<decorator>":
+            lineno = call_spec.lineno
+            col_offset = call_spec.col_offset
             token = f"{caller_scope}@{lineno}:{col_offset}"
             depth = max(2, self.options.context_depth)
             return ("<decorator>", *(*caller_context[1:], token)[-depth:])
@@ -601,9 +582,7 @@ class ConstraintCallGraphBuilder(
         if self.options.context_depth <= 0:
             return GLOBAL_CONTEXT
 
-        line = getattr(call_node, "lineno", -1)
-        col = getattr(call_node, "col_offset", -1)
-        token = f"{caller_scope}@{line}:{col}"
+        token = f"{caller_scope}@{call_spec.lineno}:{call_spec.col_offset}"
         combined = (*caller_context, token)
         return combined[-self.options.context_depth :]
 
@@ -759,16 +738,16 @@ class ConstraintCallGraphBuilder(
         kind: str,
         scope: ScopeInfo,
         scope_context: ContextKey,
-        node: ast.AST,
+        loc: Any,
     ) -> AbstractValue:
         """
-        Allocate or reuse a stable abstract container id for an AST site.
+        Allocate or reuse a stable abstract container id for a canonical IR/source site.
 
         Stability is important so repeated fixpoint iterations keep writing
         into the same abstract heap object instead of creating fresh objects.
         """
-        line = getattr(node, "lineno", -1)
-        col = getattr(node, "col_offset", -1)
+        line = getattr(loc, "lineno", -1)
+        col = getattr(loc, "col_offset", -1)
         normalized_context = self._normalize_context_for_scope(scope.name, scope_context)
         key = (scope.name, normalized_context, kind, line, col)
         existing = self._container_cache.get(key)
@@ -781,17 +760,15 @@ class ConstraintCallGraphBuilder(
         self._container_cache[key] = container
         return container
 
-    def _dynamic_summary_node(self, scope: ScopeInfo, call_node: ast.Call) -> str:
-        line = getattr(call_node, "lineno", -1)
-        col = getattr(call_node, "col_offset", -1)
-        return f"<dynamic>.{scope.name}@{line}:{col}"
+    def _dynamic_summary_node(self, scope: ScopeInfo, call_spec: CallSpec) -> str:
+        pub_scope = self._public_symbol_name(scope.name)
+        return f"<dynamic>.{pub_scope}@{call_spec.lineno}:{call_spec.col_offset}"
 
     def _dynamic_summary_node_with_reason(
-        self, scope: ScopeInfo, call_node: ast.Call, reason: str
+        self, scope: ScopeInfo, call_spec: CallSpec, reason: str
     ) -> str:
-        line = getattr(call_node, "lineno", -1)
-        col = getattr(call_node, "col_offset", -1)
-        return f"<dynamic>.{scope.name}@{line}:{col}[{reason}]"
+        pub_scope = self._public_symbol_name(scope.name)
+        return f"<dynamic>.{pub_scope}@{call_spec.lineno}:{call_spec.col_offset}[{reason}]"
 
     def _register_module_dependency(
         self,
@@ -999,12 +976,13 @@ class ConstraintCallGraphBuilder(
         for module_name in self.modules:
             graph.add_node(module_name, module_name)
         for class_name, class_info in self.classes.items():
-            graph.add_node(class_name, class_info.module)
+            graph.add_node(self._public_symbol_name(class_name), class_info.module)
         for function_name, function_info in self.functions.items():
-            graph.add_node(function_name, function_info.module)
+            graph.add_node(self._public_symbol_name(function_name), function_info.module)
         for (scope_name, _scope_context), callees in self.scope_callees.items():
+            public_scope = self._public_symbol_name(scope_name)
             for callee in callees:
-                graph.add_edge(scope_name, callee)
+                graph.add_edge(public_scope, self._public_symbol_name(callee))
         return graph
 
     def _try_load_fixture_graph(self) -> Optional[CallGraph]:

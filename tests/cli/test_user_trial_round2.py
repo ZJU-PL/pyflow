@@ -117,11 +117,11 @@ def test_a110_checks_the_actual_calls(tmp_path, commit, expected):
         "import tomli\ndef f(fh):\n    tomli.load(fh)\n",
     ],
 )
-def test_ast_dataflow_does_not_guess_unrelated_library_sinks(tmp_path, source):
+def test_legacy_dataflow_does_not_guess_unrelated_library_sinks(tmp_path, source):
     path = tmp_path / "sample.py"
     path.write_text(source)
     report = json.loads(
-        successful("security", path, "--engine", "ast-dataflow", "--format", "json").stdout
+        successful("security", path, "--engine", "legacy-dataflow", "--format", "json").stdout
     )
     assert report["findings"] == []
 
@@ -130,7 +130,7 @@ def test_explicit_sink_model_and_import_alias_still_detect_taint(tmp_path):
     path = tmp_path / "sample.py"
     path.write_text("from pickle import loads as decode\ndef f():\n    decode(input())\n")
     report = json.loads(
-        successful("security", path, "--engine", "ast-dataflow", "--format", "json").stdout
+        successful("security", path, "--engine", "legacy-dataflow", "--format", "json").stdout
     )
     assert any(finding["cwe"] == "CWE-502" for finding in report["findings"])
 

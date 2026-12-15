@@ -1,7 +1,5 @@
 """Tests for the current k-CFA context selector policies."""
 
-import ast
-
 from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.context import (
     CallSite,
     CallStringContext,
@@ -21,11 +19,11 @@ from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.object import (
     AllocKind,
     AllocSite,
 )
-from pyflow.analysis.alias.kcfa.ir.ir_statements import IRAstStmt
+from pyflow.ir.canonical import Call, Reg, SourceSpan
 
 
 def _stmt(source: str):
-    return IRAstStmt(ast.parse(source).body[0])
+    return Call(callee=Reg(name="f"), span=SourceSpan(filename="test.py", lineno=1, label=source))
 
 
 def _call_site(name: str) -> CallSite:

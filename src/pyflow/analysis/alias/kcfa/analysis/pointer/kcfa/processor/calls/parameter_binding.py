@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-import ast
 import logging
 from typing import Any, Optional, Set, Tuple, TYPE_CHECKING
 
-from pyflow.analysis.alias.kcfa.ir.ir_statements import IRAssign, IRFunc
+from pyflow.ir.canonical import IRScopeGraph
 
 from ...call_binding import mapping_key_hints, star_lengths
 from ...constraints import AllocConstraint, CallConstraint, LoadConstraint
@@ -99,7 +98,7 @@ class _ParameterBindingMixin:
         state = solver.state
 
         method_obj = callee_obj
-        func_ir: IRFunc = method_obj.alloc_site.stmt
+        func_ir: IRScopeGraph = method_obj.alloc_site.stmt
         func_name = func_ir.get_qualname()
 
         if hasattr(func_ir, "args"):

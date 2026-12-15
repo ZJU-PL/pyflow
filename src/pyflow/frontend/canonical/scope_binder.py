@@ -27,6 +27,37 @@ _BASE_BUILTIN_TYPES = frozenset(
 )
 
 
+def safe_unparse(node: Optional[ast.AST]) -> Optional[str]:
+    """Safely unparse an AST node into stripped Python source text."""
+    if node is None:
+        return None
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        # Preserve string annotations verbatim inside outer quotes so downstream
+        # forward-ref detection matches Python AST unparse output.
+        return repr(node.value)
+    try:
+        return ast.unparse(node).strip()
+    except Exception:
+        return None
+
+
+def is_stub_body_stmts(stmts: Sequence[ast.stmt]) -> bool:
+    """Return True when a function body consists solely of ``...`` / ``pass`` placeholders."""
+    if not stmts:
+        return False
+    for stmt in stmts:
+        if isinstance(stmt, ast.Pass):
+            continue
+        if (
+            isinstance(stmt, ast.Expr)
+            and isinstance(stmt.value, ast.Constant)
+            and stmt.value.value is Ellipsis
+        ):
+            continue
+        return False
+    return True
+
+
 def _iter_target_names(target: Optional[ast.AST]) -> List[str]:
     names: List[str] = []
     if target is None:
@@ -397,8 +428,15 @@ class BoundScope:
     is_property_getter: bool = False
     is_property_setter: bool = False
     is_property_deleter: bool = False
+    is_stub_body: bool = False
+    param_annotation_texts: Dict[str, str] = field(default_factory=dict)
+    return_annotation_text: Optional[str] = None
+    raw_base_texts: Tuple[str, ...] = ()
+    metaclass_text: Optional[str] = None
+    decorator_labels: Tuple[str, ...] = ()
     bound_names: Set[str] = field(default_factory=set)
     loaded_names: Set[str] = field(default_factory=set)
+    non_descriptor_loaded_names: Set[str] = field(default_factory=set)
     deleted_names: Set[str] = field(default_factory=set)
     globals: Set[str] = field(default_factory=set)
     nonlocals: Set[str] = field(default_factory=set)
@@ -407,6 +445,7 @@ class BoundScope:
     free_vars: Set[str] = field(default_factory=set)
     definitely_declared_names: Set[str] = field(default_factory=set)
     has_dynamic_exec: bool = False
+    docstring: Optional[str] = None
     has_star_import: bool = False
     subscope_mutated_globals: Set[str] = field(default_factory=set)
     subscope_read_globals: Set[str] = field(default_factory=set)
@@ -458,6 +497,9 @@ class BoundScope:
             single_write_globals=self.single_write_globals(),
             implicit_globals=frozenset(self.implicit_globals),
             has_dynamic_exec=self.has_dynamic_exec,
+            docstring=self.docstring,
+            loaded_names=frozenset(self.loaded_names),
+            non_descriptor_loaded_names=frozenset(self.non_descriptor_loaded_names),
         )
 
 
@@ -524,6 +566,7 @@ class _ScopeBinder:
             name=name,
             kind="module",
             span=span,
+            docstring=ast.get_docstring(tree),
         )
         self.used_qualnames.add(qualname)
         self.node_map[id(tree)] = root
@@ -589,6 +632,7 @@ class _ScopeBinder:
         scope: BoundScope,
         *,
         comp_targets: FrozenSet[str],
+        in_bare_descriptor_decorator: bool = False,
     ) -> None:
         if expr is None:
             return
@@ -598,6 +642,8 @@ class _ScopeBinder:
             if isinstance(expr.ctx, ast.Load):
                 if expr.id not in comp_targets:
                     scope.loaded_names.add(expr.id)
+                    if not in_bare_descriptor_decorator:
+                        scope.non_descriptor_loaded_names.add(expr.id)
             elif isinstance(expr.ctx, ast.Store):
                 if expr.id not in comp_targets:
                     scope.bound_names.add(expr.id)
@@ -734,8 +780,24 @@ class _ScopeBinder:
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
             scope.bound_names.add(stmt.name)
             self._record_module_write(scope, stmt.name)
+            descriptor_names = {"classmethod", "staticmethod", "property"}
+            accessor_attrs = {"getter", "setter", "deleter"}
+            all_descriptor_decorators = bool(stmt.decorator_list) and all(
+                (isinstance(d, ast.Name) and d.id in descriptor_names)
+                or (isinstance(d, ast.Attribute) and d.attr in accessor_attrs)
+                for d in stmt.decorator_list
+            )
             for dec in stmt.decorator_list:
-                self._scan_expr(dec, scope, comp_targets=comp_targets)
+                self._scan_expr(
+                    dec,
+                    scope,
+                    comp_targets=comp_targets,
+                    in_bare_descriptor_decorator=(
+                        all_descriptor_decorators
+                        and isinstance(dec, ast.Name)
+                        and dec.id in descriptor_names
+                    ),
+                )
             for default_expr in stmt.args.defaults:
                 self._scan_expr(default_expr, scope, comp_targets=comp_targets)
             for kw_default in stmt.args.kw_defaults:
@@ -775,6 +837,20 @@ class _ScopeBinder:
                     break
             qual = self._unique_qualname(base_qual)
             arg_names, param_kinds = _extract_param_specs(stmt.args)
+            param_annotation_texts: Dict[str, str] = {}
+            for arg in (
+                list(stmt.args.posonlyargs)
+                + list(stmt.args.args)
+                + list(stmt.args.kwonlyargs)
+                + ([stmt.args.vararg] if stmt.args.vararg else [])
+                + ([stmt.args.kwarg] if stmt.args.kwarg else [])
+            ):
+                if getattr(arg, "annotation", None) is not None:
+                    ann_text = safe_unparse(arg.annotation)
+                    if ann_text is not None:
+                        param_annotation_texts[arg.arg] = ann_text
+            return_annotation_text = safe_unparse(stmt.returns)
+            is_stub_body = is_stub_body_stmts(stmt.body)
             has_non_descriptor_decorator = any(
                 not (
                     isinstance(d, ast.Name) and d.id in {"staticmethod", "classmethod", "property"}
@@ -813,6 +889,7 @@ class _ScopeBinder:
                 kind="function",
                 span=SourceSpan.from_node(stmt, filename=self.filename, qualname=qual),
                 parent=scope,
+                docstring=ast.get_docstring(stmt),
                 arg_names=arg_names,
                 param_kinds=param_kinds,
                 type_param_names=tuple(tp_names),
@@ -824,6 +901,10 @@ class _ScopeBinder:
                 is_property_setter=is_setter,
                 is_property_deleter=is_deleter,
                 is_overload=is_overload,
+                is_stub_body=is_stub_body,
+                param_annotation_texts=param_annotation_texts,
+                return_annotation_text=return_annotation_text,
+                decorator_labels=tuple(safe_unparse(d) or "" for d in stmt.decorator_list),
                 typing_module_names=set(scope.typing_module_names),
                 typing_overload_names=set(scope.typing_overload_names),
                 type_checking_names=set(scope.type_checking_names),
@@ -857,6 +938,13 @@ class _ScopeBinder:
                     self._scan_expr(tp.default_value, scope, comp_targets=comp_targets)
 
             qual = self._unique_qualname(f"{scope.qualname}.{stmt.name}")
+            raw_base_texts = tuple(
+                text for base in stmt.bases if (text := safe_unparse(base)) is not None
+            )
+            metaclass_text = next(
+                (safe_unparse(kw.value) for kw in stmt.keywords if kw.arg == "metaclass"),
+                None,
+            )
             is_dc, is_nt, is_td, is_proto, defines_init, fields, match_args = (
                 _extract_class_metadata(
                     stmt,
@@ -872,6 +960,7 @@ class _ScopeBinder:
                 kind="class",
                 span=SourceSpan.from_node(stmt, filename=self.filename, qualname=qual),
                 parent=scope,
+                docstring=ast.get_docstring(stmt),
                 type_param_names=tuple(tp_names),
                 definitely_declared_names=set(_compute_definitely_declared_names(stmt.body)),
                 is_dataclass=is_dc,
@@ -881,6 +970,9 @@ class _ScopeBinder:
                 defines_init=defines_init,
                 class_fields=fields,
                 match_args=match_args,
+                raw_base_texts=raw_base_texts,
+                metaclass_text=metaclass_text,
+                decorator_labels=tuple(safe_unparse(d) or "" for d in stmt.decorator_list),
                 typing_module_names=set(scope.typing_module_names),
                 typing_overload_names=set(scope.typing_overload_names),
                 type_checking_names=set(scope.type_checking_names),
@@ -966,6 +1058,7 @@ class _ScopeBinder:
         if isinstance(stmt, ast.AugAssign):
             if isinstance(stmt.target, ast.Name):
                 scope.loaded_names.add(stmt.target.id)
+                scope.non_descriptor_loaded_names.add(stmt.target.id)
                 scope.bound_names.add(stmt.target.id)
                 self._record_module_write(scope, stmt.target.id)
             else:
@@ -1142,6 +1235,7 @@ class _ScopeBinder:
         if isinstance(pattern, ast.MatchValue):
             self._scan_expr(pattern.value, scope, comp_targets=comp_targets)
         elif isinstance(pattern, ast.MatchClass):
+            scope.loaded_names.add("isinstance")
             self._scan_expr(pattern.cls, scope, comp_targets=comp_targets)
             for p in pattern.patterns:
                 self._scan_match_pattern_exprs(p, scope, comp_targets=comp_targets)

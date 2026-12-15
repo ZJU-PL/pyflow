@@ -5,9 +5,11 @@ These models establish receiver identity; a method name alone never does.
 
 from __future__ import annotations
 
-import ast
 from collections import Counter, defaultdict
-from typing import Mapping
+from typing import TYPE_CHECKING, Callable, Mapping
+
+if TYPE_CHECKING:
+    from pyflow.ir.canonical import IRScopeGraph
 
 CALL_RETURN_TYPES = {
     "pypika.functions.Cast": "pypika.terms.Term",
@@ -25,145 +27,12 @@ CALL_RETURN_TYPES = {
 }
 
 
-def ast_factory_return_types(module: ast.Module, imports: Mapping[str, str]) -> dict[str, str]:
-    """Infer simple local wrappers around known library factories.
-
-    Only a single, final return is accepted. Other return paths and decorators
-    can change the result and must not be used as receiver type evidence.
-    """
-    returns: dict[str, str] = {}
-    definitions = [node for node in module.body if isinstance(node, ast.FunctionDef)]
-    name_counts = Counter(node.name for node in definitions)
-    for function in definitions:
-        if name_counts[function.name] != 1 or function.decorator_list:
-            continue
-        if not function.body or not isinstance(function.body[-1], ast.Return):
-            continue
-        if any(
-            isinstance(node, ast.Return)
-            for statement in function.body[:-1]
-            for node in ast.walk(statement)
-        ):
-            continue
-        bindings = ast_receiver_bindings(function, imports)
-        result = function.body[-1].value
-        if isinstance(result, ast.Name):
-            result_type = bindings.get(result.id)
-        elif isinstance(result, ast.Call):
-
-            def call_name(expression: ast.AST) -> str | None:
-                if isinstance(expression, ast.Name):
-                    return bindings.get(expression.id)
-                if isinstance(expression, ast.Attribute):
-                    base = call_name(expression.value)
-                    return f"{base}.{expression.attr}" if base else None
-                return None
-
-            result_type = CALL_RETURN_TYPES.get(call_name(result.func) or "")
-        else:
-            result_type = None
-        if result_type:
-            returns[function.name] = result_type
-    return returns
-
-
-def ast_receiver_bindings(
-    function: ast.AST,
+def _analyze_scope_bindings(
+    ir_graph: "IRScopeGraph",
     imports: Mapping[str, str],
     factory_returns: Mapping[str, str] | None = None,
-) -> dict[str, str]:
-    """Resolve unambiguous local factories without guessing parameter types.
-
-    Multiple writes and parameter shadowing deliberately invalidate a binding.
-    Nested functions have independent locals and are not traversed.
-    """
-    writes: dict[str, list[ast.AST | None]] = defaultdict(list)
-
-    def bound_names(target: ast.AST):
-        if isinstance(target, ast.Name):
-            yield target.id
-        elif isinstance(target, (ast.Tuple, ast.List)):
-            for element in target.elts:
-                yield from bound_names(element)
-        elif isinstance(target, ast.Starred):
-            yield from bound_names(target.value)
-
-    def visit(node: ast.AST) -> None:
-        if node is not function and isinstance(
-            node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
-        ):
-            if hasattr(node, "name"):
-                writes[node.name].append(None)
-            return
-        if isinstance(node, ast.arg):
-            writes[node.arg].append(None)
-        if isinstance(node, (ast.Assign, ast.AnnAssign)):
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            for target in targets:
-                for name in bound_names(target):
-                    writes[name].append(node.value if isinstance(target, ast.Name) else None)
-            if node.value is not None:
-                visit(node.value)
-            return
-        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
-            writes[node.id].append(None)
-        for child in ast.iter_child_nodes(node):
-            visit(child)
-
-    visit(function)
-    bindings = {name: value for name, value in imports.items() if name not in writes}
-
-    def resolve(expr: ast.AST | None, active: frozenset[str]) -> str | None:
-        if isinstance(expr, ast.Name):
-            if expr.id in bindings:
-                return bindings[expr.id]
-            values = writes.get(expr.id, ())
-            if expr.id in active or len(values) != 1:
-                return None
-            return resolve(values[0], active | {expr.id})
-        if isinstance(expr, ast.Attribute):
-            base = resolve(expr.value, active)
-            return f"{base}.{expr.attr}" if base else None
-        if isinstance(expr, ast.Call):
-            callee = resolve(expr.func, active)
-            if callee is None and isinstance(expr.func, ast.Name) and expr.func.id not in writes:
-                local_type = (factory_returns or {}).get(expr.func.id)
-                if local_type is not None:
-                    return local_type
-            return CALL_RETURN_TYPES.get(callee or "")
-        return None
-
-    # An unbound library method call carries receiver type evidence for its
-    # explicit first argument (e.g. TarFile.getnames(archive)).
-    receiver_methods = {
-        "tarfile.TarFile.getnames": "tarfile.TarFile",
-        "tarfile.TarFile.getmembers": "tarfile.TarFile",
-    }
-    for node in ast.walk(function):
-        if isinstance(node, ast.Call) and node.args and isinstance(node.args[0], ast.Name):
-            receiver_type = receiver_methods.get(resolve(node.func, frozenset()) or "")
-            name = node.args[0].id
-            if receiver_type and writes.get(name) == [None]:
-                bindings[name] = receiver_type
-
-    for name in writes:
-        value = resolve(ast.Name(id=name), frozenset())
-        if value:
-            bindings[name] = value
-    return bindings
-
-
-def canonical_receiver_bindings(
-    ir_graph: object,
-    imports: Mapping[str, str],
-    factory_returns: Mapping[str, str] | None = None,
-) -> dict[str, str]:
-    """Resolve unambiguous local factories over canonical ``IRScopeGraph`` SSA blocks.
-
-    Mirrors :func:`ast_receiver_bindings` without re-walking CPython ASTs: nested
-    scopes stay isolated in ``ir_graph.subscopes``, and multiple writes or parameter
-    shadowing deliberately invalidate a local receiver binding.
-    """
+) -> tuple[dict[str, str], Callable[[object], str | None], Callable[[object], object | None]]:
+    """Compute unambiguous receiver bindings and operand resolvers for one ``IRScopeGraph``."""
     from pyflow.ir.canonical import (
         Call,
         Copy,
@@ -205,7 +74,14 @@ def canonical_receiver_bindings(
                 and instr.src.storage is StorageKind.PARAM
                 and instr.src.name == target.name
             )
-            if is_copy_of_cell_param:
+            is_module_publish_copy = (
+                isinstance(instr, Copy)
+                and target.storage is StorageKind.GLOBAL_SLOT
+                and isinstance(instr.src, Reg)
+                and instr.src.storage is StorageKind.LOCAL_SSA
+                and instr.src.name == target.name
+            )
+            if is_copy_of_cell_param or is_module_publish_copy:
                 continue
 
             tracked = instr if isinstance(instr, (Copy, LoadAttr, Call, ImportModule)) else None
@@ -299,6 +175,20 @@ def canonical_receiver_bindings(
             return current
         return None
 
+    def unwrap_defining_instr(operand: object) -> object | None:
+        seen: set[Reg] = set()
+        current = operand
+        while isinstance(current, Reg) and current.storage is StorageKind.TEMPORARY:
+            if current in seen:
+                return None
+            seen.add(current)
+            defining = def_by_reg.get(current)
+            if isinstance(defining, (Copy, GuardNarrow)):
+                current = defining.src
+                continue
+            return defining
+        return None
+
     receiver_methods = {
         "tarfile.TarFile.getnames": "tarfile.TarFile",
         "tarfile.TarFile.getmembers": "tarfile.TarFile",
@@ -325,4 +215,83 @@ def canonical_receiver_bindings(
         value = resolve_instr(values[0], frozenset({name}), frozenset())
         if value:
             bindings[name] = value
+
+    def resolve_call_result(operand: object) -> str | None:
+        defining = unwrap_defining_instr(operand)
+        if not isinstance(defining, Call):
+            return None
+        return resolve_instr(defining, frozenset(), frozenset())
+
+    return bindings, unwrap_named_reg, resolve_call_result
+
+
+def canonical_factory_return_types(
+    module_graph: "IRScopeGraph",
+    imports: Mapping[str, str],
+) -> dict[str, str]:
+    """Infer simple module-level factory wrappers from canonical ``IRScopeGraph`` scopes.
+
+    Only unambiguous, undecorated synchronous functions with a single exit-free
+    ``Return`` path are accepted so conditional or decorated factories never
+    leak spurious receiver evidence.
+    """
+    from pyflow.ir.canonical import Exit, Return
+
+    returns: dict[str, str] = {}
+    definitions = [
+        scope
+        for scope in module_graph.subscopes
+        if scope.lexical.kind == "function"
+        and not scope.deferred
+        and scope.func_meta is not None
+        and not scope.func_meta.is_async
+        and not scope.func_meta.is_lambda
+        and not scope.func_meta.is_generator
+        and not scope.func_meta.decorator_labels
+        and not scope.name.startswith("<")
+    ]
+    name_counts = Counter(scope.name for scope in definitions)
+    for scope in definitions:
+        if name_counts[scope.name] != 1:
+            continue
+        has_exit = any(isinstance(block.terminator, Exit) for block in scope.blocks)
+        if has_exit:
+            continue
+        return_terms = [
+            block.terminator for block in scope.blocks if isinstance(block.terminator, Return)
+        ]
+        if len(return_terms) != 1:
+            continue
+        result = return_terms[0].value
+        if result is None:
+            continue
+        bindings, unwrap_named_reg, resolve_call_result = _analyze_scope_bindings(scope, imports)
+        named = unwrap_named_reg(result)
+        if named is not None:
+            result_type = bindings.get(named.name)
+        else:
+            result_type = resolve_call_result(result)
+        if result_type:
+            returns[scope.name] = result_type
+    return returns
+
+
+def canonical_receiver_bindings(
+    ir_graph: "IRScopeGraph",
+    imports: Mapping[str, str],
+    factory_returns: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Resolve unambiguous local factories over canonical ``IRScopeGraph`` SSA blocks.
+
+    Nested scopes remain isolated in ``ir_graph.subscopes``, and multiple writes
+    or parameter shadowing deliberately invalidate a local receiver binding.
+    """
+    bindings, _, _ = _analyze_scope_bindings(ir_graph, imports, factory_returns)
     return bindings
+
+
+__all__ = [
+    "CALL_RETURN_TYPES",
+    "canonical_factory_return_types",
+    "canonical_receiver_bindings",
+]

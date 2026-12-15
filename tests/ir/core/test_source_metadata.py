@@ -14,12 +14,11 @@ from pyflow.application.program import Program
 from pyflow.checker.ifds import reporting as ifds_reporting
 from pyflow.frontend import extractor as frontend_extractor
 from pyflow.frontend import source as frontend_source
+from pyflow.frontend import source_metadata
 from pyflow.frontend.extractor import Extractor, extract_program
-from pyflow.ir.core import IRCatalog, ensure_codes_indexed, rebuild_program_ir, source_metadata
-from pyflow.ir.core.source_metadata import (
-    SourceModuleMetadata,
-    extract_module_source_metadata,
-)
+from pyflow.frontend.source_metadata import extract_module_source_metadata
+from pyflow.ir.core import IRCatalog, ensure_codes_indexed, rebuild_program_ir
+from pyflow.ir.core.source_metadata import SourceModuleMetadata
 from pyflow.ir.cpg import CPGEdgeKind
 from pyflow.language import source_compat
 

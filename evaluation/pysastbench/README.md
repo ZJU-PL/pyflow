@@ -36,7 +36,7 @@ Useful options:
   --workers 8 --timeout 45
 ```
 
-The harness runs `ast-scanner`, `ast-dataflow`, `cpg`, and `ifds` through the
+The harness runs `ast-scanner`, `legacy-dataflow`, `cpg`, and `ifds` through the
 `pyflow security` CLI. It writes `summary.json`, per-file `records.json`, and
 the raw JSONL stream to the selected output directory. A positive is counted
 only when the engine reports the expected CWE at the benchmark’s target
@@ -45,7 +45,7 @@ and CWE-78, and CWE-94 and CWE-95, as equivalent semantic labels. Add
 `--strict-cwe` to require exact labels.
 
 The synthetic cases treat public function arguments as attacker-controlled.
-The harness therefore passes `--entry-source-kind user_input` to AST-dataflow
+The harness therefore passes `--entry-source-kind user_input` to legacy-dataflow
 and IFDS. This is an evaluation threat-model choice; the regular `pyflow
 security` CLI still requires that option to be enabled explicitly for generic
 library parameters. Use `--entry-source-kind none` to compare against runs
@@ -89,7 +89,7 @@ comma-separated list:
 ./.venv/bin/python evaluation/pysastbench/bench_realworld.py /path/to/PySASTBench-main --engines ast-scanner --engines ifds
 ```
 
-Available engines are ast-scanner, ast-dataflow, cpg, and ifds.
+Available engines are ast-scanner, legacy-dataflow, cpg, and ifds.
 
 The real-world runner does not extract archives itself. Each project is
 analyzed as a unit, and the timeout is applied independently to each engine.
@@ -103,6 +103,6 @@ finding's `cwes` field, matching the semantic treatment used by the synthetic
 runner. Real-world detections still require the benchmark file and target
 function; timeouts and failed analyses count as no detection.
 
-The unified JSON output for `ast-scanner`, `ast-dataflow`, `cpg`, and `ifds`
+The unified JSON output for `ast-scanner`, `legacy-dataflow`, `cpg`, and `ifds`
 uses `cwe` for the most specific identifier, `cwes` for the primary identifier
 plus known ancestors, and `cwe_ancestors` for the ancestor-only view.

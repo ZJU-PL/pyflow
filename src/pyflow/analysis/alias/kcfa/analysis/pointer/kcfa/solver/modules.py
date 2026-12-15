@@ -6,7 +6,7 @@ import logging
 from collections import deque
 from typing import Any, TYPE_CHECKING
 
-from pyflow.analysis.alias.kcfa.ir.ir_statements import IRModule
+from pyflow.analysis.alias.kcfa.ir import IRModule
 
 from ..constraints import (
     BaseResolutionConstraint,

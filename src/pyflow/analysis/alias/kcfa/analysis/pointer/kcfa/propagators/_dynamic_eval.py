@@ -2,20 +2,24 @@
 
 from __future__ import annotations
 
-import ast
 import logging
 from itertools import product
 from typing import List, Optional, Set, Tuple, TYPE_CHECKING
 
 from pyflow.ir.canonical import (
     AllocSequence,
+    BasicBlock,
+    ClassMetadata,
     ConstOperand,
     ContainerKind,
+    Copy,
     Exit,
     IRScopeGraph,
+    Reg,
     Return,
+    ScopeLexicalInfo,
+    SourceSpan,
 )
-from pyflow.analysis.alias.kcfa.ir.ir_statements import IRAssign, IRClass, IRFunc
 
 from ..call_binding import bind_arguments
 from ..constraints import (
@@ -91,19 +95,19 @@ class _DynamicEvalMixin:
             ir_key = (call.call_site, dyn_name)
             ir_cls = self._dynamic_type_irs.get(ir_key)
             if ir_cls is None:
-                class_ast = ast.ClassDef(
-                    name=dyn_name,
-                    bases=[],
-                    keywords=[],
-                    body=[ast.Pass()],
-                    decorator_list=[],
-                )
                 src_stmt = call.call_site.statement
-                if hasattr(src_stmt, "lineno"):
-                    ast.copy_location(class_ast, src_stmt)
+                span = (
+                    src_stmt.span if hasattr(src_stmt, "span") else SourceSpan.from_node(src_stmt)
+                )
                 scope_label = getattr(scope.stmt, "get_qualname", lambda: str(scope.stmt))()
                 qualname = f"{scope_label}.{dyn_name}"
-                ir_cls = IRClass(qualname, class_ast)
+                ir_cls = IRScopeGraph(
+                    lexical=ScopeLexicalInfo(
+                        qualname=qualname, name=dyn_name, kind="class", span=span
+                    ),
+                    blocks=(BasicBlock(block_id=0, instrs=(), terminator=Exit(span=span)),),
+                    class_meta=ClassMetadata(),
+                )
                 self._dynamic_type_irs[ir_key] = ir_cls
 
             cls_key = (scope, context, call.call_site, dyn_name, metaclass_obj)
@@ -165,10 +169,6 @@ class _DynamicEvalMixin:
                                 and not any(starred for _, starred in stmt.elements)
                             ):
                                 length = len(stmt.elements)
-                            else:
-                                rval = stmt.get_rval() if isinstance(stmt, IRAssign) else None
-                                if isinstance(rval, ast.Tuple):
-                                    length = len(rval.elts)
                         if length is not None:
                             if length == 0:
                                 self.state.record_effective_base_sequence(target_cls, 0, ())
@@ -414,18 +414,35 @@ class _DynamicEvalMixin:
                                     ),
                                 ),
                             )
-                    for source_text in code_strings:
-                        try:
-                            if builtin_name == "eval" and call.target is not None:
-                                expr = ast.parse(source_text, mode="eval").body
-                                for node in ast.walk(expr):
-                                    if isinstance(node, ast.Name):
+                    if source_text_list := code_strings:
+                        from pyflow.frontend.canonical.lower import lower_code_string_to_graph
+
+                        for source_text in source_text_list:
+                            try:
+                                if builtin_name == "eval" and call.target is not None:
+                                    expr_graph = lower_code_string_to_graph(
+                                        source_text,
+                                        mode="eval",
+                                        qualname="<dynamic-ns>",
+                                        kind="module",
+                                        flow_sensitive_ssa=False,
+                                    )
+                                    if expr_graph is None:
+                                        continue
+                                    expr_names = (
+                                        expr_graph.lexical.loaded_names
+                                        | expr_graph.lexical.globals
+                                        | expr_graph.lexical.locals
+                                    )
+                                    for name in expr_names:
+                                        if not name.isidentifier() or name.startswith("$"):
+                                            continue
                                         self.add_constraint(
                                             scope,
                                             context,
                                             LoadConstraint(
                                                 base=ns_var,
-                                                field=key(node.id),
+                                                field=key(name),
                                                 target=call.target,
                                             ),
                                         )
@@ -435,57 +452,74 @@ class _DynamicEvalMixin:
                                                 context,
                                                 LoadConstraint(
                                                     base=globals_ns_var,
-                                                    field=key(node.id),
+                                                    field=key(name),
                                                     target=call.target,
                                                 ),
                                             )
-                            elif builtin_name == "exec":
-                                parsed = ast.parse(source_text, mode="exec").body
-                                for st in parsed:
-                                    if isinstance(st, ast.Assign) and len(st.targets) == 1:
-                                        tgt = st.targets[0]
-                                        if isinstance(tgt, ast.Name) and isinstance(
-                                            st.value, ast.Name
-                                        ):
-                                            tmp_v = self.variable_factory.make_variable(
-                                                f"$exec_ns_{tgt.id}@{call.call_site.short_id()}",
-                                                VariableKind.TEMPORARY,
-                                            )
-                                            self.add_constraint(
-                                                scope,
-                                                context,
-                                                LoadConstraint(
-                                                    base=ns_var,
-                                                    field=key(st.value.id),
-                                                    target=tmp_v,
-                                                ),
-                                            )
-                                            if globals_ns_var is not ns_var:
+                                elif builtin_name == "exec":
+                                    exec_graph = lower_code_string_to_graph(
+                                        source_text,
+                                        mode="exec",
+                                        qualname="<dynamic-ns>",
+                                        kind="module",
+                                        flow_sensitive_ssa=False,
+                                    )
+                                    if exec_graph is None:
+                                        continue
+                                    for blk in exec_graph.blocks:
+                                        for ins in blk.instrs:
+                                            if (
+                                                isinstance(ins, Copy)
+                                                and isinstance(ins.target, Reg)
+                                                and isinstance(ins.src, Reg)
+                                                and ins.target.name.isidentifier()
+                                                and not ins.target.name.startswith("$")
+                                                and ins.src.name.isidentifier()
+                                                and not ins.src.name.startswith("$")
+                                            ):
+                                                tmp_v = self.variable_factory.make_variable(
+                                                    f"$exec_ns_{ins.target.name}@{call.call_site.short_id()}",
+                                                    VariableKind.TEMPORARY,
+                                                )
                                                 self.add_constraint(
                                                     scope,
                                                     context,
                                                     LoadConstraint(
-                                                        base=globals_ns_var,
-                                                        field=key(st.value.id),
+                                                        base=ns_var,
+                                                        field=key(ins.src.name),
                                                         target=tmp_v,
                                                     ),
                                                 )
-                                            self.add_constraint(
-                                                scope,
-                                                context,
-                                                StoreConstraint(
-                                                    base=ns_var, field=key(tgt.id), source=tmp_v
-                                                ),
-                                            )
-                                            self.add_constraint(
-                                                scope,
-                                                context,
-                                                StoreConstraint(
-                                                    base=ns_var, field=elem(), source=tmp_v
-                                                ),
-                                            )
-                        except (SyntaxError, ValueError, TypeError):
-                            pass
+                                                if globals_ns_var is not ns_var:
+                                                    self.add_constraint(
+                                                        scope,
+                                                        context,
+                                                        LoadConstraint(
+                                                            base=globals_ns_var,
+                                                            field=key(ins.src.name),
+                                                            target=tmp_v,
+                                                        ),
+                                                    )
+                                                self.add_constraint(
+                                                    scope,
+                                                    context,
+                                                    StoreConstraint(
+                                                        base=ns_var,
+                                                        field=key(ins.target.name),
+                                                        source=tmp_v,
+                                                    ),
+                                                )
+                                                self.add_constraint(
+                                                    scope,
+                                                    context,
+                                                    StoreConstraint(
+                                                        base=ns_var,
+                                                        field=elem(),
+                                                        source=tmp_v,
+                                                    ),
+                                                )
+                            except (ValueError, TypeError):
+                                pass
 
             self.state.dependencies.subscribe(
                 ("dynamic-code-ns", scope, context, call, builtin_name),
@@ -529,29 +563,16 @@ class _DynamicEvalMixin:
                                 alloc_site=AllocSite(call.call_site.statement, AllocKind.UNKNOWN),
                             ),
                         )
+                from pyflow.frontend.canonical.lower import lower_code_string_to_graph
+
                 for source_text in code_strings:
                     fact = (scope, context, call, source_text)
                     if fact in self._expanded_dynamic_code:
                         continue
                     self._expanded_dynamic_code.add(fact)
                     try:
-                        if builtin_name == "eval":
-                            expression = ast.parse(source_text, mode="eval").body
-                            if call.target is None:
-                                continue
-                            parsed_statements = [
-                                ast.Assign(
-                                    targets=[ast.Name(id=call.target.name, ctx=ast.Store())],
-                                    value=expression,
-                                )
-                            ]
-                        else:
-                            parsed_statements = ast.parse(source_text, mode="exec").body
-
-                        from pyflow.frontend.canonical.lower import (
-                            lower_statements_to_graph,
-                        )
-
+                        if builtin_name == "eval" and call.target is None:
+                            continue
                         token = stable_token((call.call_site, source_text))
                         parent_graph = self.ir_translator._get_canonical_graph(scope.stmt)
                         parent_lex = parent_graph.lexical if parent_graph is not None else None
@@ -569,8 +590,10 @@ class _DynamicEvalMixin:
                             if parent_graph is not None
                             else f"{scope.stmt.get_qualname()}.<dynamic>@{token}"
                         )
-                        dyn_graph = lower_statements_to_graph(
-                            parsed_statements,
+                        dyn_graph = lower_code_string_to_graph(
+                            source_text,
+                            mode="eval" if builtin_name == "eval" else "exec",
+                            eval_target=call.target.name if builtin_name == "eval" else None,
                             qualname=qual,
                             filename=getattr(scope.stmt, "filename", "<dynamic>"),
                             kind=scope_kind,
@@ -578,11 +601,20 @@ class _DynamicEvalMixin:
                             token=token,
                             flow_sensitive_ssa=False,
                         )
+                        if dyn_graph is None:
+                            self.mark_semantic_incomplete(
+                                scopes=(scope,),
+                                kind=UnknownKind.UNKNOWN_BUILTIN.value,
+                                message=(
+                                    f"cannot lower constant {builtin_name} source: invalid syntax"
+                                ),
+                            )
+                            continue
                         for constraint in self.ir_translator.translate_graph(
                             dyn_graph, target_scope=scope.stmt
                         ):
                             self.add_constraint(scope, context, constraint)
-                    except (SyntaxError, ValueError, TypeError) as error:
+                    except (ValueError, TypeError) as error:
                         self.mark_semantic_incomplete(
                             scopes=(scope,),
                             kind=UnknownKind.UNKNOWN_BUILTIN.value,

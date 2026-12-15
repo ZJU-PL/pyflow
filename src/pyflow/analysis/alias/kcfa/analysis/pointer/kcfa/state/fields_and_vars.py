@@ -19,7 +19,7 @@ from typing import (
 )
 
 from pyflow.ir.canonical import IRScopeGraph
-from pyflow.analysis.alias.kcfa.ir.ir_statements import IRClass, IRFunc, IRModule
+from pyflow.analysis.alias.kcfa.ir import IRModule
 
 from ..context import AbstractContext, Ctx, Scope
 from ..heap_model import Field, FieldKind, dynamic_attr, elem_only, key
@@ -523,9 +523,7 @@ class _FieldsAndVarsStateMixin:
                     or (isinstance(cur_stmt, IRScopeGraph) and cur_stmt.lexical.kind == "module")
                 ):
                     break
-                if isinstance(cur_stmt, IRFunc) or (
-                    isinstance(cur_stmt, IRScopeGraph) and cur_stmt.lexical.kind == "function"
-                ):
+                if isinstance(cur_stmt, IRScopeGraph) and cur_stmt.lexical.kind == "function":
                     if first_func is None:
                         first_func = cur
                     if var.name in cur_stmt.get_global_vars():
@@ -584,9 +582,7 @@ class _FieldsAndVarsStateMixin:
                     while cur is not None and cur not in seen_cls_scopes:
                         seen_cls_scopes.add(cur)
                         cur_stmt = getattr(cur, "stmt", None)
-                        if isinstance(cur_stmt, IRClass) or (
-                            isinstance(cur_stmt, IRScopeGraph) and cur_stmt.lexical.kind == "class"
-                        ):
+                        if isinstance(cur_stmt, IRScopeGraph) and cur_stmt.lexical.kind == "class":
                             resolved_cls_scope = cur
                             break
                         cur_obj = getattr(cur, "obj", None)
@@ -619,7 +615,7 @@ class _FieldsAndVarsStateMixin:
                         )
                     ):
                         break
-                    is_fn = isinstance(cur_stmt, IRFunc) or (
+                    is_fn = (
                         isinstance(cur_stmt, IRScopeGraph) and cur_stmt.lexical.kind == "function"
                     )
                     if is_fn and var.name in cur_stmt.get_global_vars():

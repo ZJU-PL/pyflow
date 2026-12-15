@@ -212,9 +212,9 @@ verify that importing shared utilities does not load an engine.
 - `formatters.utils` assembles Issue reports and baseline candidates for JSON
   and YAML and supplies their deterministic ordering.
 - `formatters.sarif` owns severity conversion, source-coordinate conversion, and
-  SARIF document assembly. Pattern scanning, AST dataflow, IFDS, CPG,
+  SARIF document assembly. Pattern scanning, legacy dataflow, IFDS, CPG,
   capability, and supply-chain exports use these utilities.
-- `formatters.security` renders AST/IFDS/CPG security reports from finding data;
+- `formatters.security` renders AST/legacy-dataflow/IFDS/CPG security reports from finding data;
   `formatters.cpg` renders native CPG findings, including full code flows;
   `formatters.capability` renders capability findings. These adapters import
   no solver implementations and accept no CLI argument objects.
@@ -228,9 +228,9 @@ Canonical imports replace the former engine-local utility locations:
 
 | Former interface | Shared interface |
 | --- | --- |
-| `checker.ast_dataflow.domain` | `checker.common.taint` |
-| AST semantics refinement exports | `checker.common.taint.refinement` |
-| `ASTDataflowTaintDiagnostic`, `CPGTaintDiagnostic` | `checker.common.diagnostics.CheckerDiagnostic` |
+| `checker.legacy_dataflow` domain helpers | `checker.common.taint` |
+| Taint semantics refinement exports | `checker.common.taint.refinement` |
+| `LegacyDataflowTaintDiagnostic`, `CPGTaintDiagnostic` | `checker.common.diagnostics.CheckerDiagnostic` |
 | `CPGTaintEngine.to_sarif` | `checker.formatters.cpg.findings_to_sarif` |
 | `TaintFinding.to_sarif` | `checker.formatters.cpg.finding_to_sarif` |
 | `RuleMetadata.to_sarif_rule` | `checker.formatters.cpg.rule_to_sarif` |

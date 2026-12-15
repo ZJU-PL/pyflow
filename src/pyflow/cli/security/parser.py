@@ -14,7 +14,7 @@ def add_security_parser(subparsers):
         description=(
             "Run security analysis using one of four engines. "
             "Use --engine to choose: 'ast-scanner' (fast AST matching, default), "
-            "'ast-dataflow' (taint dataflow over the Python AST), "
+            "'legacy-dataflow' (interprocedural taint dataflow over canonical IR), "
             "'ifds' (interprocedural dataflow over discovered entries), or "
             "'cpg' (CPG-based context-sensitive analysis)."
         ),
@@ -26,7 +26,7 @@ def add_security_parser(subparsers):
     )
     p.add_argument(
         "--engine",
-        choices=["ast-scanner", "ast-dataflow", "ifds", "cpg"],
+        choices=["ast-scanner", "legacy-dataflow", "ifds", "cpg"],
         default="ast-scanner",
         help="Security analysis engine to use",
     )
@@ -127,10 +127,10 @@ def add_security_parser(subparsers):
         ),
     )
     p.add_argument(
-        "--ast-max-seconds",
+        "--legacy-max-seconds",
         type=_positive_float,
         default=30.0,
-        help="Total AST-dataflow time budget including preparation (default: 30; reports partial)",
+        help="Total legacy-dataflow time budget including preparation (default: 30; reports partial)",
     )
     p.add_argument(
         "--ifds-total-max-seconds",
@@ -271,18 +271,18 @@ def add_security_parser(subparsers):
         "--baseline", type=Path, help="Suppress findings present in a previous JSON report"
     )
     p.add_argument(
-        "--ast-unknown-call-policy",
+        "--legacy-unknown-call-policy",
         choices=("preserve", "havoc"),
         default="preserve",
-        help="AST-dataflow unresolved calls: preserve argument taint (default; disclosed as partial), or conservatively introduce all source kinds",
+        help="legacy-dataflow unresolved calls: preserve argument taint (default; disclosed as partial), or conservatively introduce all source kinds",
     )
     p.add_argument(
         "--entry-source-kind",
-        "--ast-entry-source-kind",
+        "--legacy-entry-source-kind",
         "--ifds-entry-source-kind",
-        dest="ast_entry_source_kind",
+        dest="entry_source_kind",
         action="append",
-        help="Treat AST-dataflow/IFDS library entry parameters as these source kinds (repeatable; disabled by default; declared HTTP handlers remain sources)",
+        help="Treat legacy-dataflow/IFDS library entry parameters as these source kinds (repeatable; disabled by default; declared HTTP handlers remain sources)",
     )
     p.add_argument(
         "--format",

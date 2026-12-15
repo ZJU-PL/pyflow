@@ -2,18 +2,19 @@
 
 from __future__ import annotations
 
-import ast
 import os
 import time
 import tokenize
 from collections import defaultdict, deque
-from typing import Dict, Iterable, Mapping, Optional, Set
+from typing import Dict, Iterable, Mapping, Optional, Set, Tuple
 
+from pyflow.frontend.canonical import CanonicalLoweringSession, prepare_module_lowering
 from pyflow.frontend.resolution import (
     is_stdlib_module_name,
     is_stdlib_path,
     is_within_path,
 )
+from pyflow.ir.canonical import ImportModule
 from pyflow.language.modules.workspace import (
     discover_source_roots as _shared_discover_source_roots,
     parse_source_cached,
@@ -30,11 +31,28 @@ from .model import (
 )
 
 
+def _strip_subscript_suffix(expr_text: str) -> str:
+    """Strip a single trailing balanced subscript suffix (e.g. ``Base[int]`` -> ``Base``)."""
+    text = expr_text.strip()
+    if not text.endswith("]"):
+        return text
+    depth = 0
+    for idx in range(len(text) - 1, -1, -1):
+        ch = text[idx]
+        if ch == "]":
+            depth += 1
+        elif ch == "[":
+            depth -= 1
+            if depth == 0:
+                return text[:idx].strip()
+    return text
+
+
 class _ModuleAnalysisMixin:
     """Load modules and model import bindings."""
 
-    def _parse_module_source(self, source: str, path: Optional[str]) -> ast.Module:
-        """Reuse the AST inspected for import-root discovery during loading."""
+    def _parse_module_source(self, source: str, path: Optional[str]):
+        """Reuse the parsed tree inspected for import-root discovery during loading."""
         key = os.path.realpath(path) if path else "<string>"
         if key not in self._source_trees:
             try:
@@ -46,6 +64,43 @@ class _ModuleAnalysisMixin:
         if isinstance(tree, SyntaxError):
             raise type(tree)(*tree.args)
         return tree
+
+    def _build_module_info(
+        self,
+        module_name: str,
+        source: str,
+        path: Optional[str],
+    ) -> ModuleInfo:
+        """Lower a module into a lazy canonical IR session and record import targets."""
+        tree = self._parse_module_source(source, path)
+        session: CanonicalLoweringSession = prepare_module_lowering(
+            tree,
+            qualname=module_name,
+            name=module_name.rsplit(".", 1)[-1],
+            filename=path or "<module>",
+            flow_sensitive_ssa=True,
+            lazy_functions=True,
+        )
+        imported_targets: list[str] = []
+        seen: Set[str] = set()
+        for imported in self.project_context.iter_imported_modules(
+            tree,
+            current_module=module_name,
+            current_path=path,
+        ):
+            parts = imported.split(".")
+            for end in range(1, len(parts) + 1):
+                candidate = ".".join(parts[:end])
+                if candidate not in seen:
+                    seen.add(candidate)
+                    imported_targets.append(candidate)
+        return ModuleInfo(
+            name=module_name,
+            session=session,
+            graph=session.module_graph,
+            path=path,
+            imported_modules=tuple(imported_targets),
+        )
 
     def _discover_source_roots(self, import_root: str) -> tuple[str, ...]:
         """Infer shared search/identity roots from project-local import evidence."""
@@ -91,9 +146,10 @@ class _ModuleAnalysisMixin:
         Parsing/IO failures are treated conservatively by skipping the module
         (analysis continues with whatever symbols were available).
         """
-        main_tree = self._parse_module_source(self.source_code, self.entry_path)
         entry_name = self.entry_module_name
-        self.modules[entry_name] = ModuleInfo(entry_name, main_tree, self.entry_path)
+        self.modules[entry_name] = self._build_module_info(
+            entry_name, self.source_code, self.entry_path
+        )
 
         if not self.entry_path:
             return
@@ -123,11 +179,11 @@ class _ModuleAnalysisMixin:
             if module_name in self.modules:
                 continue
             try:
-                tree = self._parse_module_source(source, normalized_path)
+                module_info = self._build_module_info(module_name, source, normalized_path)
             except SyntaxError as exc:
                 self.diagnostics.append(f"Skipped {normalized_path}: {exc}")
                 continue
-            self.modules[module_name] = ModuleInfo(module_name, tree, normalized_path)
+            self.modules[module_name] = module_info
             modules_by_path[normalized_path] = module_name
             if file_inode is not None:
                 modules_by_inode[file_inode] = module_name
@@ -259,34 +315,20 @@ class _ModuleAnalysisMixin:
                     self.diagnostics.append(f"Skipped {normalized_path}: {exc}")
                     continue
                 try:
-                    tree = self._parse_module_source(src, normalized_path)
+                    module_info = self._build_module_info(imported, src, imported_path)
                 except SyntaxError as exc:
                     self.diagnostics.append(f"Skipped {normalized_path}: {exc}")
                     continue
 
-                self.modules[imported] = ModuleInfo(imported, tree, imported_path)
+                self.modules[imported] = module_info
                 modules_by_path[normalized_path] = imported
                 if file_inode is not None:
                     modules_by_inode[file_inode] = imported
                 queue.append(imported)
 
     def _iter_imported_modules(self, module_info: ModuleInfo) -> Iterable[str]:
-        """Yield imported module names and the enclosing packages of each name.
-
-        Importing ``a.b`` first executes the ``__init__.py`` of every parent
-        package, so those packages are part of the program as well.  Namespace
-        packages have no ``__init__.py`` and resolve without a path, which the
-        loader skips.
-        """
-        for imported in self.project_context.iter_imported_modules(
-            module_info.tree,
-            current_module=module_info.name,
-            current_path=module_info.path,
-        ):
-            parts = imported.split(".")
-            for end in range(1, len(parts)):
-                yield ".".join(parts[:end])
-            yield imported
+        """Yield imported module names and the enclosing packages of each name."""
+        return module_info.imported_modules
 
     def _resolve_import_module_name(
         self, current_module: str, imported_module: Optional[str], level: int
@@ -329,28 +371,35 @@ class _ModuleAnalysisMixin:
         cache[module_name] = resolved
         return resolved
 
-    def _eval_expr_static(
-        self, expr: ast.expr, env: Mapping[str, Set[AbstractValue]]
+    def _eval_expr_text_static(
+        self, expr_text: str, env: Mapping[str, Set[AbstractValue]]
     ) -> Set[AbstractValue]:
-        if isinstance(expr, ast.Name):
-            return set(env.get(expr.id, set()))
-        if isinstance(expr, ast.Attribute):
-            base_values = self._eval_expr_static(expr.value, env)
-            out: Set[AbstractValue] = set()
-            for base_value in base_values:
+        """Resolve dotted identifiers/subscripted base texts against a binding map."""
+        base_text = _strip_subscript_suffix(expr_text)
+        if not base_text:
+            return set()
+        parts = [part.strip() for part in base_text.split(".")]
+        if not parts or any(not part.isidentifier() for part in parts):
+            return set()
+        current: Set[AbstractValue] = set(env.get(parts[0], ()))
+        for attr in parts[1:]:
+            if not current:
+                return set()
+            next_vals: Set[AbstractValue] = set()
+            for base_value in current:
                 if base_value.kind == MODULE_KIND:
                     module_bindings = self.module_bindings.get(base_value.name, {})
-                    out.update(module_bindings.get(expr.attr, set()))
-                    nested_module = f"{base_value.name}.{expr.attr}"
+                    next_vals.update(module_bindings.get(attr, set()))
+                    nested_module = f"{base_value.name}.{attr}"
                     if nested_module in self.modules:
-                        out.add(make_module(nested_module))
+                        next_vals.add(make_module(nested_module))
                 elif base_value.kind == CLASS_KIND:
-                    out.update(self.class_fields.get(base_value.name, {}).get(expr.attr, set()))
-                    nested_class = f"{base_value.name}.{expr.attr}"
+                    next_vals.update(self.class_fields.get(base_value.name, {}).get(attr, set()))
+                    nested_class = f"{base_value.name}.{attr}"
                     if nested_class in self.classes:
-                        out.add(make_class(nested_class))
-            return out
-        return set()
+                        next_vals.add(make_class(nested_class))
+            current = next_vals
+        return current
 
     def _register_imported_module_chain(self, module_name: str) -> None:
         if not module_name:
@@ -389,72 +438,97 @@ class _ModuleAnalysisMixin:
         )
         self._register_imported_module_chain(imported_name)
 
-    def _bind_import(
-        self, stmt: ast.Import, module_name: str, env: Dict[str, Set[AbstractValue]]
-    ) -> None:
-        for alias in stmt.names:
-            imported_name = alias.name
-            as_name = alias.asname or imported_name.split(".")[0]
-            self._bind_import_alias(
-                imported_name,
-                as_name,
-                env,
-                explicit_alias=alias.asname is not None,
-            )
+    def _bind_import_instr(
+        self,
+        instr: ImportModule,
+        module_name: str,
+        env: Optional[Dict[str, Set[AbstractValue]]] = None,
+    ) -> Set[AbstractValue]:
+        """Apply canonical ``ImportModule`` bindings and return imported value abstractions."""
+        if instr.module is None and instr.level == 0:
+            out: Set[AbstractValue] = set()
+            for imported_name, asname in instr.names:
+                self._register_imported_module_chain(imported_name)
+                canonical_name = self.module_aliases.get(imported_name, imported_name)
+                imported_value = make_module(canonical_name)
+                out.add(imported_value)
+                if env is not None and asname:
+                    self._merge_value_set(
+                        env.setdefault(asname, set()),
+                        {imported_value},
+                        preserve_callables=True,
+                    )
+            return out
 
-    def _bind_import_from(
-        self, stmt: ast.ImportFrom, module_name: str, env: Dict[str, Set[AbstractValue]]
-    ) -> None:
-        source_module = self._resolve_import_module_name(module_name, stmt.module, stmt.level)
+        source_module = self._resolve_import_module_name(module_name, instr.module, instr.level)
         if not source_module:
-            return
+            return set()
 
         source_exports = self.module_bindings.get(source_module, {})
         self._register_module_dependency(source_module)
-        for alias in stmt.names:
-            if alias.name == "*":
+        out = set()
+        if instr.is_star:
+            if env is not None:
                 for exported_name, exported_values in source_exports.items():
                     self._merge_value_set(
                         env.setdefault(exported_name, set()),
                         set(exported_values),
                         preserve_callables=True,
                     )
+            return out
+
+        for alias_name, asname in instr.names:
+            if alias_name == "*":
+                if env is not None:
+                    for exported_name, exported_values in source_exports.items():
+                        self._merge_value_set(
+                            env.setdefault(exported_name, set()),
+                            set(exported_values),
+                            preserve_callables=True,
+                        )
+                continue
+            local_name = asname or alias_name
+            if alias_name in source_exports:
+                alias_vals = set(source_exports[alias_name])
+                out.update(alias_vals)
+                if env is not None:
+                    self._merge_value_set(
+                        env.setdefault(local_name, set()),
+                        alias_vals,
+                        preserve_callables=True,
+                    )
                 continue
 
-            local_name = alias.asname or alias.name
-            if alias.name in source_exports:
+            candidate_module = f"{source_module}.{alias_name}"
+            candidate_module = self.module_aliases.get(candidate_module, candidate_module)
+            if candidate_module in self.modules or self._resolve_module_file(candidate_module):
+                mod_val = make_module(candidate_module)
+                out.add(mod_val)
+                if env is not None:
+                    self._merge_value_set(
+                        env.setdefault(local_name, set()),
+                        {mod_val},
+                        preserve_callables=True,
+                    )
+                self._register_imported_module_chain(candidate_module)
                 self._merge_value_set(
-                    env.setdefault(local_name, set()),
-                    set(source_exports[alias.name]),
-                    preserve_callables=True,
+                    self.module_bindings.setdefault(source_module, {}).setdefault(
+                        alias_name, set()
+                    ),
+                    {mod_val},
                 )
-            else:
-                candidate_module = f"{source_module}.{alias.name}"
-                candidate_module = self.module_aliases.get(candidate_module, candidate_module)
-                if candidate_module in self.modules or self._resolve_module_file(candidate_module):
+            elif source_module not in self.modules:
+                ext_val = make_func(f"{source_module}.{alias_name}")
+                out.add(ext_val)
+                if env is not None:
                     self._merge_value_set(
                         env.setdefault(local_name, set()),
-                        {make_module(candidate_module)},
+                        {ext_val},
                         preserve_callables=True,
                     )
-                    self._register_imported_module_chain(candidate_module)
-                    self._merge_value_set(
-                        self.module_bindings.setdefault(source_module, {}).setdefault(
-                            alias.name, set()
-                        ),
-                        {make_module(candidate_module)},
-                    )
-                elif source_module not in self.modules:
-                    self._merge_value_set(
-                        env.setdefault(local_name, set()),
-                        {make_func(f"{source_module}.{alias.name}")},
-                        preserve_callables=True,
-                    )
-                else:
-                    # A loaded module's export may still be propagating (or
-                    # require executing its assignments). Do not invent an
-                    # external callable at the re-exporting package's name.
-                    env.setdefault(local_name, set())
+            elif env is not None:
+                env.setdefault(local_name, set())
+        return out
 
     def _merge_bindings(
         self,

@@ -179,8 +179,8 @@ def test_constraint_callgraph_follow_imports_false_and_trystar_directives(tmp_pa
         "local_fn" in str(callee) for callees in cg_no_follow.get().values() for callee in callees
     )
 
-    # TryStar directives + single-pass closure/global/nonlocal inference
-    fn_ast = ast.parse(
+    # TryStar directives + single-pass closure/global/nonlocal inference via canonical IR
+    inner_src = (
         "def outer(captured):\n"
         "    x = 1\n"
         "    def inner():\n"
@@ -192,15 +192,13 @@ def test_constraint_callgraph_follow_imports_false_and_trystar_directives(tmp_pa
         "            G_VAR = captured\n"
         "            x = 2\n"
         "    return inner\n"
-    ).body[0]
-    inner_ast = fn_ast.body[1]
-    globals_set, nonlocals_set = b_no_follow._infer_scope_directives(inner_ast.body)
-    assert globals_set == {"G_VAR"}
-    assert nonlocals_set == {"x"}
-    g2, nl2, closures = b_no_follow._infer_function_scope_vars(inner_ast)
-    assert g2 == {"G_VAR"}
-    assert nl2 == {"x"}
-    assert "captured" in closures
+    )
+    b_inner = ConstraintCallGraphBuilder(inner_src)
+    b_inner.build()
+    inner_fn = b_inner.functions["main.outer.inner"]
+    assert inner_fn.global_names == {"G_VAR"}
+    assert inner_fn.nonlocal_names == {"x"}
+    assert "captured" in inner_fn.closure_vars
 
 
 def test_kcfa_stable_token_alloc_site_hash_and_worklist_arena_rebase():
@@ -245,7 +243,7 @@ def test_kcfa_stable_token_alloc_site_hash_and_worklist_arena_rebase():
     assert tok1 == tok2
     assert len(tok1) == 16
 
-    from pyflow.analysis.alias.kcfa.ir.ir_statements import IRModule
+    from pyflow.analysis.alias.kcfa.ir import IRModule
 
     # Scope + Ctx structural description works without to_string blowup
     ir_mod = IRModule("mod", ast.parse("x = 1"))

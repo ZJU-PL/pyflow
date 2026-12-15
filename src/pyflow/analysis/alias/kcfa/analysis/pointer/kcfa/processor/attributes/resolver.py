@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import ast
 from typing import Any, Dict, Optional, Set, Tuple, TYPE_CHECKING
 
 from pyflow.ir.canonical import IRScopeGraph
-from pyflow.analysis.alias.kcfa.ir.ir_statements import IRAssign
 
 from ..processor import Processor
 from ...constraints import AllocConstraint
@@ -767,8 +765,7 @@ class AttributeResolver(
             module = getattr(getattr(base_obj, "container_scope", None), "module", None)
             value = module.stmt.get_qualname() if module is not None else None
         else:
-            ast_node = ir.get_ast() if hasattr(ir, "get_ast") else None
-            value = ast.get_docstring(ast_node) if ast_node is not None else None
+            value = ir.lexical.docstring if isinstance(ir, IRScopeGraph) else None
         if value is None:
             return True
         const = ConstantObject(
@@ -1088,17 +1085,9 @@ class AttributeResolver(
     def _is_dataclass_class(class_obj: ClassObject) -> bool:
         """Whether ``class_obj`` has a ``@dataclass`` style decorator."""
         stmt = getattr(getattr(class_obj, "alloc_site", None), "stmt", None)
-        if stmt is None:
-            return False
-        if isinstance(stmt, IRScopeGraph):
-            return bool(stmt.class_meta and stmt.class_meta.is_dataclass)
-        for decorator in getattr(stmt, "decorator_list", ()) or ():
-            expr = decorator.func if isinstance(decorator, ast.Call) else decorator
-            if isinstance(expr, ast.Name) and expr.id == "dataclass":
-                return True
-            if isinstance(expr, ast.Attribute) and expr.attr == "dataclass":
-                return True
-        return False
+        return isinstance(stmt, IRScopeGraph) and bool(
+            stmt.class_meta and stmt.class_meta.is_dataclass
+        )
 
     @staticmethod
     def _resolve_attr(attr_value: Any) -> Tuple[Field, str]:

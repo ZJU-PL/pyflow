@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import _string
-import ast
 import logging
 import re
 import string
@@ -37,9 +36,10 @@ from ..object import (
 )
 from ..pointer_flow_graph import NormalNode
 from ..points_to_set import PointsToSet
+from pyflow.ir.canonical import AllocSequence, ContainerKind
+
 from ..stable_key import stable_token
 from ..variable import Variable, VariableKind
-from pyflow.analysis.alias.kcfa.ir.ir_statements import IRCall
 
 if TYPE_CHECKING:
     from ..config import Config
@@ -851,15 +851,18 @@ class _PrimitiveBuiltinsMixin:
                 if seq_elem_ctx not in watched:
                     watched.add(seq_elem_ctx)
                     new_watchers.append(seq_elem_ctx)
-                rval = getattr(
-                    getattr(seq_obj.alloc_site, "stmt", None), "get_rval", lambda: None
-                )()
-                literal_len = (
-                    len(rval.elts)
-                    if isinstance(rval, (ast.List, ast.Tuple))
-                    and not any(isinstance(elt, ast.Starred) for elt in rval.elts)
-                    else None
-                )
+                alloc_site = seq_obj.alloc_site
+                literal_len = getattr(alloc_site, "literal_length", None)
+                if getattr(alloc_site, "positions_complete", None) is False:
+                    literal_len = None
+                elif literal_len is None:
+                    seq_stmt = getattr(alloc_site, "stmt", None)
+                    if (
+                        isinstance(seq_stmt, AllocSequence)
+                        and seq_stmt.kind in (ContainerKind.LIST, ContainerKind.TUPLE)
+                        and not any(starred for _, starred in seq_stmt.elements)
+                    ):
+                        literal_len = len(seq_stmt.elements)
                 pos_choices: List[List[str]] = []
                 valid_seq = True
                 max_idx = min(6, literal_len) if literal_len is not None else 6

@@ -15,7 +15,7 @@ def _args(*argv):
     return parser.parse_args(["security", *map(str, argv)])
 
 
-@pytest.mark.parametrize("engine", ["ast-scanner", "ast-dataflow", "ifds", "cpg"])
+@pytest.mark.parametrize("engine", ["ast-scanner", "legacy-dataflow", "ifds", "cpg"])
 def test_every_engine_has_clean_stdout_and_common_unified_finding_fields(engine, tmp_path, capsys):
     path = tmp_path / "app.py"
     path.write_text("def run():\n    value = input()\n    eval(value)\nrun()\n")
@@ -162,7 +162,7 @@ def test_ast_scanner_unified_diagnostics_have_common_fields(tmp_path, capsys):
     assert report["errors"] == report["diagnostics"]
 
 
-@pytest.mark.parametrize("engine", ["ast-scanner", "ast-dataflow", "ifds", "cpg"])
+@pytest.mark.parametrize("engine", ["ast-scanner", "legacy-dataflow", "ifds", "cpg"])
 def test_baseline_suppression_precedes_findings_gate(engine, tmp_path, capsys):
     path = tmp_path / "app.py"
     path.write_text("def run():\n    value = input()\n    eval(value)\nrun()\n")
@@ -198,7 +198,7 @@ def test_severity_confidence_skip_and_gate_controls(tmp_path, capsys):
         assert json.loads(capsys.readouterr().out)["findings"] == []
 
 
-@pytest.mark.parametrize("engine", ["ast-scanner", "ast-dataflow", "cpg"])
+@pytest.mark.parametrize("engine", ["ast-scanner", "legacy-dataflow", "cpg"])
 def test_default_exclusions_can_be_overridden(engine, tmp_path, capsys):
     source = "def run():\n    value = input()\n    eval(value)\nrun()\n"
     for folder in ("src", "tests", ".git", ".venv/lib"):
@@ -241,10 +241,10 @@ def test_ast_entry_parameters_keep_user_input_kind_without_fabricating_file_or_e
     args = _args(
         path,
         "--engine",
-        "ast-dataflow",
+        "legacy-dataflow",
         "--format",
         "json",
-        "--ast-entry-source-kind",
+        "--legacy-entry-source-kind",
         "user_input",
     )
     assert run_security(args) == 0
@@ -256,7 +256,7 @@ def test_ast_entry_parameters_keep_user_input_kind_without_fabricating_file_or_e
 def test_unknown_ast_calls_preserve_real_input_kinds_and_disclose_assumptions(tmp_path, capsys):
     path = tmp_path / "app.py"
     path.write_text("def handler():\n    value = input()\n    eval(vendor.wrap(value))\n")
-    assert run_security(_args(path, "--engine", "ast-dataflow", "--format", "json")) == 0
+    assert run_security(_args(path, "--engine", "legacy-dataflow", "--format", "json")) == 0
     report = json.loads(capsys.readouterr().out)
     assert report["status"] == "partial"
     assert all(item["debug"]["source_kinds"] == ["user_input"] for item in report["findings"])
@@ -295,7 +295,7 @@ def test_critical_custom_taint_rule_survives_filtering_and_gates_successful_scan
     args = _args(
         path,
         "--engine",
-        "ast-dataflow",
+        "legacy-dataflow",
         "--registry-path",
         pack,
         "--severity",
@@ -348,16 +348,16 @@ def test_cpg_total_budget_stops_before_remaining_targets(tmp_path, monkeypatch):
     assert report["diagnostics"][0]["code"] == "cpg-total-time-budget"
 
 
-def test_ast_dataflow_text_hides_precision_diagnostics_by_default_and_groups_in_verbose(
+def test_legacy_dataflow_text_hides_precision_diagnostics_by_default_and_groups_in_verbose(
     tmp_path, capsys
 ):
     sample = tmp_path / "app.py"
     sample.write_text("def f():\n    unknown()\n    unknown()\n")
-    assert run_security(_args(sample, "--engine", "ast-dataflow")) == 0
+    assert run_security(_args(sample, "--engine", "legacy-dataflow")) == 0
     default_out = capsys.readouterr().out
     assert "[unknown-call-effect]" not in default_out
 
-    assert run_security(_args(sample, "--engine", "ast-dataflow", "--verbose")) == 0
+    assert run_security(_args(sample, "--engine", "legacy-dataflow", "--verbose")) == 0
     verbose_out = capsys.readouterr().out
     assert verbose_out.count("[unknown-call-effect]") == 1
     assert "(2 occurrences)" in verbose_out
@@ -373,14 +373,14 @@ def test_ast_time_budget_reports_partial_in_json(tmp_path, monkeypatch, capsys):
     def expire(self, paths):
         raise AnalysisBudgetExceeded("Analysis exceeded 30 seconds")
 
-    monkeypatch.setattr(command.ASTDataflowManager, "analyze", expire)
+    monkeypatch.setattr(command.LegacyDataflowManager, "analyze", expire)
     args = _args(
-        sample, "--engine", "ast-dataflow", "--format", "json", "--exit-code-policy", "findings"
+        sample, "--engine", "legacy-dataflow", "--format", "json", "--exit-code-policy", "findings"
     )
     assert command.run_security(args) == 3
     report = json.loads(capsys.readouterr().out)
     assert report["status"] == "partial"
-    assert report["diagnostics"][0]["code"] == "ast-time-budget"
+    assert report["diagnostics"][0]["code"] == "legacy-time-budget"
 
 
 def test_ifds_total_budget_retains_completed_entry_findings(tmp_path, monkeypatch):
@@ -404,7 +404,7 @@ def test_ifds_total_budget_retains_completed_entry_findings(tmp_path, monkeypatc
 
 def test_security_total_budgets_have_finite_defaults():
     args = _args()
-    assert args.ast_max_seconds == 30
+    assert args.legacy_max_seconds == 30
     assert args.ifds_total_max_seconds == 60
     assert args.cpg_total_max_seconds == 60
 

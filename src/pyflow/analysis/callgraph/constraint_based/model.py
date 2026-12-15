@@ -6,10 +6,10 @@ like maps. The solver computes a fixpoint over these sets.
 
 from __future__ import annotations
 
-import ast
 import math
 from dataclasses import dataclass
 from typing import (
+    TYPE_CHECKING,
     Dict,
     FrozenSet,
     List,
@@ -20,6 +20,11 @@ from typing import (
     Tuple,
     TypeAlias,
 )
+
+from pyflow.ir.canonical import ClassMetadata, FuncMetadata, IRScopeGraph, ScopeLexicalInfo
+
+if TYPE_CHECKING:
+    from pyflow.frontend.canonical import CanonicalLoweringSession
 
 FUNC_KIND = "func"
 CLASS_KIND = "class"
@@ -110,11 +115,13 @@ class SolverStats:
 
 @dataclass
 class ModuleInfo:
-    """Loaded module AST and optional originating filesystem path."""
+    """Loaded module lowering session, IR graph, and optional filesystem path."""
 
     name: str
-    tree: ast.Module
+    session: CanonicalLoweringSession
+    graph: IRScopeGraph
     path: Optional[str]
+    imported_modules: Tuple[str, ...] = ()
 
 
 @dataclass
@@ -123,13 +130,15 @@ class ClassInfo:
 
     qualname: str
     module: str
-    node: ast.ClassDef
+    ir_qualname: str
+    lexical: ScopeLexicalInfo
+    class_meta: ClassMetadata
     parent_scope: Optional[str]
     global_names: set[str]
     nonlocal_names: set[str]
     closure_vars: set[str]
-    bases_raw: List[ast.expr]
-    metaclass_raw: Optional[ast.expr]
+    bases_raw: List[str]
+    metaclass_raw: Optional[str]
     bases: List[str]
     metaclass: Optional[str]
     methods: Dict[str, str]
@@ -143,7 +152,9 @@ class FunctionInfo:
 
     qualname: str
     module: str
-    node: ast.AST
+    ir_qualname: str
+    lexical: ScopeLexicalInfo
+    func_meta: FuncMetadata
     posonly_params: List[str]
     pos_or_kw_params: List[str]
     kwonly_params: List[str]
@@ -158,19 +169,22 @@ class FunctionInfo:
     nonlocal_names: set[str]
     parent_scope: Optional[str]
     closure_vars: set[str]
-    param_annotations: Dict[str, ast.expr]
-    return_annotation: Optional[ast.expr]
+    param_annotations: Dict[str, str]
+    return_annotation: Optional[str]
     is_async: bool
     is_generator: bool
+    is_lambda: bool = False
+    is_stub_body: bool = False
 
 
 @dataclass
 class ScopeInfo:
-    """Executable scope view consumed by the analyzer/evaluator."""
+    """Executable scope view backed by canonical ``IRScopeGraph``."""
 
     name: str
     module: str
-    body: List[ast.stmt]
+    ir_qualname: str
+    graph: Optional[IRScopeGraph]
     posonly_params: List[str]
     pos_or_kw_params: List[str]
     kwonly_params: List[str]
@@ -183,10 +197,11 @@ class ScopeInfo:
     nonlocal_names: set[str]
     parent_scope: Optional[str]
     closure_vars: set[str]
-    param_annotations: Dict[str, ast.expr]
+    param_annotations: Dict[str, str]
     class_owner: Optional[str]
     is_async: bool
     is_generator: bool
+    is_stub_body: bool = False
     positional_params: Tuple[str, ...] = ()
     pos_or_kw_set: FrozenSet[str] = frozenset()
     kwonly_set: FrozenSet[str] = frozenset()
@@ -203,6 +218,30 @@ class ScopeInfo:
             self.kwonly_set = frozenset(self.kwonly_params)
         if not self.posonly_set and self.posonly_params:
             self.posonly_set = frozenset(self.posonly_params)
+
+
+@dataclass(frozen=True, slots=True)
+class CallSpec:
+    """AST-free call-site descriptor produced by canonical IR evaluation or protocols."""
+
+    lineno: int = -1
+    col_offset: int = -1
+    end_lineno: int = -1
+    end_col_offset: int = -1
+    site_id: Optional[int] = None
+    callee_name: Optional[str] = None
+    receiver_values: Tuple[AbstractValue, ...] = ()
+    receiver_root: Optional[str] = None
+    subscript_root: Optional[str] = None
+    attr_receiver_root: Optional[str] = None
+    first_arg_annotation_text: Optional[str] = None
+    is_decorator_call: bool = False
+    is_optional: bool = False
+    is_synthetic: bool = False
+    arg_values: Tuple[Set[AbstractValue], ...] = ()
+    star_arg_values: Tuple[Set[AbstractValue], ...] = ()
+    kwarg_values: Optional[Mapping[str, Set[AbstractValue]]] = None
+    dynamic_kwarg_values: Optional[Set[AbstractValue]] = None
 
 
 @dataclass
@@ -251,7 +290,7 @@ def make_class(name: str) -> AbstractValue:
     return make_value(CLASS_KIND, name)
 
 
-INSTANCE_ALLOC_SEPARATOR = "#"
+INSTANCE_ALLOC_SEPARATOR = "##"
 
 
 def make_instance(name: str, allocation_site: Optional[str] = None) -> AbstractValue:

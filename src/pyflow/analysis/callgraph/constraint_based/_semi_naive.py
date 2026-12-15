@@ -2,13 +2,32 @@
 
 from __future__ import annotations
 
-import ast
 from collections import defaultdict, deque
 from dataclasses import dataclass
 from typing import DefaultDict, Iterable, Optional
 
+from pyflow.ir.canonical.graph import (
+    BlockId,
+    Branch,
+    Call,
+    ConstOperand,
+    Copy,
+    GuardNarrow,
+    IRScopeGraph,
+    Jump,
+    LoadAttr,
+    MakeClass,
+    MakeFunc,
+    Operand,
+    Phi,
+    Reg,
+    Return,
+    StorageKind,
+)
+
 from .model import (
     AbstractValue,
+    CLASS_KIND,
     FUNC_KIND,
     GLOBAL_CONTEXT,
     make_class,
@@ -32,13 +51,14 @@ class CallConstraint:
     fixed_targets: frozenset[AbstractValue]
     arguments: tuple[Optional[BindingKey], ...]
     destination: Optional[BindingKey]
+    is_synthetic: bool = False
 
 
 class SemiNaiveConstraintSolver:
-    """Compile simple value-flow facts and propagate only newly added atoms.
+    """Compile simple value-flow facts from canonical IR and propagate deltas.
 
     Unsupported Python constructs are deliberately ignored here and remain the
-    responsibility of the full abstract interpreter.  Every emitted fact is a
+    responsibility of the full abstract interpreter. Every emitted fact is a
     monotone may-fact, so using this solver as a pre-pass cannot remove an edge.
     """
 
@@ -59,12 +79,6 @@ class SemiNaiveConstraintSolver:
         self.edges: DefaultDict[str, set[str]] = defaultdict(set)
         self.constraints = 0
         self.propagated_facts = 0
-        self._func_by_node_id: dict[int, str] = {
-            id(info.node): name for name, info in self.builder.functions.items()
-        }
-        self._class_by_node_id: dict[int, str] = {
-            id(info.node): name for name, info in self.builder.classes.items()
-        }
 
     @staticmethod
     def _return_key(scope_name: str) -> BindingKey:
@@ -128,11 +142,14 @@ class SemiNaiveConstraintSolver:
             if value.kind != FUNC_KIND or value.name not in self.builder.scopes:
                 continue
             function_info = self.builder.functions.get(value.name)
-            decorators = getattr(getattr(function_info, "node", None), "decorator_list", ())
+            decorator_labels = (
+                function_info.func_meta.decorator_labels
+                if function_info is not None and function_info.func_meta is not None
+                else ()
+            )
             is_singledispatch = any(
-                (isinstance(decorator, ast.Name) and decorator.id == "singledispatch")
-                or (isinstance(decorator, ast.Attribute) and decorator.attr == "singledispatch")
-                for decorator in decorators
+                label == "singledispatch" or label.endswith(".singledispatch")
+                for label in decorator_labels
             )
             if value.name in self.builder.singledispatch_functions or is_singledispatch:
                 continue
@@ -157,10 +174,7 @@ class SemiNaiveConstraintSolver:
             # Calling an async function creates a coroutine object and
             # calling a generator function creates a generator; neither runs
             # the callee body, so the body's return value does not flow to the
-            # call destination.  Linking it here would make a later call of the
-            # returned object resolve values from a body that never executed.
-            # The full interpreter models `await` explicitly; this pre-pass
-            # deliberately leaves that flow to it.
+            # call destination. The full interpreter models `await` / yield.
             if (
                 constraint.destination is not None
                 and not callee.is_async
@@ -174,6 +188,20 @@ class SemiNaiveConstraintSolver:
                     )
                 )
 
+    def _scope_lexical(self, scope):
+        if scope.graph is not None:
+            return scope.graph.lexical
+        fn = self.builder.functions.get(scope.name)
+        if fn is not None:
+            return fn.lexical
+        cls = self.builder.classes.get(scope.name)
+        if cls is not None:
+            return cls.lexical
+        mod = self.builder.modules.get(scope.module)
+        if mod is not None and mod.graph is not None and scope.name == scope.module:
+            return mod.graph.lexical
+        return None
+
     def _scope_local_names(self, scope) -> set[str]:
         module_bindings = self.builder.module_bindings.get(scope.module, {})
         enclosing_locals: set[str] = set()
@@ -181,14 +209,10 @@ class SemiNaiveConstraintSolver:
         while current is not None and current in self.builder.scopes:
             parent = self.builder.scopes[current]
             enclosing_locals.update(parent.params)
-            for stmt in parent.body:
-                if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                    enclosing_locals.add(stmt.name)
-                elif isinstance(stmt, (ast.Assign, ast.AnnAssign)):
-                    targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
-                    for t in targets:
-                        if isinstance(t, ast.Name):
-                            enclosing_locals.add(t.id)
+            parent_lex = self._scope_lexical(parent)
+            if parent_lex is not None:
+                enclosing_locals.update(parent_lex.locals)
+                enclosing_locals.update(parent_lex.cell_vars)
             current = getattr(parent, "parent_scope", None)
 
         actual_closure_vars = {
@@ -197,114 +221,192 @@ class SemiNaiveConstraintSolver:
             if name in enclosing_locals or name not in module_bindings
         }
         names = set(scope.params) | actual_closure_vars
-
-        class StoreVisitor(ast.NodeVisitor):
-            def visit_Name(self, node: ast.Name) -> None:
-                if isinstance(node.ctx, (ast.Store, ast.Del)):
-                    names.add(node.id)
-
-            def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
-                names.add(node.name)
-
-            visit_AsyncFunctionDef = visit_FunctionDef
-
-            def visit_ClassDef(self, node: ast.ClassDef) -> None:
-                names.add(node.name)
-
-        visitor = StoreVisitor()
-        for statement in scope.body:
-            visitor.visit(statement)
-        # A `global` declaration makes the name a module binding, not a local.
+        lex = self._scope_lexical(scope)
+        if lex is not None:
+            names.update(lex.locals)
         names.difference_update(scope.global_names)
         return names
 
-    def _name_key(self, scope, local_names: set[str], name: str) -> BindingKey:
+    @staticmethod
+    def _name_key(scope, local_names: set[str], name: str) -> BindingKey:
         if name in local_names:
             return scope.name, name
         return scope.module, name
 
-    def _expression_key(
-        self, scope, local_names: set[str], expression: ast.AST
-    ) -> Optional[BindingKey]:
-        if isinstance(expression, ast.Name):
-            return self._name_key(scope, local_names, expression.id)
-        return None
+    def _operand_key(self, scope, local_names: set[str], operand: Operand) -> Optional[BindingKey]:
+        if isinstance(operand, ConstOperand):
+            return None
+        if not isinstance(operand, Reg):
+            return None
+        if operand.storage == StorageKind.TEMPORARY:
+            return scope.name, f"%reg:{operand.name}@{operand.version}"
+        return self._name_key(scope, local_names, operand.name)
 
-    def _compile_call(
+    def _static_operand_values(
         self,
         scope,
         local_names: set[str],
-        call: ast.Call,
-        destination: Optional[BindingKey],
-    ) -> None:
-        target = self._expression_key(scope, local_names, call.func)
-        fixed_targets = frozenset()
-        if not (isinstance(call.func, ast.Name) and call.func.id in local_names):
-            # Only module-level names may use the static module fallback; a
-            # parameter/local/closure binding shadows it.
-            fixed_targets = frozenset(
-                self.builder._eval_expr_static(
-                    call.func,
-                    self.builder.module_bindings.get(scope.module, {}),
-                )
-            )
-        if target is None and not fixed_targets:
-            return
-        arguments = tuple(
-            self._expression_key(scope, local_names, argument) for argument in call.args
-        )
-        self._register_call(
-            CallConstraint(
-                scope.name,
-                target,
-                fixed_targets,
-                arguments,
-                destination,
-            )
-        )
+        operand: Operand,
+        static_regs: dict[Reg, set[AbstractValue]],
+    ) -> set[AbstractValue]:
+        if not isinstance(operand, Reg):
+            return set()
+        if operand in static_regs:
+            return static_regs[operand]
+        if operand.storage != StorageKind.TEMPORARY and operand.name not in local_names:
+            return set(self.builder.module_bindings.get(scope.module, {}).get(operand.name, set()))
+        return set()
 
-    def _compile_statements(
-        self, scope, local_names: set[str], statements: Iterable[ast.stmt]
-    ) -> None:
-        for statement in statements:
-            if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                qualname = self._func_by_node_id.get(id(statement))
-                if qualname:
-                    self._add((scope.name, statement.name), {make_func(qualname)})
+    @staticmethod
+    def _mandatory_blocks(graph: IRScopeGraph) -> set[BlockId]:
+        """Return CFG blocks that execute unconditionally from entry on normal paths."""
+        if not graph.blocks:
+            return set()
+        blocks_by_id = {blk.block_id: blk for blk in graph.blocks}
+        entry_id = graph.blocks[0].block_id
+        reachable: set[BlockId] = {entry_id}
+        queue: deque[BlockId] = deque([entry_id])
+        succs: dict[BlockId, list[BlockId]] = {}
+        while queue:
+            blk_id = queue.popleft()
+            blk = blocks_by_id.get(blk_id)
+            if blk is None:
                 continue
-            if isinstance(statement, ast.ClassDef):
-                qualname = self._class_by_node_id.get(id(statement))
-                if qualname:
-                    self._add((scope.name, statement.name), {make_class(qualname)})
+            out_succs: list[BlockId] = []
+            term = blk.terminator
+            if isinstance(term, Jump):
+                out_succs.append(term.target)
+            elif isinstance(term, Branch):
+                out_succs.append(term.true_target)
+                if term.false_target != term.true_target:
+                    out_succs.append(term.false_target)
+            succs[blk_id] = [s for s in out_succs if s in blocks_by_id]
+            for s in succs[blk_id]:
+                if s not in reachable:
+                    reachable.add(s)
+                    queue.append(s)
+
+        pdom: dict[BlockId, set[BlockId]] = {
+            blk_id: ({blk_id} if not succs.get(blk_id) else set(reachable)) for blk_id in reachable
+        }
+        changed = True
+        while changed:
+            changed = False
+            for blk_id in reachable:
+                out_succs = succs.get(blk_id, [])
+                if not out_succs:
+                    continue
+                inter = set.intersection(*(pdom[s] for s in out_succs))
+                updated = inter | {blk_id}
+                if updated != pdom[blk_id]:
+                    pdom[blk_id] = updated
+                    changed = True
+        return pdom.get(entry_id, {entry_id})
+
+    def _compile_ir_graph(self, scope, local_names: set[str], graph: IRScopeGraph) -> None:
+        mandatory = self._mandatory_blocks(graph)
+        static_regs: dict[Reg, set[AbstractValue]] = {}
+        for block in graph.blocks:
+            if block.block_id not in mandatory:
                 continue
-            if isinstance(statement, (ast.Assign, ast.AnnAssign)):
-                value = statement.value
-                targets = (
-                    statement.targets if isinstance(statement, ast.Assign) else [statement.target]
-                )
-                for target in targets:
-                    if not isinstance(target, ast.Name) or value is None:
+            for instr in block.instrs:
+                if isinstance(instr, MakeFunc):
+                    if not instr.decorators and instr.scope_qualname in self.builder.functions:
+                        dst = self._operand_key(scope, local_names, instr.target)
+                        if dst is not None:
+                            self._add(dst, {make_func(instr.scope_qualname)})
+                    continue
+
+                if isinstance(instr, MakeClass):
+                    if not instr.decorators and instr.scope_qualname in self.builder.classes:
+                        dst = self._operand_key(scope, local_names, instr.target)
+                        if dst is not None:
+                            self._add(dst, {make_class(instr.scope_qualname)})
+                    continue
+
+                if isinstance(instr, Copy):
+                    src_static = self._static_operand_values(
+                        scope, local_names, instr.src, static_regs
+                    )
+                    if src_static and instr.target.storage == StorageKind.TEMPORARY:
+                        static_regs[instr.target] = set(src_static)
+                    src_key = self._operand_key(scope, local_names, instr.src)
+                    dst_key = self._operand_key(scope, local_names, instr.target)
+                    if src_key is not None and dst_key is not None and src_key != dst_key:
+                        self._register_copy(CopyConstraint(scope.name, src_key, dst_key))
+                    continue
+
+                if isinstance(instr, Phi):
+                    dst_key = self._operand_key(scope, local_names, instr.target)
+                    if dst_key is None:
                         continue
-                    destination = (scope.name, target.id)
-                    source = self._expression_key(scope, local_names, value)
-                    if source is not None:
-                        self._register_copy(CopyConstraint(scope.name, source, destination))
-                    elif isinstance(value, ast.Call):
-                        self._compile_call(scope, local_names, value, destination)
-                continue
-            if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call):
-                self._compile_call(scope, local_names, statement.value, None)
-                continue
-            if isinstance(statement, ast.Return) and statement.value is not None:
-                destination = self._return_key(scope.name)
-                source = self._expression_key(scope, local_names, statement.value)
-                if source is not None:
-                    self._register_copy(CopyConstraint(scope.name, source, destination))
-                elif isinstance(statement.value, ast.Call):
-                    self._compile_call(scope, local_names, statement.value, destination)
-                break
-            if isinstance(statement, (ast.Return, ast.Raise)):
-                break
+                    for _pred, in_op in instr.incoming:
+                        src_key = self._operand_key(scope, local_names, in_op)
+                        if src_key is not None and src_key != dst_key:
+                            self._register_copy(CopyConstraint(scope.name, src_key, dst_key))
+                    continue
+
+                if isinstance(instr, GuardNarrow):
+                    src_key = self._operand_key(scope, local_names, instr.src)
+                    dst_key = self._operand_key(scope, local_names, instr.target)
+                    if src_key is not None and dst_key is not None and src_key != dst_key:
+                        self._register_copy(CopyConstraint(scope.name, src_key, dst_key))
+                    continue
+
+                if isinstance(instr, LoadAttr):
+                    base_vals = self._static_operand_values(
+                        scope, local_names, instr.base, static_regs
+                    )
+                    if base_vals:
+                        resolved = self.builder._resolve_attribute(base_vals, instr.attr)
+                        if resolved and instr.target.storage == StorageKind.TEMPORARY:
+                            static_regs[instr.target] = resolved
+                        dst_key = self._operand_key(scope, local_names, instr.target)
+                        func_or_cls = {
+                            value for value in resolved if value.kind in {FUNC_KIND, CLASS_KIND}
+                        }
+                        if dst_key is not None and func_or_cls:
+                            self._add(dst_key, func_or_cls)
+                    continue
+
+                if isinstance(instr, Call):
+                    if instr.is_synthetic or instr.kw_args:
+                        continue
+                    target_key = self._operand_key(scope, local_names, instr.callee)
+                    fixed_targets = frozenset(
+                        self._static_operand_values(scope, local_names, instr.callee, static_regs)
+                    )
+                    if target_key is None and not fixed_targets:
+                        continue
+                    arguments = []
+                    for arg_op, starred in instr.pos_args:
+                        if starred:
+                            break
+                        arguments.append(self._operand_key(scope, local_names, arg_op))
+                    destination = (
+                        self._operand_key(scope, local_names, instr.target)
+                        if instr.target is not None
+                        else None
+                    )
+                    self._register_call(
+                        CallConstraint(
+                            scope.name,
+                            target_key,
+                            fixed_targets,
+                            tuple(arguments),
+                            destination,
+                            is_synthetic=instr.is_synthetic,
+                        )
+                    )
+                    continue
+
+            term = block.terminator
+            if isinstance(term, Return) and term.value is not None:
+                src_key = self._operand_key(scope, local_names, term.value)
+                if src_key is not None:
+                    self._register_copy(
+                        CopyConstraint(scope.name, src_key, self._return_key(scope.name))
+                    )
 
     def _compile_scope(self, scope_name: str) -> None:
         if scope_name in self.compiled_scopes:
@@ -318,7 +420,8 @@ class SemiNaiveConstraintSolver:
             module_values = self.builder.module_bindings.get(scope.module, {}).get(name, set())
             if module_values:
                 self._add((scope.name, name), module_values)
-        self._compile_statements(scope, local_names, scope.body)
+        graph = self.builder._materialize_ir_scope(scope)
+        self._compile_ir_graph(scope, local_names, graph)
 
     def solve(self) -> None:
         for module_name, bindings in self.builder.module_bindings.items():

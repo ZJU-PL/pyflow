@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Literal, Optional
 
-from pyflow.analysis.alias.kcfa.ir.ir_statements import IRScope
+from pyflow.analysis.alias.kcfa.ir import IRScope
 
 if TYPE_CHECKING:
     from .context import AbstractContext

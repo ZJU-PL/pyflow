@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import logging
 from typing import TYPE_CHECKING, Dict, List, Optional, Set, Tuple
 
@@ -31,7 +30,6 @@ from ..points_to_set import PointsToSet
 from ..stable_key import stable_token
 from ..type_ref import TypeRefKind
 from ..variable import Variable, VariableKind
-from pyflow.analysis.alias.kcfa.ir.ir_statements import IRCall
 
 if TYPE_CHECKING:
     from ..config import Config
@@ -418,12 +416,7 @@ class BuiltinAPIHandler(
                             if getattr(getattr(sub, "lexical", None), "kind", None) == "function"
                         }
                     else:
-                        class_body = ir.get_ast().body
-                        methods = {
-                            stmt.name
-                            for stmt in class_body
-                            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
-                        }
+                        methods = set()
                     if "__bool__" in methods:
                         return "__bool__"
                     if "__len__" in methods:

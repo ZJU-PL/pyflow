@@ -1,6 +1,6 @@
 """Canonical engine-independent security report model and adapters.
 
-All four security engines (``ast-scanner``, ``ast-dataflow``, ``ifds``, ``cpg``)
+All four security engines (``ast-scanner``, ``legacy-dataflow``, ``ifds``, ``cpg``)
 normalize into :class:`SecurityReport` once. Filtering, folding, baselining, and
 all output renderers (text, screen, markdown, HTML, SARIF, JSON, CSV, XML, YAML,
 custom templates) consume this single model.
@@ -497,7 +497,9 @@ def _finding_from_scanner_dict(item: Mapping[str, Any]) -> SecurityFinding:
     )
 
 
-def _merge_ast_dataflow_steps(raw_trace: Sequence[Any], default_uri: str) -> tuple[FlowStep, ...]:
+def _merge_legacy_dataflow_steps(
+    raw_trace: Sequence[Any], default_uri: str
+) -> tuple[FlowStep, ...]:
     steps: list[FlowStep] = []
     for step in raw_trace:
         if isinstance(step, Mapping):
@@ -548,24 +550,26 @@ def _merge_ast_dataflow_steps(raw_trace: Sequence[Any], default_uri: str) -> tup
     return tuple(steps)
 
 
-def _from_ast_dataflow(result: Any) -> SecurityReport:
+def _from_legacy_dataflow(result: Any) -> SecurityReport:
     if isinstance(result, Mapping):
         status = str(result.get("status", "complete"))
         diagnostics = _normalize_diagnostics(
             result.get("diagnostics") or (),
-            engine="ast-dataflow",
+            engine="legacy-dataflow",
             default_incomplete=status != "complete",
         )
         findings: list[SecurityFinding] = []
         for item in result.get("findings") or ():
-            rule_id = str(item.get("rule_id") or "PYFLOW-AST-DATAFLOW")
+            rule_id = str(item.get("rule_id") or "PYFLOW-LEGACY-DATAFLOW")
             rule_title = str(item.get("rule_title") or "")
             sink_name = str(item.get("sink_name") or "")
             sev = normalize_severity(item.get("severity") or "medium")
             conf, score = normalize_confidence(item.get("confidence") or "high")
             uri = str(item.get("filename") or (item.get("location") or {}).get("filename") or "")
             line = int(item.get("sink_line") or (item.get("location") or {}).get("line") or 0)
-            steps = _merge_ast_dataflow_steps(item.get("trace") or item.get("code_flow") or (), uri)
+            steps = _merge_legacy_dataflow_steps(
+                item.get("trace") or item.get("code_flow") or (), uri
+            )
             findings.append(
                 SecurityFinding(
                     rule_id=rule_id,
@@ -593,7 +597,7 @@ def _from_ast_dataflow(result: Any) -> SecurityReport:
                 )
             )
         return SecurityReport(
-            engine="ast-dataflow",
+            engine="legacy-dataflow",
             status=status,
             entry=str(result.get("entry") or ""),
             termination_reason=str(result.get("termination_reason") or ""),
@@ -605,12 +609,12 @@ def _from_ast_dataflow(result: Any) -> SecurityReport:
     analysis = getattr(result, "analysis_result", None)
     if analysis is None:
         return SecurityReport(
-            engine="ast-dataflow",
+            engine="legacy-dataflow",
             status="failed",
             diagnostics=(
                 {
-                    "code": "ast-dataflow-missing-result",
-                    "message": "AST dataflow analysis did not produce a typed result",
+                    "code": "legacy-dataflow-missing-result",
+                    "message": "Legacy dataflow analysis did not produce a typed result",
                     "affects_completeness": True,
                     "function": None,
                 },
@@ -620,10 +624,10 @@ def _from_ast_dataflow(result: Any) -> SecurityReport:
     for item in analysis.findings:
         sev = normalize_severity(item.severity)
         conf, score = normalize_confidence(item.confidence)
-        rule_id = str(item.rule_id or "PYFLOW-AST-DATAFLOW")
+        rule_id = str(item.rule_id or "PYFLOW-LEGACY-DATAFLOW")
         rule_title = str(item.rule_title or "")
         sink_name = str(item.sink_name or "")
-        steps = _merge_ast_dataflow_steps(item.trace, item.filename)
+        steps = _merge_legacy_dataflow_steps(item.trace, item.filename)
         findings.append(
             SecurityFinding(
                 rule_id=rule_id,
@@ -649,12 +653,12 @@ def _from_ast_dataflow(result: Any) -> SecurityReport:
             )
         )
     return SecurityReport(
-        engine="ast-dataflow",
+        engine="legacy-dataflow",
         status=str(analysis.status),
         findings=tuple(findings),
         diagnostics=_normalize_diagnostics(
             analysis.diagnostics,
-            engine="ast-dataflow",
+            engine="legacy-dataflow",
             default_incomplete=analysis.status != "complete",
         ),
         statistics=dict(analysis.statistics),
@@ -889,8 +893,8 @@ def build_security_report(engine: str, raw: Any) -> SecurityReport:
         return raw
     if engine == "ast-scanner":
         return _from_ast_scanner(raw)
-    if engine == "ast-dataflow":
-        return _from_ast_dataflow(raw)
+    if engine == "legacy-dataflow":
+        return _from_legacy_dataflow(raw)
     if engine == "ifds":
         return _from_ifds(raw if isinstance(raw, Mapping) else {})
     if engine == "cpg":

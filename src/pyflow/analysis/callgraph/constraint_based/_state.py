@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 from collections import deque
 import warnings
 from typing import Dict, Iterable, List, Mapping, Optional, Set, Tuple
@@ -241,381 +240,205 @@ class _StateAnalysisMixin:
                 return True
         return False
 
-    def _assign_target(
+    def _seed_container_elements_from_annotation(
+        self,
+        module_name: str,
+        annotation_text: Optional[str],
+        values: Set[AbstractValue],
+    ) -> None:
+        """Let a container annotation provide element values of an empty container."""
+        if not annotation_text:
+            return
+        element_values = self._annotation_element_values_text(annotation_text, module_name)
+        if not element_values:
+            return
+        for value in values:
+            if value.kind != CONTAINER_KIND or self.container_elements.get(value.name):
+                continue
+            if self._merge_value_set(
+                self.container_elements[value.name],
+                element_values,
+                preserve_callables=True,
+            ):
+                self._note_container_state_changed(value.name, "*")
+
+    def _store_attribute_values(
         self,
         scope: ScopeInfo,
-        target: ast.AST,
+        base_values: Set[AbstractValue],
+        attr_name: str,
         values: Set[AbstractValue],
-        env: Dict[str, Set[AbstractValue]],
-        weak: bool = False,
-        global_writes: Optional[Dict[str, Set[AbstractValue]]] = None,
-        nonlocal_writes: Optional[Dict[str, Set[AbstractValue]]] = None,
+        *,
+        is_self_param: bool = False,
+        is_cls_param: bool = False,
+        annotation_text: Optional[str] = None,
         changed_instance_fields: Optional[Set[Tuple[str, str]]] = None,
         changed_class_fields: Optional[Set[Tuple[str, str]]] = None,
-        scope_context: Optional[ContextKey] = None,
-        callees: Optional[Set[str]] = None,
-        input_changed_scope_contexts: Optional[Set[Tuple[str, ContextKey]]] = None,
     ) -> bool:
-        """
-        Assign abstract values into a target (name, destructuring, attr, subscript).
-
-        Returns `True` when heap-like field/container state changed.
-        """
+        """Merge abstract values into attribute fields for instances or classes."""
+        if annotation_text and self.options.use_type_hints:
+            self._seed_container_elements_from_annotation(scope.module, annotation_text, values)
+            values = self._filter_values_by_annotation(scope.module, annotation_text, values)
         if not values:
-            if (
-                isinstance(target, ast.Name)
-                and target.id not in scope.global_names
-                and target.id not in scope.nonlocal_names
-            ):
-                env.setdefault(target.id, set())
             return False
 
-        if isinstance(target, ast.Name):
-            if target.id in scope.global_names:
-                self._merge_value_set(
-                    env.setdefault(target.id, set()),
-                    set(values),
-                    preserve_callables=True,
-                )
-                if global_writes is not None:
-                    self._merge_value_set(
-                        global_writes.setdefault(target.id, set()),
+        is_hook = attr_name in ("__getattribute__", "__getattr__")
+        if is_self_param:
+            receiver_instances = {v.name for v in base_values if v.kind == INSTANCE_KIND}
+            if receiver_instances:
+                changed = False
+                for receiver_instance in receiver_instances:
+                    did_change = self._merge_value_set(
+                        self.instance_fields[receiver_instance][attr_name],
                         set(values),
                         preserve_callables=True,
                     )
-                return False
-            if target.id in scope.nonlocal_names:
-                self._merge_value_set(
-                    env.setdefault(target.id, set()),
+                    changed = changed or did_change
+                    if did_change:
+                        if is_hook:
+                            self._written_hook_owners[attr_name].add(receiver_instance)
+                        if changed_instance_fields is not None:
+                            changed_instance_fields.add((receiver_instance, attr_name))
+                return changed
+            owner = self._owner_class_for_scope(scope.name)
+            if owner:
+                changed = self._merge_value_set(
+                    self.instance_fields[owner][attr_name],
                     set(values),
                     preserve_callables=True,
                 )
-                if nonlocal_writes is not None:
-                    self._merge_value_set(
-                        nonlocal_writes.setdefault(target.id, set()),
+                if changed:
+                    if is_hook:
+                        self._written_hook_owners[attr_name].add(owner)
+                    if changed_instance_fields is not None:
+                        changed_instance_fields.add((owner, attr_name))
+                return changed
+
+        if is_cls_param:
+            receiver_classes = {v.name for v in base_values if v.kind == CLASS_KIND}
+            if receiver_classes:
+                changed = False
+                for receiver_class in receiver_classes:
+                    did_change = self._merge_value_set(
+                        self.class_fields[receiver_class][attr_name],
                         set(values),
                         preserve_callables=True,
                     )
-                self._propagate_nonlocal_write(target.id, set(values))
-                return False
-            self._merge_value_set(
-                env.setdefault(target.id, set()),
+                    changed = changed or did_change
+                    if did_change:
+                        if is_hook:
+                            self._written_hook_owners[attr_name].add(receiver_class)
+                        if changed_class_fields is not None:
+                            changed_class_fields.add((receiver_class, attr_name))
+                return changed
+            owner = self._owner_class_for_scope(scope.name)
+            if owner:
+                changed = self._merge_value_set(
+                    self.class_fields[owner][attr_name],
+                    set(values),
+                    preserve_callables=True,
+                )
+                if changed:
+                    if is_hook:
+                        self._written_hook_owners[attr_name].add(owner)
+                    if changed_class_fields is not None:
+                        changed_class_fields.add((owner, attr_name))
+                return changed
+
+        class_values = {v.name for v in base_values if v.kind == CLASS_KIND}
+        instance_values = {v.name for v in base_values if v.kind == INSTANCE_KIND}
+        changed = False
+        for class_name in class_values:
+            did_change = self._merge_value_set(
+                self.class_fields[class_name][attr_name],
                 set(values),
                 preserve_callables=True,
             )
+            changed = changed or did_change
+            if did_change:
+                if is_hook:
+                    self._written_hook_owners[attr_name].add(class_name)
+                if changed_class_fields is not None:
+                    changed_class_fields.add((class_name, attr_name))
+        for instance_or_class_name in instance_values:
+            did_change = self._merge_value_set(
+                self.instance_fields[instance_or_class_name][attr_name],
+                set(values),
+                preserve_callables=True,
+            )
+            changed = changed or did_change
+            if did_change:
+                if is_hook:
+                    self._written_hook_owners[attr_name].add(instance_or_class_name)
+                if changed_instance_fields is not None:
+                    changed_instance_fields.add((instance_or_class_name, attr_name))
+        return changed
+
+    def _store_subscript_values(
+        self,
+        scope: ScopeInfo,
+        base_values: Set[AbstractValue],
+        key_names: Set[str],
+        values: Set[AbstractValue],
+        *,
+        annotation_text: Optional[str] = None,
+    ) -> bool:
+        """Merge abstract values into container elements and keyed slots."""
+        if annotation_text and self.options.use_type_hints:
+            self._seed_container_elements_from_annotation(scope.module, annotation_text, values)
+            values = self._filter_values_by_annotation(scope.module, annotation_text, values)
+        if not values:
             return False
+        changed = False
+        for base_value in base_values:
+            if base_value.kind != CONTAINER_KIND:
+                continue
+            container_elements_changed = self._merge_value_set(
+                self.container_elements[base_value.name],
+                set(values),
+                preserve_callables=True,
+            )
+            changed = container_elements_changed or changed
+            if container_elements_changed:
+                self._note_container_state_changed(base_value.name, "*")
+            for key_name in key_names:
+                key_changed = self._merge_value_set(
+                    self.container_key_values[base_value.name][key_name],
+                    set(values),
+                    preserve_callables=True,
+                )
+                changed = key_changed or changed
+                if key_changed:
+                    self._note_container_state_changed(base_value.name, key_name)
+        if key_names:
+            self._clear_container_key_maybe_missing(base_values, key_names)
+        return changed
 
-        if isinstance(target, (ast.Tuple, ast.List)):
-            starred_indices = [
-                index for index, elt in enumerate(target.elts) if isinstance(elt, ast.Starred)
-            ]
-            indexed_values: Dict[int, Set[AbstractValue]] = {}
-            for value in values:
-                if value.kind != CONTAINER_KIND:
+    def _record_container_length(self, container_name: str, length: int) -> None:
+        lengths = self.container_lengths[container_name]
+        if length >= 0:
+            lengths.add(length)
+
+    def _copy_sequence_positions_if_unique(
+        self, dst_container: str, source_values: Set[AbstractValue]
+    ) -> None:
+        """Preserve positional `#i` slots and sequence lengths across synthetic list copies."""
+        for src in source_values:
+            if src.kind != CONTAINER_KIND:
+                continue
+            self._register_container_read(src.name)
+            src_key_map = self.container_key_values.get(src.name, {})
+            for key_name, vals in src_key_map.items():
+                if not (key_name.startswith("#") and key_name[1:].isdigit()):
                     continue
-                self._register_container_read(value.name)
-                key_map = self.container_key_values.get(value.name, {})
-                for key_name, key_values in key_map.items():
-                    if not key_name.startswith("#"):
-                        continue
-                    try:
-                        key_index = int(key_name[1:])
-                    except ValueError:
-                        continue
-                    self._merge_value_set(
-                        indexed_values.setdefault(key_index, set()),
-                        set(key_values),
-                        preserve_callables=True,
-                    )
-
-            if len(starred_indices) <= 1 and indexed_values:
-                changed = False
-                max_index = max(indexed_values)
-                sequence_len = max_index + 1
-                star_index = starred_indices[0] if starred_indices else None
-                prefix_len = star_index if star_index is not None else len(target.elts)
-                suffix_len = len(target.elts) - star_index - 1 if star_index is not None else 0
-                for elt_index, elt in enumerate(target.elts):
-                    if isinstance(elt, ast.Starred):
-                        start = prefix_len
-                        end = max(start, sequence_len - suffix_len)
-                        star_container_name = (
-                            f"unpack:{scope.name}@{getattr(elt, 'lineno', -1)}:"
-                            f"{getattr(elt, 'col_offset', -1)}:{start}:{end}"
-                        )
-                        star_container = make_container(star_container_name)
-                        for src_index in range(start, end):
-                            src_values = indexed_values.get(src_index, set())
-                            if not src_values:
-                                continue
-                            if self._merge_value_set(
-                                self.container_elements[star_container.name],
-                                src_values,
-                                preserve_callables=True,
-                            ):
-                                self._note_container_state_changed(star_container.name, "*")
-                            star_key = f"#{src_index - start}"
-                            if self._merge_value_set(
-                                self.container_key_values[star_container.name][star_key],
-                                src_values,
-                                preserve_callables=True,
-                            ):
-                                self._note_container_state_changed(star_container.name, star_key)
-                        assign_values = (
-                            {star_container}
-                            if self.container_elements.get(star_container.name)
-                            else {UNKNOWN_VALUE}
-                        )
-                        changed = (
-                            self._assign_target(
-                                scope,
-                                elt.value,
-                                assign_values,
-                                env,
-                                weak=weak,
-                                global_writes=global_writes,
-                                nonlocal_writes=nonlocal_writes,
-                                changed_instance_fields=changed_instance_fields,
-                                changed_class_fields=changed_class_fields,
-                                scope_context=scope_context,
-                                callees=callees,
-                                input_changed_scope_contexts=input_changed_scope_contexts,
-                            )
-                            or changed
-                        )
-                        continue
-
-                    if star_index is None or elt_index < star_index:
-                        src_index = elt_index
-                    else:
-                        src_index = sequence_len - (len(target.elts) - elt_index)
-                    assign_values = indexed_values.get(src_index, set()) or {UNKNOWN_VALUE}
-                    changed = (
-                        self._assign_target(
-                            scope,
-                            elt,
-                            assign_values,
-                            env,
-                            weak=weak,
-                            global_writes=global_writes,
-                            nonlocal_writes=nonlocal_writes,
-                            changed_instance_fields=changed_instance_fields,
-                            changed_class_fields=changed_class_fields,
-                            scope_context=scope_context,
-                            callees=callees,
-                            input_changed_scope_contexts=input_changed_scope_contexts,
-                        )
-                        or changed
-                    )
-                return changed
-
-            changed = False
-            item_values = self._iterable_members(values) or {UNKNOWN_VALUE}
-            for elt in target.elts:
-                changed = (
-                    self._assign_target(
-                        scope,
-                        elt,
-                        item_values,
-                        env,
-                        weak=weak,
-                        global_writes=global_writes,
-                        nonlocal_writes=nonlocal_writes,
-                        changed_instance_fields=changed_instance_fields,
-                        changed_class_fields=changed_class_fields,
-                        scope_context=scope_context,
-                        callees=callees,
-                        input_changed_scope_contexts=input_changed_scope_contexts,
-                    )
-                    or changed
-                )
-            return changed
-
-        if isinstance(target, ast.Attribute):
-            if isinstance(target.value, ast.Name):
-                base_name = target.value.id
-                if scope.method_self_param and base_name == scope.method_self_param:
-                    receiver_instances = {
-                        value.name
-                        for value in env.get(base_name, set())
-                        if value.kind == INSTANCE_KIND
-                    }
-                    if receiver_instances:
-                        changed = False
-                        is_hook = target.attr in ("__getattribute__", "__getattr__")
-                        for receiver_instance in receiver_instances:
-                            current = self.instance_fields[receiver_instance][target.attr]
-                            did_change = self._merge_value_set(
-                                current, set(values), preserve_callables=True
-                            )
-                            changed = changed or did_change
-                            if did_change:
-                                if is_hook:
-                                    self._written_hook_owners[target.attr].add(receiver_instance)
-                                if changed_instance_fields is not None:
-                                    changed_instance_fields.add((receiver_instance, target.attr))
-                        return changed
-                    owner = self._owner_class_for_scope(scope.name)
-                    if owner:
-                        current = self.instance_fields[owner][target.attr]
-                        changed = self._merge_value_set(
-                            current, set(values), preserve_callables=True
-                        )
-                        if changed:
-                            if target.attr in ("__getattribute__", "__getattr__"):
-                                self._written_hook_owners[target.attr].add(owner)
-                            if changed_instance_fields is not None:
-                                changed_instance_fields.add((owner, target.attr))
-                        return changed
-                if scope.method_cls_param and base_name == scope.method_cls_param:
-                    receiver_classes = {
-                        value.name
-                        for value in env.get(base_name, set())
-                        if value.kind == CLASS_KIND
-                    }
-                    if receiver_classes:
-                        changed = False
-                        is_hook = target.attr in ("__getattribute__", "__getattr__")
-                        for receiver_class in receiver_classes:
-                            current = self.class_fields[receiver_class][target.attr]
-                            did_change = self._merge_value_set(
-                                current, set(values), preserve_callables=True
-                            )
-                            changed = changed or did_change
-                            if did_change:
-                                if is_hook:
-                                    self._written_hook_owners[target.attr].add(receiver_class)
-                                if changed_class_fields is not None:
-                                    changed_class_fields.add((receiver_class, target.attr))
-                        return changed
-                    owner = self._owner_class_for_scope(scope.name)
-                    if owner:
-                        current = self.class_fields[owner][target.attr]
-                        changed = self._merge_value_set(
-                            current, set(values), preserve_callables=True
-                        )
-                        if changed:
-                            if target.attr in ("__getattribute__", "__getattr__"):
-                                self._written_hook_owners[target.attr].add(owner)
-                            if changed_class_fields is not None:
-                                changed_class_fields.add((owner, target.attr))
-                        return changed
-                base_values = env.get(base_name, set())
-            elif (
-                scope_context is not None
-                and callees is not None
-                and input_changed_scope_contexts is not None
-            ):
-                base_values = self._eval_expr(
-                    scope,
-                    scope_context,
-                    target.value,
-                    env,
-                    callees,
-                    input_changed_scope_contexts,
-                )
-            else:
-                return False
-            class_values = {v.name for v in base_values if v.kind == CLASS_KIND}
-            instance_values = {v.name for v in base_values if v.kind == INSTANCE_KIND}
-            changed = False
-            is_hook = target.attr in ("__getattribute__", "__getattr__")
-            for class_name in class_values:
-                current = self.class_fields[class_name][target.attr]
-                did_change = self._merge_value_set(current, set(values), preserve_callables=True)
-                changed = changed or did_change
-                if did_change:
-                    if is_hook:
-                        self._written_hook_owners[target.attr].add(class_name)
-                    if changed_class_fields is not None:
-                        changed_class_fields.add((class_name, target.attr))
-            for instance_or_class_name in instance_values:
-                current = self.instance_fields[instance_or_class_name][target.attr]
-                did_change = self._merge_value_set(current, set(values), preserve_callables=True)
-                changed = changed or did_change
-                if did_change:
-                    if is_hook:
-                        self._written_hook_owners[target.attr].add(instance_or_class_name)
-                    if changed_instance_fields is not None:
-                        changed_instance_fields.add((instance_or_class_name, target.attr))
-            return changed
-
-        if isinstance(target, ast.Subscript):
-            base_values: Set[AbstractValue] = set()
-            if isinstance(target.value, ast.Name):
-                base_values = set(env.get(target.value.id, set()))
-            elif (
-                scope_context is not None
-                and callees is not None
-                and input_changed_scope_contexts is not None
-            ):
-                base_values = self._eval_expr(
-                    scope,
-                    scope_context,
-                    target.value,
-                    env,
-                    callees,
-                    input_changed_scope_contexts,
-                )
-            elif isinstance(target.value, ast.Subscript) and isinstance(
-                target.value.value, ast.Name
-            ):
-                parent_values = set(env.get(target.value.value.id, set()))
-                parent_keys = self._subscript_keys(target.value)
-                for parent_value in parent_values:
-                    if parent_value.kind != CONTAINER_KIND:
-                        continue
-                    self._register_container_read(parent_value.name, parent_keys)
-                    parent_key_map = self.container_key_values.get(parent_value.name, {})
-                    nested_values: Set[AbstractValue] = set()
-                    if parent_keys:
-                        for key_name in parent_keys:
-                            nested_values.update(parent_key_map.get(key_name, set()))
-                    else:
-                        self._register_container_read(parent_value.name)
-                        nested_values.update(self.container_elements.get(parent_value.name, set()))
-                    base_values.update(
-                        value for value in nested_values if value.kind == CONTAINER_KIND
-                    )
-            key_names = set(self._subscript_keys(target))
-            if (
-                scope_context is not None
-                and callees is not None
-                and input_changed_scope_contexts is not None
-            ):
-                slice_values = self._eval_expr(
-                    scope,
-                    scope_context,
-                    target.slice,
-                    env,
-                    callees,
-                    input_changed_scope_contexts,
-                )
-                key_names.update(self._string_constants(slice_values))
-            changed = False
-            for base_value in base_values:
-                if base_value.kind != CONTAINER_KIND:
-                    continue
-                current = self.container_elements[base_value.name]
-                container_elements_changed = self._merge_value_set(
-                    current, set(values), preserve_callables=True
-                )
-                changed = container_elements_changed or changed
-                if container_elements_changed:
-                    self._note_container_state_changed(base_value.name, "*")
-                for key_name in key_names:
-                    keyed_current = self.container_key_values[base_value.name][key_name]
-                    key_changed = self._merge_value_set(
-                        keyed_current, set(values), preserve_callables=True
-                    )
-                    changed = key_changed or changed
-                    if key_changed:
-                        self._note_container_state_changed(base_value.name, key_name)
-            if key_names:
-                self._clear_container_key_maybe_missing(base_values, key_names)
-            return changed
-
-        return False
+                if self._merge_value_set(
+                    self.container_key_values[dst_container][key_name],
+                    set(vals),
+                    preserve_callables=True,
+                ):
+                    self._note_container_state_changed(dst_container, key_name)
+            for length in self.container_lengths.get(src.name, ()):
+                self._record_container_length(dst_container, length)
 
     def _uses_conservative_dispatch(self, class_name: str) -> bool:
         """Whether attribute/call dispatch should explore all candidate bases."""

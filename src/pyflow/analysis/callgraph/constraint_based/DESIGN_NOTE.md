@@ -12,20 +12,23 @@ and an IR publication bridge (`../publication.py`):
   `analyze_file_constraint`, `extract_value_flow_graph_constraint`, directory
   and recursive scan helpers).
 - `_modules.py` (`_ModuleAnalysisMixin`): module loading, monorepo/`src`/`lib`
-  import-root discovery, PEP 263 decoding, and bounded transitive import loading.
-- `_symbols.py` (`_SymbolAnalysisMixin`): symbol collection (functions, classes,
-  lambdas, decorators, module re-exports) and scope initialization.
+  import-root discovery, PEP 263 decoding, bounded transitive import loading,
+  and canonical IR lowering via `pyflow.frontend.canonical`.
+- `_symbols.py` (`_SymbolAnalysisMixin`): lazy symbol/scope materialization
+  from canonical `IRScopeGraph` / `DeclaredScopeHeader` headers (`functions`,
+  `classes`, `lambdas`, decorators, module re-exports) and scope initialization.
 - `_solver.py` (`_FixpointSolverMixin`): worklist fixpoint scheduling, 5-tier
   entry-module scope priority, iteration/wall-clock budgets
   (`fixpoint_max_iterations`, `fixpoint_max_seconds`), and truncation metadata.
 - `_semi_naive.py`: incremental delta tracking and dependency-driven requeuing
-  for semi-naive fixpoint propagation.
-- `_statements.py` (`_StatementAnalysisMixin`): statement/block evaluation
-  (assignments, control flow, `try`/`except*`, `match`/`case`, `with`/`async with`,
-  imports, deletions, decorators).
-- `_expressions.py` (`_ExpressionAnalysisMixin`): AST expression evaluation to
-  abstract value sets (calls, attributes, subscripts, containers, comprehensions,
-  f-strings, slices, lambdas).
+  compiled from canonical IR unconditional CFG blocks.
+- `_statements.py` (`_StatementAnalysisMixin`): canonical IR CFG evaluation
+  (`IRScopeGraph`, `BasicBlock`, `Branch` edge guards and `GuardFact` narrowing,
+  `Phi` joins, `ExceptionEdge`, `MakeFunc`/`MakeClass`, and decorators).
+- `_expressions.py` (`_ExpressionAnalysisMixin`): canonical IR instruction and
+  operand evaluation to abstract value sets (`Call`, attributes, subscripts,
+  containers, format strings, slices, lambdas, comprehensions) with lightweight
+  SSA provenance for type guards and `singledispatch`/`register` patterns.
 - `_types.py` (`_TypeAnalysisMixin`): annotation, protocol, `TypeGuard`/`TypeIs`,
   registry, and `singledispatch` resolution, with lazy fallback to `TypeInfo`
   facts via `TypeFactBridge`.
@@ -56,12 +59,13 @@ class ConstraintCallGraphBuilder(
     ...
 ```
 
-The analysis propagates abstract values (functions, classes, instances, bound
-methods, modules) through assignments, calls, and returns. Within a
-scope-context it is flow-insensitive: assignments accumulate may-values, and
-the scope is revisited until values discovered later in the body are visible at
-earlier uses. This deliberately trades ordering precision for recall and a
-monotone soundness story.
+The analysis lowers Python modules once via `pyflow.frontend.canonical` into
+immutable `IRScopeGraph` CFGs and propagates abstract values (functions,
+classes, instances, bound methods, modules, containers) through SSA registers,
+calls, attributes, and returns. Within each scope-context it combines
+path-sensitive SSA/CFG execution (including `Phi` joins, `Branch` edge guards,
+and `GuardNarrow`) with monotone `scope_flow_bindings` feedback across loop,
+closure, and exception paths so later bindings are visible to dependents.
 
 Type annotations, `typing.cast`, and recognized type guards remain trusted
 refinement contracts. They may prune values that violate those contracts; this
@@ -94,8 +98,8 @@ Python runtime enforcement.
     fixpoint iterations.
 
 ## Complexity
-Let `S` be number of scopes, `C` discovered contexts, `N` AST size, and `V`
-abstract values per symbol:
+Let `S` be number of scopes, `C` discovered contexts, `N` IR instruction count,
+and `V` abstract values per symbol:
 
 - Approximate solve cost: `O(iterations * N * alpha)`, where `alpha` is local
   set/join work.
@@ -124,7 +128,7 @@ abstract values per symbol:
   - protocol-aware structural matching for annotated parameters,
   - lazy `TypeInfo` fact bridge (`use_typeinfo_facts=True`) for resolving type
     aliases, `TYPE_CHECKING` annotations, cross-module typed returns, and
-    annotated class attributes when raw local AST lookup is insufficient.
+    annotated class attributes when raw local lookup is insufficient.
 - Python protocol/library hooks:
   - explicit and zero-argument `super(...)` receiver recovery,
   - dict dispatch helpers via `get`, `setdefault`, and `pop`,

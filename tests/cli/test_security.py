@@ -9,10 +9,10 @@ from types import SimpleNamespace
 import pytest
 
 import pyflow.cli.security.command as security_cli
-from pyflow.checker.ast_dataflow.detectors._taint_models import (
-    ASTDataflowTaintFinding,
-    ASTDataflowTaintResult,
-    ASTDataflowTraceStep,
+from pyflow.checker.legacy_dataflow.detectors._taint_models import (
+    LegacyDataflowTaintFinding,
+    LegacyDataflowTaintResult,
+    LegacyDataflowTraceStep,
 )
 from pyflow.checker.formatters import json as json_formatter
 from pyflow.checker.formatters import text as text_formatter
@@ -173,10 +173,10 @@ def test_security_cli_threads_pattern_excludes_into_discover_files(
     assert captured["run_tests"] is True
 
 
-def test_security_cli_threads_ast_dataflow_excludes_into_config(monkeypatch):
+def test_security_cli_threads_legacy_dataflow_excludes_into_config(monkeypatch):
     captured = {}
 
-    class FakeASTDataflowManager:
+    class FakeLegacyDataflowManager:
         def __init__(self, config, debug=False, verbose=False, quiet=False):
             captured["exclude"] = config.exclude
             captured["sources"] = config.sources
@@ -215,19 +215,19 @@ def test_security_cli_threads_ast_dataflow_excludes_into_config(monkeypatch):
 
         def analyze(self, targets):
             captured["targets"] = list(targets)
-            self.analysis_result = ASTDataflowTaintResult(())
+            self.analysis_result = LegacyDataflowTaintResult(())
 
         def get_issue_list(self, *_args, **_kwargs):
             return []
 
-    monkeypatch.setattr(security_cli, "ASTDataflowManager", FakeASTDataflowManager)
+    monkeypatch.setattr(security_cli, "LegacyDataflowManager", FakeLegacyDataflowManager)
 
     args = SimpleNamespace(
         recursive=False,
         verbose=False,
         debug=False,
         exclude=" foo.py , bar.py ",
-        engine="ast-dataflow",
+        engine="legacy-dataflow",
         sources=["input"],
         sinks=["eval"],
         micro_bench=None,
@@ -246,8 +246,8 @@ def test_security_cli_threads_ast_dataflow_excludes_into_config(monkeypatch):
     assert captured["sinks"] == ("eval",)
 
 
-def test_security_cli_ast_dataflow_completes_on_taint_file(tmp_path, capsys):
-    sample = tmp_path / "ast_dataflow_taint.py"
+def test_security_cli_legacy_dataflow_completes_on_taint_file(tmp_path, capsys):
+    sample = tmp_path / "legacy_dataflow_taint.py"
     sample.write_text(
         """
 import os
@@ -270,7 +270,7 @@ def eval_from_input():
         verbose=False,
         debug=False,
         exclude="",
-        engine="ast-dataflow",
+        engine="legacy-dataflow",
         format="text",
         output=None,
         targets=[str(sample)],
@@ -285,7 +285,7 @@ def eval_from_input():
     assert "Traceback" not in out
 
 
-def test_security_cli_ast_dataflow_handles_conditional_expression(tmp_path, capsys):
+def test_security_cli_legacy_dataflow_handles_conditional_expression(tmp_path, capsys):
     sample = tmp_path / "conditional_expression.py"
     sample.write_text(
         """
@@ -305,7 +305,7 @@ def consume(**kwargs):
         verbose=False,
         debug=False,
         exclude="",
-        engine="ast-dataflow",
+        engine="legacy-dataflow",
         format="text",
         output=None,
         targets=[str(sample)],
@@ -319,8 +319,8 @@ def consume(**kwargs):
     assert "Traceback" not in captured.err
 
 
-def test_ast_dataflow_json_and_sarif_preserve_trace_and_diagnostics():
-    finding = ASTDataflowTaintFinding(
+def test_legacy_dataflow_json_and_sarif_preserve_trace_and_diagnostics():
+    finding = LegacyDataflowTaintFinding(
         function="run",
         filename="sample.py",
         sink_name="eval",
@@ -331,8 +331,8 @@ def test_ast_dataflow_json_and_sarif_preserve_trace_and_diagnostics():
         severity="high",
         cwe="CWE-95",
         trace=(
-            ASTDataflowTraceStep("source", "run.payload", "sample.py", 3, "input"),
-            ASTDataflowTraceStep("sink", "eval", "sample.py", 9, "eval"),
+            LegacyDataflowTraceStep("source", "run.payload", "sample.py", 3, "input"),
+            LegacyDataflowTraceStep("sink", "eval", "sample.py", 9, "eval"),
         ),
     )
     diagnostic = CheckerDiagnostic(
@@ -346,13 +346,13 @@ def test_ast_dataflow_json_and_sarif_preserve_trace_and_diagnostics():
         "library.call",
     )
     manager = SimpleNamespace(
-        analysis_result=ASTDataflowTaintResult(
+        analysis_result=LegacyDataflowTaintResult(
             (finding,), status="partial", diagnostics=(diagnostic,)
         )
     )
 
-    payload = security_json("ast-dataflow", manager)
-    sarif = security_sarif("ast-dataflow", manager)
+    payload = security_json("legacy-dataflow", manager)
+    sarif = security_sarif("legacy-dataflow", manager)
 
     assert payload["findings"][0]["code_flow"][0]["kind"] == "source"
     assert payload["findings"][0]["cwes"] == ["CWE-95", "CWE-94"]

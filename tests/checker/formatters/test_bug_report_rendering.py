@@ -193,7 +193,7 @@ def bad_io():
     assert "> **Suggestion:**" in ts_md
 
 
-@pytest.mark.parametrize("engine", ["ast-dataflow", "cpg", "ifds"])
+@pytest.mark.parametrize("engine", ["legacy-dataflow", "cpg", "ifds"])
 @pytest.mark.parametrize("fmt", ["text", "screen", "markdown", "html", "sarif"])
 def test_cli_security_renders_all_user_friendly_formats_for_all_dataflow_engines(
     tmp_path, capsys, engine, fmt
@@ -305,7 +305,7 @@ def main():
         encoding="utf-8",
     )
 
-    code = run_security(_security_args(app, "--engine", "ast-dataflow", "--format", "json"))
+    code = run_security(_security_args(app, "--engine", "legacy-dataflow", "--format", "json"))
     assert code == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["schema_version"] == 2
@@ -338,7 +338,7 @@ def test_html_report_escapes_untrusted_text_against_xss():
     assert "&lt;script&gt;steal()&lt;/script&gt;" in rendered
 
 
-@pytest.mark.parametrize("engine", ["ast-dataflow", "ifds", "cpg"])
+@pytest.mark.parametrize("engine", ["legacy-dataflow", "ifds", "cpg"])
 def test_interprocedural_reports_are_clean_relative_and_free_of_internal_noise(
     tmp_path, capsys, engine
 ):
@@ -425,7 +425,7 @@ if __name__ == "__main__":
         assert (
             "       > 10 |     return cur.execute(query)\n            |            ^~~~~~~" in out
         )
-    if engine == "ast-dataflow":
+    if engine == "legacy-dataflow":
         # Cross-procedure trace includes call site, callee entry, and callee assignment
         assert "Calls run_cmd()" in out
         assert "Enters run_cmd()" in out
@@ -699,7 +699,7 @@ def test_diagnostics_summarization_relativization_and_comment_only_init_skip(tmp
     assert _caret_span("        response = super().open(", 8, 9, "open") == (27, 4)
 
 
-@pytest.mark.parametrize("engine", ["ast-dataflow", "ifds", "cpg"])
+@pytest.mark.parametrize("engine", ["legacy-dataflow", "ifds", "cpg"])
 def test_sarif_and_json_exports_include_ide_tips_snippets_and_step_importance(
     tmp_path, capsys, engine
 ):

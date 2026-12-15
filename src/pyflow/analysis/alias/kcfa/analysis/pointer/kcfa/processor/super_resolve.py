@@ -9,7 +9,6 @@ from ..points_to_set import PointsToSet
 from ..type_ref import TypeRef
 from ..variable import Variable, VariableKind
 from pyflow.ir.canonical import IRScopeGraph
-from pyflow.analysis.alias.kcfa.ir.ir_statements import IRCall, IRFunc
 
 if TYPE_CHECKING:
     from ..constraints import Constraint
@@ -182,9 +181,7 @@ class SuperResolveProcessor(Processor):
                 Variable(name="__class__", kind=VariableKind.CELL),
             )
         ]
-        if isinstance(scope.stmt, IRFunc) or (
-            isinstance(scope.stmt, IRScopeGraph) and scope.stmt.lexical.kind == "function"
-        ):
+        if isinstance(scope.stmt, IRScopeGraph) and scope.stmt.lexical.kind == "function":
             first_params = [
                 *(getattr(scope.stmt.args, "posonlyargs", ()) or ()),
                 *scope.stmt.args.args,
@@ -231,9 +228,6 @@ class SuperResolveProcessor(Processor):
         target: "Ctx[Any]",
         constraint: AllocConstraint,
     ) -> bool:
-        statement = constraint.alloc_site.stmt
-        if isinstance(statement, IRCall) and statement.func_name == "super":
-            return True
         return any(
             isinstance(other, SuperResolveConstraint)
             for _, other in solver.state.constraints.iter_scoped_by_variable(target)

@@ -9,8 +9,9 @@ from typing import Any, Set, Dict, Type, Tuple, Optional, List, TYPE_CHECKING, U
 from collections import defaultdict
 
 if TYPE_CHECKING:
-    from pyflow.analysis.alias.kcfa.ir import IRCall
-    from pyflow.analysis.alias.kcfa.ir.ir_statements import IRStatement
+    from pyflow.analysis.alias.kcfa.ir import IRModule
+    from pyflow.ir.canonical import IRInstr, IRScopeGraph
+    from pyflow.ir.canonical.source_span import SourceSpan
     from .context import CallSite
     from .variable import Variable, FieldAccess
     from .heap_model import Field
@@ -101,7 +102,7 @@ class CopyConstraint(Constraint):
 
     source: "Variable"
     target: "Variable"
-    site: Optional["IRStatement"] = None
+    site: Optional[Any] = None
     _cached_hash: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -146,7 +147,7 @@ class LoadConstraint(Constraint):
     field: Optional["Field"]
     target: "Variable"
     index: Optional["Variable"] = None
-    site: Optional["IRStatement"] = None
+    site: Optional[Any] = None
     _cached_hash: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -479,7 +480,7 @@ class LoadSubscrConstraint(Constraint):
     target: "Variable"
     base: "Variable"
     index: "Variable"
-    site: Optional["IRStatement"] = None
+    site: Optional[Any] = None
 
     def variables(self) -> Set["Variable"]:
         """Get variables involved."""
@@ -507,7 +508,7 @@ class StoreConstraint(Constraint):
     field: Optional["Field"]
     source: "Variable"
     index: Optional["Variable"] = None
-    site: Optional["IRStatement"] = None
+    site: Optional[Any] = None
     _cached_hash: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -560,7 +561,7 @@ class StoreSubscrConstraint(Constraint):
     base: "Variable"
     index: "Variable"
     source: "Variable"
-    site: Optional["IRStatement"] = None
+    site: Optional[Any] = None
 
     def variables(self) -> Set["Variable"]:
         """Get variables involved."""
@@ -592,19 +593,19 @@ class AllocConstraint(Constraint):
         global _ALLOC_SITE_TYPE, _IR_STATEMENT_TYPE
         if _ALLOC_SITE_TYPE is None:
             from .object import AllocSite
+            from pyflow.analysis.alias.kcfa.ir import IRModule
             from pyflow.ir.canonical import IRInstr, IRScopeGraph
-            from pyflow.analysis.alias.kcfa.ir.ir_statements import IRStatement
             from pyflow.ir.canonical.source_span import SourceSpan
 
             _ALLOC_SITE_TYPE = AllocSite
-            _IR_STATEMENT_TYPE = (IRStatement, IRInstr, IRScopeGraph, SourceSpan, str)
+            _IR_STATEMENT_TYPE = (IRModule, IRInstr, IRScopeGraph, SourceSpan, str)
 
         assert isinstance(
             self.alloc_site, _ALLOC_SITE_TYPE
         ), f"alloc_site must be an AllocSite, but got {type(self.alloc_site)}"
         assert isinstance(
             self.alloc_site.stmt, _IR_STATEMENT_TYPE
-        ), f"alloc_site.stmt must be an IRStatement, SourceSpan, or str, but got {type(self.alloc_site.stmt)}"
+        ), f"alloc_site.stmt must be an IRModule, IRInstr, IRScopeGraph, SourceSpan, or str, but got {type(self.alloc_site.stmt)}"
         object.__setattr__(self, "_cached_hash", hash((self.target, self.alloc_site)))
 
     def __hash__(self) -> int:
@@ -685,7 +686,7 @@ class CallConstraint(Constraint):
         return zip(self.args, self.starred)
 
     @property
-    def stmt(self) -> "IRStatement":
+    def stmt(self) -> Any:
         return self.call_site.statement
 
     def variables(self) -> Set["Variable"]:
@@ -716,7 +717,7 @@ class ReturnConstraint(Constraint):
 
     callee_return: "Variable"
     caller_target: "Variable"
-    site: Optional["IRStatement"] = None
+    site: Optional[Any] = None
 
     def variables(self) -> Set["Variable"]:
         """Get variables involved."""
@@ -732,7 +733,7 @@ class RaiseConstraint(Constraint):
 
     exception: Optional["Variable"]
     cause: Optional["Variable"] = None
-    site: Optional["IRStatement"] = None
+    site: Optional[Any] = None
 
     def variables(self) -> Set["Variable"]:
         return {var for var in (self.exception, self.cause) if var is not None}
@@ -760,7 +761,7 @@ class YieldConstraint(Constraint):
     value: Optional["Variable"]
     target: Optional["Variable"]
     generator_var: "Variable"
-    site: Optional["IRStatement"] = None
+    site: Optional[Any] = None
 
     def variables(self) -> Set["Variable"]:
         """Get variables involved."""
@@ -794,7 +795,7 @@ class AwaitConstraint(Constraint):
 
     awaitable: "Variable"
     target: Optional["Variable"]
-    site: Optional["IRStatement"] = None
+    site: Optional[Any] = None
 
     def variables(self) -> Set["Variable"]:
         """Get variables involved."""
@@ -818,7 +819,7 @@ class GuardNarrowConstraint(Constraint):
     exclude_none: bool = False
     type_vars: Tuple["Variable", ...] = ()
     require_callable: bool = False
-    site: Optional["IRStatement"] = None
+    site: Optional[Any] = None
     excluded_type_vars: Tuple["Variable", ...] = ()
 
     def variables(self) -> Set["Variable"]:

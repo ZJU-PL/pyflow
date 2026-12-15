@@ -33,7 +33,7 @@ Full security analysis
 
 .. code-block:: bash
 
-   pyflow security input.py --engine ast-dataflow
+   pyflow security input.py --engine legacy-dataflow
 
 Specific security engines
 -------------------------
@@ -43,16 +43,16 @@ Run with a specific analysis engine:
 .. code-block:: bash
 
    pyflow security input.py --engine ast-scanner
-   pyflow security input.py --engine ast-dataflow
+   pyflow security input.py --engine legacy-dataflow
    pyflow security input.py --engine ifds --sources input --sinks eval
    pyflow security input.py --engine cpg --framework flask
 
-AST dataflow completion status
-------------------------------
+Legacy dataflow completion status
+---------------------------------
 
 Library function parameters are not automatically treated as untrusted inputs
-by the ``ast-dataflow`` CLI. To analyze an externally exposed API whose parameters
-are untrusted, explicitly pass ``--ast-entry-source-kind user_input`` (repeat the
+by the ``legacy-dataflow`` CLI. To analyze an externally exposed API whose parameters
+are untrusted, explicitly pass ``--legacy-entry-source-kind user_input`` (repeat the
 option for additional kinds). Modeled sources such as ``input()`` and framework
 request APIs continue to introduce taint independently. Use ``--framework`` with
 no names to detect rule packs from imports, including the SQL pack for SQLite.
@@ -62,7 +62,7 @@ Parameters of recognized Flask, Quart, and FastAPI route handlers remain
 through a known imported framework constructor. Ordinary undecorated helpers
 are not inferred to be HTTP entry points.
 
-AST-dataflow and CPG resolve SQLite connection and cursor methods through known
+``legacy-dataflow`` and ``cpg`` resolve SQLite connection and cursor methods through known
 factory returns, including ``sqlite3.connect(...).cursor().execute(query)``.
 Unqualified method names such as ``__init__`` and ``items`` do not establish a
 library identity; import aliases and qualified receiver names are required.
@@ -84,7 +84,7 @@ analysis roots, so a library does not need a ``main.py`` or console entry.
 Without ``-r``, normal application-entry discovery still applies.
 
 CPG marks unmodeled external call effects as ``partial``. Text output displays
-completion status even when AST-dataflow finds no issues. For CI, use
+completion status even when ``legacy-dataflow`` finds no issues. For CI, use
 ``--require-complete`` to return exit code 3 on partial/cancelled reports;
 ``--exit-code-policy report`` otherwise retains its existing zero-exit behavior.
 An empty finding list with ``status: partial`` is not a clean result.
@@ -96,7 +96,7 @@ severity; ``usedforsecurity=False`` is respected by the hashlib checks. These
 align the specific rules with Bandit's published contracts, while PyFlow's full
 rule set is not a drop-in Bandit compatibility layer.
 
-JSON and SARIF output from ``ast-dataflow`` includes ``status``, diagnostics,
+JSON and SARIF output from ``legacy-dataflow`` includes ``status``, diagnostics,
 precision reasons, and a bounded source-to-sink ``trace`` for each finding.
 ``complete`` means the fixed points converged without assumed or unsupported
 behavior. ``partial`` means findings remain useful, but one or more dynamic

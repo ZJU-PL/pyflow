@@ -8,11 +8,21 @@ the conservative call edge.
 
 from __future__ import annotations
 
-import ast
 from dataclasses import dataclass
 from enum import Enum
 from itertools import product
 from typing import FrozenSet, Optional, Tuple
+
+from pyflow.ir.canonical import (
+    AllocDict,
+    AllocSequence,
+    AssignConst,
+    ConstOperand,
+    ContainerKind,
+    Copy,
+    IRScopeGraph,
+    Reg,
+)
 
 from .object import ConstantObject, TupleObject
 from .variable import VariableKind
@@ -48,15 +58,14 @@ def star_lengths(state, source_var) -> Optional[FrozenSet[int]]:
             lengths.add(lit_len)
             continue
         stmt = getattr(obj.alloc_site, "stmt", None)
-        rval = stmt.get_rval() if hasattr(stmt, "get_rval") else None
-        # Tuple length is immutable, unless the literal contains starred elements
-        # whose runtime length is unknown.  A list allocation's original syntax is
-        # not a current-shape fact after append/extend/slice mutation.
-        if not isinstance(rval, ast.Tuple) or any(
-            isinstance(elt, ast.Starred) for elt in rval.elts
+        if (
+            isinstance(stmt, AllocSequence)
+            and stmt.kind is ContainerKind.TUPLE
+            and not any(starred for _, starred in stmt.elements)
         ):
-            return None
-        lengths.add(len(rval.elts))
+            lengths.add(len(stmt.elements))
+            continue
+        return None
     return frozenset(lengths)
 
 
@@ -90,67 +99,38 @@ def _constant_name_value(state, source_var, name: str):
             ):
                 return alloc_site.constant_value
     scope_stmt = source_var.scope.stmt
-    ast_cache = getattr(state, "_ast_constant_assigns", None)
+    cache = getattr(state, "_canon_constant_assigns", None)
     scope_graph = (
         state.scope_manager.get_ir(scope_stmt, "canonical_ir")
         if hasattr(state, "scope_manager") and state.scope_manager is not None
         else None
     )
-    if scope_graph is None and hasattr(scope_stmt, "blocks") and hasattr(scope_stmt, "lexical"):
+    if scope_graph is None and isinstance(scope_stmt, IRScopeGraph):
         scope_graph = scope_stmt
-    if ast_cache is not None:
-        scope_map = ast_cache.get(scope_stmt)
+    if not isinstance(scope_graph, IRScopeGraph):
+        return None
+    if cache is not None:
+        scope_map = cache.get(scope_stmt)
         if scope_map is None:
             scope_map = {}
-            if scope_graph is not None:
-                from pyflow.ir.canonical import (
-                    AssignConst,
-                    ConstOperand,
-                    Copy,
-                    Reg,
-                )
-
-                const_regs = {}
-                for _, ins in scope_graph.iter_instrs():
-                    if isinstance(ins, AssignConst):
-                        const_regs[ins.target] = ins.value.value
-                        if ins.target.name.isidentifier():
-                            scope_map.setdefault(ins.target.name, ins.value.value)
-                    elif isinstance(ins, Copy) and ins.src in const_regs:
-                        scope_map.setdefault(ins.target.name, const_regs[ins.src])
-            elif hasattr(scope_stmt, "get_ast"):
-                scope_ast = scope_stmt.get_ast()
-                for node in ast.walk(scope_ast):
-                    if not isinstance(node, ast.Assign) or not node.targets:
-                        continue
-                    target = node.targets[0]
-                    if isinstance(target, ast.Name) and isinstance(node.value, ast.Constant):
-                        scope_map.setdefault(target.id, node.value.value)
-            ast_cache[scope_stmt] = scope_map
+            const_regs = {}
+            for _, ins in scope_graph.iter_instrs():
+                if isinstance(ins, AssignConst):
+                    const_regs[ins.target] = ins.value.value
+                    if ins.target.name.isidentifier():
+                        scope_map.setdefault(ins.target.name, ins.value.value)
+                elif isinstance(ins, Copy) and ins.src in const_regs:
+                    scope_map.setdefault(ins.target.name, const_regs[ins.src])
+            cache[scope_stmt] = scope_map
         return scope_map.get(name)
-    if scope_graph is not None:
-        from pyflow.ir.canonical import AssignConst, Copy
-
-        const_regs = {}
-        for _, ins in scope_graph.iter_instrs():
-            if isinstance(ins, AssignConst):
-                const_regs[ins.target] = ins.value.value
-                if ins.target.name == name:
-                    return ins.value.value
-            elif isinstance(ins, Copy) and ins.src in const_regs and ins.target.name == name:
-                return const_regs[ins.src]
-        return None
-    scope_ast = scope_stmt.get_ast()
-    for node in ast.walk(scope_ast):
-        if not isinstance(node, ast.Assign) or not node.targets:
-            continue
-        target = node.targets[0]
-        if (
-            isinstance(target, ast.Name)
-            and target.id == name
-            and isinstance(node.value, ast.Constant)
-        ):
-            return node.value.value
+    const_regs = {}
+    for _, ins in scope_graph.iter_instrs():
+        if isinstance(ins, AssignConst):
+            const_regs[ins.target] = ins.value.value
+            if ins.target.name == name:
+                return ins.value.value
+        elif isinstance(ins, Copy) and ins.src in const_regs and ins.target.name == name:
+            return const_regs[ins.src]
     return None
 
 
@@ -166,17 +146,16 @@ def mapping_key_hints(state, source_var) -> Optional[Tuple[FrozenSet[str], ...]]
             possibilities.add(frozenset(lit_keys))
             continue
         stmt = getattr(obj.alloc_site, "stmt", None)
-        rval = stmt.get_rval() if hasattr(stmt, "get_rval") else None
-        if not isinstance(rval, ast.Dict):
+        if not isinstance(stmt, AllocDict):
             return None
         keys = set()
-        for item in rval.keys:
-            if item is None:
+        for key_op, _ in stmt.entries:
+            if key_op is None:
                 return None
-            if isinstance(item, ast.Constant):
-                key_value = item.value
-            elif isinstance(item, ast.Name):
-                key_value = _constant_name_value(state, source_var, item.id)
+            if isinstance(key_op, ConstOperand):
+                key_value = key_op.value
+            elif isinstance(key_op, Reg):
+                key_value = _constant_name_value(state, source_var, key_op.name)
             else:
                 return None
             if not isinstance(key_value, str):

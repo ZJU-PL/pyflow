@@ -32,9 +32,25 @@ module/dependency resolution:
 - ``pyflow.frontend.runtime`` manages object representations and intrinsic models.
 - ``pyflow.frontend.interface_builder`` discovers analysis entry points from paths.
 
-New code should import supported classes from ``pyflow.frontend``. Historical
-The package does not retain forwarding modules for its previous flat layout;
-imports should use the canonical locations shown below.
+New code should import supported classes from ``pyflow.frontend``. The package
+does not retain forwarding modules for its previous flat layout; imports
+should use the canonical locations shown below.
+
+Canonical SSA Frontend
+----------------------
+
+``pyflow.frontend.canonical`` lowers Python source modules lazily into AST-free
+:class:`~pyflow.ir.canonical.IRScopeGraph` graphs for k-CFA pointer analysis,
+constraint call graphs, capability checks, and AST-dataflow taint analysis.
+
+**Usage:**
+
+.. code-block:: python
+
+   from pyflow.frontend.canonical import lower_module_to_ir
+
+   ir_module = lower_module_to_ir("def f(x): return x + 1", module_name="mod")
+   entry = ir_module.module_graph
 
 ===============
 Key Components
@@ -223,6 +239,7 @@ The frontend handles:
 See Also
 ===============
 
+- :doc:`../ir/canonical` - Canonical AST-free SSA IR
 - :doc:`ast` - PyFlow AST node definitions
 - :doc:`index` - Language module overview
 - :doc:`../analysis/index` - Analysis modules

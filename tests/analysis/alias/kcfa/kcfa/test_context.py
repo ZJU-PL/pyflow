@@ -1,5 +1,3 @@
-import ast
-
 import pytest
 
 from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.context import (
@@ -10,8 +8,7 @@ from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.context import (
     ReceiverContext,
     TypeContext,
 )
-from pyflow.analysis.alias.kcfa.ir.ir_statements import IRAstStmt
-from pyflow.ir.canonical.source_span import SourceSpan
+from pyflow.ir.canonical import Call, Reg, SourceSpan
 
 
 def test_call_site_is_bound_to_ir_statement(call_site_factory):
@@ -23,14 +20,11 @@ def test_call_site_is_bound_to_ir_statement(call_site_factory):
 
 
 def test_call_site_without_location_has_stable_content_identity():
-    first_node = ast.parse("result = f()").body[0]
-    second_node = ast.parse("result = f()").body[0]
-    for node in (first_node, second_node):
-        node.lineno = None
-        node.col_offset = None
+    first_stmt = Call(callee=Reg("f"), span=SourceSpan(label="result = f()"))
+    second_stmt = Call(callee=Reg("f"), span=SourceSpan(label="result = f()"))
 
-    first = CallSite(IRAstStmt(first_node), "scope", 2)
-    second = CallSite(IRAstStmt(second_node), "scope", 2)
+    first = CallSite(first_stmt, "scope", 2)
+    second = CallSite(second_stmt, "scope", 2)
 
     assert first.short_id() == second.short_id()
 

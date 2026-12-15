@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import logging
 import re
 from typing import TYPE_CHECKING, Any, List, Set, Tuple
@@ -41,7 +40,6 @@ from ..processor.calls.frame_channels import (
 from ..stable_key import stable_token
 from ..variable import Variable, VariableKind
 from pyflow.ir.canonical import AllocSequence, ConstOperand, ContainerKind
-from pyflow.analysis.alias.kcfa.ir.ir_statements import IRCall
 
 if TYPE_CHECKING:
     from ..config import Config
@@ -117,18 +115,6 @@ class _GeneratorAndTupleBuiltinsMixin:
                 if len(direct_names) == elem_count and direct_names:
                     results.append(direct_names)
                     continue
-            else:
-                rval = stmt.get_rval() if hasattr(stmt, "get_rval") else None
-                if isinstance(rval, (ast.List, ast.Tuple)):
-                    elem_count = len(rval.elts)
-                    names = [
-                        element.value
-                        for element in rval.elts
-                        if isinstance(element, ast.Constant) and isinstance(element.value, str)
-                    ]
-                    if len(names) == elem_count and names:
-                        results.append(names)
-                        continue
                 elif (
                     isinstance(obj, (ListObject, TupleObject))
                     and getattr(site, "positions_complete", None) is not False
@@ -271,12 +257,6 @@ class _GeneratorAndTupleBuiltinsMixin:
                                 dlen = len(stmt.elements)
                             elif getattr(site, "positions_complete", None) is True:
                                 dlen = getattr(site, "literal_length", None)
-                            else:
-                                rval = stmt.get_rval() if hasattr(stmt, "get_rval") else None
-                                if isinstance(rval, (ast.List, ast.Tuple)) and not any(
-                                    isinstance(el, ast.Starred) for el in rval.elts
-                                ):
-                                    dlen = len(rval.elts)
                         if dlen is not None and dlen <= len(names):
                             offset = len(names) - dlen
                             def_scope = self.state.get_internal_scope(def_obj) or scope
@@ -398,10 +378,6 @@ class _GeneratorAndTupleBuiltinsMixin:
                         elem_count = len(stmt.elements)
                     elif getattr(site, "positions_complete", None) is not False:
                         elem_count = getattr(site, "literal_length", None)
-                    if elem_count is None:
-                        rval = stmt.get_rval() if hasattr(stmt, "get_rval") else None
-                        if isinstance(rval, (ast.List, ast.Tuple)):
-                            elem_count = len(rval.elts)
                 if elem_count is not None:
                     scope_obj = self.state.get_internal_scope(obj) or scope
                     for index in range(elem_count):

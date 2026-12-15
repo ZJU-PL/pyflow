@@ -467,8 +467,7 @@ class _GraphAssemblyMixin:
         import_cache: Dict[str, tuple[set[str], set[str]]] = {}
         class_bases: Dict[str, tuple[str, ...]] = {}
         path_by_function: Dict[str, str] = {}
-        from pyflow.ir.core.source_metadata import load_source_metadata
-
+        loader = getattr(self, "_source_metadata_loader", None)
         for function_name, function_pdg in self._pdgs.items():
             span = syntax_source_span(function_pdg.cfg.code)
             path = str(span.path) if span is not None and span.path else ""
@@ -476,8 +475,8 @@ class _GraphAssemblyMixin:
             if not path or path in import_cache:
                 continue
             metadata = self._source_metadata_for(path, function_pdg.cfg.code)
-            if metadata is None:
-                metadata = load_source_metadata(path)
+            if metadata is None and callable(loader):
+                metadata = loader(path)
                 if metadata is not None:
                     self.register_source_metadata(metadata)
             if metadata is None:

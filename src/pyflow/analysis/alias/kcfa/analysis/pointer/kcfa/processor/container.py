@@ -1,8 +1,9 @@
 """Model container allocation and element flow for pointer analysis."""
 
-import ast
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Any, Optional
+
+from pyflow.ir.canonical import AllocDict, AllocSequence, ConstOperand, ContainerKind, Reg
 from .processor import Processor
 from ..object import (
     AbstractObject,
@@ -32,10 +33,8 @@ from ..constraints import (
 from ..context import CallSite
 from ..variable import Variable, VariableKind
 from ..stable_key import stable_token
-from pyflow.analysis.alias.kcfa.ir.ir_statements import IRAssign
 
 if TYPE_CHECKING:
-    from pyflow.analysis.alias.kcfa.ir.ir_statements import IRStatement
     from ..pointer_flow_graph import NormalNode
     from ..solver import PointerSolver
     from ..context import Ctx, Scope, AbstractContext
@@ -128,13 +127,15 @@ class ContainerProcessor(Processor):
         if explicit is not None:
             return explicit
         stmt = getattr(alloc_site, "stmt", None)
-        rval = stmt.get_rval() if hasattr(stmt, "get_rval") else None
-        if isinstance(rval, ast.List) or isinstance(rval, ast.Tuple):
-            return all(isinstance(element, ast.Name) for element in rval.elts)
-        if isinstance(rval, ast.Dict):
+        if isinstance(stmt, AllocSequence) and stmt.kind in (
+            ContainerKind.LIST,
+            ContainerKind.TUPLE,
+        ):
+            return all(isinstance(op, Reg) and not starred for op, starred in stmt.elements)
+        if isinstance(stmt, AllocDict):
             return all(
-                isinstance(value, ast.Name) and (isinstance(key_expr, (ast.Constant, ast.Name)))
-                for key_expr, value in zip(rval.keys, rval.values)
+                isinstance(val, Reg) and isinstance(key_op, (ConstOperand, Reg))
+                for key_op, val in stmt.entries
             )
         return False
 
@@ -166,12 +167,13 @@ class ContainerProcessor(Processor):
         if getattr(alloc_site, "positions_complete", None) is False:
             return None
         stmt = getattr(alloc_site, "stmt", None)
-        rval = stmt.get_rval() if hasattr(stmt, "get_rval") else None
-        if not isinstance(rval, (ast.List, ast.Tuple)):
-            return None
-        if any(isinstance(element, ast.Starred) for element in rval.elts):
-            return None
-        return len(rval.elts)
+        if (
+            isinstance(stmt, AllocSequence)
+            and stmt.kind in (ContainerKind.LIST, ContainerKind.TUPLE)
+            and not any(starred for _, starred in stmt.elements)
+        ):
+            return len(stmt.elements)
+        return None
 
     @staticmethod
     def _propagate_sequence_copy_index(state, base_objects: PointsToSet, index: int) -> None:

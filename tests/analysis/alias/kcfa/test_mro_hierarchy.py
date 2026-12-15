@@ -1,6 +1,5 @@
 """Tests for the current AbstractObject-based class hierarchy manager."""
 
-import ast
 import pytest
 
 from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.class_hierarchy import (
@@ -14,13 +13,21 @@ from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.object import (
     AllocKind,
     AllocSite,
 )
-from pyflow.analysis.alias.kcfa.ir.ir_statements import IRClass
+from pyflow.ir.canonical import (
+    BasicBlock,
+    ClassMetadata,
+    Exit,
+    IRScopeGraph,
+    ScopeLexicalInfo,
+)
 
 
 def _class_obj(name: str, bases: list[str] | None = None) -> AbstractObject:
-    base_text = f"({', '.join(bases)})" if bases else ""
-    cls = ast.parse(f"class {name}{base_text}:\n    pass\n").body[0]
-    ir_cls = IRClass(name, cls)
+    ir_cls = IRScopeGraph(
+        lexical=ScopeLexicalInfo(qualname=name, name=name, kind="class"),
+        blocks=(BasicBlock(block_id=0, instrs=(), terminator=Exit()),),
+        class_meta=ClassMetadata(raw_base_texts=tuple(bases or ())),
+    )
     return AbstractObject(CallStringContext((), 1), AllocSite(ir_cls, AllocKind.CLASS))
 
 

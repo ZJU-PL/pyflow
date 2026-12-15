@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import hashlib
 from enum import Enum
 from typing import Any
@@ -23,24 +22,6 @@ def _describe_uncached(value: Any) -> str:
         return repr(value)
     if isinstance(value, Enum):
         return f"{type(value).__qualname__}:{value.value}"
-    if isinstance(value, ast.AST):
-        if isinstance(value, ast.Module):
-            body = getattr(value, "body", ())
-            head = _describe(body[0]) if body else ""
-            return _fold_description(f"Module:{len(body)}:{head}")
-        lineno = getattr(value, "lineno", None)
-        col = getattr(value, "col_offset", None)
-        if lineno is not None and col is not None:
-            # Full ``ast.dump`` of a class definition is quadratic in the
-            # class body size and dominated class-heavy analyses.  The source
-            # span plus node type is stable and sufficient for synthesized
-            # solver identities.
-            return (
-                f"{type(value).__qualname__}:{lineno}:{col}:"
-                f"{getattr(value, 'end_lineno', lineno)}:"
-                f"{getattr(value, 'end_col_offset', col)}"
-            )
-        return _fold_description(ast.dump(value, annotate_fields=True, include_attributes=True))
     if isinstance(value, (tuple, list)):
         return _fold_description("[" + ",".join(_describe(item) for item in value) + "]")
 
@@ -59,7 +40,7 @@ def _describe_uncached(value: Any) -> str:
         return _fold_description(
             f"IRScopeGraph:{lex.kind}:{value.qualname!r}:{_describe(lex.span)}"
         )
-    if hasattr(value, "span") and not isinstance(value, ast.AST):
+    if hasattr(value, "span"):
         cls_name = type(value).__qualname__
         if hasattr(value, "storage") and hasattr(value, "version"):
             return f"Reg:{value.storage.value}:{value.name}@{value.version}"
@@ -86,19 +67,13 @@ def _describe_uncached(value: Any) -> str:
         return f"Reg:{value.storage.value}:{value.name}@{value.version}"
     if type(value).__name__ == "ConstOperand" and hasattr(value, "value"):
         return _fold_description(f"Const:{type(value.value).__qualname__}:{value.value!r}")
-    get_ast = getattr(value, "get_ast", None)
-    if callable(get_ast):
-        node = get_ast()
-        get_qualname = getattr(value, "get_qualname", None)
-        qualname = get_qualname() if callable(get_qualname) else None
-        if isinstance(node, ast.Module) and qualname is not None:
+    get_qualname = getattr(value, "get_qualname", None)
+    if callable(get_qualname):
+        qualname = get_qualname()
+        if qualname is not None:
             return _fold_description(
                 f"{type(value).__module__}.{type(value).__qualname__}:{qualname!r}"
             )
-        return _fold_description(
-            f"{type(value).__module__}.{type(value).__qualname__}:"
-            f"{qualname!r}:{_describe(node)}"
-        )
     if hasattr(value, "context") and hasattr(value, "scope") and hasattr(value, "content"):
         return _fold_description(
             f"{type(value).__module__}.{type(value).__qualname__}:"

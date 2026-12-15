@@ -1,22 +1,19 @@
-"""Parsed-once per-module source metadata shared across PyFlow analyses.
+"""Canonical-IR per-module source metadata shared across PyFlow analyses.
 
 Analyses built on the compiler/CFG/PDG stack (such as IFDS taint, IFDS finding
-reporting, and CPG call-graph resolution) historically re-opened and re-parsed
-``.py`` files on disk to recover lexical imports, scope spans, class bases, and
-factory receiver bindings. Extracting that metadata once when the frontend
-parses each module — and sharing one cached fallback loader when tests build
-IR directly without :class:`~pyflow.frontend.extractor.Extractor` — avoids
-redundant disk reads, duplicate AST walks, and inconsistent import handling.
+reporting, and CPG call-graph resolution) recover lexical imports, scope spans,
+class bases, and factory receiver bindings from canonical ``IRScopeGraph``
+structures without re-parsing source files or walking CPython ASTs.
 """
 
 from __future__ import annotations
 
-import ast
 import os
 from dataclasses import dataclass
-from functools import lru_cache
-from pathlib import Path
-from typing import Mapping
+from typing import TYPE_CHECKING, Mapping
+
+if TYPE_CHECKING:
+    from pyflow.ir.canonical import IRScopeGraph, ImportModule
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,7 +27,7 @@ class SourceScope:
 
 @dataclass(frozen=True, slots=True)
 class SourceModuleMetadata:
-    """Immutable metadata extracted from a single parsed Python module AST."""
+    """Immutable metadata extracted from a single parsed Python module."""
 
     filename: str
     module_imports: Mapping[str, str]
@@ -88,16 +85,14 @@ def source_metadata_keys(filename: str | os.PathLike[str] | None) -> tuple[str, 
     return tuple(keys)
 
 
-def _class_base_name(base: ast.AST) -> str:
-    if isinstance(base, ast.Name):
-        return base.id
-    if isinstance(base, ast.Attribute):
-        return base.attr
+def _class_base_name(raw_base_text: str) -> str:
+    if raw_base_text and all(part.isidentifier() for part in raw_base_text.split(".")):
+        return raw_base_text.rsplit(".", 1)[-1]
     return ""
 
 
-def _record_import_statement(
-    node: ast.AST,
+def _record_import_instr(
+    instr: "ImportModule",
     *,
     resolved_module: str,
     resolved_package: bool,
@@ -107,129 +102,169 @@ def _record_import_statement(
 ) -> None:
     from pyflow.language.modules.module_graph import resolve_relative_module
 
-    if isinstance(node, ast.Import):
-        for alias in node.names:
-            head = alias.asname or alias.name.split(".", 1)[0]
-            aliases[head] = alias.name if alias.asname else head
+    if instr.module is None and instr.level == 0:
+        for name, asname in instr.names:
+            head = asname or name.split(".", 1)[0]
+            aliases[head] = name if asname else head
             if imported_modules is not None:
-                imported_modules.add(alias.asname or alias.name.split(".")[0])
-    elif isinstance(node, ast.ImportFrom):
-        level = int(node.level or 0)
-        if level > 0 and resolved_module:
-            target_module = resolve_relative_module(
-                resolved_module, node.module, level, is_package=resolved_package
-            )
-        else:
-            target_module = node.module or ""
-        if imported_modules is not None:
-            if node.module:
-                imported_modules.add(node.module)
-            if target_module:
-                imported_modules.add(target_module)
-        if not target_module and level <= 0:
-            return
-        for alias in node.names:
-            if alias.name == "*":
-                continue
-            local = alias.asname or alias.name
-            aliases[local] = f"{target_module}.{alias.name}" if target_module else alias.name
-            if imported_names is not None:
-                imported_names.add(local)
-            if imported_modules is not None and level > 0 and not node.module:
-                imported_modules.add(local)
+                imported_modules.add(asname or name.split(".")[0])
+        return
+
+    level = int(instr.level or 0)
+    if level > 0 and resolved_module:
+        target_module = resolve_relative_module(
+            resolved_module, instr.module, level, is_package=resolved_package
+        )
+    else:
+        target_module = instr.module or ""
+    if imported_modules is not None:
+        if instr.module:
+            imported_modules.add(instr.module)
+        if target_module:
+            imported_modules.add(target_module)
+    if not target_module and level <= 0:
+        return
+    for name, asname in instr.names:
+        if instr.is_star or name == "*":
+            continue
+        local = asname or name
+        aliases[local] = f"{target_module}.{name}" if target_module else name
+        if imported_names is not None:
+            imported_names.add(local)
+        if imported_modules is not None and level > 0 and not instr.module:
+            imported_modules.add(local)
 
 
-def extract_module_source_metadata(
-    tree: ast.AST,
+def _scope_imports(
+    scope: "IRScopeGraph",
+    *,
+    resolved_module: str,
+    resolved_package: bool,
+    imported_modules: set[str] | None = None,
+    imported_names: set[str] | None = None,
+) -> dict[str, str]:
+    from pyflow.ir.canonical import ImportModule
+
+    aliases: dict[str, str] = {}
+    for block in scope.blocks:
+        for instr in block.instrs:
+            if isinstance(instr, ImportModule):
+                _record_import_instr(
+                    instr,
+                    resolved_module=resolved_module,
+                    resolved_package=resolved_package,
+                    aliases=aliases,
+                    imported_modules=imported_modules,
+                    imported_names=imported_names,
+                )
+    return aliases
+
+
+def _relative_qualname(scope_qualname: str, root_qualname: str) -> str:
+    prefix = f"{root_qualname}."
+    if scope_qualname.startswith(prefix):
+        return scope_qualname[len(prefix) :]
+    return scope_qualname
+
+
+def extract_canonical_source_metadata(
+    module_graph: "IRScopeGraph",
     filename: str | os.PathLike[str] | None = None,
     *,
     module_name: str | None = None,
     is_package: bool | None = None,
 ) -> SourceModuleMetadata:
-    """Extract imports, scopes, class bases, and factory receiver bindings in one pass."""
+    """Extract imports, scopes, class bases, and receiver bindings from an ``IRScopeGraph``."""
     from pyflow.analysis.taint_policy.call_types import (
-        ast_factory_return_types,
-        ast_receiver_bindings,
+        canonical_factory_return_types,
+        canonical_receiver_bindings,
     )
     from pyflow.language.modules.project_resolution import infer_module_identity
 
-    file_str = os.fspath(filename) if filename is not None else ""
-    inferred_module, inferred_package = infer_module_identity(file_str) if file_str else ("", False)
+    file_str = (
+        os.fspath(filename)
+        if filename is not None
+        else (getattr(module_graph, "filename", "") or "")
+    )
+    inferred_module, inferred_package = (
+        infer_module_identity(file_str)
+        if file_str and not file_str.startswith("<")
+        else ("", False)
+    )
     resolved_module = inferred_module if module_name is None else module_name
     resolved_package = inferred_package if is_package is None else is_package
 
-    module_imports: dict[str, str] = {}
     imported_modules: set[str] = set()
     imported_names: set[str] = set()
     class_bases: dict[str, tuple[str, ...]] = {}
     scope_ranges: list[SourceScope] = []
-    func_nodes_by_line: dict[int, ast.FunctionDef | ast.AsyncFunctionDef] = {}
-    local_imports_by_line: dict[int, dict[str, str]] = {}
+    func_scopes_by_line: dict[int, "IRScopeGraph"] = {}
 
-    def visit(
-        node: ast.AST,
-        parents: tuple[str, ...],
-        enclosing_func_line: int | None,
-        in_class_or_lambda: bool,
-    ) -> None:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            next_parents = (*parents, node.name)
-            end_line = node.end_lineno if node.end_lineno is not None else node.lineno
-            scope_ranges.append(SourceScope(node.lineno, end_line, ".".join(next_parents)))
-            func_nodes_by_line.setdefault(node.lineno, node)
-            for child in ast.iter_child_nodes(node):
-                visit(child, next_parents, node.lineno, False)
-            return
+    if module_graph.lexical.kind == "module":
+        module_imports = _scope_imports(
+            module_graph,
+            resolved_module=resolved_module,
+            resolved_package=resolved_package,
+            imported_modules=imported_modules,
+            imported_names=imported_names,
+        )
+    else:
+        module_imports = {}
+        if module_graph.lexical.kind == "function":
+            lineno = module_graph.span.lineno
+            end_line = module_graph.span.end_lineno or lineno
+            scope_ranges.append(
+                SourceScope(lineno, end_line, _relative_qualname(module_graph.qualname, "<module>"))
+            )
+            func_scopes_by_line.setdefault(lineno, module_graph)
 
-        if isinstance(node, ast.ClassDef):
-            next_parents = (*parents, node.name)
-            class_bases[node.name] = tuple(_class_base_name(base) for base in node.bases)
-            for child in ast.iter_child_nodes(node):
-                visit(child, next_parents, None, True)
-            return
+    def visit_children(parent: "IRScopeGraph") -> None:
+        for child in parent.subscopes:
+            if child.lexical.kind == "class":
+                if child.class_meta is not None:
+                    class_bases[child.name] = tuple(
+                        _class_base_name(raw) for raw in child.class_meta.raw_base_texts
+                    )
+                visit_children(child)
+                continue
+            if child.lexical.kind == "function":
+                if child.func_meta is not None and child.func_meta.is_lambda:
+                    visit_children(child)
+                    continue
+                lineno = child.span.lineno
+                end_line = child.span.end_lineno or lineno
+                rel_qual = _relative_qualname(child.qualname, module_graph.qualname)
+                scope_ranges.append(SourceScope(lineno, end_line, rel_qual))
+                func_scopes_by_line.setdefault(lineno, child)
+                visit_children(child)
+                continue
+            visit_children(child)
 
-        if isinstance(node, ast.Lambda):
-            for child in ast.iter_child_nodes(node):
-                visit(child, parents, None, True)
-            return
-
-        if isinstance(node, (ast.Import, ast.ImportFrom)) and not in_class_or_lambda:
-            if enclosing_func_line is None:
-                _record_import_statement(
-                    node,
-                    resolved_module=resolved_module,
-                    resolved_package=resolved_package,
-                    aliases=module_imports,
-                    imported_modules=imported_modules,
-                    imported_names=imported_names,
-                )
-            else:
-                local_aliases = local_imports_by_line.setdefault(enclosing_func_line, {})
-                _record_import_statement(
-                    node,
-                    resolved_module=resolved_module,
-                    resolved_package=resolved_package,
-                    aliases=local_aliases,
-                )
-
-        for child in ast.iter_child_nodes(node):
-            visit(child, parents, enclosing_func_line, in_class_or_lambda)
-
-    visit(tree, (), None, False)
+    visit_children(module_graph)
 
     factory_returns = (
-        ast_factory_return_types(tree, module_imports) if isinstance(tree, ast.Module) else {}
+        canonical_factory_return_types(module_graph, module_imports)
+        if module_graph.lexical.kind == "module"
+        else {}
     )
-    module_bindings = ast_receiver_bindings(tree, dict(module_imports), factory_returns)
+    module_bindings = canonical_receiver_bindings(
+        module_graph, dict(module_imports), factory_returns
+    )
     scope_imports: dict[int, dict[str, str]] = {}
     scope_bindings: dict[int, dict[str, str]] = {}
-    for lineno, func_node in func_nodes_by_line.items():
+    for lineno, func_scope in func_scopes_by_line.items():
         merged_imports = dict(module_imports)
-        local_aliases = local_imports_by_line.get(lineno)
-        if local_aliases:
-            merged_imports.update(local_aliases)
+        merged_imports.update(
+            _scope_imports(
+                func_scope,
+                resolved_module=resolved_module,
+                resolved_package=resolved_package,
+            )
+        )
         scope_imports[lineno] = merged_imports
-        scope_bindings[lineno] = ast_receiver_bindings(func_node, merged_imports, factory_returns)
+        scope_bindings[lineno] = canonical_receiver_bindings(
+            func_scope, merged_imports, factory_returns
+        )
 
     return SourceModuleMetadata(
         filename=file_str,
@@ -245,35 +280,9 @@ def extract_module_source_metadata(
     )
 
 
-@lru_cache(maxsize=256)
-def _load_cached_source_metadata(path: str, modified_ns: int) -> SourceModuleMetadata:
-    del modified_ns
-    from pyflow.language.source_compat import parse_python_source, read_python_source
-
-    tree = parse_python_source(read_python_source(path), filename=path)
-    return extract_module_source_metadata(tree, filename=path)
-
-
-def load_source_metadata(
-    filename: str | os.PathLike[str] | None,
-) -> SourceModuleMetadata | None:
-    """Load and parse ``filename`` via the shared cache when not already in an IRCatalog."""
-    if not filename:
-        return None
-    path_str = os.fspath(filename)
-    if not path_str or (path_str.startswith("<") and path_str.endswith(">")):
-        return None
-    try:
-        modified_ns = Path(path_str).stat().st_mtime_ns
-        return _load_cached_source_metadata(path_str, modified_ns)
-    except (OSError, ValueError, SyntaxError, UnicodeError):
-        return None
-
-
 __all__ = [
     "SourceModuleMetadata",
     "SourceScope",
-    "extract_module_source_metadata",
-    "load_source_metadata",
+    "extract_canonical_source_metadata",
     "source_metadata_keys",
 ]

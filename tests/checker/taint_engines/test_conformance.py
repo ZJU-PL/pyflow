@@ -10,7 +10,7 @@ from pyflow.checker.ifds.api import run_taint_analysis
 from pyflow.analysis.ifds.modeling.calls import CallModel, CallModelRegistry
 from pyflow.analysis.ifds.modeling.registry import load_registry
 from pyflow.analysis.taint_policy import TaintPolicy, TaintRule
-from pyflow.checker.ast_dataflow.detectors.taint import ASTDataflowTaintDetector
+from pyflow.checker.legacy_dataflow.detectors.taint import LegacyDataflowTaintDetector
 from pyflow.application.cpg import build_cpg
 from pyflow.checker.cpg.taint import CPGTaintEngine
 
@@ -60,12 +60,12 @@ def test_taint_engines_agree_on_direct_and_sanitized_flows(tmp_path, expression,
     target = tmp_path / "differential.py"
     target.write_text(source, encoding="utf-8")
 
-    ast_dataflow_session = SimpleNamespace(
+    legacy_dataflow_session = SimpleNamespace(
         sources_by_name={"main": source},
         func_to_file={"main": str(target)},
         queries=_NoQueries(),
     )
-    ast_dataflow = ASTDataflowTaintDetector(policy=POLICY).analyze(ast_dataflow_session)
+    legacy_dataflow = LegacyDataflowTaintDetector(policy=POLICY).analyze(legacy_dataflow_session)
 
     cpg_engine = CPGTaintEngine(build_cpg(source), policy=POLICY)
     cpg = cpg_engine.analyze()
@@ -77,7 +77,7 @@ def test_taint_engines_agree_on_direct_and_sanitized_flows(tmp_path, expression,
         rules=RULES,
     )
 
-    assert bool(ast_dataflow.findings) is expected
+    assert bool(legacy_dataflow.findings) is expected
     assert bool(cpg.findings) is expected
     assert bool(ifds.findings) is expected
 
@@ -126,13 +126,13 @@ def test_taint_engines_distinguish_argv_execution_from_shell_execution(tmp_path,
         queries=_NoQueries(),
     )
 
-    ast_dataflow = ASTDataflowTaintDetector(policy=policy).analyze(session)
+    legacy_dataflow = LegacyDataflowTaintDetector(policy=policy).analyze(session)
     cpg = CPGTaintEngine(build_cpg(source), policy=policy).analyze()
     _session, ifds, _adapter = run_taint_analysis(
         [target], function="main", call_models=models, rules=rules
     )
 
-    assert bool(ast_dataflow.findings) is expected
+    assert bool(legacy_dataflow.findings) is expected
     assert bool(cpg.findings) is expected
     assert bool(ifds.findings) is expected
 
@@ -184,13 +184,13 @@ def test_taint_engines_only_treat_sql_statement_as_execute_sink(tmp_path, statem
         queries=_NoQueries(),
     )
 
-    ast_dataflow = ASTDataflowTaintDetector(policy=policy).analyze(session)
+    legacy_dataflow = LegacyDataflowTaintDetector(policy=policy).analyze(session)
     cpg = CPGTaintEngine(build_cpg(source), policy=policy).analyze()
     _session, ifds, _adapter = run_taint_analysis(
         [target], function="main", call_models=models, rules=rules
     )
 
-    assert bool(ast_dataflow.findings) is expected
+    assert bool(legacy_dataflow.findings) is expected
     assert bool(cpg.findings) is expected
     assert bool(ifds.findings) is expected
 
@@ -215,7 +215,7 @@ def test_taint_engines_apply_registry_archive_member_source_to_loop_target(tmp_p
         queries=_NoQueries(),
     )
 
-    ast_dataflow = ASTDataflowTaintDetector(policy=policy).analyze(session)
+    legacy_dataflow = LegacyDataflowTaintDetector(policy=policy).analyze(session)
     cpg = CPGTaintEngine(build_cpg(source), policy=policy).analyze()
     _session, ifds, _adapter = run_taint_analysis(
         [target],
@@ -224,5 +224,5 @@ def test_taint_engines_apply_registry_archive_member_source_to_loop_target(tmp_p
         rules=policy.rules,
     )
 
-    for result in (ast_dataflow, cpg, ifds):
+    for result in (legacy_dataflow, cpg, ifds):
         assert any(finding.cwe == "CWE-22" for finding in result.findings)

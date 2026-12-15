@@ -26,6 +26,8 @@ from pyflow.frontend.canonical.scope_binder import (
     _is_typeddict_base,
     bind_module_scopes,
     bind_statements_scope,
+    is_stub_body_stmts,
+    safe_unparse,
     shadowed_overload_indices,
 )
 from pyflow.ir.canonical import (
@@ -87,6 +89,8 @@ from pyflow.ir.canonical.source_span import SourceSpan
 
 __all__ = [
     "CanonicalLoweringSession",
+    "DeclaredScopeHeader",
+    "lower_code_string_to_graph",
     "lower_function_to_graph",
     "lower_module_to_graph",
     "lower_statements_to_graph",
@@ -824,17 +828,26 @@ class _ScopeLowerer:
             rhs: Optional[Operand] = None
             if stmt.value is not None:
                 rhs = self._eval_expr(stmt.value)
+            ann_text = safe_unparse(stmt.annotation)
             ann_op = (
                 self._eval_expr(stmt.annotation)
                 if stmt.annotation is not None and self.bound.kind != "function"
                 else None
             )
             if rhs is not None:
-                self._assign_target(stmt.target, rhs, span)
+                self._assign_target(stmt.target, rhs, span, annotation_text=ann_text)
             if isinstance(stmt.target, ast.Name):
                 target_reg = self._read_named(stmt.target.id, span)
                 if isinstance(target_reg, Reg):
-                    self._emit(Annotate(target=target_reg, annotation=ann_op, span=span))
+                    self._emit(
+                        Annotate(
+                            target=target_reg,
+                            annotation=ann_op,
+                            annotation_text=ann_text,
+                            has_value=stmt.value is not None,
+                            span=span,
+                        )
+                    )
             return
         if isinstance(stmt, ast.AugAssign):
             self._lower_aug_assign(stmt)
@@ -981,18 +994,43 @@ class _ScopeLowerer:
         )
         return tup
 
-    def _assign_target(self, target: ast.AST, rhs: Operand, span: SourceSpan) -> None:
+    def _assign_target(
+        self,
+        target: ast.AST,
+        rhs: Operand,
+        span: SourceSpan,
+        *,
+        annotation_text: Optional[str] = None,
+    ) -> None:
         if isinstance(target, ast.Name):
             self._store_named(target.id, rhs, span)
             return
         if isinstance(target, ast.Attribute):
             base = self._eval_expr(target.value)
-            self._emit(StoreAttr(base=base, attr=target.attr, value=rhs, span=span), may_raise=True)
+            self._emit(
+                StoreAttr(
+                    base=base,
+                    attr=target.attr,
+                    value=rhs,
+                    annotation_text=annotation_text,
+                    span=span,
+                ),
+                may_raise=True,
+            )
             return
         if isinstance(target, ast.Subscript):
             base = self._eval_expr(target.value)
             idx = self._eval_slice_or_expr(target.slice)
-            self._emit(StoreSubscr(base=base, index=idx, value=rhs, span=span), may_raise=True)
+            self._emit(
+                StoreSubscr(
+                    base=base,
+                    index=idx,
+                    value=rhs,
+                    annotation_text=annotation_text,
+                    span=span,
+                ),
+                may_raise=True,
+            )
             return
         if isinstance(target, (ast.Tuple, ast.List)):
             list_fn = self._read_named("list", span, allow_comp_alias=False)
@@ -1002,6 +1040,7 @@ class _ScopeLowerer:
                     callee=list_fn,
                     pos_args=((rhs, False),),
                     target=seq_rhs,
+                    is_synthetic=True,
                     span=span,
                 ),
                 may_raise=True,
@@ -1032,6 +1071,7 @@ class _ScopeLowerer:
                                 callee=list_fn,
                                 pos_args=((slice_val, False),),
                                 target=starred_list,
+                                is_synthetic=True,
                                 span=span,
                             ),
                             may_raise=True,
@@ -1262,7 +1302,9 @@ class _ScopeLowerer:
                 self._comp_var_map[tp.name] = tp_reg.name
             obj_fn = self._read_named("object", span, allow_comp_alias=False)
             alias_reg = self._fresh_temp()
-            self._emit(Call(callee=obj_fn, pos_args=(), target=alias_reg, span=span))
+            self._emit(
+                Call(callee=obj_fn, pos_args=(), target=alias_reg, is_synthetic=True, span=span)
+            )
             if isinstance(stmt.value, ast.Subscript):
                 origin_op = self._eval_expr(stmt.value.value)
                 slice_expr = stmt.value.slice
@@ -1280,7 +1322,9 @@ class _ScopeLowerer:
                     )
                 )
                 val_op: Operand = self._fresh_temp()
-                self._emit(Call(callee=obj_fn, pos_args=(), target=val_op, span=span))
+                self._emit(
+                    Call(callee=obj_fn, pos_args=(), target=val_op, is_synthetic=True, span=span)
+                )
                 self._emit(StoreAttr(base=val_op, attr="__origin__", value=origin_op, span=span))
                 self._emit(StoreAttr(base=val_op, attr="__args__", value=args_reg, span=span))
             elif isinstance(stmt.value, ast.BinOp) and isinstance(stmt.value.op, ast.BitOr):
@@ -1296,7 +1340,9 @@ class _ScopeLowerer:
                     )
                 )
                 val_op = self._fresh_temp()
-                self._emit(Call(callee=obj_fn, pos_args=(), target=val_op, span=span))
+                self._emit(
+                    Call(callee=obj_fn, pos_args=(), target=val_op, is_synthetic=True, span=span)
+                )
                 self._emit(StoreAttr(base=val_op, attr="__args__", value=args_reg, span=span))
             else:
                 val_op = self._eval_expr(stmt.value)
@@ -1641,7 +1687,13 @@ class _ScopeLowerer:
             iter_fn = self._read_named("iter", span, allow_comp_alias=False)
             iter_reg = self._fresh_temp()
             self._emit(
-                Call(callee=iter_fn, pos_args=((iter_val, False),), target=iter_reg, span=span),
+                Call(
+                    callee=iter_fn,
+                    pos_args=((iter_val, False),),
+                    target=iter_reg,
+                    is_synthetic=True,
+                    span=span,
+                ),
                 may_raise=True,
             )
 
@@ -1669,6 +1721,7 @@ class _ScopeLowerer:
                     callee=next_fn,
                     pos_args=((iter_reg, False), (ConstOperand(None), False)),
                     target=item_reg,
+                    is_synthetic=True,
                     span=span,
                 ),
                 may_raise=True,
@@ -1730,7 +1783,16 @@ class _ScopeLowerer:
         err_cls = self._read_named("AssertionError", span, allow_comp_alias=False)
         exc_reg = self._fresh_temp()
         pos = ((msg_op, False),) if msg_op is not None else ()
-        self._emit(Call(callee=err_cls, pos_args=pos, target=exc_reg, span=span), may_raise=True)
+        self._emit(
+            Call(
+                callee=err_cls,
+                pos_args=pos,
+                target=exc_reg,
+                is_synthetic=True,
+                span=span,
+            ),
+            may_raise=True,
+        )
         self._terminate(Raise(exc=exc_reg, span=span))
 
         self._switch_to(pass_blk)
@@ -1970,10 +2032,17 @@ class _ScopeLowerer:
             cur = cur.parent
         return None
 
-    def _lower_match_pattern(self, pattern: ast.AST, subject: Operand, span: SourceSpan) -> None:
+    def _lower_match_pattern(
+        self,
+        pattern: ast.AST,
+        subject: Operand,
+        span: SourceSpan,
+        *,
+        pre_eval_cls: Optional[Operand] = None,
+    ) -> None:
         if isinstance(pattern, ast.MatchAs):
             if pattern.pattern is not None:
-                self._lower_match_pattern(pattern.pattern, subject, span)
+                self._lower_match_pattern(pattern.pattern, subject, span, pre_eval_cls=pre_eval_cls)
             if pattern.name:
                 self._store_named(pattern.name, subject, span)
             return
@@ -1982,7 +2051,13 @@ class _ScopeLowerer:
                 list_fn = self._read_named("list", span, allow_comp_alias=False)
                 out = self._fresh_temp()
                 self._emit(
-                    Call(callee=list_fn, pos_args=((subject, False),), target=out, span=span),
+                    Call(
+                        callee=list_fn,
+                        pos_args=((subject, False),),
+                        target=out,
+                        is_synthetic=True,
+                        span=span,
+                    ),
                     may_raise=True,
                 )
                 self._store_named(pattern.name, out, span)
@@ -2013,7 +2088,13 @@ class _ScopeLowerer:
                     list_fn = self._read_named("list", span, allow_comp_alias=False)
                     out = self._fresh_temp()
                     self._emit(
-                        Call(callee=list_fn, pos_args=((src, False),), target=out, span=span),
+                        Call(
+                            callee=list_fn,
+                            pos_args=((src, False),),
+                            target=out,
+                            is_synthetic=True,
+                            span=span,
+                        ),
                         may_raise=True,
                     )
                     self._store_named(child.name, out, span)
@@ -2038,7 +2119,13 @@ class _ScopeLowerer:
                 dict_fn = self._read_named("dict", span, allow_comp_alias=False)
                 out = self._fresh_temp()
                 self._emit(
-                    Call(callee=dict_fn, pos_args=((subject, False),), target=out, span=span),
+                    Call(
+                        callee=dict_fn,
+                        pos_args=((subject, False),),
+                        target=out,
+                        is_synthetic=True,
+                        span=span,
+                    ),
                     may_raise=True,
                 )
                 self._store_named(pattern.rest, out, span)
@@ -2052,7 +2139,7 @@ class _ScopeLowerer:
                 )
                 self._lower_match_pattern(child, attr_val, span)
             match_args = self._resolve_match_args(pattern.cls)
-            cls_op = self._eval_expr(pattern.cls)
+            cls_op = pre_eval_cls if pre_eval_cls is not None else self._eval_expr(pattern.cls)
             for idx, child in enumerate(pattern.patterns):
                 if match_args is not None and idx < len(match_args):
                     attr_name = match_args[idx]
@@ -2078,6 +2165,7 @@ class _ScopeLowerer:
                             ),
                             target=item,
                             is_optional=True,
+                            is_synthetic=True,
                             span=span,
                         ),
                         may_raise=True,
@@ -2120,17 +2208,23 @@ class _ScopeLowerer:
     def _lower_match(self, stmt: Any) -> None:
         span = self._span(stmt)
         subject = self._eval_expr(stmt.subject)
+        subject_name = subject.name if isinstance(subject, Reg) else None
         after = self._new_block("match_after", sealed=False)
 
         for idx, case in enumerate(stmt.cases):
             c_span = self._span(case.pattern)
+            cur_subject: Operand = (
+                self._read_var(subject_name, self._cur_blk.block_id)
+                if subject_name is not None and subject_name in self._ssa_eligible
+                else subject
+            )
             is_irrefutable = (
                 case.guard is None
                 and isinstance(case.pattern, ast.MatchAs)
                 and case.pattern.pattern is None
             )
             if is_irrefutable:
-                self._lower_match_pattern(case.pattern, subject, c_span)
+                self._lower_match_pattern(case.pattern, cur_subject, c_span)
                 self._lower_stmt_list(case.body)
                 if self._cur_blk.terminator is None:
                     self._terminate(Jump(target=after.block_id, span=c_span))
@@ -2138,27 +2232,101 @@ class _ScopeLowerer:
                 self._switch_to(after)
                 return
 
+            inner_pat = case.pattern
+            while isinstance(inner_pat, ast.MatchAs) and inner_pat.pattern is not None:
+                inner_pat = inner_pat.pattern
+
+            cond_op: Operand = ConstOperand(True)
+            is_nondet = True
+            t_guards: Tuple[GuardFact, ...] = ()
+            f_guards: Tuple[GuardFact, ...] = ()
+            pre_eval_cls: Optional[Operand] = None
+
+            if isinstance(inner_pat, ast.MatchClass):
+                pre_eval_cls = self._eval_expr(inner_pat.cls)
+                isinstance_fn = self._read_named("isinstance", c_span, allow_comp_alias=False)
+                cond_reg = self._fresh_temp()
+                self._emit(
+                    Call(
+                        callee=isinstance_fn,
+                        pos_args=((cur_subject, False), (pre_eval_cls, False)),
+                        target=cond_reg,
+                        is_synthetic=True,
+                        span=c_span,
+                    ),
+                    may_raise=True,
+                )
+                cond_op = cond_reg
+                is_nondet = False
+                if (
+                    isinstance(cur_subject, Reg)
+                    and cur_subject.name in self._ssa_eligible
+                    and isinstance(pre_eval_cls, Reg)
+                ):
+                    t_guards = (GuardFact(var=cur_subject, include_types=(pre_eval_cls,)),)
+                    if case.guard is None and not inner_pat.patterns and not inner_pat.kwd_patterns:
+                        f_guards = (GuardFact(var=cur_subject, exclude_types=(pre_eval_cls,)),)
+            elif isinstance(inner_pat, ast.MatchSingleton) and inner_pat.value is None:
+                cond_reg = self._fresh_temp()
+                self._emit(
+                    CompareOp(
+                        target=cond_reg,
+                        op=CompareOpKind.IS,
+                        left=cur_subject,
+                        right=ConstOperand(None),
+                        span=c_span,
+                    )
+                )
+                cond_op = cond_reg
+                is_nondet = False
+                if (
+                    case.guard is None
+                    and isinstance(cur_subject, Reg)
+                    and cur_subject.name in self._ssa_eligible
+                ):
+                    f_guards = (GuardFact(var=cur_subject, exclude_none=True),)
+
             case_blk = self._new_block(f"match_case_{idx}", sealed=False)
             fallthrough_blk = self._new_block(f"match_next_{idx}", sealed=False)
+            t_tramp = self._new_block(f"match_t_{idx}", sealed=False) if t_guards else None
+            f_tramp = self._new_block(f"match_f_{idx}", sealed=False) if f_guards else None
+            t_id = t_tramp.block_id if t_tramp is not None else case_blk.block_id
+            f_id = f_tramp.block_id if f_tramp is not None else fallthrough_blk.block_id
+
             self._terminate(
                 Branch(
-                    cond=ConstOperand(True),
-                    true_target=case_blk.block_id,
-                    false_target=fallthrough_blk.block_id,
-                    is_nondet=True,
+                    cond=cond_op,
+                    true_target=t_id,
+                    false_target=f_id,
+                    true_guards=t_guards,
+                    false_guards=f_guards,
+                    is_nondet=is_nondet,
                     span=c_span,
                 )
             )
-            self._seal_block(case_blk.block_id)
-            self._seal_block(fallthrough_blk.block_id)
+            case_subject = cur_subject
+            if t_tramp is not None:
+                self._seal_block(t_tramp.block_id)
+                self._switch_to(t_tramp)
+                self._apply_guards(t_guards, c_span)
+                if subject_name is not None and subject_name in self._ssa_eligible:
+                    case_subject = self._read_var(subject_name, t_tramp.block_id)
+                self._terminate(Jump(target=case_blk.block_id, span=c_span))
+            if f_tramp is not None:
+                self._seal_block(f_tramp.block_id)
+                self._switch_to(f_tramp)
+                self._apply_guards(f_guards, c_span)
+                self._terminate(Jump(target=fallthrough_blk.block_id, span=c_span))
 
+            self._seal_block(case_blk.block_id)
             self._switch_to(case_blk)
-            self._lower_match_pattern(case.pattern, subject, c_span)
+            self._lower_match_pattern(case.pattern, case_subject, c_span, pre_eval_cls=pre_eval_cls)
             if case.guard is not None:
                 guard_pass = self._new_block(f"match_guard_{idx}", sealed=False)
                 self._emit_cond_branch(case.guard, guard_pass, fallthrough_blk)
                 self._seal_block(guard_pass.block_id)
                 self._switch_to(guard_pass)
+            self._seal_block(fallthrough_blk.block_id)
             self._lower_stmt_list(case.body)
             if self._cur_blk.terminator is None:
                 self._terminate(Jump(target=after.block_id, span=c_span))
@@ -2231,7 +2399,9 @@ class _ScopeLowerer:
         ]
         for (arg, kind), d_expr in zip(combined_pos, pos_defaults):
             d_op = self._eval_expr(d_expr) if d_expr is not None else None
-            ann_op = self._eval_expr(arg.annotation) if getattr(arg, "annotation", None) else None
+            ann_expr = getattr(arg, "annotation", None)
+            ann_op = self._eval_expr(ann_expr) if ann_expr is not None else None
+            ann_text = safe_unparse(ann_expr)
             if d_op is not None:
                 defaults_out.append(d_op)
             specs.append(
@@ -2241,15 +2411,25 @@ class _ScopeLowerer:
                     has_default=d_op is not None,
                     default=d_op,
                     annotation=ann_op,
+                    annotation_text=ann_text,
                 )
             )
         if args_node.vararg is not None:
             va = args_node.vararg
-            ann_op = self._eval_expr(va.annotation) if getattr(va, "annotation", None) else None
-            specs.append(ParamSpec(name=va.arg, kind="vararg", annotation=ann_op))
+            va_ann = getattr(va, "annotation", None)
+            ann_op = self._eval_expr(va_ann) if va_ann is not None else None
+            specs.append(
+                ParamSpec(
+                    name=va.arg,
+                    kind="vararg",
+                    annotation=ann_op,
+                    annotation_text=safe_unparse(va_ann),
+                )
+            )
         for arg, kw_d in zip(args_node.kwonlyargs, args_node.kw_defaults):
             d_op = self._eval_expr(kw_d) if kw_d is not None else None
-            ann_op = self._eval_expr(arg.annotation) if getattr(arg, "annotation", None) else None
+            ann_expr = getattr(arg, "annotation", None)
+            ann_op = self._eval_expr(ann_expr) if ann_expr is not None else None
             if d_op is not None:
                 kw_defaults_out.append((arg.arg, d_op))
             specs.append(
@@ -2259,12 +2439,21 @@ class _ScopeLowerer:
                     has_default=d_op is not None,
                     default=d_op,
                     annotation=ann_op,
+                    annotation_text=safe_unparse(ann_expr),
                 )
             )
         if args_node.kwarg is not None:
             kwa = args_node.kwarg
-            ann_op = self._eval_expr(kwa.annotation) if getattr(kwa, "annotation", None) else None
-            specs.append(ParamSpec(name=kwa.arg, kind="varkw", annotation=ann_op))
+            kwa_ann = getattr(kwa, "annotation", None)
+            ann_op = self._eval_expr(kwa_ann) if kwa_ann is not None else None
+            specs.append(
+                ParamSpec(
+                    name=kwa.arg,
+                    kind="varkw",
+                    annotation=ann_op,
+                    annotation_text=safe_unparse(kwa_ann),
+                )
+            )
         return tuple(specs)
 
     @staticmethod
@@ -2295,6 +2484,7 @@ class _ScopeLowerer:
             params=param_specs,
             type_params=tp_specs,
             return_annotation=ret_ann,
+            return_annotation_text=safe_unparse(stmt.returns),
             decorators=decs,
             decorator_labels=tuple(_short_ast_label(d) for d in stmt.decorator_list),
             is_async=child_bound.is_async,
@@ -2307,6 +2497,7 @@ class _ScopeLowerer:
             is_property_setter=child_bound.is_property_setter,
             is_property_deleter=child_bound.is_property_deleter,
             is_overload=child_bound.is_overload,
+            is_stub_body=is_stub_body_stmts(stmt.body),
         )
         if self._deferred_callbacks is not None:
             comp_snapshot = dict(self._comp_var_map)
@@ -2416,9 +2607,18 @@ class _ScopeLowerer:
         tp_regs, tp_specs = self._lower_type_params(getattr(stmt, "type_params", ()) or (), span)
 
         sub_graph = self._spawn_child(child_bound).lower_scope_body(stmt.body)
+        raw_base_texts = tuple(
+            text for base in stmt.bases if (text := safe_unparse(base)) is not None
+        )
+        metaclass_text = next(
+            (safe_unparse(kw.value) for kw in stmt.keywords if kw.arg == "metaclass"),
+            None,
+        )
         cls_meta = ClassMetadata(
             bases=tuple(bases_out),
+            raw_base_texts=raw_base_texts,
             keywords=tuple(kws_out),
+            metaclass_text=metaclass_text,
             decorators=decs,
             decorator_labels=tuple(_short_ast_label(d) for d in stmt.decorator_list),
             type_params=tp_specs,
@@ -3152,7 +3352,13 @@ class _ScopeLowerer:
         self._emit(MakeFunc(target=fn_reg, scope_qualname=child_bound.qualname, span=span))
         gen_reg = self._fresh_temp()
         self._emit(
-            Call(callee=fn_reg, pos_args=((outer_iter_op, False),), target=gen_reg, span=span),
+            Call(
+                callee=fn_reg,
+                pos_args=((outer_iter_op, False),),
+                target=gen_reg,
+                is_synthetic=True,
+                span=span,
+            ),
             may_raise=True,
         )
         return gen_reg
@@ -3449,6 +3655,76 @@ class _ScopeLowerer:
         return tuple(live_out)
 
 
+@dataclass(frozen=True)
+class DeclaredScopeHeader:
+    """AST-free declaration summary available for every scope before lazy lowering."""
+
+    lexical: ScopeLexicalInfo
+    parent_qualname: Optional[str] = None
+    func_meta: Optional[FuncMetadata] = None
+    class_meta: Optional[ClassMetadata] = None
+
+
+def _build_declared_headers(
+    bound: BoundScope,
+    *,
+    parent_qualname: Optional[str] = None,
+    out: Optional[Dict[str, DeclaredScopeHeader]] = None,
+) -> Dict[str, DeclaredScopeHeader]:
+    if out is None:
+        out = {}
+    lexical = bound.to_lexical_info()
+    func_meta: Optional[FuncMetadata] = None
+    class_meta: Optional[ClassMetadata] = None
+    if bound.kind == "class":
+        class_meta = ClassMetadata(
+            raw_base_texts=bound.raw_base_texts,
+            metaclass_text=bound.metaclass_text,
+            is_dataclass=bound.is_dataclass,
+            is_namedtuple=bound.is_namedtuple,
+            is_typeddict=bound.is_typeddict,
+            is_protocol=bound.is_protocol,
+            defines_init=bound.defines_init,
+            fields=bound.class_fields,
+            match_args=bound.match_args,
+            decorator_labels=bound.decorator_labels,
+        )
+    elif bound.kind == "function":
+        param_specs = tuple(
+            ParamSpec(
+                name=pname,
+                kind=pkind,
+                annotation_text=bound.param_annotation_texts.get(pname),
+            )
+            for pname, pkind in bound.param_kinds
+        )
+        func_meta = FuncMetadata(
+            params=param_specs,
+            return_annotation_text=bound.return_annotation_text,
+            is_async=bound.is_async,
+            is_generator=bound.is_generator,
+            is_lambda=bound.is_lambda,
+            is_method=bound.is_method,
+            is_staticmethod=bound.is_staticmethod,
+            is_classmethod=bound.is_classmethod,
+            is_property_getter=bound.is_property_getter,
+            is_property_setter=bound.is_property_setter,
+            is_property_deleter=bound.is_property_deleter,
+            is_overload=bound.is_overload,
+            is_stub_body=bound.is_stub_body,
+            decorator_labels=bound.decorator_labels,
+        )
+    out[bound.qualname] = DeclaredScopeHeader(
+        lexical=lexical,
+        parent_qualname=parent_qualname,
+        func_meta=func_meta,
+        class_meta=class_meta,
+    )
+    for child in bound.children:
+        _build_declared_headers(child, parent_qualname=bound.qualname, out=out)
+    return out
+
+
 @dataclass
 class CanonicalLoweringSession:
     """Manages eager or lazy per-function canonical IR lowering for one module."""
@@ -3456,9 +3732,16 @@ class CanonicalLoweringSession:
     module_graph: IRScopeGraph
     _graphs: Dict[str, IRScopeGraph]
     _deferred: Dict[str, Callable[[], IRScopeGraph]]
+    _declared_headers: Dict[str, DeclaredScopeHeader] = field(default_factory=dict)
 
     def get_graph(self, qualname: str) -> Optional[IRScopeGraph]:
         return self._graphs.get(qualname)
+
+    def get_declared_header(self, qualname: str) -> Optional[DeclaredScopeHeader]:
+        return self._declared_headers.get(qualname)
+
+    def declared_headers(self) -> Tuple[DeclaredScopeHeader, ...]:
+        return tuple(self._declared_headers.values())
 
     def is_deferred(self, qualname: str) -> bool:
         return qualname in self._deferred
@@ -3467,13 +3750,31 @@ class CanonicalLoweringSession:
         return tuple(self._deferred.keys())
 
     def materialize(self, qualname: str) -> Optional[IRScopeGraph]:
+        existing = self._graphs.get(qualname)
+        if existing is not None and not existing.deferred:
+            return existing
+        if qualname not in self._deferred:
+            chain: List[str] = []
+            cur = self._declared_headers.get(qualname)
+            cur_parent = cur.parent_qualname if cur is not None else None
+            while cur_parent is not None:
+                chain.append(cur_parent)
+                if cur_parent in self._deferred:
+                    break
+                p_hdr = self._declared_headers.get(cur_parent)
+                cur_parent = p_hdr.parent_qualname if p_hdr is not None else None
+            for ancestor in reversed(chain):
+                if ancestor in self._deferred:
+                    self.materialize(ancestor)
         factory = self._deferred.pop(qualname, None)
         if factory is None:
-            return self._graphs.get(qualname)
+            graph = self._graphs.get(qualname)
+            return None if (graph is None or graph.deferred) else graph
         materialized = factory()
         self._graphs[qualname] = materialized
         for scope in materialized.iter_all_scopes():
-            self._graphs[scope.qualname] = scope
+            if scope.qualname not in self._graphs or self._graphs[scope.qualname].deferred:
+                self._graphs[scope.qualname] = scope
         return materialized
 
 
@@ -3488,6 +3789,7 @@ def prepare_module_lowering(
 ) -> CanonicalLoweringSession:
     """Lower a module AST and optionally defer function/lambda bodies until demanded."""
     bound = bind_module_scopes(tree, qualname=qualname, name=name, filename=filename)
+    headers = _build_declared_headers(bound)
     deferred: Dict[str, Callable[[], IRScopeGraph]] = {}
     module_graph = _ScopeLowerer(
         bound,
@@ -3501,6 +3803,7 @@ def prepare_module_lowering(
         module_graph=module_graph,
         _graphs=graphs,
         _deferred=deferred,
+        _declared_headers=headers,
     )
 
 
@@ -3538,15 +3841,35 @@ def _standalone_param_specs(args_node: ast.arguments) -> Tuple[ParamSpec, ...]:
                 name=arg.arg,
                 kind=kind,
                 has_default=idx >= pos_default_start,
+                annotation_text=safe_unparse(getattr(arg, "annotation", None)),
             )
         )
     if args_node.vararg is not None:
-        specs.append(ParamSpec(name=args_node.vararg.arg, kind="vararg"))
+        specs.append(
+            ParamSpec(
+                name=args_node.vararg.arg,
+                kind="vararg",
+                annotation_text=safe_unparse(getattr(args_node.vararg, "annotation", None)),
+            )
+        )
     for idx, arg in enumerate(args_node.kwonlyargs):
         has_default = idx < len(args_node.kw_defaults) and args_node.kw_defaults[idx] is not None
-        specs.append(ParamSpec(name=arg.arg, kind="kwonly", has_default=has_default))
+        specs.append(
+            ParamSpec(
+                name=arg.arg,
+                kind="kwonly",
+                has_default=has_default,
+                annotation_text=safe_unparse(getattr(arg, "annotation", None)),
+            )
+        )
     if args_node.kwarg is not None:
-        specs.append(ParamSpec(name=args_node.kwarg.arg, kind="varkw"))
+        specs.append(
+            ParamSpec(
+                name=args_node.kwarg.arg,
+                kind="varkw",
+                annotation_text=safe_unparse(getattr(args_node.kwarg, "annotation", None)),
+            )
+        )
     return tuple(specs)
 
 
@@ -3623,6 +3946,7 @@ def lower_function_to_graph(
         graph = lowerer.lower_scope_body(func_node.body)
         func_meta = FuncMetadata(
             params=param_specs,
+            return_annotation_text=safe_unparse(func_node.returns),
             decorator_labels=tuple(_short_ast_label(d) for d in func_node.decorator_list),
             is_async=bound.is_async,
             is_generator=bound.is_generator,
@@ -3634,6 +3958,7 @@ def lower_function_to_graph(
             is_property_setter=bound.is_property_setter,
             is_property_deleter=bound.is_property_deleter,
             is_overload=bound.is_overload,
+            is_stub_body=is_stub_body_stmts(func_node.body),
         )
     return replace(graph, func_meta=func_meta)
 
@@ -3663,3 +3988,43 @@ def lower_statements_to_graph(
         flow_sensitive_ssa=flow_sensitive_ssa,
         token=token,
     ).lower_scope_body(stmts)
+
+
+def lower_code_string_to_graph(
+    source: str,
+    *,
+    mode: Literal["exec", "eval"] = "exec",
+    eval_target: Optional[str] = None,
+    qualname: str = "<dynamic>",
+    filename: str = "<dynamic>",
+    kind: Literal["module", "function", "class"] = "function",
+    parent_lexical: Optional[ScopeLexicalInfo] = None,
+    token: str = "dyn_",
+    flow_sensitive_ssa: bool = True,
+) -> Optional[IRScopeGraph]:
+    """Parse and lower dynamic ``eval``/``exec`` code strings into an ``IRScopeGraph``."""
+    try:
+        parsed = ast.parse(source, mode=mode)
+    except SyntaxError:
+        return None
+    if mode == "eval":
+        if eval_target is not None:
+            body: Sequence[ast.stmt] = [
+                ast.Assign(
+                    targets=[ast.Name(id=eval_target, ctx=ast.Store())],
+                    value=parsed.body,
+                )
+            ]
+        else:
+            body = [ast.Return(value=parsed.body)]
+    else:
+        body = parsed.body
+    return lower_statements_to_graph(
+        body,
+        qualname=qualname,
+        filename=filename,
+        kind=kind,
+        parent_lexical=parent_lexical,
+        token=token,
+        flow_sensitive_ssa=flow_sensitive_ssa,
+    )

@@ -74,7 +74,7 @@ def test_scanner_keeps_supported_positive_matches(tmp_path, source, rule):
     assert any(finding["rule_id"] == rule for finding in json.loads(result.stdout)["findings"])
 
 
-@pytest.mark.parametrize("engine", ["ast-dataflow", "ifds"])
+@pytest.mark.parametrize("engine", ["legacy-dataflow", "ifds"])
 def test_json_parsing_propagates_taint_without_being_an_execution_sink(tmp_path, engine):
     path = tmp_path / "sample.py"
     path.write_text(

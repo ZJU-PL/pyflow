@@ -4,7 +4,6 @@ from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from pyflow.analysis.alias.kcfa.ir.ir_statements import IRStatement
     from ..pointer_flow_graph import NormalNode, PointerFlowNode
     from ..state import PointerAnalysisState
     from ..context import Ctx, Scope, AbstractContext

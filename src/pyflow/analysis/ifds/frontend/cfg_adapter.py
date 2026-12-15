@@ -472,7 +472,7 @@ class CFGSupergraphAdapter:
 
     @cached_property
     def _source_call_bindings(self):
-        from pyflow.ir.core.source_metadata import load_source_metadata
+        from pyflow.frontend.source_metadata import load_source_metadata
 
         metadata_by_file: dict[str | None, object | None] = {}
         bindings = {}

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import logging
 from itertools import product
 from typing import List, Optional, Set, Tuple, TYPE_CHECKING
@@ -15,7 +14,6 @@ from pyflow.ir.canonical import (
     IRScopeGraph,
     Return,
 )
-from pyflow.analysis.alias.kcfa.ir.ir_statements import IRAssign, IRClass, IRFunc
 
 from ..call_binding import bind_arguments
 from ..constraints import (
@@ -90,16 +88,13 @@ class _ClassInstantiationMixin:
                 pass
 
         def _owner_defines_new(owner) -> bool:
-            if not isinstance(owner, ClassObject):
-                return False
-            if isinstance(owner.ir, IRScopeGraph):
-                return any(
+            return (
+                isinstance(owner, ClassObject)
+                and isinstance(owner.ir, IRScopeGraph)
+                and any(
                     sub.lexical.kind == "function" and sub.name == "__new__"
                     for sub in owner.ir.subscopes
                 )
-            return any(
-                isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name == "__new__"
-                for stmt in owner.ir.get_ast().body
             )
 
         has_custom_new = any(_owner_defines_new(owner) for owner in constructor_owners)
@@ -125,12 +120,6 @@ class _ClassInstantiationMixin:
                     for sub in owner.ir.subscopes:
                         if sub.lexical.kind == "function" and sub.name == special_name:
                             candidate_irs.add(sub)
-                else:
-                    declared_ir = self.ir_translator.scope_manager.get_subscope(
-                        owner.ir, special_name
-                    )
-                    if isinstance(declared_ir, IRFunc):
-                        candidate_irs.add(declared_ir)
             return candidate_irs
 
         def bindings_for(candidate_irs):
@@ -174,67 +163,35 @@ class _ClassInstantiationMixin:
         # ``class_obj`` (custom __new__ may return a foreign value instead).
 
         def init_may_return_none(func_ir):
-            if isinstance(func_ir, IRScopeGraph):
-                if func_ir.deferred:
-                    func_ir = self.ir_translator._get_canonical_graph(func_ir) or func_ir
-                bmap = func_ir.block_map()
-                visited = set()
-                stack = [func_ir.entry_block]
-                while stack:
-                    bid = stack.pop()
-                    if bid in visited:
-                        continue
-                    visited.add(bid)
-                    blk = bmap.get(bid)
-                    if blk is None:
-                        continue
-                    term = blk.terminator
-                    if isinstance(term, Exit):
-                        return True
-                    if isinstance(term, Return):
-                        if term.value is None or (
-                            isinstance(term.value, ConstOperand) and term.value.value is None
-                        ):
-                            return True
-                    else:
-                        for succ in func_ir.normal_successors(bid):
-                            stack.append(succ)
-                        for succ in func_ir.exception_successors(bid):
-                            stack.append(succ)
-                return False
-
-            returns = []
-
-            class ReturnCollector(ast.NodeVisitor):
-                def visit_Return(self, node):
-                    returns.append(node)
-
-                def visit_FunctionDef(self, node):
-                    if node is func_ir.get_ast():
-                        self.generic_visit(node)
-
-                visit_AsyncFunctionDef = visit_FunctionDef
-
-                def visit_Lambda(self, node):
-                    return None
-
-                def visit_ClassDef(self, node):
-                    return None
-
-            ReturnCollector().visit(func_ir.get_ast())
-            if not returns:
+            if not isinstance(func_ir, IRScopeGraph):
                 return True
-            last_stmt = func_ir.get_ast().body[-1] if func_ir.get_ast().body else None
-            definitely_returns_value = (
-                isinstance(last_stmt, ast.Return)
-                and last_stmt.value is not None
-                and all(
-                    node.value is not None
-                    and not (isinstance(node.value, ast.Constant) and node.value.value is None)
-                    for node in returns
-                )
-            )
-            return not definitely_returns_value
+            if func_ir.deferred:
+                func_ir = self.ir_translator._get_canonical_graph(func_ir) or func_ir
+            bmap = func_ir.block_map()
+            visited = set()
+            stack = [func_ir.entry_block]
+            while stack:
+                bid = stack.pop()
+                if bid in visited:
+                    continue
+                visited.add(bid)
+                blk = bmap.get(bid)
+                if blk is None:
+                    continue
+                term = blk.terminator
+                if isinstance(term, Exit):
+                    return True
+                if isinstance(term, Return):
+                    if term.value is None or (
+                        isinstance(term.value, ConstOperand) and term.value.value is None
+                    ):
+                        return True
+                else:
+                    for succ in func_ir.normal_successors(bid):
+                        stack.append(succ)
+                    for succ in func_ir.exception_successors(bid):
+                        stack.append(succ)
+            return False
 
         init_return_valid = not init_irs or any(
             init_may_return_none(func_ir) for func_ir in init_irs

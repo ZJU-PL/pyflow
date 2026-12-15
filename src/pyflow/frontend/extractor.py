@@ -323,7 +323,7 @@ class Extractor:
         module_name = self._get_module_name(filename)
         self._current_file_path = filename  # Store for relative import resolution
 
-        from pyflow.ir.core.source_metadata import extract_module_source_metadata
+        from pyflow.frontend.source_metadata import extract_module_source_metadata
 
         is_package = bool(
             filename and os.path.basename(filename) in ("__init__.py", "__init__.pyi")

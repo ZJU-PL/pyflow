@@ -7,7 +7,6 @@ from typing import Any, Dict, Optional, Tuple, TYPE_CHECKING
 
 from pyflow.analysis.alias.kcfa.graph.call_graph import CallEdge, CallKind
 from pyflow.ir.canonical import IRScopeGraph, MakeClass, MakeFunc, Raise
-from pyflow.analysis.alias.kcfa.ir.ir_statements import IRClass, IRFunc
 
 from ..processor import Processor
 from .frame_channels import ACTIVE_EXC_VAR, CAUGHT_EXC_VAR, RAISED_EXC_VAR, RETURN_VAR
@@ -85,7 +84,7 @@ class PythonCallService(
     """Single dispatcher and binder for every ordinary Python callable."""
 
     def __init__(self) -> None:
-        self._default_alloc_sites: Dict[Tuple[IRFunc, str, int, AllocKind], AllocSite] = {}
+        self._default_alloc_sites: Dict[Tuple[IRScopeGraph, str, int, AllocKind], AllocSite] = {}
         self._installed_metaclass_call_edges = set()
         self._applied_default_metaclass_calls = set()
         self._installed_thread_runs = set()
@@ -140,7 +139,7 @@ class PythonCallService(
             and caller_ctx.call_sites
             and isinstance(
                 getattr(caller_ctx.call_sites[0], "statement", None),
-                (IRClass, IRFunc, MakeClass, MakeFunc, IRScopeGraph),
+                (MakeClass, MakeFunc, IRScopeGraph),
             )
             and len(caller_ctx.call_sites) < 3
             and call_site not in caller_ctx.call_sites
@@ -246,7 +245,7 @@ class PythonCallService(
         self,
         solver: "PointerSolver",
         func_obj: "FunctionObject",
-        func_ir: IRFunc,
+        func_ir: IRScopeGraph,
         callee_scope: "Scope",
         call_context: "AbstractContext",
         call: "CallConstraint",
@@ -495,8 +494,8 @@ class PythonCallService(
 
         func_ir = method_obj.alloc_site.stmt
         assert isinstance(
-            func_ir, (IRFunc, IRScopeGraph)
-        ), f"MethodObject alloc site stmt should be IRFunc, {type(func_ir)} got!"
+            func_ir, IRScopeGraph
+        ), f"MethodObject alloc site stmt should be IRScopeGraph, {type(func_ir)} got!"
         if func_ir.is_static_method:
             return self._handle_function_call(solver, scope, context, call, method_obj)
 
@@ -727,7 +726,7 @@ class PythonCallService(
         ):
             return True
 
-        func_ir: IRFunc = func_obj.alloc_site.stmt
+        func_ir: IRScopeGraph = func_obj.alloc_site.stmt
         if (
             call.callee.name.startswith(
                 (
@@ -860,7 +859,7 @@ class PythonCallService(
         solver: "PointerSolver",
         scope: "Scope",
         context: "AbstractContext",
-        func_ir: IRFunc,
+        func_ir: IRScopeGraph,
         call: "CallConstraint",
         self_var: Optional["Ctx[Variable]"],
     ):
@@ -917,7 +916,7 @@ class PythonCallService(
         context: "AbstractContext",
         call: "CallConstraint",
         callable_obj: "FunctionObject",
-        func_ir: IRFunc,
+        func_ir: IRScopeGraph,
         call_context: "AbstractContext",
         self_var: Optional["Ctx[Variable]"],
     ) -> bool:

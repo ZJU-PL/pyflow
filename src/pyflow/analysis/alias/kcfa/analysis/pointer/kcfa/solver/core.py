@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import ast
 import logging
 import random
 from collections import defaultdict, deque
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple, TYPE_CHECKING
 
-from pyflow.analysis.alias.kcfa.ir.ir_statements import IRClass
+from pyflow.ir.canonical import IRScopeGraph
 from pyflow.analysis.alias.kcfa.utils.scc import extract_nontrivial_sccs, nuutila_sccs
 
 from ..builtin_handlers import BuiltinSummaryManager
@@ -213,16 +212,16 @@ class PointerSolver(_SolverModulesMixin):
             "ValueError",
             "ZeroDivisionError",
             "_match_class_attr",
+            "_namedtuple_fields",
+            "_namedtuple_init",
             "bool",
             "dict",
+            "isinstance",
             "iter",
             "list",
             "next",
             "object",
             "set",
-            "_namedtuple_init",
-            "_namedtuple_fields",
-            "_match_class_attr",
             "super",
             "tuple",
             "type",
@@ -294,46 +293,45 @@ class PointerSolver(_SolverModulesMixin):
             self.builtin_manager.set_state(state, self)
         self._reset()
 
-    @staticmethod
-    def _module_referenced_names(scope: "Scope") -> Optional[Set[str]]:
-        """Collect all ast.Name identifiers in a module if its AST is available."""
-        module = getattr(getattr(scope, "stmt", None), "stmt", None)
-        if not isinstance(module, ast.Module):
+    def _resolve_canonical_module_graph(self, scope: "Scope") -> Optional[IRScopeGraph]:
+        stmt = getattr(scope, "stmt", None)
+        if isinstance(stmt, IRScopeGraph):
+            return stmt
+        if stmt is None:
+            return None
+        scope_manager = getattr(self.state, "scope_manager", None)
+        if scope_manager is not None:
+            canon = scope_manager.get_ir(stmt, "canonical_ir")
+            if isinstance(canon, IRScopeGraph):
+                return canon
+        if self.ir_translator is not None:
+            canon = self.ir_translator._get_canonical_graph(stmt)
+            if isinstance(canon, IRScopeGraph):
+                return canon
+        return None
+
+    def _module_referenced_names(self, scope: "Scope") -> Optional[Set[str]]:
+        """Collect all identifier names referenced anywhere in a canonical module graph."""
+        canon = self._resolve_canonical_module_graph(scope)
+        if canon is None:
             return None
         names: Set[str] = set()
-        for node in ast.walk(module):
-            if isinstance(node, ast.Name):
-                names.add(node.id)
+        for sub in canon.iter_all_scopes():
+            lex = sub.lexical
+            names.update(lex.loaded_names)
+            names.update(lex.locals)
+            names.update(lex.globals)
+            names.update(lex.nonlocals)
         return names
 
-    @staticmethod
-    def _module_descriptor_builtin_refs(scope: "Scope") -> Optional[Set[str]]:
+    def _module_descriptor_builtin_refs(self, scope: "Scope") -> Optional[Set[str]]:
         """Collect descriptor builtin references excluding bare skipped decorators."""
-        module = getattr(getattr(scope, "stmt", None), "stmt", None)
-        if not isinstance(module, ast.Module):
+        canon = self._resolve_canonical_module_graph(scope)
+        if canon is None:
             return None
-        skipped_decorator_nodes: Set[int] = set()
-        descriptor_names = {"classmethod", "staticmethod", "property"}
-        accessor_attrs = {"getter", "setter", "deleter"}
-        for node in ast.walk(module):
-            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
-            decs = getattr(node, "decorator_list", ()) or ()
-            if not decs:
-                continue
-            all_descriptor = all(
-                (isinstance(d, ast.Name) and d.id in descriptor_names)
-                or (isinstance(d, ast.Attribute) and d.attr in accessor_attrs)
-                for d in decs
-            )
-            if all_descriptor:
-                for d in decs:
-                    if isinstance(d, ast.Name) and d.id in descriptor_names:
-                        skipped_decorator_nodes.add(id(d))
         names: Set[str] = set()
-        for node in ast.walk(module):
-            if isinstance(node, ast.Name) and id(node) not in skipped_decorator_nodes:
-                names.add(node.id)
+        for sub in canon.iter_all_scopes():
+            names.update(sub.lexical.non_descriptor_loaded_names)
         return names
 
     def initialize_builtins(self, scope: "Scope", context: "AbstractContext") -> None:
@@ -401,46 +399,12 @@ class PointerSolver(_SolverModulesMixin):
                             )
                             self.state._add_var_points_flow(src_var, dst_var)
 
-    @staticmethod
-    def _module_bound_names(scope: "Scope") -> Set[str]:
+    def _module_bound_names(self, scope: "Scope") -> Set[str]:
         """Return the names bound by a module's top-level statements."""
-        module = getattr(getattr(scope, "stmt", None), "stmt", None)
-        if not isinstance(module, ast.Module):
+        canon = self._resolve_canonical_module_graph(scope)
+        if canon is None:
             return set()
-
-        names: Set[str] = set()
-
-        def add_target(target) -> None:
-            if isinstance(target, ast.Name):
-                names.add(target.id)
-            elif isinstance(target, (ast.Tuple, ast.List)):
-                for element in target.elts:
-                    add_target(element)
-            elif isinstance(target, ast.Starred):
-                add_target(target.value)
-
-        for stmt in module.body:
-            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                names.add(stmt.name)
-            elif isinstance(stmt, ast.Assign):
-                for target in stmt.targets:
-                    add_target(target)
-            elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
-                add_target(stmt.target)
-            elif isinstance(stmt, (ast.Import, ast.ImportFrom)):
-                for alias in stmt.names:
-                    names.add(alias.asname or alias.name.split(".", 1)[0])
-            elif isinstance(stmt, (ast.For, ast.AsyncFor)):
-                add_target(stmt.target)
-            elif isinstance(stmt, (ast.With, ast.AsyncWith)):
-                for item in stmt.items:
-                    if item.optional_vars is not None:
-                        add_target(item.optional_vars)
-            elif isinstance(stmt, (ast.Try, getattr(ast, "TryStar", ast.Try))):
-                for handler in stmt.handlers:
-                    if handler.name:
-                        names.add(handler.name)
-        return names
+        return set(canon.lexical.locals | canon.lexical.globals)
 
     def _reset(self) -> None:
         facts = self.state.facts
@@ -503,7 +467,7 @@ class PointerSolver(_SolverModulesMixin):
             hydrate_in_summary=False,
         )
         self._installed_slot_descriptors = facts.get_or_create_set("installed_slot_descriptors")
-        self._dynamic_type_irs: Dict[Any, IRClass] = facts.get_or_create_map(
+        self._dynamic_type_irs: Dict[Any, IRScopeGraph] = facts.get_or_create_map(
             "solver.dynamic_type_irs",
             export_in_summary=False,
             hydrate_in_summary=False,

@@ -121,8 +121,8 @@ class Config:
     def __init__(self, name, data):
         super().__init__(name, data)
 """,
-        "ast-dataflow",
-        "--ast-entry-source-kind",
+        "legacy-dataflow",
+        "--legacy-entry-source-kind",
         "user_input",
     )
     assert report["findings"] == []
@@ -130,13 +130,13 @@ class Config:
 
 def test_library_parameters_are_not_sources_by_default(tmp_path, capsys):
     source = "def helper(value):\n    eval(value)\n"
-    assert scan(tmp_path, capsys, source, "ast-dataflow")["findings"] == []
-    assert scan(tmp_path, capsys, source, "ast-dataflow", "--ast-entry-source-kind", "user_input")[
-        "findings"
-    ]
+    assert scan(tmp_path, capsys, source, "legacy-dataflow")["findings"] == []
+    assert scan(
+        tmp_path, capsys, source, "legacy-dataflow", "--legacy-entry-source-kind", "user_input"
+    )["findings"]
 
 
-@pytest.mark.parametrize("engine", ["ast-dataflow", "cpg"])
+@pytest.mark.parametrize("engine", ["legacy-dataflow", "cpg"])
 def test_database_receiver_resolution_and_parameterized_negative(tmp_path, capsys, engine):
     report = scan(
         tmp_path,
@@ -181,7 +181,7 @@ def handler():
     assert len(raw["findings"]) > 1
 
 
-@pytest.mark.parametrize("engine", ["ast-dataflow", "cpg", "ifds"])
+@pytest.mark.parametrize("engine", ["legacy-dataflow", "cpg", "ifds"])
 def test_literal_dictionary_iteration_is_not_an_http_source(tmp_path, capsys, engine):
     report = scan(
         tmp_path,
@@ -222,7 +222,7 @@ def test_cross_pack_folding_preserves_severity_and_rule_provenance(engine):
     assert len(raw.findings) == 2
 
 
-@pytest.mark.parametrize("engine", ["ast-dataflow", "cpg", "ifds"])
+@pytest.mark.parametrize("engine", ["legacy-dataflow", "cpg", "ifds"])
 def test_custom_sinks_extend_default_sources(tmp_path, capsys, engine):
     report = scan(
         tmp_path,
@@ -235,7 +235,7 @@ def test_custom_sinks_extend_default_sources(tmp_path, capsys, engine):
     assert report["findings"]
 
 
-@pytest.mark.parametrize("engine", ["ast-dataflow", "cpg", "ifds"])
+@pytest.mark.parametrize("engine", ["legacy-dataflow", "cpg", "ifds"])
 def test_pickle_encoded_request_preserves_source_taint(tmp_path, capsys, engine):
     report = scan(
         tmp_path,
@@ -270,7 +270,7 @@ def test_partial_security_report_can_require_completion(tmp_path, capsys):
     parser = argparse.ArgumentParser()
     add_security_parser(parser.add_subparsers())
     args = parser.parse_args(
-        ["security", str(path), "--engine", "ast-dataflow", "--require-complete"]
+        ["security", str(path), "--engine", "legacy-dataflow", "--require-complete"]
     )
     assert run_security(args) == 3
     assert "Status: partial" in capsys.readouterr().out
@@ -328,7 +328,7 @@ def handler(value):
 def helper(value):
     eval(value)
 """,
-        "ast-dataflow",
+        "legacy-dataflow",
     )
     assert {finding["procedure"] for finding in report["findings"]} == {"handler"}
 
@@ -347,7 +347,7 @@ async def search():
     query = "SELECT * FROM records WHERE name = '{value}'".format(value=value)
     cursor.execute(query)
 """,
-        "ast-dataflow",
+        "legacy-dataflow",
     )
     assert any(f["cwe"] == "CWE-89" and f["location"]["line"] == 9 for f in report["findings"])
 

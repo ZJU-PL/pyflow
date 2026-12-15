@@ -6,14 +6,13 @@ Objects are context-sensitive and identified by their allocation site and contex
 
 from dataclasses import dataclass, field, fields
 from enum import Enum
-import ast
 from typing import Any, Optional, Tuple, Union, Dict, TYPE_CHECKING
 
-from pyflow.ir.canonical import IRInstr, IRScopeGraph
+from pyflow.ir.canonical import ConstOperand, IRInstr, IRScopeGraph
 from pyflow.ir.canonical.source_span import SourceSpan
 
 if TYPE_CHECKING:
-    from pyflow.analysis.alias.kcfa.ir.ir_statements import *
+    from pyflow.analysis.alias.kcfa.ir import IRModule
     from .context import AbstractContext, Scope, Ctx
     from .variable import Variable
     from .type_ref import TypeRef
@@ -82,22 +81,12 @@ class AllocKind(Enum):
     UNKNOWN = "unknown"
 
 
-_IR_STATEMENT_TYPE = None
 _COMPARE_FIELDS_CACHE: Dict[type, Tuple[str, ...]] = {}
 _NON_CTX_INIT_FIELDS_CACHE: Dict[type, Tuple[str, ...]] = {}
 _TRUNCATED_CTX_CACHE: Dict[type, Any] = {}
 _SUMMARY_CTX_CACHE: Dict[Any, Any] = {}
 _CONTEXT_CLASSES = None
 _NO_SITE_VALUE = object()
-
-
-def _get_ir_statement_type():
-    global _IR_STATEMENT_TYPE
-    if _IR_STATEMENT_TYPE is None:
-        from pyflow.analysis.alias.kcfa.ir.ir_statements import IRStatement
-
-        _IR_STATEMENT_TYPE = IRStatement
-    return _IR_STATEMENT_TYPE
 
 
 def _get_compare_fields(cls: type) -> Tuple[str, ...]:
@@ -209,17 +198,15 @@ class AllocSite:
             return False
         if self.value is not _NO_SITE_VALUE:
             return True
-        get_rval = getattr(self.stmt, "get_rval", None)
-        return callable(get_rval) and isinstance(get_rval(), ast.Constant)
+        return isinstance(getattr(self.stmt, "value", None), ConstOperand)
 
     @property
     def constant_value(self) -> Any:
         if self.value is not _NO_SITE_VALUE:
             return self.value
-        get_rval = getattr(self.stmt, "get_rval", None)
-        rval = get_rval() if callable(get_rval) else None
-        if isinstance(rval, ast.Constant):
-            return rval.value
+        stmt_val = getattr(self.stmt, "value", None)
+        if isinstance(stmt_val, ConstOperand):
+            return stmt_val.value
         raise TypeError(f"AllocSite has no constant value: {self!r}")
 
     @property
@@ -228,9 +215,7 @@ class AllocSite:
             return self.value
         if isinstance(self.stmt, str):
             return self.stmt
-        get_rval = getattr(self.stmt, "get_rval", None)
-        rval = get_rval() if callable(get_rval) else None
-        return getattr(rval, "id", None)
+        return None
 
     @classmethod
     def constant(
@@ -309,11 +294,12 @@ class AllocSite:
         literal_keys: Optional[Tuple[str, ...]] = None,
     ) -> "AllocSite":
         """Create an allocation site from an IR node, ``IRInstr``, ``IRScopeGraph``, or ``SourceSpan``."""
+        from pyflow.analysis.alias.kcfa.ir import IRModule
+
         assert isinstance(kind, AllocKind), f"kind must be an AllocKind, but got {type(kind)}"
-        ir_statement_type = _get_ir_statement_type()
-        if not isinstance(stmt, (ir_statement_type, IRInstr, IRScopeGraph, SourceSpan, str)):
+        if not isinstance(stmt, (IRModule, IRInstr, IRScopeGraph, SourceSpan, str)):
             raise AssertionError(
-                "stmt must be an IRStatement, IRInstr, IRScopeGraph, SourceSpan, or str, "
+                "stmt must be an IRModule, IRInstr, IRScopeGraph, SourceSpan, or str, "
                 f"but got {type(stmt)}"
             )
         return AllocSite(
@@ -402,7 +388,7 @@ class FunctionObject(AbstractObject):
     __hash__ = AbstractObject.__hash__
 
     container_scope: "Scope"
-    ir: "IRFunc"
+    ir: "IRScopeGraph"
 
     def __str__(self) -> str:
         qualname = self.ir.get_qualname() if hasattr(self.ir, "get_qualname") else ""
@@ -466,7 +452,7 @@ class ClassObject(AbstractObject):
     __hash__ = AbstractObject.__hash__
 
     container_scope: "Scope"
-    ir: "IRClass"
+    ir: "IRScopeGraph"
     base_variables: Tuple["Variable", ...] = ()
     metaclass_variables: Tuple["Variable", ...] = ()
     class_keyword_variables: Tuple[Tuple[Optional[str], "Variable"], ...] = ()
@@ -860,7 +846,7 @@ class ObjectFactory:
 
     @staticmethod
     def create_builtin_instance(
-        builtin_type: str, context: "AbstractContext", stmt: Union[str, "IRStatement"]
+        builtin_type: str, context: "AbstractContext", stmt: Any
     ) -> BuiltinInstanceObject:
         """Create a builtin instance object.
 
@@ -924,7 +910,7 @@ class ObjectFactory:
         )
 
     @staticmethod
-    def create_list(context: "AbstractContext", stmt: Union[str, "IRStatement"]) -> "ListObject":
+    def create_list(context: "AbstractContext", stmt: Any) -> "ListObject":
         """Create a list object.
 
         Args:
@@ -938,7 +924,7 @@ class ObjectFactory:
         return ListObject(context=context, alloc_site=alloc_site)
 
     @staticmethod
-    def create_dict(context: "AbstractContext", stmt: Union[str, "IRStatement"]) -> "DictObject":
+    def create_dict(context: "AbstractContext", stmt: Any) -> "DictObject":
         """Create a dict object.
 
         Args:
@@ -952,7 +938,7 @@ class ObjectFactory:
         return DictObject(context=context, alloc_site=alloc_site)
 
     @staticmethod
-    def create_tuple(context: "AbstractContext", stmt: Union[str, "IRStatement"]) -> "TupleObject":
+    def create_tuple(context: "AbstractContext", stmt: Any) -> "TupleObject":
         """Create a tuple object.
 
         Args:
@@ -966,7 +952,7 @@ class ObjectFactory:
         return TupleObject(context=context, alloc_site=alloc_site)
 
     @staticmethod
-    def create_set(context: "AbstractContext", stmt: Union[str, "IRStatement"]) -> "SetObject":
+    def create_set(context: "AbstractContext", stmt: Any) -> "SetObject":
         """Create a set object.
 
         Args:
@@ -982,7 +968,7 @@ class ObjectFactory:
     @staticmethod
     def create_super(
         context: "AbstractContext",
-        stmt: Union[str, "IRStatement"],
+        stmt: Any,
         start_type: Optional["TypeRef"] = None,
         receiver: Optional["AbstractObject"] = None,
         receiver_type: Optional["TypeRef"] = None,
@@ -1011,7 +997,7 @@ class ObjectFactory:
     @staticmethod
     def create_generator(
         context: "AbstractContext",
-        stmt: Union[str, "IRStatement"],
+        stmt: Any,
         func_obj: "FunctionObject",
         container_scope: "Scope",
     ) -> "GeneratorObject":
@@ -1037,7 +1023,7 @@ class ObjectFactory:
     @staticmethod
     def create_coroutine(
         context: "AbstractContext",
-        stmt: Union[str, "IRStatement"],
+        stmt: Any,
         func_obj: "FunctionObject",
         container_scope: "Scope",
     ) -> "CoroutineObject":

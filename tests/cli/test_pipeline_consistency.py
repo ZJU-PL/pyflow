@@ -22,7 +22,7 @@ def _graph(*values):
     return parser.parse_args(["callgraph", *map(str, values)])
 
 
-@pytest.mark.parametrize("engine", ["ast-scanner", "ast-dataflow", "cpg", "ifds"])
+@pytest.mark.parametrize("engine", ["ast-scanner", "legacy-dataflow", "cpg", "ifds"])
 def test_directory_targets_discover_nested_sources_without_recursive_flag(engine, tmp_path, capsys):
     path = tmp_path / "src" / "app.py"
     path.parent.mkdir()

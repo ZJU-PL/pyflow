@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
-import ast
 import logging
 from itertools import product
 from typing import Any, Optional, TYPE_CHECKING
 
 from pyflow.ir.canonical import (
+    BasicBlock,
+    ClassMetadata,
     ConstOperand,
+    Exit,
     IRScopeGraph,
     Reg,
+    ScopeLexicalInfo,
+    SourceSpan,
     StorageKind,
 )
-from pyflow.analysis.alias.kcfa.ir.ir_statements import IRAssign, IRClass, IRFunc
 
 from ...builtin_types import BUILTIN_EXCEPTION_NAMES
 from ...constraints import AllocConstraint, CallConstraint, LoadConstraint, StoreConstraint
@@ -401,14 +404,17 @@ class _ClassCallsMixin:
             if isinstance(obj, ConstantObject) and isinstance(obj.value, str) and obj.value:
                 cls_name = obj.value
                 break
-        ast_cls = ast.ClassDef(
-            name=cls_name,
-            bases=[],
-            keywords=[],
-            body=[ast.Pass()],
-            decorator_list=[],
+        span = (
+            call.call_site.statement.span
+            if hasattr(call.call_site.statement, "span")
+            else SourceSpan.from_node(call.call_site.statement)
         )
-        ir_cls = IRClass(f"{scope.stmt.get_qualname()}.{cls_name}", ast_cls)
+        qualname = f"{scope.stmt.get_qualname()}.{cls_name}"
+        ir_cls = IRScopeGraph(
+            lexical=ScopeLexicalInfo(qualname=qualname, name=cls_name, kind="class", span=span),
+            blocks=(BasicBlock(block_id=0, instrs=(), terminator=Exit(span=span)),),
+            class_meta=ClassMetadata(),
+        )
         dyn_cls = ClassObject(
             context=context,
             alloc_site=AllocSite(stmt=ir_cls, kind=AllocKind.CLASS),
@@ -566,7 +572,7 @@ class _ClassCallsMixin:
 
     def _make_default_alloc_site(
         self,
-        func_ir: IRFunc,
+        func_ir: IRScopeGraph,
         param_name: str,
         default_index: int,
         kind: AllocKind,
@@ -585,19 +591,19 @@ class _ClassCallsMixin:
 
     @staticmethod
     def _default_var_name(
-        func_ir: IRFunc, param_name: str, default_index: int, kind: AllocKind
+        func_ir: IRScopeGraph, param_name: str, default_index: int, kind: AllocKind
     ) -> str:
         return f"$default_{kind.value}_{stable_token(func_ir)}_" f"{param_name}_{default_index}"
 
     def _materialize_default(
         self,
         solver: "PointerSolver",
-        func_ir: IRFunc,
+        func_ir: IRScopeGraph,
         def_scope: Scope,
         def_context: AbstractContext,
         param_name: str,
         default_index: int,
-        default_expr: ast.expr,
+        default_expr: Any,
         callee_obj: Optional["AbstractObject"] = None,
     ) -> "Ctx[Variable]":
         default_var_name = self._default_var_name(
@@ -607,21 +613,6 @@ class _ClassCallsMixin:
         default_ctx_var = solver.state.get_variable(def_scope, def_context, default_var)
 
         if isinstance(default_expr, ConstOperand):
-            alloc_site = self._make_default_alloc_site(
-                func_ir=func_ir,
-                param_name=param_name,
-                default_index=default_index,
-                kind=AllocKind.CONSTANT,
-                value=default_expr.value,
-            )
-            solver.add_constraint(
-                def_scope,
-                def_context,
-                AllocConstraint(target=default_var, alloc_site=alloc_site),
-            )
-            return default_ctx_var
-
-        if isinstance(default_expr, ast.Constant):
             alloc_site = self._make_default_alloc_site(
                 func_ir=func_ir,
                 param_name=param_name,
@@ -691,42 +682,6 @@ class _ClassCallsMixin:
                 solver.state._add_var_points_flow(cls_ctx, default_ctx_var)
             return default_ctx_var
 
-        if isinstance(default_expr, ast.Name):
-            target_scope = eval_scope if default_expr.id.startswith("$") else def_scope
-            target_context = eval_context if default_expr.id.startswith("$") else def_context
-            source_var = solver.variable_factory.make_variable(
-                default_expr.id,
-                self._default_variable_kind(target_scope, default_expr.id),
-            )
-            source_ctx = solver.state.get_variable(target_scope, target_context, source_var)
-            solver.state._add_var_points_flow(source_ctx, default_ctx_var)
-            if not default_expr.id.startswith("$") and class_scope is not None:
-                cls_var = solver.variable_factory.make_variable(default_expr.id, VariableKind.LOCAL)
-                cls_ctx = solver.state.get_variable(class_scope, class_scope.context, cls_var)
-                solver.state._add_var_points_flow(cls_ctx, default_ctx_var)
-            return default_ctx_var
-
-        if isinstance(default_expr, ast.Attribute) and isinstance(default_expr.value, ast.Name):
-            target_scope = eval_scope if default_expr.value.id.startswith("$") else def_scope
-            target_context = eval_context if default_expr.value.id.startswith("$") else def_context
-            base_kind = self._default_variable_kind(target_scope, default_expr.value.id)
-            base_var = solver.variable_factory.make_variable(default_expr.value.id, base_kind)
-            solver.add_constraint(
-                target_scope,
-                target_context,
-                LoadConstraint(
-                    base=base_var,
-                    field=attr(default_expr.attr),
-                    target=default_var,
-                ),
-            )
-            if target_scope is not def_scope:
-                solver.state._add_var_points_flow(
-                    solver.state.get_variable(target_scope, target_context, default_var),
-                    default_ctx_var,
-                )
-            return default_ctx_var
-
         alloc_site = self._make_default_alloc_site(
             func_ir=func_ir,
             param_name=param_name,
@@ -744,7 +699,7 @@ class _ClassCallsMixin:
     @staticmethod
     def _default_variable_kind(def_scope: "Scope", name: str) -> VariableKind:
         """Return the variable kind used by a name in a definition scope."""
-        from pyflow.analysis.alias.kcfa.ir.ir_statements import IRModule
+        from pyflow.analysis.alias.kcfa.ir import IRModule
 
         if name.startswith("$"):
             return VariableKind.TEMPORARY

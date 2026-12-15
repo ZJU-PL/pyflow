@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import random
 from collections import defaultdict, deque
 from typing import (
@@ -190,7 +189,7 @@ class PointerAnalysisState(
             export_in_summary=False,
             hydrate_in_summary=False,
         )
-        self._ast_constant_assigns: Dict[Any, Dict[str, Any]] = {}
+        self._canon_constant_assigns: Dict[Any, Dict[str, Any]] = {}
         self._internal_scope = self.facts.get_or_create_map("internal_scopes")
         self.obj_scope = self.facts.get_or_create_map("obj_scopes")
         self.class_hierarchy = None

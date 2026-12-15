@@ -357,8 +357,8 @@ Unified security analysis frontend. Dispatches to one of four engines depending 
 
 - ``--engine ast-scanner`` — fast AST pattern matching (Bandit-style), no
   analysis pipeline required (default).
-- ``--engine ast-dataflow`` — fixed-point taint dataflow over the Python AST
-  and interprocedural function summaries. It preserves source kinds, applies
+- ``--engine legacy-dataflow`` — fixed-point taint dataflow over canonical IR
+  basic blocks and interprocedural function summaries. It preserves source kinds, applies
   kind-scoped sanitizers, and reports typed findings with completion diagnostics.
 - ``--engine ifds`` — IFDS solver over CFG supergraphs.  Interprocedural,
   flow-sensitive. Files are entries; directory entries are discovered automatically. Use repeatable ``--entry PATH`` to select them.
@@ -391,10 +391,10 @@ Unified security analysis frontend. Dispatches to one of four engines depending 
   IFDS analysis to run
 - ``--entry PATH`` — IFDS entry file relative to the project root (repeatable)
 - ``--config PATH`` — IFDS JSON configuration; defaults to ``pyflow.json`` in the target project/file directory
-- ``--ast-unknown-call-policy {preserve,havoc}``: AST-dataflow defaults to preserving real input kinds across unknown calls and reports those assumptions as partial; ``havoc`` introduces all possible source kinds conservatively
-- ``--ast-entry-source-kind KIND``: AST-dataflow entry parameter kind (repeatable; default: ``user_input``)
+- ``--legacy-unknown-call-policy {preserve,havoc}``: legacy-dataflow defaults to preserving real input kinds across unknown calls and reports those assumptions as partial; ``havoc`` introduces all possible source kinds conservatively
+- ``--entry-source-kind`` / ``--legacy-entry-source-kind KIND``: legacy-dataflow entry parameter kind (repeatable; disabled by default)
 - ``--framework FRAMEWORK [FRAMEWORK ...]`` — framework rule pack(s) for taint
-  sources/sinks/sanitizers (shared by the ``ast-dataflow``, ``cpg``, and ``ifds``
+  sources/sinks/sanitizers (shared by the ``legacy-dataflow``, ``cpg``, and ``ifds``
   engines).
   Pass with no values to auto-detect packs from imports.
   (choices: ``aiohttp``, ``bottle``, ``cloud``, ``concurrency``, ``django``, ``falcon``,
@@ -402,7 +402,7 @@ Unified security analysis frontend. Dispatches to one of four engines depending 
   ``requests``, ``sanic``, ``serialization``, ``sql``, ``sqlalchemy``, ``stdlib``,
   ``tornado``, ``wtforms``, ``xml``)
 - ``--registry-path`` — load custom rule-pack JSON file(s) or directories
-  (``ast-dataflow``, ``cpg``, and ``ifds`` engines)
+  (``legacy-dataflow``, ``cpg``, and ``ifds`` engines)
   using the strict schema-v2 format documented in
   ``docs/taint-rule-packs-v2.md``. Only schema version 2 is accepted.
 - ``--typestate-protocol PROTOCOLS`` — typestate protocols for

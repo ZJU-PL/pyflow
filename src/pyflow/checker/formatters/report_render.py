@@ -1,7 +1,7 @@
 """Unified bug report renderers consuming :class:`SecurityReport`.
 
 Supports all human-oriented and tabular/line-oriented output formats uniformly
-across every PyFlow security engine (``ast-scanner``, ``ast-dataflow``,
+across every PyFlow security engine (``ast-scanner``, ``legacy-dataflow``,
 ``ifds``, and ``cpg``):
 
 - ``text`` / ``screen``: structured findings with source snippets, sink caret

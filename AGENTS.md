@@ -13,7 +13,7 @@ Code lives in `src/pyflow`; tests live in `tests`.
 - `application`: program context, pass manager, and pipelines.
 - `api`: entrypoint declarations and semantic queries.
 - `frontend`: `frontend.canonical` lazy SSA lowering, classic source extraction/conversion, dependency resolution, and object loading.
-- `checker`: pattern-based, capability, `ast_dataflow`, `cpg`, and `ifds` security analysis.
+- `checker`: pattern-based, capability, `legacy_dataflow`, `cpg`, and `ifds` security analysis.
 - `cli`: command-line entrypoints.
 
 ## Validation

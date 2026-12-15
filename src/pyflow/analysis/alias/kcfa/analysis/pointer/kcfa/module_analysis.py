@@ -8,7 +8,6 @@ isolated.
 
 from __future__ import annotations
 
-import ast
 from collections import defaultdict, deque
 from dataclasses import replace
 import logging
@@ -20,7 +19,7 @@ from pyflow.ir.canonical import (
     Raise as CanonicalRaise,
     Yield as CanonicalYield,
 )
-from pyflow.analysis.alias.kcfa.ir.ir_statements import IRClass, IRFunc, IRModule
+from pyflow.analysis.alias.kcfa.ir import IRModule
 
 from .class_hierarchy import ClassHierarchyManager
 from .config import Config
@@ -137,7 +136,7 @@ def compute_module_sccs(
     return sccs, mod_to_scc
 
 
-def _formal_param_names(func_ir: IRFunc) -> Tuple[str, ...]:
+def _formal_param_names(func_ir: IRScopeGraph) -> Tuple[str, ...]:
     args = getattr(func_ir, "args", None)
     if args is None:
         return ()
@@ -153,7 +152,7 @@ def _formal_param_names(func_ir: IRFunc) -> Tuple[str, ...]:
 
 
 def compute_closed_function_summary(
-    func_ir: IRFunc,
+    func_ir: IRScopeGraph,
     constraints: Iterable[Any],
     *,
     index_sensitive: bool,
@@ -173,9 +172,9 @@ def compute_closed_function_summary(
     param_names = _formal_param_names(func_ir)
     unclosed = FunctionSummary(name=func_name, params=param_names, func_ir=func_ir)
 
-    if not isinstance(func_ir, (IRFunc, IRScopeGraph)) or getattr(func_ir, "is_async", False):
+    if not isinstance(func_ir, IRScopeGraph) or getattr(func_ir, "is_async", False):
         return unclosed
-    if isinstance(func_ir, IRScopeGraph) and func_ir.lexical.kind != "function":
+    if func_ir.lexical.kind != "function":
         return unclosed
     if func_ir.get_global_vars() or func_ir.get_nonlocal_vars() or func_ir.get_cell_vars():
         return unclosed
@@ -280,7 +279,7 @@ def compute_closed_function_summary(
     )
 
 
-def _iter_scope_functions(scope_manager: Any, root_scope: Any) -> Iterable[Any]:
+def _iter_scope_functions(scope_manager: Any, root_scope: Any) -> Iterable[IRScopeGraph]:
     if scope_manager is None:
         return
     canon = (
@@ -294,13 +293,6 @@ def _iter_scope_functions(scope_manager: Any, root_scope: Any) -> Iterable[Any]:
                 continue
             if sub.lexical.kind == "function":
                 yield sub
-        return
-    for child in scope_manager.get_subscopes(root_scope):
-        if isinstance(child, IRFunc):
-            yield child
-            yield from _iter_scope_functions(scope_manager, child)
-        elif isinstance(child, IRClass):
-            yield from _iter_scope_functions(scope_manager, child)
 
 
 def solve_dependency_scc(
@@ -546,7 +538,7 @@ def extract_scc_summaries(
     )
     materialized_set = set(materialized_mods)
 
-    closed_functions: Dict[IRFunc, FunctionSummary] = {}
+    closed_functions: Dict[IRScopeGraph, FunctionSummary] = {}
     scope_manager = sub_state.scope_manager
     translator = sub_solver.ir_translator
     if sub_solver._fixpoint_complete and translator is not None:

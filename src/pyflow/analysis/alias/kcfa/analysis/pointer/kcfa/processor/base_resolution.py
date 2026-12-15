@@ -1,6 +1,5 @@
 """Resolve PEP 560 class bases before hierarchy and metaclass analysis."""
 
-import ast
 from itertools import product
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -25,7 +24,6 @@ from ..unknown_tracker import UnknownKind
 from ..variable import Variable, VariableKind
 from ..builtin_types import BUILTIN_EXCEPTION_NAMES
 from pyflow.ir.canonical import AllocSequence, ContainerKind
-from pyflow.analysis.alias.kcfa.ir.ir_statements import IRAssign
 
 if TYPE_CHECKING:
     from ..constraints import Constraint
@@ -375,12 +373,7 @@ class BaseResolutionProcessor(Processor):
             and not any(starred for _, starred in statement.elements)
         ):
             return len(statement.elements)
-        if not isinstance(statement, IRAssign):
-            return None
-        value = statement.get_rval()
-        if not isinstance(value, ast.Tuple):
-            return None
-        return len(value.elts)
+        return None
 
     @staticmethod
     def _call_site(owner: ClassObject, position: int):

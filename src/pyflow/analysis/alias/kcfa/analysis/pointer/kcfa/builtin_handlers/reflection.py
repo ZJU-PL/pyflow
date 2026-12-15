@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import logging
 from typing import TYPE_CHECKING, Any, List, Optional, Set, Tuple
 
@@ -48,7 +47,6 @@ from ..points_to_set import PointsToSet
 from ..stable_key import stable_token
 from ..type_ref import TypeRefKind
 from ..variable import Variable, VariableKind
-from pyflow.analysis.alias.kcfa.ir.ir_statements import IRAssign
 
 if TYPE_CHECKING:
     from ..config import Config
@@ -914,31 +912,28 @@ class _ReflectionBuiltinsMixin:
             op_tag="object-delattr",
         )
 
-    @staticmethod
-    def _collect_scope_names(target_scope: "Scope") -> Set[str]:
+    def _collect_scope_names(self, target_scope: "Scope") -> Set[str]:
         ir_node = getattr(target_scope, "stmt", None)
-        if isinstance(ir_node, IRScopeGraph):
-            lex = ir_node.lexical
-            names = (
-                set(lex.locals)
-                | set(lex.arg_names)
-                | set(lex.globals)
-                | set(lex.nonlocals)
-                | set(lex.free_vars)
-                | set(lex.cell_vars)
-            )
-            return {name for name in names if name.isidentifier() and not name.startswith("$")}
-        ast_node = getattr(ir_node, "stmt", ir_node)
-        names = set()
-        if isinstance(ast_node, ast.AST):
-            for node in ast.walk(ast_node):
-                if isinstance(node, ast.Name):
-                    names.add(node.id)
-                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                    names.add(node.name)
-                elif isinstance(node, (ast.Import, ast.ImportFrom)):
-                    for alias in node.names:
-                        names.add(alias.asname or alias.name.split(".", 1)[0])
+        if not isinstance(ir_node, IRScopeGraph) and ir_node is not None:
+            scope_mgr = getattr(self.state, "scope_manager", None)
+            if scope_mgr is not None:
+                ir_node = scope_mgr.get_ir(ir_node, "canonical_ir")
+        if not isinstance(ir_node, IRScopeGraph):
+            return set()
+        lex = ir_node.lexical
+        names = (
+            set(lex.loaded_names)
+            | set(lex.locals)
+            | set(lex.arg_names)
+            | set(lex.globals)
+            | set(lex.nonlocals)
+            | set(lex.free_vars)
+            | set(lex.cell_vars)
+        )
+        if lex.kind == "module":
+            for sub in ir_node.iter_all_scopes():
+                names.update(sub.lexical.loaded_names)
+                names.update(sub.lexical.globals)
         return {name for name in names if name.isidentifier() and not name.startswith("$")}
 
     def _scope_dict(

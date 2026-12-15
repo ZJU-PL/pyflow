@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import logging
 from typing import Any, TYPE_CHECKING
 
@@ -16,7 +15,6 @@ from pyflow.ir.canonical import (
     Reg,
     StorageKind,
 )
-from pyflow.analysis.alias.kcfa.ir.ir_statements import IRAssign, IRClass, IRFunc
 
 from ..constraints import (
     AllocConstraint,
@@ -65,8 +63,8 @@ class _ClassConstructionMixin:
         ir_cls = c.alloc_site.stmt
         # logger.info(f"alloc class {c}")
         assert isinstance(
-            ir_cls, (IRClass, IRScopeGraph)
-        ), f"AllocSite to be allocated as class {c.alloc_site} should be IRClass, {type(ir_cls)} got!"
+            ir_cls, IRScopeGraph
+        ), f"AllocSite to be allocated as class {c.alloc_site} should be IRScopeGraph, {type(ir_cls)} got!"
 
         base_variables = self.ir_translator.get_class_base_variables(ir_cls)
         effective_base_variables = tuple(
@@ -201,11 +199,6 @@ class _ClassConstructionMixin:
                 if isinstance(base_op, Reg):
                     if base_op.name in enum_bases or load_attrs.get(base_op) in enum_bases:
                         return True
-        elif isinstance(stmt, IRClass):
-            for base in stmt.get_bases():
-                name = base.id if isinstance(base, ast.Name) else getattr(base, "attr", None)
-                if name in enum_bases:
-                    return True
         else:
             return False
         for base_var in class_obj.base_variables:
@@ -323,40 +316,10 @@ class _ClassConstructionMixin:
                     )
                 )
         else:
-            body = getattr(class_obj.ir.get_ast(), "body", ()) or ()
-            copies_legacy = {}
-            entries = []
-            for node in body:
-                if not isinstance(node, ast.Assign):
-                    continue
-                value_node = getattr(node, "value", None)
-                for target in node.targets:
-                    if (
-                        not isinstance(target, ast.Name)
-                        or target.id.startswith("_")
-                        or target.id.startswith("$")
-                        or target.id.startswith("__pyflow_comp_")
-                    ):
-                        continue
-                    alias_target = None
-                    if (
-                        isinstance(value_node, ast.Name)
-                        and value_node.id in self._enum_member_names[class_obj]
-                    ):
-                        alias_target = value_node.id
-                    entries.append(
-                        (
-                            target.id,
-                            alias_target,
-                            value_node.value if isinstance(value_node, ast.Constant) else None,
-                            isinstance(value_node, ast.Constant),
-                            value_node,
-                        )
-                    )
-                    copies_canon = copies_legacy
+            return
 
         member_fields = []
-        copies = copies_canon if isinstance(class_obj.ir, IRScopeGraph) else copies_legacy
+        copies = copies_canon
         for name, alias_target, const_val, has_const_val, tuple_spec in entries:
             class_field = state.raw_field(class_scope, class_context, class_obj, attr(name))
             if alias_target is None and copies.get(name) in self._enum_member_names[class_obj]:
@@ -541,9 +504,19 @@ class _ClassConstructionMixin:
                     ),
                     None,
                 )
-            else:
-                ir = self.ir_translator.scope_manager.get_subscope(target.ir, "__init__")
-            if isinstance(ir, (IRFunc, IRScopeGraph)):
+            ir = (
+                next(
+                    (
+                        sub
+                        for sub in target.ir.subscopes
+                        if sub.lexical.kind == "function" and sub.name == "__init__"
+                    ),
+                    None,
+                )
+                if isinstance(target.ir, IRScopeGraph)
+                else None
+            )
+            if isinstance(ir, IRScopeGraph):
                 init_ir = ir
                 break
         if init_ir is None:
@@ -566,11 +539,7 @@ class _ClassConstructionMixin:
         value_ctx = self.state.get_variable(class_scope, class_context, value_var)
         self.state._add_var_points_flow(value_field, value_ctx)
         arg_vars = []
-        tuple_len = (
-            value_node
-            if isinstance(value_node, int)
-            else (len(value_node.elts) if isinstance(value_node, ast.Tuple) else None)
-        )
+        tuple_len = value_node if isinstance(value_node, int) else None
         if tuple_len is not None:
             for index in range(tuple_len):
                 arg_var = Variable(name=f"$enum_arg@{token}:{index}", kind=VariableKind.TEMPORARY)
@@ -636,12 +605,6 @@ class _ClassConstructionMixin:
                         and not any(starred for _, starred in statement.elements)
                     ):
                         elem_count = len(statement.elements)
-                    else:
-                        value_ast = (
-                            statement.get_rval() if isinstance(statement, IRAssign) else None
-                        )
-                        if isinstance(value_ast, (ast.Tuple, ast.List)):
-                            elem_count = len(value_ast.elts)
                 if elem_count is None:
                     continue
                 if elem_count == 0:
@@ -769,8 +732,8 @@ class _ClassConstructionMixin:
             target = type_ref.target
             if not isinstance(target, ClassObject):
                 continue
-            if isinstance(target.ir, IRScopeGraph):
-                ir = next(
+            ir = (
+                next(
                     (
                         sub
                         for sub in target.ir.subscopes
@@ -778,9 +741,10 @@ class _ClassConstructionMixin:
                     ),
                     None,
                 )
-            else:
-                ir = self.ir_translator.scope_manager.get_subscope(target.ir, method_name)
-            if isinstance(ir, (IRFunc, IRScopeGraph)):
+                if isinstance(target.ir, IRScopeGraph)
+                else None
+            )
+            if isinstance(ir, IRScopeGraph):
                 return {
                     arg.arg
                     for arg in (

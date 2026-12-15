@@ -1,76 +1,72 @@
-"""Statement and control-flow interpretation for constraint call analysis."""
+"""Canonical IR control-flow and definition interpretation for constraint call analysis."""
 
 from __future__ import annotations
 
-import ast
+import heapq
+from collections import defaultdict, deque
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple
 
+from pyflow.ir.canonical.frame_slots import CAUGHT_EXC_VAR
+from pyflow.ir.canonical.graph import (
+    BasicBlock,
+    BlockId,
+    Branch,
+    Call,
+    ConstOperand,
+    ExceptionEdge,
+    Exit,
+    GuardFact,
+    IRScopeGraph,
+    Jump,
+    MakeClass,
+    MakeFunc,
+    Operand,
+    Phi,
+    Raise,
+    Reg,
+    Return,
+    SourceSpan,
+    StorageKind,
+)
+
+from ._expressions import (
+    _AttrOrigin,
+    _CallableCheckOrigin,
+    _HasAttrOrigin,
+    _IREvalContext,
+    _IsNoneOrigin,
+    _NotOrigin,
+    _RegistryBindingOrigin,
+    _SingleDispatchRegOrigin,
+    _TypeCheckOrigin,
+    _TypeGuardOrigin,
+)
 from .model import (
     AbstractValue,
     BOOL_VALUE,
+    CLASS_KIND,
     ContextKey,
-    CONTAINER_KIND,
-    COROUTINE_KIND,
-    GENERATOR_KIND,
+    FUNC_KIND,
     GLOBAL_CONTEXT,
     NONE_VALUE,
-    ScopeInfo,
     STRING_KIND,
+    ScopeInfo,
     UNKNOWN_VALUE,
     copy_env,
     join_envs,
     make_class,
     make_func,
+    make_instance,
 )
 
-_TRY_TYPES: tuple[type, ...] = (ast.Try, ast.TryStar) if hasattr(ast, "TryStar") else (ast.Try,)
-
-
-def _is_irrefutable_pattern(pattern: ast.AST) -> bool:
-    if isinstance(pattern, ast.MatchAs):
-        return pattern.pattern is None or _is_irrefutable_pattern(pattern.pattern)
-    if isinstance(pattern, ast.MatchOr):
-        return any(_is_irrefutable_pattern(inner) for inner in pattern.patterns)
-    return False
-
-
-def _pattern_exhausts_concrete_values(pattern: ast.AST) -> bool:
-    if isinstance(pattern, ast.MatchAs):
-        return pattern.pattern is None or _pattern_exhausts_concrete_values(pattern.pattern)
-    if isinstance(pattern, ast.MatchOr):
-        return all(_pattern_exhausts_concrete_values(inner) for inner in pattern.patterns)
-    if isinstance(pattern, ast.MatchValue):
-        return True
-    if isinstance(pattern, ast.MatchSingleton):
-        return pattern.value is None
-    if isinstance(pattern, ast.MatchClass):
-        return not pattern.patterns and not pattern.kwd_patterns
-    return False
-
-
-_BlockResult = Tuple[
-    Dict[str, Set[AbstractValue]],
-    Set[AbstractValue],
-    Set[str],
-    Set[Tuple[str, ContextKey]],
-    Set[Tuple[str, str]],
-    Set[Tuple[str, str]],
-    Dict[str, Set[AbstractValue]],
-    Dict[str, Set[AbstractValue]],
-    bool,
-]
-
-
-@dataclass(frozen=True)
-class _StatementContext:
-    scope: ScopeInfo
-    scope_context: ContextKey
-    class_definition_env: Dict[str, Set[AbstractValue]] | None
+_MAX_BLOCK_VISITS = 256
 
 
 @dataclass
-class _BlockState:
+class _IRGraphResult:
+    """Aggregated interprocedural and intra-procedural effects of an IR CFG run."""
+
     env: Dict[str, Set[AbstractValue]]
     returns: Set[AbstractValue] = field(default_factory=set)
     callees: Set[str] = field(default_factory=set)
@@ -79,1480 +75,820 @@ class _BlockState:
     changed_class_fields: Set[Tuple[str, str]] = field(default_factory=set)
     global_writes: Dict[str, Set[AbstractValue]] = field(default_factory=dict)
     nonlocal_writes: Dict[str, Set[AbstractValue]] = field(default_factory=dict)
-    falls_through: bool = True
+    falls_through: bool = False
 
-    def finish(self) -> _BlockResult:
-        return (
-            self.env,
-            self.returns,
-            self.callees,
-            self.input_changed_scope_contexts,
-            self.changed_instance_fields,
-            self.changed_class_fields,
-            self.global_writes,
-            self.nonlocal_writes,
-            self.falls_through,
-        )
+
+def _merge_reg_maps(
+    target: Dict[Reg, Set[AbstractValue]],
+    source: Mapping[Reg, Set[AbstractValue]],
+) -> bool:
+    changed = False
+    for reg, values in source.items():
+        if not values:
+            continue
+        bucket = target.get(reg)
+        if bucket is None:
+            target[reg] = set(values)
+            changed = True
+        else:
+            before = len(bucket)
+            bucket.update(values)
+            if len(bucket) != before:
+                changed = True
+    return changed
+
+
+def _merge_slot_maps(
+    target: Dict[str, Set[AbstractValue]],
+    source: Mapping[str, Set[AbstractValue]],
+) -> bool:
+    changed = False
+    for name, values in source.items():
+        if not values:
+            continue
+        bucket = target.get(name)
+        if bucket is None:
+            target[name] = set(values)
+            changed = True
+        else:
+            before = len(bucket)
+            bucket.update(values)
+            if len(bucket) != before:
+                changed = True
+    return changed
+
+
+def _compute_rpo_ranks(
+    graph: IRScopeGraph,
+    exc_edges_by_protected: Mapping[BlockId, Sequence[ExceptionEdge]],
+) -> Dict[BlockId, int]:
+    """Compute reverse post-order ranks over CFG and exception edges."""
+    if not graph.blocks:
+        return {}
+    blocks_by_id = {blk.block_id: blk for blk in graph.blocks}
+    visited: Set[BlockId] = set()
+    postorder: List[BlockId] = []
+    entry_id = graph.blocks[0].block_id
+    stack: List[Tuple[BlockId, int]] = [(entry_id, 0)]
+    while stack:
+        blk_id, phase = stack.pop()
+        if phase == 1:
+            postorder.append(blk_id)
+            continue
+        if blk_id in visited or blk_id not in blocks_by_id:
+            continue
+        visited.add(blk_id)
+        stack.append((blk_id, 1))
+        blk = blocks_by_id[blk_id]
+        succs: List[BlockId] = []
+        term = blk.terminator
+        if isinstance(term, Jump):
+            succs.append(term.target)
+        elif isinstance(term, Branch):
+            succs.extend((term.true_target, term.false_target))
+        for edge in exc_edges_by_protected.get(blk_id, ()):
+            succs.append(edge.handler_block)
+        for succ_id in reversed(succs):
+            if succ_id not in visited:
+                stack.append((succ_id, 0))
+    postorder.reverse()
+    ranks = {blk_id: idx for idx, blk_id in enumerate(postorder)}
+    next_rank = len(ranks)
+    for blk in graph.blocks:
+        if blk.block_id not in ranks:
+            ranks[blk.block_id] = next_rank
+            next_rank += 1
+    return ranks
 
 
 class _StatementAnalysisMixin:
-    """Interpret statements and recursively combine block effects."""
+    """Interpret canonical IR control-flow graphs and definition instructions."""
 
-    def _process_block(
+    def _refine_state_for_cond_origin(
         self,
-        scope: ScopeInfo,
-        scope_context: ContextKey,
-        statements: Sequence[ast.stmt],
-        env: Dict[str, Set[AbstractValue]],
-        class_definition_env: Dict[str, Set[AbstractValue]] | None = None,
-    ) -> _BlockResult:
-        """Interpret a statement block and collect flow-insensitive effects."""
-        context = _StatementContext(
-            scope=scope,
-            scope_context=scope_context,
-            class_definition_env=class_definition_env,
-        )
-        state = _BlockState(env=env)
-        for stmt in statements:
-            if not state.falls_through:
-                break
-            self._process_statement(context, state, stmt)
-        return state.finish()
-
-    def _process_statement(
-        self,
-        context: _StatementContext,
-        state: _BlockState,
-        stmt: ast.stmt,
+        ctx: _IREvalContext,
+        cond_op: Operand,
+        slots: Dict[str, Set[AbstractValue]],
+        regs: Dict[Reg, Set[AbstractValue]],
+        positive: bool,
     ) -> None:
-        if isinstance(stmt, ast.Assign):
-            self._process_assign_statement(context, state, stmt)
-        elif isinstance(stmt, ast.AnnAssign):
-            self._process_annotated_assign_statement(context, state, stmt)
-        elif isinstance(stmt, ast.AugAssign):
-            self._process_augmented_assign_statement(context, state, stmt)
-        elif isinstance(stmt, ast.Expr):
-            self._process_expression_statement(context, state, stmt)
-        elif isinstance(stmt, ast.Return):
-            self._process_return_statement(context, state, stmt)
-        elif isinstance(stmt, ast.If):
-            self._process_if_statement(context, state, stmt)
-        elif isinstance(stmt, (ast.For, ast.AsyncFor)):
-            self._process_for_statement(context, state, stmt)
-        elif isinstance(stmt, ast.While):
-            self._process_while_statement(context, state, stmt)
-        elif isinstance(stmt, _TRY_TYPES):
-            self._process_try_statement(context, state, stmt)
-        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
-            self._process_with_statement(context, state, stmt)
-        elif isinstance(stmt, ast.Match):
-            self._process_match_statement(context, state, stmt)
-        elif isinstance(stmt, ast.Import):
-            self._process_import_statement(context, state, stmt)
-        elif isinstance(stmt, ast.ImportFrom):
-            self._process_import_from_statement(context, state, stmt)
-        elif isinstance(stmt, ast.Raise):
-            self._process_raise_statement(context, state, stmt)
-        elif isinstance(stmt, ast.Assert):
-            self._process_assert_statement(context, state, stmt)
-        elif isinstance(stmt, ast.Delete):
-            self._process_delete_statement(context, state, stmt)
-        elif isinstance(stmt, (ast.Break, ast.Continue)):
-            self._process_loop_control_statement(context, state, stmt)
-        elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            self._process_function_definition(context, state, stmt)
-        elif isinstance(stmt, ast.ClassDef):
-            self._process_class_definition(context, state, stmt)
-
-    def _process_assign_statement(
-        self,
-        context: _StatementContext,
-        state: _BlockState,
-        stmt: ast.stmt,
-    ) -> None:
-        scope = context.scope
-        scope_context = context.scope_context
-        env = state.env
-        callees = state.callees
-        input_changed_scope_contexts = state.input_changed_scope_contexts
-        changed_instance_fields = state.changed_instance_fields
-        changed_class_fields = state.changed_class_fields
-        global_writes = state.global_writes
-        nonlocal_writes = state.nonlocal_writes
-
-        value = self._eval_expr(
-            scope,
-            scope_context,
-            stmt.value,
-            env,
-            callees,
-            input_changed_scope_contexts,
-        )
-        for target in stmt.targets:
-            self._assign_target(
-                scope,
-                target,
-                value,
-                env,
-                global_writes=global_writes,
-                nonlocal_writes=nonlocal_writes,
-                changed_instance_fields=changed_instance_fields,
-                changed_class_fields=changed_class_fields,
-                scope_context=scope_context,
-                callees=callees,
-                input_changed_scope_contexts=input_changed_scope_contexts,
-            )
-        state.env = env
-        state.callees = callees
-        state.input_changed_scope_contexts = input_changed_scope_contexts
-        state.changed_instance_fields = changed_instance_fields
-        state.changed_class_fields = changed_class_fields
-        state.global_writes = global_writes
-        state.nonlocal_writes = nonlocal_writes
-
-    def _process_annotated_assign_statement(
-        self,
-        context: _StatementContext,
-        state: _BlockState,
-        stmt: ast.stmt,
-    ) -> None:
-        scope = context.scope
-        scope_context = context.scope_context
-        env = state.env
-        callees = state.callees
-        input_changed_scope_contexts = state.input_changed_scope_contexts
-        changed_instance_fields = state.changed_instance_fields
-        changed_class_fields = state.changed_class_fields
-        global_writes = state.global_writes
-        nonlocal_writes = state.nonlocal_writes
-
-        if stmt.value is not None:
-            value = self._eval_expr(
-                scope,
-                scope_context,
-                stmt.value,
-                env,
-                callees,
-                input_changed_scope_contexts,
-            )
-            if self.options.use_type_hints:
-                self._seed_container_elements_from_annotation(scope.module, stmt.annotation, value)
-            value = self._filter_values_by_annotation(scope.module, stmt.annotation, value)
-            self._assign_target(
-                scope,
-                stmt.target,
-                value,
-                env,
-                global_writes=global_writes,
-                nonlocal_writes=nonlocal_writes,
-                changed_instance_fields=changed_instance_fields,
-                changed_class_fields=changed_class_fields,
-                scope_context=scope_context,
-                callees=callees,
-                input_changed_scope_contexts=input_changed_scope_contexts,
-            )
-        state.env = env
-        state.callees = callees
-        state.input_changed_scope_contexts = input_changed_scope_contexts
-        state.changed_instance_fields = changed_instance_fields
-        state.changed_class_fields = changed_class_fields
-        state.global_writes = global_writes
-        state.nonlocal_writes = nonlocal_writes
-
-    def _seed_container_elements_from_annotation(
-        self,
-        module_name: str,
-        annotation: Optional[ast.AST],
-        values: Set[AbstractValue],
-    ) -> None:
-        """Let a container annotation provide element values of an empty container.
-
-        注解声明了表达式可能具有的类型；当容器字面量还没有任何元素、其元素值集合
-        为空时，注解里的元素类型必须是它的值来源，否则 `x[k].m()` 解析不出元素
-        类型的方法。元素集合非空时注解仍然只做过滤（原有行为）。
-        """
-        if annotation is None:
+        """Apply provenance-based narrowing for globals/cells/issubclass/hasattr/TypeGuard."""
+        if not self.options.refine_type_guards or not isinstance(cond_op, Reg):
             return
-        element_values = self._annotation_element_values(annotation, module_name)
-        if not element_values:
+        origin = ctx.reg_origin.get(cond_op)
+        while isinstance(origin, _NotOrigin):
+            positive = not positive
+            if not isinstance(origin.inner, Reg):
+                return
+            cond_op = origin.inner
+            origin = ctx.reg_origin.get(cond_op)
+
+        if origin is None or not isinstance(getattr(origin, "subject", None), Reg):
             return
-        for value in values:
-            if value.kind != CONTAINER_KIND:
-                continue
-            if self.container_elements.get(value.name):
-                continue
-            if self._merge_value_set(
-                self.container_elements[value.name],
-                element_values,
-                preserve_callables=True,
-            ):
-                self._note_container_state_changed(value.name, "*")
-
-    def _process_augmented_assign_statement(
-        self,
-        context: _StatementContext,
-        state: _BlockState,
-        stmt: ast.stmt,
-    ) -> None:
-        scope = context.scope
-        scope_context = context.scope_context
-        env = state.env
-        callees = state.callees
-        input_changed_scope_contexts = state.input_changed_scope_contexts
-        changed_instance_fields = state.changed_instance_fields
-        changed_class_fields = state.changed_class_fields
-        global_writes = state.global_writes
-        nonlocal_writes = state.nonlocal_writes
-
-        value = self._eval_expr(
-            scope,
-            scope_context,
-            stmt.value,
-            env,
-            callees,
-            input_changed_scope_contexts,
+        subj_reg: Reg = origin.subject
+        temp_ctx = _IREvalContext(
+            scope=ctx.scope,
+            scope_context=ctx.scope_context,
+            class_definition_env=ctx.class_definition_env,
+            env_slots=slots,
+            regs=regs,
         )
-        self._assign_target(
-            scope,
-            stmt.target,
-            value,
-            env,
-            weak=True,
-            global_writes=global_writes,
-            nonlocal_writes=nonlocal_writes,
-            changed_instance_fields=changed_instance_fields,
-            changed_class_fields=changed_class_fields,
-            scope_context=scope_context,
-            callees=callees,
-            input_changed_scope_contexts=input_changed_scope_contexts,
-        )
-        state.env = env
-        state.callees = callees
-        state.input_changed_scope_contexts = input_changed_scope_contexts
-        state.changed_instance_fields = changed_instance_fields
-        state.changed_class_fields = changed_class_fields
-        state.global_writes = global_writes
-        state.nonlocal_writes = nonlocal_writes
+        current = self._read_reg(temp_ctx, subj_reg)
+        if not current:
+            return
 
-    def _process_expression_statement(
-        self,
-        context: _StatementContext,
-        state: _BlockState,
-        stmt: ast.stmt,
-    ) -> None:
-        scope = context.scope
-        scope_context = context.scope_context
-        env = state.env
-        returns = state.returns
-        callees = state.callees
-        input_changed_scope_contexts = state.input_changed_scope_contexts
-
-        expr_values = self._eval_expr(
-            scope,
-            scope_context,
-            stmt.value,
-            env,
-            callees,
-            input_changed_scope_contexts,
-        )
-        if isinstance(stmt.value, (ast.Yield, ast.YieldFrom)):
-            returns.update(expr_values)
-        state.env = env
-        state.returns = returns
-        state.callees = callees
-        state.input_changed_scope_contexts = input_changed_scope_contexts
-
-    def _process_return_statement(
-        self,
-        context: _StatementContext,
-        state: _BlockState,
-        stmt: ast.stmt,
-    ) -> None:
-        scope = context.scope
-        scope_context = context.scope_context
-        env = state.env
-        returns = state.returns
-        callees = state.callees
-        input_changed_scope_contexts = state.input_changed_scope_contexts
-        falls_through = state.falls_through
-
-        if stmt.value is not None:
-            returns.update(
-                self._eval_expr(
-                    scope,
-                    scope_context,
-                    stmt.value,
-                    env,
-                    callees,
-                    input_changed_scope_contexts,
+        refined: Optional[Set[AbstractValue]] = None
+        if isinstance(origin, _TypeCheckOrigin):
+            type_values = set(origin.type_values)
+            if not type_values and origin.type_text:
+                type_values = self._resolve_type_expression_text(
+                    origin.type_text, ctx.scope.module, env=slots
                 )
-            )
-        falls_through = False
-        state.env = env
-        state.returns = returns
-        state.callees = callees
-        state.input_changed_scope_contexts = input_changed_scope_contexts
-        state.falls_through = falls_through
-
-    def _process_if_statement(
-        self,
-        context: _StatementContext,
-        state: _BlockState,
-        stmt: ast.stmt,
-    ) -> None:
-        scope = context.scope
-        scope_context = context.scope_context
-        class_definition_env = context.class_definition_env
-        env = state.env
-        returns = state.returns
-        callees = state.callees
-        input_changed_scope_contexts = state.input_changed_scope_contexts
-        changed_instance_fields = state.changed_instance_fields
-        changed_class_fields = state.changed_class_fields
-        global_writes = state.global_writes
-        nonlocal_writes = state.nonlocal_writes
-        falls_through = state.falls_through
-
-        test_values = self._eval_expr(
-            scope,
-            scope_context,
-            stmt.test,
-            env,
-            callees,
-            input_changed_scope_contexts,
-        )
-        self._eval_truth_test(
-            scope,
-            scope_context,
-            stmt.test,
-            test_values,
-            env,
-            callees,
-            input_changed_scope_contexts,
-        )
-        then_entry_env = self._refine_env_for_test(scope, scope_context, stmt.test, env, True)
-        else_entry_env = self._refine_env_for_test(scope, scope_context, stmt.test, env, False)
-        (
-            then_env,
-            then_ret,
-            then_calls,
-            then_inputs,
-            then_instance_changed,
-            then_class_changed,
-            then_globals,
-            then_nonlocals,
-            then_fallthrough,
-        ) = self._process_block(
-            scope,
-            scope_context,
-            stmt.body,
-            then_entry_env,
-            class_definition_env=class_definition_env,
-        )
-        (
-            else_env,
-            else_ret,
-            else_calls,
-            else_inputs,
-            else_instance_changed,
-            else_class_changed,
-            else_globals,
-            else_nonlocals,
-            else_fallthrough,
-        ) = self._process_block(
-            scope,
-            scope_context,
-            stmt.orelse,
-            else_entry_env,
-            class_definition_env=class_definition_env,
-        )
-        if then_fallthrough and else_fallthrough:
-            env = join_envs(then_env, else_env)
-        elif then_fallthrough:
-            env = then_env
-        elif else_fallthrough:
-            env = else_env
-        falls_through = then_fallthrough or else_fallthrough
-        returns.update(then_ret)
-        returns.update(else_ret)
-        callees.update(then_calls)
-        callees.update(else_calls)
-        input_changed_scope_contexts.update(then_inputs)
-        input_changed_scope_contexts.update(else_inputs)
-        changed_instance_fields.update(then_instance_changed)
-        changed_instance_fields.update(else_instance_changed)
-        changed_class_fields.update(then_class_changed)
-        changed_class_fields.update(else_class_changed)
-        self._merge_value_maps(global_writes, then_globals)
-        self._merge_value_maps(global_writes, else_globals)
-        self._merge_value_maps(nonlocal_writes, then_nonlocals)
-        self._merge_value_maps(nonlocal_writes, else_nonlocals)
-        state.env = env
-        state.returns = returns
-        state.callees = callees
-        state.input_changed_scope_contexts = input_changed_scope_contexts
-        state.changed_instance_fields = changed_instance_fields
-        state.changed_class_fields = changed_class_fields
-        state.global_writes = global_writes
-        state.nonlocal_writes = nonlocal_writes
-        state.falls_through = falls_through
-
-    def _process_for_statement(
-        self,
-        context: _StatementContext,
-        state: _BlockState,
-        stmt: ast.stmt,
-    ) -> None:
-        scope = context.scope
-        scope_context = context.scope_context
-        class_definition_env = context.class_definition_env
-        env = state.env
-        returns = state.returns
-        callees = state.callees
-        input_changed_scope_contexts = state.input_changed_scope_contexts
-        changed_instance_fields = state.changed_instance_fields
-        changed_class_fields = state.changed_class_fields
-        global_writes = state.global_writes
-        nonlocal_writes = state.nonlocal_writes
-
-        iter_values = self._eval_expr(
-            scope,
-            scope_context,
-            stmt.iter,
-            env,
-            callees,
-            input_changed_scope_contexts,
-        )
-        body_env = copy_env(env)
-        iter_members = self._iterable_members(
-            iter_values,
-            scope=scope,
-            scope_context=scope_context,
-            env=body_env,
-            callees=callees,
-            input_changed_scope_contexts=input_changed_scope_contexts,
-        )
-        for iter_value in iter_values:
-            iter_targets = self._resolve_attribute({iter_value}, "__iter__")
-            if not iter_targets:
-                continue
-            iter_call = ast.copy_location(
-                ast.Call(func=stmt.iter, args=[], keywords=[]),
-                stmt.iter,
-            )
-            iterated_values = self._invoke_targets(
-                caller_scope=scope,
-                caller_context=scope_context,
-                target_values=iter_targets,
-                call_node=iter_call,
-                env=body_env,
-                callees=callees,
-                input_changed_scope_contexts=input_changed_scope_contexts,
-            )
-            next_targets = self._resolve_attribute(iterated_values, "__next__")
-            if not next_targets:
-                continue
-            next_values = self._invoke_targets(
-                caller_scope=scope,
-                caller_context=scope_context,
-                target_values=next_targets,
-                call_node=iter_call,
-                env=body_env,
-                callees=callees,
-                input_changed_scope_contexts=input_changed_scope_contexts,
-            )
-            iter_members.update(next_values)
-        if not iter_members:
-            iter_members = {UNKNOWN_VALUE}
-        self._assign_target(
-            scope,
-            stmt.target,
-            iter_members,
-            body_env,
-            weak=True,
-            global_writes=global_writes,
-            nonlocal_writes=nonlocal_writes,
-            changed_instance_fields=changed_instance_fields,
-            changed_class_fields=changed_class_fields,
-            scope_context=scope_context,
-            callees=callees,
-            input_changed_scope_contexts=input_changed_scope_contexts,
-        )
-        (
-            body_env,
-            body_ret,
-            body_calls,
-            body_inputs,
-            body_instance_changed,
-            body_class_changed,
-            body_globals,
-            body_nonlocals,
-            body_fallthrough,
-        ) = self._process_block(
-            scope,
-            scope_context,
-            stmt.body,
-            body_env,
-            class_definition_env=class_definition_env,
-        )
-        (
-            orelse_env,
-            else_ret,
-            else_calls,
-            else_inputs,
-            else_instance_changed,
-            else_class_changed,
-            else_globals,
-            else_nonlocals,
-            else_fallthrough,
-        ) = self._process_block(
-            scope,
-            scope_context,
-            stmt.orelse,
-            copy_env(env),
-            class_definition_env=class_definition_env,
-        )
-        merged_env = copy_env(env)
-        if body_fallthrough or body_env != env:
-            merged_env = join_envs(merged_env, body_env)
-        if else_fallthrough:
-            merged_env = join_envs(merged_env, orelse_env)
-        env = merged_env
-        returns.update(body_ret)
-        returns.update(else_ret)
-        callees.update(body_calls)
-        callees.update(else_calls)
-        input_changed_scope_contexts.update(body_inputs)
-        input_changed_scope_contexts.update(else_inputs)
-        changed_instance_fields.update(body_instance_changed)
-        changed_instance_fields.update(else_instance_changed)
-        changed_class_fields.update(body_class_changed)
-        changed_class_fields.update(else_class_changed)
-        self._merge_value_maps(global_writes, body_globals)
-        self._merge_value_maps(global_writes, else_globals)
-        self._merge_value_maps(nonlocal_writes, body_nonlocals)
-        self._merge_value_maps(nonlocal_writes, else_nonlocals)
-        state.env = env
-        state.returns = returns
-        state.callees = callees
-        state.input_changed_scope_contexts = input_changed_scope_contexts
-        state.changed_instance_fields = changed_instance_fields
-        state.changed_class_fields = changed_class_fields
-        state.global_writes = global_writes
-        state.nonlocal_writes = nonlocal_writes
-
-    def _process_while_statement(
-        self,
-        context: _StatementContext,
-        state: _BlockState,
-        stmt: ast.stmt,
-    ) -> None:
-        scope = context.scope
-        scope_context = context.scope_context
-        class_definition_env = context.class_definition_env
-        env = state.env
-        returns = state.returns
-        callees = state.callees
-        input_changed_scope_contexts = state.input_changed_scope_contexts
-        changed_instance_fields = state.changed_instance_fields
-        changed_class_fields = state.changed_class_fields
-        global_writes = state.global_writes
-        nonlocal_writes = state.nonlocal_writes
-
-        test_values = self._eval_expr(
-            scope,
-            scope_context,
-            stmt.test,
-            env,
-            callees,
-            input_changed_scope_contexts,
-        )
-        self._eval_truth_test(
-            scope,
-            scope_context,
-            stmt.test,
-            test_values,
-            env,
-            callees,
-            input_changed_scope_contexts,
-        )
-        body_entry_env = self._refine_env_for_test(scope, scope_context, stmt.test, env, True)
-        else_entry_env = self._refine_env_for_test(scope, scope_context, stmt.test, env, False)
-        (
-            body_env,
-            body_ret,
-            body_calls,
-            body_inputs,
-            body_instance_changed,
-            body_class_changed,
-            body_globals,
-            body_nonlocals,
-            body_fallthrough,
-        ) = self._process_block(
-            scope,
-            scope_context,
-            stmt.body,
-            body_entry_env,
-            class_definition_env=class_definition_env,
-        )
-        (
-            orelse_env,
-            else_ret,
-            else_calls,
-            else_inputs,
-            else_instance_changed,
-            else_class_changed,
-            else_globals,
-            else_nonlocals,
-            else_fallthrough,
-        ) = self._process_block(
-            scope,
-            scope_context,
-            stmt.orelse,
-            else_entry_env,
-            class_definition_env=class_definition_env,
-        )
-        merged_env = copy_env(env)
-        if body_fallthrough or body_env != body_entry_env:
-            merged_env = join_envs(merged_env, body_env)
-        if else_fallthrough:
-            merged_env = join_envs(merged_env, orelse_env)
-        env = merged_env
-        returns.update(body_ret)
-        returns.update(else_ret)
-        callees.update(body_calls)
-        callees.update(else_calls)
-        input_changed_scope_contexts.update(body_inputs)
-        input_changed_scope_contexts.update(else_inputs)
-        changed_instance_fields.update(body_instance_changed)
-        changed_instance_fields.update(else_instance_changed)
-        changed_class_fields.update(body_class_changed)
-        changed_class_fields.update(else_class_changed)
-        self._merge_value_maps(global_writes, body_globals)
-        self._merge_value_maps(global_writes, else_globals)
-        self._merge_value_maps(nonlocal_writes, body_nonlocals)
-        self._merge_value_maps(nonlocal_writes, else_nonlocals)
-        state.env = env
-        state.returns = returns
-        state.callees = callees
-        state.input_changed_scope_contexts = input_changed_scope_contexts
-        state.changed_instance_fields = changed_instance_fields
-        state.changed_class_fields = changed_class_fields
-        state.global_writes = global_writes
-        state.nonlocal_writes = nonlocal_writes
-
-    def _process_try_statement(
-        self,
-        context: _StatementContext,
-        state: _BlockState,
-        stmt: ast.stmt,
-    ) -> None:
-        scope = context.scope
-        scope_context = context.scope_context
-        class_definition_env = context.class_definition_env
-        env = state.env
-        returns = state.returns
-        callees = state.callees
-        input_changed_scope_contexts = state.input_changed_scope_contexts
-        changed_instance_fields = state.changed_instance_fields
-        changed_class_fields = state.changed_class_fields
-        global_writes = state.global_writes
-        nonlocal_writes = state.nonlocal_writes
-        falls_through = state.falls_through
-
-        (
-            body_env,
-            body_ret,
-            body_calls,
-            body_inputs,
-            body_instance_changed,
-            body_class_changed,
-            body_globals,
-            body_nonlocals,
-            body_fallthrough,
-        ) = self._process_block(
-            scope,
-            scope_context,
-            stmt.body,
-            copy_env(env),
-            class_definition_env=class_definition_env,
-        )
-        returns.update(body_ret)
-        callees.update(body_calls)
-        input_changed_scope_contexts.update(body_inputs)
-        changed_instance_fields.update(body_instance_changed)
-        changed_class_fields.update(body_class_changed)
-        self._merge_value_maps(global_writes, body_globals)
-        self._merge_value_maps(nonlocal_writes, body_nonlocals)
-
-        handler_envs: List[Dict[str, Set[AbstractValue]]] = []
-        handler_exit_envs: List[Dict[str, Set[AbstractValue]]] = []
-        handler_fallthrough = False
-        for handler in stmt.handlers:
-            handler_entry_env = copy_env(body_env)
-            if handler.type is not None:
-                self._eval_expr(
-                    scope,
-                    scope_context,
-                    handler.type,
-                    body_env,
-                    callees,
-                    input_changed_scope_contexts,
+            if type_values:
+                refined = self._refine_values_with_type_filter(current, type_values, positive)
+        elif isinstance(origin, _TypeGuardOrigin):
+            if positive and origin.type_values:
+                refined = self._refine_values_with_type_filter(
+                    current, set(origin.type_values), True
                 )
-            if handler.name:
-                handler_entry_env[handler.name] = self._exception_handler_values(
-                    scope,
-                    scope_context,
-                    handler,
-                    body_env,
-                    callees,
-                    input_changed_scope_contexts,
-                )
-            (
-                handler_env,
-                handler_ret,
-                handler_calls,
-                handler_inputs,
-                handler_instance_changed,
-                handler_class_changed,
-                handler_globals,
-                handler_nonlocals,
-                handler_fall,
-            ) = self._process_block(
-                scope,
-                scope_context,
-                handler.body,
-                handler_entry_env,
-                class_definition_env=class_definition_env,
-            )
-            handler_envs.append(handler_env)
-            if handler_fall:
-                handler_fallthrough = True
-                handler_exit_envs.append(handler_env)
-            returns.update(handler_ret)
-            callees.update(handler_calls)
-            input_changed_scope_contexts.update(handler_inputs)
-            changed_instance_fields.update(handler_instance_changed)
-            changed_class_fields.update(handler_class_changed)
-            self._merge_value_maps(global_writes, handler_globals)
-            self._merge_value_maps(nonlocal_writes, handler_nonlocals)
-
-        else_env = copy_env(body_env)
-        else_fallthrough = body_fallthrough and not stmt.orelse
-        if body_fallthrough and stmt.orelse:
-            (
-                else_env,
-                else_ret,
-                else_calls,
-                else_inputs,
-                else_instance_changed,
-                else_class_changed,
-                else_globals,
-                else_nonlocals,
-                else_fallthrough,
-            ) = self._process_block(
-                scope,
-                scope_context,
-                stmt.orelse,
-                copy_env(body_env),
-                class_definition_env=class_definition_env,
-            )
-            returns.update(else_ret)
-            callees.update(else_calls)
-            input_changed_scope_contexts.update(else_inputs)
-            changed_instance_fields.update(else_instance_changed)
-            changed_class_fields.update(else_class_changed)
-            self._merge_value_maps(global_writes, else_globals)
-            self._merge_value_maps(nonlocal_writes, else_nonlocals)
-
-        before_final_env: Dict[str, Set[AbstractValue]] = {}
-        if body_fallthrough and not stmt.orelse:
-            before_final_env = join_envs(before_final_env, body_env)
-        if body_fallthrough and stmt.orelse and else_fallthrough:
-            before_final_env = join_envs(before_final_env, else_env)
-        for handler_env in handler_exit_envs:
-            before_final_env = join_envs(before_final_env, handler_env)
-
-        if stmt.finalbody:
-            final_entry = copy_env(body_env)
-            if body_fallthrough and stmt.orelse:
-                final_entry = join_envs(final_entry, else_env)
-            for handler_env in handler_envs:
-                final_entry = join_envs(final_entry, handler_env)
-            (
-                final_env,
-                final_ret,
-                final_calls,
-                final_inputs,
-                final_instance_changed,
-                final_class_changed,
-                final_globals,
-                final_nonlocals,
-                final_fallthrough,
-            ) = self._process_block(
-                scope,
-                scope_context,
-                stmt.finalbody,
-                final_entry,
-                class_definition_env=class_definition_env,
-            )
-            env = final_env
-            returns.update(final_ret)
-            callees.update(final_calls)
-            input_changed_scope_contexts.update(final_inputs)
-            changed_instance_fields.update(final_instance_changed)
-            changed_class_fields.update(final_class_changed)
-            self._merge_value_maps(global_writes, final_globals)
-            self._merge_value_maps(nonlocal_writes, final_nonlocals)
-            falls_through = final_fallthrough and (
-                (body_fallthrough and (not stmt.orelse or else_fallthrough)) or handler_fallthrough
-            )
-        else:
-            env = before_final_env if before_final_env else copy_env(env)
-            falls_through = bool(before_final_env)
-        state.env = env
-        state.returns = returns
-        state.callees = callees
-        state.input_changed_scope_contexts = input_changed_scope_contexts
-        state.changed_instance_fields = changed_instance_fields
-        state.changed_class_fields = changed_class_fields
-        state.global_writes = global_writes
-        state.nonlocal_writes = nonlocal_writes
-        state.falls_through = falls_through
-
-    def _process_with_statement(
-        self,
-        context: _StatementContext,
-        state: _BlockState,
-        stmt: ast.stmt,
-    ) -> None:
-        scope = context.scope
-        scope_context = context.scope_context
-        class_definition_env = context.class_definition_env
-        env = state.env
-        returns = state.returns
-        callees = state.callees
-        input_changed_scope_contexts = state.input_changed_scope_contexts
-        changed_instance_fields = state.changed_instance_fields
-        changed_class_fields = state.changed_class_fields
-        global_writes = state.global_writes
-        nonlocal_writes = state.nonlocal_writes
-        falls_through = state.falls_through
-
-        enter_name = "__aenter__" if isinstance(stmt, ast.AsyncWith) else "__enter__"
-        exit_name = "__aexit__" if isinstance(stmt, ast.AsyncWith) else "__exit__"
-        exit_calls: List[Tuple[Set[AbstractValue], ast.expr]] = []
-        for item in stmt.items:
-            manager_values = self._eval_expr(
-                scope,
-                scope_context,
-                item.context_expr,
-                env,
-                callees,
-                input_changed_scope_contexts,
-            )
-            enter_targets = self._resolve_attribute(manager_values, enter_name)
-            entered_values: Set[AbstractValue] = set()
-            if not enter_targets:
-                for manager_value in manager_values:
-                    if manager_value.kind not in {
-                        COROUTINE_KIND,
-                        GENERATOR_KIND,
-                    }:
+        elif isinstance(origin, _CallableCheckOrigin):
+            refined = {
+                value
+                for value in current
+                if self._is_callable_value(value) == positive or value.kind == UNKNOWN_VALUE.kind
+            }
+        elif isinstance(origin, _HasAttrOrigin):
+            if origin.attr_names:
+                out_set: Set[AbstractValue] = set()
+                for value in current:
+                    if value.kind == UNKNOWN_VALUE.kind:
+                        out_set.add(value)
                         continue
-                    entered_values.update(
-                        self._materialize_suspended_values(
-                            {manager_value},
-                            expected_kind=manager_value.kind,
-                            caller_scope=scope,
-                            caller_context=scope_context,
-                            env=env,
-                            input_changed_scope_contexts=input_changed_scope_contexts,
+                    if positive:
+                        if any(
+                            self._resolve_attribute({value}, attr_name)
+                            for attr_name in origin.attr_names
+                        ):
+                            out_set.add(value)
+                    else:
+                        definitely_present = all(
+                            self._has_definite_static_attribute(value, attr_name)
+                            for attr_name in origin.attr_names
                         )
-                    )
-            enter_call = ast.copy_location(
-                ast.Call(func=item.context_expr, args=[], keywords=[]),
-                item.context_expr,
-            )
-            entered_values.update(
-                self._invoke_targets(
-                    caller_scope=scope,
-                    caller_context=scope_context,
-                    target_values=enter_targets,
-                    call_node=enter_call,
-                    env=env,
-                    callees=callees,
-                    input_changed_scope_contexts=input_changed_scope_contexts,
-                )
-            )
-            if item.optional_vars is not None:
-                self._assign_target(
-                    scope,
-                    item.optional_vars,
-                    entered_values or {UNKNOWN_VALUE},
-                    env,
-                    global_writes=global_writes,
-                    nonlocal_writes=nonlocal_writes,
-                    changed_instance_fields=changed_instance_fields,
-                    changed_class_fields=changed_class_fields,
-                    scope_context=scope_context,
-                    callees=callees,
-                    input_changed_scope_contexts=input_changed_scope_contexts,
-                )
-            exit_calls.append(
-                (
-                    self._resolve_attribute(manager_values, exit_name),
-                    item.context_expr,
-                )
-            )
+                        if not definitely_present:
+                            out_set.add(value)
+                refined = out_set
+        elif isinstance(origin, _IsNoneOrigin):
+            effective_pos = positive if origin.is_none else not positive
+            refined = self._refine_values_with_type_filter(current, {NONE_VALUE}, effective_pos)
 
-        (
-            env,
-            with_ret,
-            with_calls,
-            with_inputs,
-            with_instance_changed,
-            with_class_changed,
-            with_globals,
-            with_nonlocals,
-            with_fallthrough,
-        ) = self._process_block(
-            scope,
-            scope_context,
-            stmt.body,
-            env,
-            class_definition_env=class_definition_env,
-        )
-        for exit_targets, context_expr in reversed(exit_calls):
-            exit_call = ast.copy_location(
-                ast.Call(func=context_expr, args=[], keywords=[]),
-                context_expr,
-            )
-            self._invoke_targets(
-                caller_scope=scope,
-                caller_context=scope_context,
-                target_values=exit_targets,
-                call_node=exit_call,
-                env=env,
-                callees=callees,
-                input_changed_scope_contexts=input_changed_scope_contexts,
-            )
-        returns.update(with_ret)
-        callees.update(with_calls)
-        input_changed_scope_contexts.update(with_inputs)
-        changed_instance_fields.update(with_instance_changed)
-        changed_class_fields.update(with_class_changed)
-        self._merge_value_maps(global_writes, with_globals)
-        self._merge_value_maps(nonlocal_writes, with_nonlocals)
-        falls_through = with_fallthrough
-        state.env = env
-        state.returns = returns
-        state.callees = callees
-        state.input_changed_scope_contexts = input_changed_scope_contexts
-        state.changed_instance_fields = changed_instance_fields
-        state.changed_class_fields = changed_class_fields
-        state.global_writes = global_writes
-        state.nonlocal_writes = nonlocal_writes
-        state.falls_through = falls_through
+        if refined is None:
+            return
+        regs[subj_reg] = refined
+        if subj_reg.storage != StorageKind.TEMPORARY and subj_reg.name in slots:
+            slots[subj_reg.name] = set(refined)
 
-    def _process_match_statement(
+    def _apply_branch_edge_guards(
         self,
-        context: _StatementContext,
-        state: _BlockState,
-        stmt: ast.stmt,
+        ctx: _IREvalContext,
+        cond_op: Operand,
+        guards: Sequence[GuardFact],
+        slots: Dict[str, Set[AbstractValue]],
+        regs: Dict[Reg, Set[AbstractValue]],
+        *,
+        positive: bool,
     ) -> None:
-        scope = context.scope
-        scope_context = context.scope_context
-        class_definition_env = context.class_definition_env
-        env = state.env
-        returns = state.returns
-        callees = state.callees
-        input_changed_scope_contexts = state.input_changed_scope_contexts
-        changed_instance_fields = state.changed_instance_fields
-        changed_class_fields = state.changed_class_fields
-        global_writes = state.global_writes
-        nonlocal_writes = state.nonlocal_writes
-
-        subject_values = self._eval_expr(
-            scope,
-            scope_context,
-            stmt.subject,
-            env,
-            callees,
-            input_changed_scope_contexts,
+        if not self.options.refine_type_guards and not guards:
+            return
+        temp_ctx = _IREvalContext(
+            scope=ctx.scope,
+            scope_context=ctx.scope_context,
+            class_definition_env=ctx.class_definition_env,
+            env_slots=slots,
+            regs=regs,
         )
-        merged_env = copy_env(env)
-        remaining_subject_values = set(subject_values or {UNKNOWN_VALUE})
-        for case in stmt.cases:
-            if not remaining_subject_values:
-                break
-            case_env = self._refine_env_for_pattern(
-                scope,
-                scope_context,
-                remaining_subject_values,
-                case.pattern,
-                env,
-            )
-            matched_subject_values = set(
-                case_env.get("__match_subject__", remaining_subject_values)
-            )
-            if not matched_subject_values:
+        for guard in guards:
+            if not self.options.refine_type_guards and (
+                guard.include_types or guard.exclude_types or guard.require_callable
+            ):
                 continue
-            case_env["__match_subject__"] = set(matched_subject_values)
-            if isinstance(stmt.subject, ast.Name):
-                case_env[stmt.subject.id] = set(matched_subject_values)
-            for bound_name in self._pattern_bound_names(case.pattern):
-                if not case_env.get(bound_name):
-                    case_env.setdefault(bound_name, set()).add(UNKNOWN_VALUE)
-            guard_truth: bool | None = True if case.guard is None else None
-            if case.guard is not None:
-                guard_values = self._eval_expr(
-                    scope,
-                    scope_context,
-                    case.guard,
-                    case_env,
-                    callees,
-                    input_changed_scope_contexts,
-                )
-                self._eval_truth_test(
-                    scope,
-                    scope_context,
-                    case.guard,
-                    guard_values,
-                    case_env,
-                    callees,
-                    input_changed_scope_contexts,
-                )
-                guard_truth = self._static_truthiness(case.guard, case_env)
-                if guard_truth is False:
-                    continue
-                case_env = self._refine_env_for_test(
-                    scope, scope_context, case.guard, case_env, True
-                )
-            (
-                branch_env,
-                branch_ret,
-                branch_calls,
-                branch_inputs,
-                branch_instance_changed,
-                branch_class_changed,
-                branch_globals,
-                branch_nonlocals,
-                branch_fallthrough,
-            ) = self._process_block(
-                scope,
-                scope_context,
-                case.body,
-                case_env,
-                class_definition_env=class_definition_env,
-            )
-            if branch_fallthrough:
-                merged_env = join_envs(merged_env, branch_env)
-            returns.update(branch_ret)
-            callees.update(branch_calls)
-            input_changed_scope_contexts.update(branch_inputs)
-            changed_instance_fields.update(branch_instance_changed)
-            changed_class_fields.update(branch_class_changed)
-            self._merge_value_maps(global_writes, branch_globals)
-            self._merge_value_maps(nonlocal_writes, branch_nonlocals)
-            if case.guard is None or guard_truth is True:
-                if _is_irrefutable_pattern(case.pattern):
-                    remaining_subject_values.clear()
-                elif _pattern_exhausts_concrete_values(case.pattern):
-                    # Refutable patterns can only exhaust concrete non-unknown
-                    # values (e.g. a specific literal string, None, or class
-                    # without sub-patterns).  UNKNOWN_VALUE and BOOL_VALUE
-                    # represent multiple runtime values and must stay live for
-                    # subsequent ``case`` arms.
-                    exhausted = {
-                        val
-                        for val in matched_subject_values
-                        if val != UNKNOWN_VALUE
-                        and val != BOOL_VALUE
-                        and not (val.kind == STRING_KIND and val.name in {"<joined>", "#int"})
-                    }
-                    remaining_subject_values.difference_update(exhausted)
-                if not remaining_subject_values:
-                    break
-        env = merged_env
-        state.env = env
-        state.returns = returns
-        state.callees = callees
-        state.input_changed_scope_contexts = input_changed_scope_contexts
-        state.changed_instance_fields = changed_instance_fields
-        state.changed_class_fields = changed_class_fields
-        state.global_writes = global_writes
-        state.nonlocal_writes = nonlocal_writes
+            current = self._read_reg(temp_ctx, guard.var)
+            refined = self._apply_guard_fact_values(temp_ctx, current, guard)
+            regs[guard.var] = refined
+            if guard.var.storage != StorageKind.TEMPORARY and guard.var.name in slots:
+                slots[guard.var.name] = set(refined)
+        self._refine_state_for_cond_origin(ctx, cond_op, slots, regs, positive=positive)
 
-    def _process_import_statement(
+    def _is_match_exhausted_on_false(
         self,
-        context: _StatementContext,
-        state: _BlockState,
-        stmt: ast.stmt,
-    ) -> None:
-        scope = context.scope
-        env = state.env
-
-        self._bind_import(stmt, scope.module, env)
-        state.env = env
-
-    def _process_import_from_statement(
-        self,
-        context: _StatementContext,
-        state: _BlockState,
-        stmt: ast.stmt,
-    ) -> None:
-        scope = context.scope
-        env = state.env
-
-        self._bind_import_from(stmt, scope.module, env)
-        state.env = env
-
-    def _process_raise_statement(
-        self,
-        context: _StatementContext,
-        state: _BlockState,
-        stmt: ast.stmt,
-    ) -> None:
-        scope = context.scope
-        scope_context = context.scope_context
-        env = state.env
-        callees = state.callees
-        input_changed_scope_contexts = state.input_changed_scope_contexts
-        falls_through = state.falls_through
-
-        for expr in (stmt.exc, stmt.cause):
-            if expr is None:
+        ctx: _IREvalContext,
+        false_target_blk: Optional[BasicBlock],
+        false_guards: Sequence[GuardFact],
+        false_regs: Mapping[Reg, Set[AbstractValue]],
+    ) -> bool:
+        """Return whether a false ``match`` arm eliminated all concrete candidates."""
+        if false_target_blk is None or not false_target_blk.label.startswith("match"):
+            return False
+        for guard in false_guards:
+            if not (guard.exclude_types or guard.exclude_none):
                 continue
-            raised_values = self._eval_expr(
-                scope,
-                scope_context,
-                expr,
-                env,
-                callees,
-                input_changed_scope_contexts,
+            before = self._read_reg(ctx, guard.var)
+            if not before:
+                continue
+            has_open_abstract = any(
+                val == UNKNOWN_VALUE
+                or val == BOOL_VALUE
+                or (val.kind == STRING_KIND and val.name in {"<joined>", "#int"})
+                for val in before
             )
-            class_values = {value for value in raised_values if value.kind == "class"}
-            if class_values:
-                raise_call = ast.copy_location(
-                    ast.Call(func=expr, args=[], keywords=[]),
-                    expr,
-                )
-                self._invoke_targets(
-                    caller_scope=scope,
-                    caller_context=scope_context,
-                    target_values=class_values,
-                    call_node=raise_call,
-                    env=env,
-                    callees=callees,
-                    input_changed_scope_contexts=input_changed_scope_contexts,
-                )
-        falls_through = False
-        state.env = env
-        state.callees = callees
-        state.input_changed_scope_contexts = input_changed_scope_contexts
-        state.falls_through = falls_through
+            if has_open_abstract:
+                continue
+            after = false_regs.get(guard.var, set())
+            if not after:
+                return True
+        return False
 
-    def _process_assert_statement(
+    def _apply_ir_decorators(
         self,
-        context: _StatementContext,
-        state: _BlockState,
-        stmt: ast.stmt,
-    ) -> None:
-        scope = context.scope
-        scope_context = context.scope_context
-        env = state.env
-        callees = state.callees
-        input_changed_scope_contexts = state.input_changed_scope_contexts
+        ctx: _IREvalContext,
+        *,
+        qualname: str,
+        short_name: str,
+        initial_values: Set[AbstractValue],
+        decorator_ops: Sequence[Operand],
+        span: SourceSpan,
+    ) -> Set[AbstractValue]:
+        """Apply lowered decorator operands right-to-left using IR provenance."""
+        if not decorator_ops:
+            return set(initial_values)
 
-        test_values = self._eval_expr(
-            scope,
-            scope_context,
-            stmt.test,
-            env,
-            callees,
-            input_changed_scope_contexts,
+        current_values = set(initial_values)
+        ctx.env_slots[short_name] = set(current_values)
+        evaluated = [self._read_operand(ctx, op) for op in decorator_ops]
+        for dec_op, targets in reversed(list(zip(decorator_ops, evaluated))):
+            origin = ctx.reg_origin.get(dec_op) if isinstance(dec_op, Reg) else None
+            is_singledispatch = any(
+                target.kind == FUNC_KIND and target.name == "functools.singledispatch"
+                for target in targets
+            )
+            if is_singledispatch:
+                for value in current_values:
+                    if value.kind == FUNC_KIND:
+                        self.singledispatch_functions.add(value.name)
+
+            registered_sd = False
+            if isinstance(origin, _SingleDispatchRegOrigin):
+                for generic_name in origin.generic_names:
+                    for callback in current_values:
+                        if callback.kind != FUNC_KIND:
+                            continue
+                        resolved_types = set(
+                            origin.dispatch_types
+                        ) or self._singledispatch_registration_types(callback.name)
+                        self._register_singledispatch_implementation(
+                            generic_name, callback.name, resolved_types
+                        )
+                registered_sd = True
+            elif (
+                isinstance(origin, _AttrOrigin)
+                and origin.generic_names
+                and origin.attr == "register"
+            ):
+                for generic_name in origin.generic_names:
+                    for callback in current_values:
+                        if callback.kind != FUNC_KIND:
+                            continue
+                        resolved_types = self._singledispatch_registration_types(callback.name)
+                        self._register_singledispatch_implementation(
+                            generic_name, callback.name, resolved_types
+                        )
+                registered_sd = True
+
+            registered_owner = False
+            if isinstance(origin, _RegistryBindingOrigin):
+                self._assign_reflective_attribute(
+                    set(origin.owner_values),
+                    set(origin.keys),
+                    set(current_values),
+                )
+                registered_owner = True
+
+            if not targets:
+                current_values = set()
+                ctx.env_slots[short_name] = set()
+                continue
+
+            dec_call = self._call_spec_from_span(
+                span,
+                is_decorator_call=True,
+                arg_values=(set(current_values),),
+            )
+            decorated_values = self._invoke_targets(
+                caller_scope=ctx.scope,
+                caller_context=ctx.scope_context,
+                target_values=targets or {UNKNOWN_VALUE},
+                call_spec=dec_call,
+                env=ctx.env_slots,
+                callees=ctx.callees,
+                input_changed_scope_contexts=ctx.input_changed_scope_contexts,
+            )
+            if is_singledispatch or registered_sd:
+                current_values = set(initial_values)
+            elif registered_owner:
+                current_values = set(decorated_values or set()) | set(initial_values)
+                if not current_values:
+                    current_values = {UNKNOWN_VALUE}
+            else:
+                current_values = set(decorated_values)
+            ctx.env_slots[short_name] = set(current_values)
+        return set(current_values)
+
+    def _eval_make_func(self, ctx: _IREvalContext, instr: MakeFunc) -> None:
+        qualname = instr.scope_qualname
+        if qualname not in self.functions:
+            self._write_reg(ctx, instr.target, {UNKNOWN_VALUE})
+            return
+
+        fn_info = self.functions[qualname]
+        short_name = (
+            fn_info.lexical.name if fn_info.lexical is not None else qualname.rsplit(".", 1)[-1]
         )
-        self._eval_truth_test(
-            scope,
-            scope_context,
-            stmt.test,
-            test_values,
-            env,
-            callees,
-            input_changed_scope_contexts,
-        )
-        if stmt.msg is not None:
-            self._eval_expr(
-                scope,
-                scope_context,
-                stmt.msg,
-                env,
-                callees,
-                input_changed_scope_contexts,
-            )
-        env = self._refine_env_for_test(scope, scope_context, stmt.test, env, True)
-        state.env = env
-        state.callees = callees
-        state.input_changed_scope_contexts = input_changed_scope_contexts
+        base_values = {make_func(qualname)}
 
-    def _process_delete_statement(
-        self,
-        context: _StatementContext,
-        state: _BlockState,
-        stmt: ast.stmt,
-    ) -> None:
-        scope = context.scope
-        scope_context = context.scope_context
-        env = state.env
-        callees = state.callees
-        input_changed_scope_contexts = state.input_changed_scope_contexts
-
-        def _delete_target(target: ast.AST) -> None:
-            if isinstance(target, ast.Name):
-                # A may-analysis does not kill a binding.  Another path
-                # or an earlier/later loop iteration can still expose
-                # any value previously assigned to this name.
-                return
-            if isinstance(target, (ast.Tuple, ast.List)):
-                for elt in target.elts:
-                    _delete_target(elt)
-                return
-            if isinstance(target, ast.Attribute):
-                base_values = self._eval_expr(
-                    scope,
-                    scope_context,
-                    target.value,
-                    env,
-                    callees,
-                    input_changed_scope_contexts,
-                )
-                self._mark_attribute_maybe_missing(base_values, {target.attr})
-                return
-            if isinstance(target, ast.Subscript):
-                base_values = self._eval_expr(
-                    scope,
-                    scope_context,
-                    target.value,
-                    env,
-                    callees,
-                    input_changed_scope_contexts,
-                )
-                key_names = self._subscript_keys(target)
-                if not key_names:
-                    key_values = self._eval_expr(
-                        scope,
-                        scope_context,
-                        target.slice,
-                        env,
-                        callees,
-                        input_changed_scope_contexts,
-                    )
-                    key_names = self._string_constants(key_values)
-                self._mark_container_key_maybe_missing(base_values, key_names)
-
-        for target in stmt.targets:
-            _delete_target(target)
-        state.env = env
-        state.callees = callees
-        state.input_changed_scope_contexts = input_changed_scope_contexts
-
-    def _process_loop_control_statement(
-        self,
-        context: _StatementContext,
-        state: _BlockState,
-        stmt: ast.stmt,
-    ) -> None:
-        falls_through = state.falls_through
-
-        falls_through = False
-        state.falls_through = falls_through
-
-    def _process_function_definition(
-        self,
-        context: _StatementContext,
-        state: _BlockState,
-        stmt: ast.stmt,
-    ) -> None:
-        scope = context.scope
-        scope_context = context.scope_context
-        class_definition_env = context.class_definition_env
-        env = state.env
-        callees = state.callees
-        input_changed_scope_contexts = state.input_changed_scope_contexts
-
-        prefix = scope.name if scope.name not in self.modules else scope.module
-        qualname = f"{prefix}.{stmt.name}"
-        if qualname in self.functions:
-            self._evaluate_function_header(
-                scope,
-                scope_context,
-                stmt,
-                env,
-                callees,
-                input_changed_scope_contexts,
-            )
-            base_values = {make_func(qualname)}
-            env[stmt.name] = set(base_values)
-            if scope.name not in self.modules:
-                capture_env = (
-                    class_definition_env
-                    if scope.class_owner is not None and class_definition_env is not None
-                    else env
-                )
+        if fn_info.is_lambda:
+            if self.options.context_sensitive and self.options.context_depth > 0:
                 callee_context = self._normalize_context_for_scope(
                     qualname,
                     (
                         (
-                            *scope_context,
-                            f"def@{scope.name}:{getattr(stmt, 'lineno', -1)}",
+                            *ctx.scope_context,
+                            f"lambda@{ctx.scope.name}:{instr.span.lineno}:{instr.span.col_offset}",
                         )[-self.options.context_depth :]
-                        if self.options.context_sensitive and self.options.context_depth > 0
-                        else GLOBAL_CONTEXT
                     ),
                 )
+            else:
+                callee_context = GLOBAL_CONTEXT
+            closure_context = ctx.scope_context if ctx.scope_context[0] == "<decorator>" else None
+            if closure_context is not None:
+                callee_context = closure_context
+            capture_env = (
+                ctx.class_definition_env
+                if ctx.scope.class_owner is not None and ctx.class_definition_env is not None
+                else ctx.env_slots
+            )
+            if fn_info.closure_vars:
                 captured = {
-                    name: set(capture_env.get(name, set()))
-                    for name in self.functions[qualname].closure_vars
+                    name: set(capture_env.get(name, set())) for name in fn_info.closure_vars
                 }
-                if scope_context[0] == "<decorator>":
-                    callee_context = scope_context
-                    base_values = {make_func(qualname, callee_context)}
-                    env[stmt.name] = set(base_values)
-                if self.functions[qualname].closure_vars and self._bind_closure_values(
+                if self._bind_closure_values(
                     qualname,
                     callee_context,
                     captured,
-                    closure_origin=(scope.name, scope_context),
+                    closure_origin=(ctx.scope.name, ctx.scope_context),
                 ):
-                    input_changed_scope_contexts.add((qualname, callee_context))
-            env[stmt.name] = self._apply_decorators(
-                scope=scope,
-                scope_context=scope_context,
-                name=stmt.name,
-                initial_values=base_values,
-                decorators=stmt.decorator_list,
-                env=env,
-                callees=callees,
-                input_changed_scope_contexts=input_changed_scope_contexts,
+                    ctx.input_changed_scope_contexts.add((qualname, callee_context))
+            base_values = {make_func(qualname, closure_context)}
+        elif ctx.scope.name not in self.modules:
+            capture_env = (
+                ctx.class_definition_env
+                if ctx.scope.class_owner is not None and ctx.class_definition_env is not None
+                else ctx.env_slots
             )
-        state.env = env
-        state.callees = callees
-        state.input_changed_scope_contexts = input_changed_scope_contexts
-
-    def _process_class_definition(
-        self,
-        context: _StatementContext,
-        state: _BlockState,
-        stmt: ast.stmt,
-    ) -> None:
-        scope = context.scope
-        scope_context = context.scope_context
-        class_definition_env = context.class_definition_env
-        env = state.env
-        callees = state.callees
-        input_changed_scope_contexts = state.input_changed_scope_contexts
-
-        prefix = scope.name if scope.name not in self.modules else scope.module
-        qualname = f"{prefix}.{stmt.name}"
-        if qualname in self.classes:
-            # Re-analysis feeds previous class bindings back into this scope.
-            # The class being defined is not bound until its bases are evaluated.
-            base_env = dict(env)
-            previous_values = set(env.get(stmt.name, ())) - {make_class(qualname)}
-            if not previous_values:
-                previous_values = set(self.module_bindings.get(scope.module, {}).get(stmt.name, ()))
-                previous_values.discard(make_class(qualname))
-            base_env[stmt.name] = previous_values
-            resolved_bases = [
-                self._eval_expr(
-                    scope,
-                    scope_context,
-                    base_expr,
-                    base_env,
-                    callees,
-                    input_changed_scope_contexts,
-                )
-                for base_expr in stmt.bases
-            ]
-            for keyword in stmt.keywords:
-                self._eval_expr(
-                    scope,
-                    scope_context,
-                    keyword.value,
-                    base_env,
-                    callees,
-                    input_changed_scope_contexts,
-                )
-            self._update_runtime_class_bases(qualname, resolved_bases)
-            if scope.name not in self.modules:
-                class_info = self.classes[qualname]
-                capture_env = (
-                    class_definition_env
-                    if scope.class_owner is not None and class_definition_env is not None
-                    else env
-                )
-                callee_context = self._normalize_context_for_scope(
-                    qualname,
+            callee_context = self._normalize_context_for_scope(
+                qualname,
+                (
                     (
-                        (
-                            *scope_context,
-                            f"class@{scope.name}:{getattr(stmt, 'lineno', -1)}",
-                        )[-self.options.context_depth :]
-                        if self.options.context_sensitive and self.options.context_depth > 0
-                        else GLOBAL_CONTEXT
-                    ),
+                        *ctx.scope_context,
+                        f"def@{ctx.scope.name}:{instr.span.lineno}",
+                    )[-self.options.context_depth :]
+                    if self.options.context_sensitive and self.options.context_depth > 0
+                    else GLOBAL_CONTEXT
+                ),
+            )
+            if ctx.scope_context[0] == "<decorator>":
+                callee_context = ctx.scope_context
+                base_values = {make_func(qualname, callee_context)}
+            if fn_info.closure_vars:
+                captured = {
+                    name: set(capture_env.get(name, set())) for name in fn_info.closure_vars
+                }
+                if self._bind_closure_values(
+                    qualname,
+                    callee_context,
+                    captured,
+                    closure_origin=(ctx.scope.name, ctx.scope_context),
+                ):
+                    ctx.input_changed_scope_contexts.add((qualname, callee_context))
+
+        final_values = self._apply_ir_decorators(
+            ctx,
+            qualname=qualname,
+            short_name=short_name,
+            initial_values=base_values,
+            decorator_ops=instr.decorators,
+            span=instr.span,
+        )
+        self._write_reg(ctx, instr.target, final_values)
+
+    def _eval_make_class(self, ctx: _IREvalContext, instr: MakeClass) -> None:
+        qualname = instr.scope_qualname
+        if qualname not in self.classes:
+            self._write_reg(ctx, instr.target, {UNKNOWN_VALUE})
+            return
+
+        class_info = self.classes[qualname]
+        short_name = (
+            class_info.lexical.name
+            if class_info.lexical is not None
+            else qualname.rsplit(".", 1)[-1]
+        )
+        self_cls = make_class(qualname)
+
+        resolved_bases: List[Set[AbstractValue]] = []
+        for base_op, is_starred in instr.bases:
+            b_vals = self._read_operand(ctx, base_op)
+            if is_starred:
+                b_vals = self._iterable_members(
+                    b_vals,
+                    scope=ctx.scope,
+                    scope_context=ctx.scope_context,
+                    env=ctx.env_slots,
+                    callees=ctx.callees,
+                    input_changed_scope_contexts=ctx.input_changed_scope_contexts,
+                    span=instr.span,
                 )
+            resolved_bases.append({v for v in b_vals if v != self_cls})
+
+        for kw_name, kw_op in instr.keywords:
+            kw_vals = self._read_operand(ctx, kw_op)
+            if kw_name == "metaclass" and class_info.metaclass is None:
+                cls_names = [v.name for v in kw_vals if v.kind == CLASS_KIND]
+                if len(cls_names) == 1:
+                    class_info.metaclass = cls_names[0]
+
+        self._update_runtime_class_bases(qualname, resolved_bases)
+
+        if ctx.scope.name not in self.modules:
+            capture_env = (
+                ctx.class_definition_env
+                if ctx.scope.class_owner is not None and ctx.class_definition_env is not None
+                else ctx.env_slots
+            )
+            callee_context = self._normalize_context_for_scope(
+                qualname,
+                (
+                    (
+                        *ctx.scope_context,
+                        f"class@{ctx.scope.name}:{instr.span.lineno}",
+                    )[-self.options.context_depth :]
+                    if self.options.context_sensitive and self.options.context_depth > 0
+                    else GLOBAL_CONTEXT
+                ),
+            )
+            if class_info.closure_vars:
                 captured = {
                     name: set(capture_env.get(name, set())) for name in class_info.closure_vars
                 }
-                if class_info.closure_vars and self._bind_closure_values(
+                if self._bind_closure_values(
                     qualname,
                     callee_context,
                     captured,
-                    closure_origin=(scope.name, scope_context),
+                    closure_origin=(ctx.scope.name, ctx.scope_context),
                 ):
-                    input_changed_scope_contexts.add((qualname, callee_context))
-                if (qualname, callee_context) not in self._analyzed_scope_contexts:
-                    input_changed_scope_contexts.add((qualname, callee_context))
-            class_info = self.classes[qualname]
-            class_call = ast.copy_location(
-                ast.Call(
-                    func=ast.Name(id=stmt.name, ctx=ast.Load()),
-                    args=[],
-                    keywords=[],
-                ),
-                stmt,
+                    ctx.input_changed_scope_contexts.add((qualname, callee_context))
+            if (qualname, callee_context) not in self._analyzed_scope_contexts:
+                ctx.input_changed_scope_contexts.add((qualname, callee_context))
+
+        class_call = self._call_spec_from_span(instr.span, callee_name=short_name)
+        for base_name in self._class_lookup_order(qualname)[1:]:
+            hook_name = f"{base_name}.__init_subclass__"
+            if hook_name not in self.scopes and (base_name in self.classes or "." not in base_name):
+                continue
+            self._invoke_with_implicit_receiver(
+                hook_name,
+                {self_cls},
+                ctx.scope,
+                ctx.scope_context,
+                class_call,
+                ctx.env_slots,
+                ctx.callees,
+                ctx.input_changed_scope_contexts,
+                [],
+                {},
             )
-            for base_name in self._class_lookup_order(qualname)[1:]:
-                hook_name = f"{base_name}.__init_subclass__"
-                if hook_name not in self.scopes and (
-                    base_name in self.classes or "." not in base_name
-                ):
+            break
+
+        final_values = self._apply_ir_decorators(
+            ctx,
+            qualname=qualname,
+            short_name=short_name,
+            initial_values={self_cls},
+            decorator_ops=instr.decorators,
+            span=instr.span,
+        )
+        self._write_reg(ctx, instr.target, final_values)
+
+    def _ir_callsite_ordinals(self, graph: IRScopeGraph) -> Dict[int, int]:
+        ordinals: Dict[int, int] = {}
+        idx = 0
+        for blk in graph.blocks:
+            for instr in blk.instrs:
+                if isinstance(instr, Call) and not instr.is_synthetic and not instr.is_optional:
+                    ordinals[id(instr)] = idx
+                    idx += 1
+        return ordinals
+
+    def _evaluate_ir_graph(
+        self,
+        scope: ScopeInfo,
+        scope_context: ContextKey,
+        graph: IRScopeGraph,
+        entry_env: Dict[str, Set[AbstractValue]],
+        *,
+        class_definition_env: Optional[Dict[str, Set[AbstractValue]]] = None,
+        collect_all_targets: bool = True,
+    ) -> _IRGraphResult:
+        """Execute a canonical ``IRScopeGraph`` to a monotone intra-CFG fixpoint."""
+        if not graph.blocks:
+            return _IRGraphResult(env=copy_env(entry_env), falls_through=True)
+
+        blocks_by_id: Dict[BlockId, BasicBlock] = {blk.block_id: blk for blk in graph.blocks}
+        exc_edges_by_protected: Dict[BlockId, List[ExceptionEdge]] = defaultdict(list)
+        for edge in graph.exception_edges:
+            for pblk in edge.protected_blocks:
+                exc_edges_by_protected[pblk].append(edge)
+
+        decorator_operands: FrozenSet[Operand] = frozenset(
+            op
+            for blk in graph.blocks
+            for instr in blk.instrs
+            if isinstance(instr, (MakeFunc, MakeClass))
+            for op in instr.decorators
+        )
+        call_ordinals: Mapping[int, int]
+        if collect_all_targets and scope.graph is graph:
+            by_scope = getattr(self, "_callsite_ordinals_by_scope", None)
+            if by_scope is None:
+                by_scope = {}
+                self._callsite_ordinals_by_scope = by_scope
+            cached_ords = by_scope.get(scope.name)
+            if cached_ords is None:
+                cached_ords = self._ir_callsite_ordinals(graph)
+                by_scope[scope.name] = cached_ords
+            call_ordinals = cached_ords
+        else:
+            call_ordinals = self._ir_callsite_ordinals(graph)
+
+        rpo_ranks = _compute_rpo_ranks(graph, exc_edges_by_protected)
+        entry_id = graph.blocks[0].block_id
+
+        in_slots: Dict[BlockId, Dict[str, Set[AbstractValue]]] = {entry_id: copy_env(entry_env)}
+        in_regs: Dict[BlockId, Dict[Reg, Set[AbstractValue]]] = {entry_id: {}}
+        edge_states: Dict[
+            Tuple[BlockId, BlockId],
+            Tuple[Dict[str, Set[AbstractValue]], Dict[Reg, Set[AbstractValue]]],
+        ] = {}
+        reached_preds: Dict[BlockId, Set[BlockId]] = defaultdict(set)
+        visited_counts: Dict[BlockId, int] = defaultdict(int)
+        exit_slots: Dict[str, Set[AbstractValue]] = {}
+        terminal_slots: Dict[str, Set[AbstractValue]] = {}
+
+        shared_ctx = _IREvalContext(
+            scope=scope,
+            scope_context=scope_context,
+            class_definition_env=class_definition_env,
+            env_slots=copy_env(entry_env),
+            regs={},
+        )
+
+        worklist: List[Tuple[int, BlockId]] = [(rpo_ranks.get(entry_id, 0), entry_id)]
+        queued: Set[BlockId] = {entry_id}
+
+        def push_edge(
+            pred_id: BlockId,
+            succ_id: BlockId,
+            out_slots: Mapping[str, Set[AbstractValue]],
+            out_regs: Mapping[Reg, Set[AbstractValue]],
+        ) -> None:
+            if succ_id not in blocks_by_id:
+                return
+            edge_states[(pred_id, succ_id)] = (
+                {k: set(v) for k, v in out_slots.items() if v},
+                {r: set(v) for r, v in out_regs.items() if v},
+            )
+            pred_added = pred_id not in reached_preds[succ_id]
+            reached_preds[succ_id].add(pred_id)
+            if succ_id not in in_slots:
+                in_slots[succ_id] = {k: set(v) for k, v in out_slots.items() if v}
+                in_regs[succ_id] = {r: set(v) for r, v in out_regs.items() if v}
+                changed = True
+            else:
+                changed = _merge_slot_maps(in_slots[succ_id], out_slots)
+                newly_added_regs = [r for r in out_regs if r not in in_regs[succ_id]]
+                changed = _merge_reg_maps(in_regs[succ_id], out_regs) or changed
+                for new_reg in newly_added_regs:
+                    if new_reg.storage != StorageKind.TEMPORARY and (
+                        new_reg.storage != StorageKind.LOCAL_SSA or new_reg.version == 0
+                    ):
+                        for prev_pred in reached_preds[succ_id]:
+                            if prev_pred == pred_id:
+                                continue
+                            prev_state = edge_states.get((prev_pred, succ_id))
+                            if prev_state is not None and new_reg not in prev_state[1]:
+                                prev_vals = prev_state[0].get(new_reg.name)
+                                if prev_vals:
+                                    in_regs[succ_id][new_reg].update(prev_vals)
+                # Keep un-narrowed slots visible if another edge did not narrow a shared reg.
+                for shared_reg in list(in_regs[succ_id].keys()):
+                    if (
+                        shared_reg not in out_regs
+                        and shared_reg.storage != StorageKind.TEMPORARY
+                        and (shared_reg.storage != StorageKind.LOCAL_SSA or shared_reg.version == 0)
+                        and shared_reg.name in out_slots
+                    ):
+                        before_len = len(in_regs[succ_id][shared_reg])
+                        in_regs[succ_id][shared_reg].update(out_slots[shared_reg.name])
+                        if len(in_regs[succ_id][shared_reg]) != before_len:
+                            changed = True
+            if (changed or pred_added or visited_counts[succ_id] == 0) and succ_id not in queued:
+                if visited_counts[succ_id] < _MAX_BLOCK_VISITS:
+                    queued.add(succ_id)
+                    heapq.heappush(worklist, (rpo_ranks.get(succ_id, 0), succ_id))
+
+        while worklist:
+            _, blk_id = heapq.heappop(worklist)
+            queued.discard(blk_id)
+            visited_counts[blk_id] += 1
+            blk = blocks_by_id[blk_id]
+
+            shared_ctx.env_slots = copy_env(in_slots.get(blk_id, {}))
+            shared_ctx.regs = {reg: set(vals) for reg, vals in in_regs.get(blk_id, {}).items()}
+
+            preds = reached_preds.get(blk_id, ())
+            for instr in blk.instrs:
+                if isinstance(instr, Phi):
+                    phi_vals: Set[AbstractValue] = set()
+                    for pred_id, in_op in instr.incoming:
+                        if preds and pred_id not in preds:
+                            continue
+                        edge_state = edge_states.get((pred_id, blk_id))
+                        if edge_state is not None:
+                            p_slots, p_regs = edge_state
+                            temp_ctx = _IREvalContext(
+                                scope=scope,
+                                scope_context=scope_context,
+                                class_definition_env=class_definition_env,
+                                env_slots=p_slots,
+                                regs=p_regs,
+                            )
+                            phi_vals.update(self._read_operand(temp_ctx, in_op))
+                        else:
+                            phi_vals.update(self._read_operand(shared_ctx, in_op))
+                        is_c, cval = self._operand_const(shared_ctx, in_op)
+                        self._merge_reg_const(shared_ctx.reg_const, instr.target, is_c, cval)
+                        self._merge_reg_truth(
+                            shared_ctx.reg_truth,
+                            instr.target,
+                            self._operand_truth(shared_ctx, in_op),
+                        )
+                    self._write_reg(shared_ctx, instr.target, phi_vals)
+                elif isinstance(instr, MakeFunc):
+                    self._eval_make_func(shared_ctx, instr)
+                elif isinstance(instr, MakeClass):
+                    self._eval_make_class(shared_ctx, instr)
+                else:
+                    self._eval_ir_instr(
+                        shared_ctx,
+                        instr,
+                        decorator_operands=decorator_operands,
+                        call_ordinals=call_ordinals,
+                    )
+
+            for exc_edge in exc_edges_by_protected.get(blk_id, ()):
+                exc_slots = copy_env(shared_ctx.env_slots)
+                exc_regs = {r: set(v) for r, v in shared_ctx.regs.items()}
+                exc_vals: Set[AbstractValue] = set()
+                for exc_op in exc_edge.exc_types:
+                    for type_val in self._read_operand(shared_ctx, exc_op):
+                        if type_val.kind == CLASS_KIND:
+                            exc_vals.add(make_instance(type_val.name))
+                term = blk.terminator
+                if isinstance(term, Raise) and term.exc is not None:
+                    exc_vals.update(self._read_operand(shared_ctx, term.exc))
+                if not exc_vals:
+                    exc_vals.add(UNKNOWN_VALUE)
+                caught_reg = Reg(CAUGHT_EXC_VAR, version=None, storage=StorageKind.TEMPORARY)
+                exc_regs[caught_reg] = exc_vals
+                push_edge(blk_id, exc_edge.handler_block, exc_slots, exc_regs)
+
+            term = blk.terminator
+            if term is None or isinstance(term, Exit):
+                shared_ctx.falls_through = True
+                _merge_slot_maps(exit_slots, shared_ctx.env_slots)
+                continue
+
+            if isinstance(term, Jump):
+                push_edge(blk_id, term.target, shared_ctx.env_slots, shared_ctx.regs)
+                continue
+
+            if isinstance(term, Branch):
+                if term.is_nondet:
+                    push_edge(blk_id, term.true_target, shared_ctx.env_slots, shared_ctx.regs)
+                    push_edge(blk_id, term.false_target, shared_ctx.env_slots, shared_ctx.regs)
                     continue
-                self._invoke_with_implicit_receiver(
-                    hook_name,
-                    {make_class(qualname)},
-                    scope,
-                    scope_context,
-                    class_call,
-                    env,
-                    callees,
-                    input_changed_scope_contexts,
-                    [],
-                    {},
+
+                cond_vals = self._read_operand(shared_ctx, term.cond)
+                cond_origin = (
+                    shared_ctx.reg_origin.get(term.cond) if isinstance(term.cond, Reg) else None
                 )
-                break
-            env[stmt.name] = self._apply_decorators(
-                scope=scope,
-                scope_context=scope_context,
-                name=stmt.name,
-                initial_values={make_class(qualname)},
-                decorators=stmt.decorator_list,
-                env=env,
-                callees=callees,
-                input_changed_scope_contexts=input_changed_scope_contexts,
-            )
-        state.env = env
-        state.callees = callees
-        state.input_changed_scope_contexts = input_changed_scope_contexts
+                if not isinstance(
+                    cond_origin,
+                    (_TypeCheckOrigin, _CallableCheckOrigin, _HasAttrOrigin, _IsNoneOrigin),
+                ):
+                    self._eval_truth_test_values(shared_ctx, cond_vals, term.span)
+
+                truth = self._operand_truth(shared_ctx, term.cond)
+
+                if truth is not False:
+                    true_slots = copy_env(shared_ctx.env_slots)
+                    true_regs = {r: set(v) for r, v in shared_ctx.regs.items()}
+                    self._apply_branch_edge_guards(
+                        shared_ctx,
+                        term.cond,
+                        term.true_guards,
+                        true_slots,
+                        true_regs,
+                        positive=True,
+                    )
+                    push_edge(blk_id, term.true_target, true_slots, true_regs)
+
+                if truth is not True:
+                    false_slots = copy_env(shared_ctx.env_slots)
+                    false_regs = {r: set(v) for r, v in shared_ctx.regs.items()}
+                    self._apply_branch_edge_guards(
+                        shared_ctx,
+                        term.cond,
+                        term.false_guards,
+                        false_slots,
+                        false_regs,
+                        positive=False,
+                    )
+                    false_blk = blocks_by_id.get(term.false_target)
+                    if not self._is_match_exhausted_on_false(
+                        shared_ctx, false_blk, term.false_guards, false_regs
+                    ):
+                        push_edge(blk_id, term.false_target, false_slots, false_regs)
+                continue
+
+            if isinstance(term, Return):
+                if term.value is not None:
+                    shared_ctx.returns.update(self._read_operand(shared_ctx, term.value))
+                _merge_slot_maps(terminal_slots, shared_ctx.env_slots)
+                continue
+
+            if isinstance(term, Raise):
+                if term.exc is not None:
+                    self._read_operand(shared_ctx, term.exc)
+                if term.cause is not None:
+                    self._read_operand(shared_ctx, term.cause)
+                _merge_slot_maps(terminal_slots, shared_ctx.env_slots)
+                continue
+
+        if exit_slots:
+            final_env = exit_slots
+        elif terminal_slots:
+            final_env = terminal_slots
+        else:
+            final_env = shared_ctx.env_slots
+        _merge_slot_maps(final_env, shared_ctx.local_slot_writes)
+
+        return _IRGraphResult(
+            env=final_env,
+            returns=shared_ctx.returns,
+            callees=shared_ctx.callees,
+            input_changed_scope_contexts=shared_ctx.input_changed_scope_contexts,
+            changed_instance_fields=shared_ctx.changed_instance_fields,
+            changed_class_fields=shared_ctx.changed_class_fields,
+            global_writes=shared_ctx.global_writes,
+            nonlocal_writes=shared_ctx.nonlocal_writes,
+            falls_through=shared_ctx.falls_through,
+        )
+
+    def _evaluate_ir_scope(
+        self,
+        scope: ScopeInfo,
+        scope_context: ContextKey,
+        entry_env: Dict[str, Set[AbstractValue]],
+        *,
+        class_definition_env: Optional[Dict[str, Set[AbstractValue]]] = None,
+    ) -> _IRGraphResult:
+        """Materialize ``scope.graph`` lazily if needed and interpret its IR CFG."""
+        graph = self._materialize_ir_scope(scope)
+        return self._evaluate_ir_graph(
+            scope,
+            scope_context,
+            graph,
+            entry_env,
+            class_definition_env=class_definition_env,
+            collect_all_targets=True,
+        )
