@@ -90,9 +90,9 @@ Architecture
 PyFlow is built around a modular architecture with clear separation of concerns:
 
 **IR Layer** (`src/pyflow/ir/`)
-  - CFG, CDG, DDG, PDG, and CPG representations
-  - Lowered data flow IR and shared store graph model
-  - Graph construction, transformation, traversal, and serialization support
+  - Canonical SSA IR (``ir.canonical``) and classic CFG, CDG, DDG, PDG, CPG, and GIR representations
+  - Shared ``StoreGraph`` model and ``IRCatalog`` provenance/fact store
+  - Graph construction, transformation, traversal, and serialization support (see :doc:`ir/index`)
 
 **Analysis Layer** (`src/pyflow/analysis/`)
   - Analysis engines operating on shared IR structures

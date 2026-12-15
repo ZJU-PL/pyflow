@@ -16,21 +16,37 @@ The Frontend module (`src/pyflow/frontend/`) bridges Python source code and PyFl
 - **Object Management**: Managing Python objects and representations
 - **Intrinsic Models**: Providing IR models for built-in interpreter operations
 
-The implementation is grouped into two intentional lowering stacks plus shared
-module/dependency resolution:
+The implementation is grouped into shared source/resolution utilities plus two
+intentional lowering stacks:
 
-- ``pyflow.frontend.canonical`` lowers CPython ASTs lazily into
-  :class:`~pyflow.ir.canonical.IRScopeGraph` SSA graphs for k-CFA pointer
-  analysis, constraint call graphs, capability checks, and AST-dataflow taint.
-- ``pyflow.frontend.extractor`` and ``pyflow.frontend.conversion`` lower
-  Python sources into compiler AST ``Code`` objects and ``IRCatalog`` entries
-  (with parsed-once ``SourceModuleMetadata``) for ``cfg``/``ddg``/``pdg``/``cpg``,
-  ``ifds``, and optimization passes.
-- ``pyflow.frontend.resolution`` and ``pyflow.language.modules`` coordinate
-  project discovery, import/dependency resolution, class hierarchies, and
-  type stubs.
-- ``pyflow.frontend.runtime`` manages object representations and intrinsic models.
+- **Shared source & resolution base**:
+  ``pyflow.frontend.source`` / ``pyflow.language.modules.workspace`` provide
+  PEP 263 source loading (``read_python_source``) and digest-keyed read-only
+  AST/expression caching (``parse_source_cached``, ``parse_expr_cached``);
+  ``pyflow.frontend.file_selection``, ``pyflow.frontend.entry_discovery``,
+  ``pyflow.frontend.resolution``, and ``pyflow.language.modules`` coordinate
+  file/entry discovery, project-root inference, import graphs, and ``.pyi`` stubs.
+- **Canonical SSA stack** (``pyflow.frontend.canonical``): lowers CPython ASTs
+  lazily into immutable, AST-free :class:`~pyflow.ir.canonical.IRScopeGraph`
+  graphs for k-CFA pointer analysis, constraint call graphs, capability checks,
+  taint-policy classification, and ``pyflow.checker.legacy_dataflow``.
+- **Classic compiler stack** (``pyflow.frontend.extractor``,
+  ``pyflow.frontend.conversion``, and ``pyflow.frontend.runtime``): lowers
+  Python sources into mutable compiler AST ``Code`` objects and ``IRCatalog``
+  entries (with parsed-once ``SourceModuleMetadata``) for
+  ``cfg``/``ddg``/``pdg``/``cpg``, ``ifds``, ``ipa``/``cpa``/``shape``,
+  ``alias.flow_sensitive``, and optimization passes.
 - ``pyflow.frontend.interface_builder`` discovers analysis entry points from paths.
+
+Dual-Stack Limitations
+----------------------
+
+Both frontends share AST parsing and module/stub resolution, but emit distinct
+IRs with no direct IR-to-IR converter. Hybrid workflows (for example,
+running ``ifds`` or API queries with constraint call graphs) therefore lower
+modules into both stacks and correlate call sites through ``IRCatalog``
+source-span publication (``pyflow.analysis.callgraph.publication``). See
+:doc:`../ir/index` and :doc:`../ir/canonical` for details.
 
 New code should import supported classes from ``pyflow.frontend``. The package
 does not retain forwarding modules for its previous flat layout; imports
@@ -41,7 +57,7 @@ Canonical SSA Frontend
 
 ``pyflow.frontend.canonical`` lowers Python source modules lazily into AST-free
 :class:`~pyflow.ir.canonical.IRScopeGraph` graphs for k-CFA pointer analysis,
-constraint call graphs, capability checks, and AST-dataflow taint analysis.
+constraint call graphs, capability checks, and ``pyflow.checker.legacy_dataflow``.
 
 **Usage:**
 

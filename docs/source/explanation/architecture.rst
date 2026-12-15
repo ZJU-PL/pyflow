@@ -131,8 +131,9 @@ Key components:
 Canonical SSA IR
 ----------------
 
-Represents Python scopes as AST-free three-address basic-block SSA graphs for
-pointer, callgraph, capability, and AST-dataflow analyses:
+Represents Python scopes as AST-free, immutable three-address basic-block SSA
+graphs for ``alias.kcfa``, ``callgraph.constraint_based``, ``taint_policy``,
+``checker.capability``, and ``checker.legacy_dataflow``:
 
 .. code-block:: python
 
@@ -143,7 +144,7 @@ pointer, callgraph, capability, and AST-dataflow analyses:
 Key components:
 
 - **IRScopeGraph / BasicBlock**: Immutable scope graphs with explicit registers
-  (``Reg``) and exception edges
+  (``Reg``) tagged by ``StorageKind`` and explicit exception edges
 - **Flow-sensitive or non-SSA lowering**: Toggleable via ``flow_sensitive_ssa``
 - **CanonicalLoweringSession**: Lazily lowers individual functions on demand
 
@@ -152,7 +153,11 @@ Shared IR Catalog & Source Metadata
 
 Maintains deterministic code/node/symbol identities and parsed-once per-module
 metadata (``SourceModuleMetadata``) across ``Extractor``, ``CFG``, ``DDG``,
-``PDG``, ``CPG``, and ``IFDS`` via ``pyflow.ir.core.IRCatalog``.
+``PDG``, ``CPG``, ``alias.flow_sensitive``, and ``IFDS`` via
+``pyflow.ir.core.IRCatalog``, and serves as the fact-publication bridge
+(``CALL_TARGETS``, ``PublishedTypeFact``) for analyses backed by
+``ir.canonical`` and ``typeinfo``. See :doc:`../ir/index` for the full
+comparison and limitations of the two IR stacks.
 
 Store Graph
 -----------

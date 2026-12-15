@@ -30,8 +30,10 @@ A partial list:
 
 ## What PyFlow includes
 
-- **Intermediate representations**: CFG, CDG, DDG, PDG,
-  CPG, lowered data flow IR, and a shared store graph model
+- **Intermediate representations**: Two complementary IR stacks (see
+  [docs/source/ir/index.rst](docs/source/ir/index.rst)) — the canonical AST-free
+  SSA IR (`ir.canonical`), and the classic compiler AST/CFG/CDG/DDG/PDG/CPG/GIR
+  stack with `IRCatalog` and shared `StoreGraph`
 - **Program analysis**: call graph, IFDS, alias, IPA, CPA, shape, lifetime,
   and type-analysis infrastructure
 - **Optimization pipeline**: modular passes such as simplify, method-call
@@ -41,6 +43,37 @@ A partial list:
   auditing, and dependency metadata extraction
 - **CLI tooling**: commands for optimization, call graph generation, IR dumps,
   security, supply-chain, alias analysis, and concolic test-input generation
+
+### Architecture Note: Two IR Stacks
+
+PyFlow shares a common parsing, caching, and project/stub-resolution base
+(`pyflow.language.modules`, `pyflow.frontend.resolution`,
+`pyflow.frontend.source`), but lowers analyzed code onto **two separate IR
+stacks** with no direct IR-to-IR converter:
+
+- **Canonical SSA stack** (`pyflow.frontend.canonical` → `pyflow.ir.canonical`):
+  immutable, AST-free lazy three-address basic-block SSA graphs (`IRScopeGraph`)
+  used by `kcfa`, `callgraph.constraint_based` / `ast_based`, `taint_policy`,
+  `checker.capability`, and `checker.legacy_dataflow`. *Limitation*: read-only
+  (no optimization or AST/CFG rewriting passes, and no CDG/DDG/PDG/CPG or
+  `StoreGraph`).
+- **Classic compiler stack** (`pyflow.frontend.extractor` / `conversion` →
+  `pyflow.language.python.ast` + `pyflow.ir.core.IRCatalog` →
+  `ir.{cfg,cdg,ddg,pdg,cpg,storegraph,gir}`): mutable compiler IR used by
+  `optimization`, `ipa`, `cpa`, `shape`, `lifetimeanalysis`,
+  `alias.flow_sensitive`, `ifds`, `cpg` taint, `api`, and `pyflow ir` /
+  `pyflow optimize`. *Limitation*: heavier whole-program extraction coupling and
+  expression-nested operations inside `ir.cfg`.
+- **Bridges**: hybrid pipelines (such as `ifds` with constraint call graphs, or
+  `typeinfo` hints) publish facts into `IRCatalog` matched by `SourceSpan` and
+  symbol names; this keeps both stacks interoperable at query boundaries, at
+  the cost of lowering modules twice and maintaining lowering rules in both
+  frontends.
+
+See [docs/source/ir/index.rst](docs/source/ir/index.rst),
+[docs/source/ir/canonical.rst](docs/source/ir/canonical.rst), and
+[docs/source/explanation/design-decisions.rst](docs/source/explanation/design-decisions.rst)
+for details.
 
 ## Examples and test inputs
 

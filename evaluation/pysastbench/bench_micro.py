@@ -72,7 +72,7 @@ def _parse_args() -> argparse.Namespace:
         "--entry-source-kind",
         default="user_input",
         help=(
-            "Source kind for public function parameters in AST-dataflow and IFDS "
+            "Source kind for public function parameters in legacy-dataflow and IFDS "
             "(default: user_input; use 'none' to disable)."
         ),
     )
@@ -195,9 +195,29 @@ def _run_one(
 def _findings(engine: str, payload: Any) -> list[dict[str, Any]]:
     if not isinstance(payload, dict):
         return []
-    key = "results" if engine == "ast-scanner" else "findings"
-    values = payload.get(key, [])
+    values = payload.get("findings")
+    if not isinstance(values, list) and engine == "ast-scanner":
+        values = payload.get("results", [])
+    if not isinstance(values, list):
+        return []
     return [value for value in values if isinstance(value, dict)]
+
+
+def _finding_line(finding: dict[str, Any]) -> int:
+    for key in ("location", "primary_location"):
+        location = finding.get(key)
+        if isinstance(location, dict) and location.get("line"):
+            return int(location["line"])
+        if isinstance(location, dict) and location.get("start_line"):
+            return int(location["start_line"])
+    return int(finding.get("line_number") or finding.get("line") or finding.get("sink_line") or 0)
+
+
+def _procedure_matches(procedure: str, target: str) -> bool:
+    if not procedure:
+        return True
+    normalized = procedure.replace(".<locals>.", ".")
+    return normalized == target or normalized.endswith("." + target)
 
 
 def _cwe_number(value: Any) -> str | None:
@@ -231,20 +251,11 @@ def _is_relevant(
     for finding in _findings(engine, payload):
         if _finding_cwe(finding) not in accepted:
             continue
-        if engine == "ast-scanner":
-            line = finding.get("line_number") or finding.get("line") or 0
-            function = _enclosing_function(path, int(line)) if line else None
-            if function is None or function == target or function.endswith("." + target):
-                matches.append(finding)
-        elif engine == "legacy-dataflow":
-            function = str(finding.get("function") or "")
-            if not function or function == target or function.endswith("." + target):
-                matches.append(finding)
-        elif engine == "ifds":
-            procedure = str(finding.get("procedure") or "")
-            if not procedure or procedure == target or procedure.endswith("." + target):
-                matches.append(finding)
-        else:
+        procedure = str(finding.get("procedure") or finding.get("function") or "")
+        if not procedure and engine == "ast-scanner":
+            line = _finding_line(finding)
+            procedure = (_enclosing_function(path, line) or "") if line else ""
+        if _procedure_matches(procedure, target):
             matches.append(finding)
     return bool(matches), matches
 

@@ -33,7 +33,13 @@ Key changes
 Status
 ------
 
-The core migration is complete. Remaining work is repository-wide hardening:
-reducing pre-existing lint/type-check debt, benchmarking catalog/fact-store
-memory and latency on large programs, and migrating unrelated traversal-local
-identity indexes if they become serialized or cross-pass state.
+The core migration is complete for the classic compiler IR stack (``Extractor``,
+``language.python.ast``, ``CFG``/``CDG``/``DDG``/``PDG``/``CPG``, ``IFDS``,
+``IPA``, ``CPA``, ``alias.flow_sensitive``, ``shape``, and ``lifetimeanalysis``).
+PyFlow's separate canonical SSA IR stack (:doc:`canonical`) remains AST-free and
+immutable; see :doc:`index` for how both stacks interact via ``IRCatalog`` fact
+publication and their current boundaries. Remaining work is repository-wide
+hardening: reducing pre-existing lint/type-check debt, benchmarking
+catalog/fact-store memory and latency on large programs, and migrating
+unrelated traversal-local identity indexes if they become serialized or
+cross-pass state.

@@ -22,7 +22,6 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Sequence
 
-
 ENGINES = ("ast-scanner", "legacy-dataflow", "cpg", "ifds")
 _CVE_RE = re.compile(r"CVE-\d{4}-\d+", re.IGNORECASE)
 _ACTIVE_LOCK = threading.Lock()
@@ -142,10 +141,7 @@ def _selected_engines(values: list[str] | None) -> tuple[str, ...]:
     if not values:
         return ENGINES
     engines = tuple(
-        engine.strip()
-        for value in values
-        for engine in value.split(",")
-        if engine.strip()
+        engine.strip() for value in values for engine in value.split(",") if engine.strip()
     )
     if not engines:
         raise SystemExit("At least one engine must be selected")
@@ -198,12 +194,19 @@ def _target_file(row: dict[str, str], project_root: Path) -> Path | None:
     return candidate if candidate.is_file() else None
 
 
-def _finding_count(engine: str, payload: Any) -> int:
+def _findings(engine: str, payload: Any) -> list[dict[str, Any]]:
     if not isinstance(payload, dict):
-        return 0
-    key = "results" if engine == "ast-scanner" else "findings"
-    values = payload.get(key, [])
-    return len(values) if isinstance(values, list) else 0
+        return []
+    values = payload.get("findings")
+    if not isinstance(values, list) and engine == "ast-scanner":
+        values = payload.get("results", [])
+    if not isinstance(values, list):
+        return []
+    return [value for value in values if isinstance(value, dict)]
+
+
+def _finding_count(engine: str, payload: Any) -> int:
+    return len(_findings(engine, payload))
 
 
 def _cwe_numbers(value: Any) -> set[int]:
@@ -247,37 +250,32 @@ def _function_ranges(path: Path) -> list[tuple[str, int, int]]:
 def _function_matches(actual: str, expected: str) -> bool:
     if not expected:
         return True
+    normalized = actual.replace(".<locals>.", ".")
     return (
-        actual == expected
-        or actual.endswith("." + expected)
-        or actual.split(".")[-1] == expected.split(".")[-1]
+        normalized == expected
+        or normalized.endswith("." + expected)
+        or normalized.split(".")[-1] == expected.split(".")[-1]
     )
 
 
-def _finding_location(
-    engine: str, finding: dict[str, Any]
-) -> tuple[str, str, int, Any]:
-    if engine == "ast-scanner":
-        return (
-            str(finding.get("filename", "")),
-            "",
-            int(finding.get("line_number") or finding.get("line") or 0),
-            finding.get("cwe") or finding.get("issue_cwe"),
-        )
-    if engine == "legacy-dataflow":
-        return (
-            str(finding.get("filename", "")),
-            str(finding.get("function", "")),
-            int(finding.get("sink_line") or 0),
-            finding.get("cwe"),
-        )
-    location = finding.get("primary_location") or finding.get("location") or {}
-    return (
-        str(location.get("uri") or finding.get("filename", "")),
-        str(finding.get("procedure") or finding.get("function", "")),
-        int(location.get("start_line") or finding.get("line") or 0),
-        finding.get("cwe"),
+def _finding_location(engine: str, finding: dict[str, Any]) -> tuple[str, str, int, Any]:
+    location = finding.get("location") or finding.get("primary_location") or {}
+    if not isinstance(location, dict):
+        location = {}
+    filename = str(location.get("filename") or location.get("uri") or finding.get("filename") or "")
+    procedure = str(finding.get("procedure") or finding.get("function") or "")
+    line = int(
+        location.get("line")
+        or location.get("start_line")
+        or finding.get("line_number")
+        or finding.get("line")
+        or finding.get("sink_line")
+        or 0
     )
+    cwe = finding.get("cwe") or finding.get("issue_cwe")
+    if cwe is None and isinstance(finding.get("rule"), dict):
+        cwe = finding["rule"].get("cwe")
+    return filename, procedure, line, cwe
 
 
 def _detected(record: dict[str, Any], metadata: dict[str, dict[str, str]]) -> bool:
@@ -287,9 +285,8 @@ def _detected(record: dict[str, Any], metadata: dict[str, dict[str, str]]) -> bo
     if not row or not isinstance(payload, dict):
         return False
     engine = str(record["engine"])
-    key = "results" if engine == "ast-scanner" else "findings"
-    findings = payload.get(key, [])
-    if not isinstance(findings, list):
+    findings = _findings(engine, payload)
+    if not findings:
         return False
     project_root = _project_root(Path(record["project"]))
     expected_cwes = _cwe_numbers(row.get("CWE Type", ""))
@@ -314,9 +311,10 @@ def _detected(record: dict[str, Any], metadata: dict[str, dict[str, str]]) -> bo
                 or normalized_path.endswith(target_path)
             ):
                 continue
-            if engine == "ast-scanner":
+            if not function and engine == "ast-scanner":
                 if any(
-                    name == target_function and start <= line <= end
+                    (name == target_function or name.endswith("." + target_function))
+                    and start <= line <= end
                     for name, start, end in ranges
                 ):
                     return True
@@ -426,9 +424,7 @@ def _run_engine(
 def _project_root(project: Path) -> Path:
     """Flatten the common single top-level directory from an archive."""
     children = [
-        path
-        for path in project.iterdir()
-        if path.name not in {".DS_Store", ".pyflow-extracted"}
+        path for path in project.iterdir() if path.name not in {".DS_Store", ".pyflow-extracted"}
     ]
     if len(children) == 1 and children[0].is_dir():
         return children[0]
@@ -490,29 +486,19 @@ def _summary(records: list[dict[str, Any]], engines: tuple[str, ...]) -> dict[st
     summary: dict[str, Any] = {"projects": len({r["project"] for r in records})}
     for engine in engines:
         attempted = [record for record in records if record["engine"] == engine]
-        subset = [
-            record for record in attempted if not record.get("interrupted", False)
-        ]
+        subset = [record for record in attempted if not record.get("interrupted", False)]
         tp = sum(record["variant"] == "vul" and record["detected"] for record in subset)
         fp = sum(record["variant"] == "fix" and record["detected"] for record in subset)
-        fn = sum(
-            record["variant"] == "vul" and not record["detected"] for record in subset
-        )
-        tn = sum(
-            record["variant"] == "fix" and not record["detected"] for record in subset
-        )
+        fn = sum(record["variant"] == "vul" and not record["detected"] for record in subset)
+        tn = sum(record["variant"] == "fix" and not record["detected"] for record in subset)
         precision = tp / (tp + fp) if tp + fp else 0.0
         recall = tp / (tp + fn) if tp + fn else 0.0
-        f1 = (
-            2 * precision * recall / (precision + recall) if precision + recall else 0.0
-        )
+        f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
         accuracy = (tp + tn) / len(subset) if subset else 0.0
         summary[engine] = {
             "projects": len(subset),
             "attempted": len(attempted),
-            "interrupted": sum(
-                record.get("interrupted", False) for record in attempted
-            ),
+            "interrupted": sum(record.get("interrupted", False) for record in attempted),
             "tp": tp,
             "fp": fp,
             "fn": fn,
@@ -533,14 +519,10 @@ def _summary(records: list[dict[str, Any]], engines: tuple[str, ...]) -> dict[st
                     key=lambda value: str(value),
                 )
             },
-            "projects_with_findings": sum(
-                record["finding_count"] > 0 for record in subset
-            ),
+            "projects_with_findings": sum(record["finding_count"] > 0 for record in subset),
             "total_findings": sum(record["finding_count"] for record in subset),
             "mean_s": (
-                sum(record["elapsed_s"] for record in subset) / len(subset)
-                if subset
-                else 0.0
+                sum(record["elapsed_s"] for record in subset) / len(subset) if subset else 0.0
             ),
             "total_s": sum(record["elapsed_s"] for record in subset),
         }
@@ -597,9 +579,7 @@ def _store_future(
     if project_records is None:
         return False
     records.extend(project_records)
-    raw.writelines(
-        json.dumps(record, ensure_ascii=False) + "\n" for record in project_records
-    )
+    raw.writelines(json.dumps(record, ensure_ascii=False) + "\n" for record in project_records)
     raw.flush()
     processed.add(future)
     return True
@@ -612,9 +592,7 @@ def main() -> int:
     root = args.pysastbench_root.expanduser().resolve()
     dataset = root / "RealworldDataset-extracted"
     metadata_path = root / "RealworldDataset.csv"
-    pyflow = (
-        (args.pyflow or repo_root / ".venv" / "bin" / "pyflow").expanduser().resolve()
-    )
+    pyflow = (args.pyflow or repo_root / ".venv" / "bin" / "pyflow").expanduser().resolve()
     engines = _selected_engines(args.engines)
     unknown = sorted(set(engines) - set(ENGINES))
     if unknown:
@@ -660,25 +638,21 @@ def main() -> int:
     with raw_path.open("w", encoding="utf-8") as raw:
         try:
             for future in as_completed(futures):
-                if _store_future(
-                    future, futures, processed, records, raw, metadata, engines
-                ) and (len(processed) % 10 == 0 or len(processed) == len(projects)):
+                if _store_future(future, futures, processed, records, raw, metadata, engines) and (
+                    len(processed) % 10 == 0 or len(processed) == len(projects)
+                ):
                     print(f"completed={len(processed)}/{len(projects)}", flush=True)
             pool.shutdown(wait=True)
         except KeyboardInterrupt:
             interrupted = True
-            print(
-                "Interrupted; terminating active engine process groups...", flush=True
-            )
+            print("Interrupted; terminating active engine process groups...", flush=True)
             terminate_active_processes()
             for future in futures:
                 future.cancel()
             pool.shutdown(wait=True, cancel_futures=True)
             for future in futures:
                 if future.done() and not future.cancelled():
-                    _store_future(
-                        future, futures, processed, records, raw, metadata, engines
-                    )
+                    _store_future(future, futures, processed, records, raw, metadata, engines)
 
     summary = _summary(records, engines)
     summary["interrupted"] = interrupted

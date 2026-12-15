@@ -93,6 +93,12 @@ cross-block reaching definitions, exceptional exits, memory hazards
 unparseable input directory is still dumped, but the command reports how many
 files were skipped.
 
+> Note: `pyflow ir` inspects PyFlow's classic `Extractor` /
+> `language.python.ast` / `ir.{cfg,cdg,ddg,gir}` stack. Analyses on the separate
+> immutable canonical SSA stack (`ir.canonical`) are exercised by `callgraph`
+> (`--algorithm constraint`), `alias --engine kcfa`, `security --engine legacy-dataflow`,
+> and `capabilities`; see `docs/source/ir/index.rst` for how both stacks relate.
+
 ## Callgraph
 
 ```bash

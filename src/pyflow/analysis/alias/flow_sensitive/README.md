@@ -73,7 +73,7 @@ questions, but they target different consumers.
 | Context model | Optional allocation/context sensitivity through `HeapPolicy` | k-CFA context sensitivity, configured by `k` / `context_policy` |
 | Updates | Tracks strong vs weak writes, deletes, local unaliasing, and wildcard contamination | Points-to sets only grow; stores add flow edges from source variables to fields |
 | Query surface | `PointsToGraph` with `may_alias`, `must_alias`, escape, cardinality, and update-policy queries | `PointerAnalysisResult.points_to(name)` and call edges, with raw result access |
-| Integration | Uses PyFlow program/code objects and feeds optimization/query APIs | Starts from source text and runs the lowering pipeline |
+| Integration | Operates on classic compiler IR (`language.python.ast` / `Code` / `IRCatalog`); feeds optimization passes, query APIs, and optional `legacy_dataflow` singleton refinement | Lowers source lazily onto canonical SSA IR (`frontend.canonical` / `ir.canonical`), which is immutable and AST-free (no pass rewriting or `StoreGraph`) |
 
 Use the analysis when a PyFlow pass needs order-aware heap state, escape facts,
 or proof that a write can overwrite previous facts. Use pointer analysis when

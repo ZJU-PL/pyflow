@@ -8,6 +8,13 @@ This module provides call graph analysis for Python code with multiple algorithm
 - **ast_based**: Fast, lightweight lexical call graph lowered from canonical `IRScopeGraph`
 - **pycg**: More sophisticated analysis using the PyCG library (if available)
 
+> Architecture note: Both `constraint_based` and `ast_based` lower code via
+> `pyflow.frontend.canonical` onto immutable `pyflow.ir.canonical` scope graphs.
+> When downstream consumers on the classic IR stack (such as `ifds` and
+> `api.queries`) need constraint call targets, `publication.py` bridges results
+> back into `IRCatalog` by matching file paths, `SourceSpan`s, scope names, and
+> call ordinals (falling back to scope/line matches when exact spans differ).
+
 ## Module Structure
 
 ```
