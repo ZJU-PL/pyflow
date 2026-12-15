@@ -68,6 +68,8 @@
 <li class="toctree-l1"><a class="reference internal" href="../api.html">PyFlow API</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../concolic.html">Concolic Execution</a></li>
 <li class="toctree-l1"><a class="reference internal" href="index.html">Intermediate Representations</a></li>
+<li class="toctree-l1"><a class="reference internal" href="index.html#two-ir-stacks">Two IR Stacks</a></li>
+<li class="toctree-l1"><a class="reference internal" href="index.html#relationship-bridges-and-limitations">Relationship, Bridges, and Limitations</a></li>
 <li class="toctree-l1 current"><a class="reference internal" href="index.html#package-layout">Package Layout</a><ul class="current">
 <li class="toctree-l2"><a class="reference internal" href="canonical.html">Canonical SSA IR</a></li>
 <li class="toctree-l2 current"><a class="current reference internal" href="#">Control Flow Graph (CFG)</a><ul>
@@ -79,6 +81,7 @@
 <li class="toctree-l4"><a class="reference internal" href="#ssa-transformation">SSA Transformation</a></li>
 </ul>
 </li>
+<li class="toctree-l3"><a class="reference internal" href="#relationship-and-limitations-vs-canonical-ssa-ir">Relationship and Limitations vs. Canonical SSA IR</a></li>
 </ul>
 </li>
 <li class="toctree-l2"><a class="reference internal" href="cdg.html">Control Dependence Graph (CDG)</a></li>
@@ -237,6 +240,29 @@ The final <code class="docutils literal notranslate"><span class="pre">Return</s
 cleanup overrides the pending completion. <code class="docutils literal notranslate"><span class="pre">verify_cfg</span></code> rejects operations
 after a Return and executable normal successors of a Return.</p>
 </section>
+</section>
+<section id="relationship-and-limitations-vs-canonical-ssa-ir">
+<h2>Relationship and Limitations vs. Canonical SSA IR<a class="headerlink" href="#relationship-and-limitations-vs-canonical-ssa-ir" title="Link to this heading"></a></h2>
+<p><code class="docutils literal notranslate"><span class="pre">pyflow.ir.cfg</span></code> is the control-flow layer of PyFlow’s <strong>classic compiler IR
+stack</strong> (paired with <code class="docutils literal notranslate"><span class="pre">pyflow.language.python.ast</span></code>, <code class="docutils literal notranslate"><span class="pre">ir.core.IRCatalog</span></code>,
+<code class="docutils literal notranslate"><span class="pre">cdg</span></code>/<code class="docutils literal notranslate"><span class="pre">ddg</span></code>/<code class="docutils literal notranslate"><span class="pre">pdg</span></code>/<code class="docutils literal notranslate"><span class="pre">cpg</span></code>, <code class="docutils literal notranslate"><span class="pre">storegraph</span></code>, <code class="docutils literal notranslate"><span class="pre">optimization</span></code>, <code class="docutils literal notranslate"><span class="pre">ipa</span></code>/<code class="docutils literal notranslate"><span class="pre">cpa</span></code>,
+<code class="docutils literal notranslate"><span class="pre">alias.flow_sensitive</span></code>, and <code class="docutils literal notranslate"><span class="pre">ifds</span></code>). See <a class="reference internal" href="index.html"><span class="doc">Intermediate Representations</span></a> and <a class="reference internal" href="canonical.html"><span class="doc">Canonical SSA IR</span></a>
+for how it differs from <code class="xref py py-mod docutils literal notranslate"><span class="pre">pyflow.ir.canonical</span></code>:</p>
+<ul class="simple">
+<li><p><strong>Mutable &amp; optimization-ready vs. immutable</strong>: <code class="docutils literal notranslate"><span class="pre">ir.cfg</span></code> supports CFG/SSA
+transformations (<code class="docutils literal notranslate"><span class="pre">CFGTransformTransaction</span></code>), cloning, inlining, and
+simplification, whereas <code class="docutils literal notranslate"><span class="pre">ir.canonical</span></code> is immutable.</p></li>
+<li><p><strong>Expression-nested ops vs. flat three-address form</strong>: Classic <code class="docutils literal notranslate"><span class="pre">Suite.ops</span></code>
+still contain nested PyFlow AST expression trees (e.g., <code class="docutils literal notranslate"><span class="pre">NamedExpr</span></code> inside
+conditions), whereas <code class="docutils literal notranslate"><span class="pre">ir.canonical</span></code> flattens expressions into explicit
+register/slot instructions.</p></li>
+<li><p><strong>Heavier extraction coupling</strong>: Constructing whole programs via
+<code class="docutils literal notranslate"><span class="pre">Extractor</span></code> / <code class="docutils literal notranslate"><span class="pre">ObjectManager</span></code> / <code class="docutils literal notranslate"><span class="pre">Program</span></code> carries more upfront setup
+than <code class="docutils literal notranslate"><span class="pre">frontend.canonical</span></code>’s lazy per-scope lowering.</p></li>
+<li><p><strong>Separate lowering</strong>: Changes to classic AST/CFG lowering (<code class="docutils literal notranslate"><span class="pre">frontend.conversion</span></code>
+and <code class="docutils literal notranslate"><span class="pre">ir.cfg.transform</span></code>) do not apply to <code class="docutils literal notranslate"><span class="pre">ir.canonical</span></code> consumers (<code class="docutils literal notranslate"><span class="pre">kcfa</span></code>,
+<code class="docutils literal notranslate"><span class="pre">constraint_based</span></code>, <code class="docutils literal notranslate"><span class="pre">capability</span></code>, <code class="docutils literal notranslate"><span class="pre">legacy_dataflow</span></code>), and vice versa.</p></li>
+</ul>
 </section>
 </section>
 

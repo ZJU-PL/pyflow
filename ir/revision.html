@@ -68,6 +68,8 @@
 <li class="toctree-l1"><a class="reference internal" href="../api.html">PyFlow API</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../concolic.html">Concolic Execution</a></li>
 <li class="toctree-l1"><a class="reference internal" href="index.html">Intermediate Representations</a></li>
+<li class="toctree-l1"><a class="reference internal" href="index.html#two-ir-stacks">Two IR Stacks</a></li>
+<li class="toctree-l1"><a class="reference internal" href="index.html#relationship-bridges-and-limitations">Relationship, Bridges, and Limitations</a></li>
 <li class="toctree-l1 current"><a class="reference internal" href="index.html#package-layout">Package Layout</a><ul class="current">
 <li class="toctree-l2"><a class="reference internal" href="canonical.html">Canonical SSA IR</a></li>
 <li class="toctree-l2"><a class="reference internal" href="cfg.html">Control Flow Graph (CFG)</a></li>
@@ -162,10 +164,16 @@ downstream consumers use catalog queries with explicit precision policies.</p></
 </section>
 <section id="status">
 <h2>Status<a class="headerlink" href="#status" title="Link to this heading"></a></h2>
-<p>The core migration is complete. Remaining work is repository-wide hardening:
-reducing pre-existing lint/type-check debt, benchmarking catalog/fact-store
-memory and latency on large programs, and migrating unrelated traversal-local
-identity indexes if they become serialized or cross-pass state.</p>
+<p>The core migration is complete for the classic compiler IR stack (<code class="docutils literal notranslate"><span class="pre">Extractor</span></code>,
+<code class="docutils literal notranslate"><span class="pre">language.python.ast</span></code>, <code class="docutils literal notranslate"><span class="pre">CFG</span></code>/<code class="docutils literal notranslate"><span class="pre">CDG</span></code>/<code class="docutils literal notranslate"><span class="pre">DDG</span></code>/<code class="docutils literal notranslate"><span class="pre">PDG</span></code>/<code class="docutils literal notranslate"><span class="pre">CPG</span></code>, <code class="docutils literal notranslate"><span class="pre">IFDS</span></code>,
+<code class="docutils literal notranslate"><span class="pre">IPA</span></code>, <code class="docutils literal notranslate"><span class="pre">CPA</span></code>, <code class="docutils literal notranslate"><span class="pre">alias.flow_sensitive</span></code>, <code class="docutils literal notranslate"><span class="pre">shape</span></code>, and <code class="docutils literal notranslate"><span class="pre">lifetimeanalysis</span></code>).
+PyFlow’s separate canonical SSA IR stack (<a class="reference internal" href="canonical.html"><span class="doc">Canonical SSA IR</span></a>) remains AST-free and
+immutable; see <a class="reference internal" href="index.html"><span class="doc">Intermediate Representations</span></a> for how both stacks interact via <code class="docutils literal notranslate"><span class="pre">IRCatalog</span></code> fact
+publication and their current boundaries. Remaining work is repository-wide
+hardening: reducing pre-existing lint/type-check debt, benchmarking
+catalog/fact-store memory and latency on large programs, and migrating
+unrelated traversal-local identity indexes if they become serialized or
+cross-pass state.</p>
 </section>
 </section>
 

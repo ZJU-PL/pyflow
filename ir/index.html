@@ -68,6 +68,8 @@
 <li class="toctree-l1"><a class="reference internal" href="../api.html">PyFlow API</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../concolic.html">Concolic Execution</a></li>
 <li class="toctree-l1 current"><a class="current reference internal" href="#">Intermediate Representations</a></li>
+<li class="toctree-l1"><a class="reference internal" href="#two-ir-stacks">Two IR Stacks</a></li>
+<li class="toctree-l1"><a class="reference internal" href="#relationship-bridges-and-limitations">Relationship, Bridges, and Limitations</a></li>
 <li class="toctree-l1"><a class="reference internal" href="#package-layout">Package Layout</a><ul>
 <li class="toctree-l2"><a class="reference internal" href="canonical.html">Canonical SSA IR</a></li>
 <li class="toctree-l2"><a class="reference internal" href="cfg.html">Control Flow Graph (CFG)</a></li>
@@ -127,9 +129,100 @@
   <section id="intermediate-representations">
 <h1>Intermediate Representations<a class="headerlink" href="#intermediate-representations" title="Link to this heading"></a></h1>
 <p>The <code class="docutils literal notranslate"><span class="pre">pyflow.ir</span></code> package contains PyFlow’s shared program representations and
-graph infrastructure.  Analysis engines in <code class="xref py py-mod docutils literal notranslate"><span class="pre">pyflow.analysis</span></code> consume
-these structures; they are kept separate so representations are not confused
-with the algorithms that operate on them.</p>
+graph infrastructure.  Analysis and optimization engines consume these
+structures; keeping representations decoupled from solver passes avoids mixing
+program syntax/semantics with client state.</p>
+</section>
+<section id="two-ir-stacks">
+<h1>Two IR Stacks<a class="headerlink" href="#two-ir-stacks" title="Link to this heading"></a></h1>
+<p>PyFlow intentionally maintains <strong>two Python IR stacks</strong> downstream of a shared
+lexical, source, and module-resolution base
+(<code class="xref py py-mod docutils literal notranslate"><span class="pre">pyflow.language.source_compat</span></code>, <code class="xref py py-mod docutils literal notranslate"><span class="pre">pyflow.language.modules</span></code>, and
+<code class="xref py py-mod docutils literal notranslate"><span class="pre">pyflow.frontend.resolution</span></code>):</p>
+<ol class="arabic simple">
+<li><p><strong>Classic Compiler AST / CFG / Dependence / Catalog Stack</strong>
+(<a class="reference internal" href="cfg.html"><span class="doc">Control Flow Graph (CFG)</span></a>, <a class="reference internal" href="cdg.html"><span class="doc">Control Dependence Graph (CDG)</span></a>, <a class="reference internal" href="ddg.html"><span class="doc">Data Dependence Graph (DDG)</span></a>, <a class="reference internal" href="pdg.html"><span class="doc">Program Dependence Graph (PDG)</span></a>, <a class="reference internal" href="cpg.html"><span class="doc">Code Property Graph (CPG)</span></a>,
+<a class="reference internal" href="storegraph.html"><span class="doc">Store Graph Intermediate Representation</span></a>, <a class="reference internal" href="gir.html"><span class="doc">Graph Intermediate Representation (GIR)</span></a>, <a class="reference internal" href="revision.html"><span class="doc">IR Revision</span></a>):</p>
+<ul class="simple">
+<li><p><strong>Frontend</strong>: <code class="xref py py-mod docutils literal notranslate"><span class="pre">pyflow.frontend.extractor</span></code> and
+<code class="xref py py-mod docutils literal notranslate"><span class="pre">pyflow.frontend.conversion</span></code> (<code class="docutils literal notranslate"><span class="pre">ASTConverter</span></code>,
+<code class="docutils literal notranslate"><span class="pre">FunctionExtractor</span></code>, <code class="docutils literal notranslate"><span class="pre">DependencyResolver</span></code>, <code class="docutils literal notranslate"><span class="pre">ObjectManager</span></code>,
+<code class="docutils literal notranslate"><span class="pre">IntrinsicManager</span></code>).</p></li>
+<li><p><strong>Core Representation</strong>: Mutable PyFlow AST
+(<code class="xref py py-class docutils literal notranslate"><span class="pre">pyflow.language.python.ast.Code</span></code>) paired with
+<code class="xref py py-class docutils literal notranslate"><span class="pre">IRCatalog</span></code> deterministic identities,
+<code class="docutils literal notranslate"><span class="pre">SourceMap</span></code>, <code class="docutils literal notranslate"><span class="pre">IRSemantics</span></code>, and revisioned <code class="docutils literal notranslate"><span class="pre">FactSnapshot</span></code> storage,
+which then lowers into <code class="docutils literal notranslate"><span class="pre">ir.cfg</span></code> (with optional SSA renaming), <code class="docutils literal notranslate"><span class="pre">cdg</span></code>,
+<code class="docutils literal notranslate"><span class="pre">ddg</span></code>, <code class="docutils literal notranslate"><span class="pre">pdg</span></code>, <code class="docutils literal notranslate"><span class="pre">cpg</span></code>, <code class="docutils literal notranslate"><span class="pre">storegraph</span></code>, and <code class="docutils literal notranslate"><span class="pre">gir</span></code>.</p></li>
+<li><p><strong>Consumers</strong>: <code class="docutils literal notranslate"><span class="pre">pyflow.optimization.*</span></code>, <code class="docutils literal notranslate"><span class="pre">ipa</span></code>, <code class="docutils literal notranslate"><span class="pre">cpa</span></code>, <code class="docutils literal notranslate"><span class="pre">shape</span></code>,
+<code class="docutils literal notranslate"><span class="pre">lifetimeanalysis</span></code>, <code class="docutils literal notranslate"><span class="pre">alias.flow_sensitive</span></code>, <code class="docutils literal notranslate"><span class="pre">ifds</span></code> /
+<code class="docutils literal notranslate"><span class="pre">checker.ifds</span></code>, <code class="docutils literal notranslate"><span class="pre">checker.cpg</span></code>, <code class="docutils literal notranslate"><span class="pre">application.cpg</span></code>,
+<code class="docutils literal notranslate"><span class="pre">api.queries</span></code>, and <code class="docutils literal notranslate"><span class="pre">pyflow</span> <span class="pre">ir</span></code> / <code class="docutils literal notranslate"><span class="pre">pyflow</span> <span class="pre">optimize</span></code>.</p></li>
+</ul>
+</li>
+<li><p><strong>Canonical Immutable SSA Scope-Graph Stack</strong> (<a class="reference internal" href="canonical.html"><span class="doc">Canonical SSA IR</span></a>):</p>
+<ul class="simple">
+<li><p><strong>Frontend</strong>: <code class="xref py py-mod docutils literal notranslate"><span class="pre">pyflow.frontend.canonical</span></code> (<code class="docutils literal notranslate"><span class="pre">scope_binder.py</span></code> Pass
+C1 + <code class="docutils literal notranslate"><span class="pre">lower.py</span></code> lazy Braun-SSA Pass C2).</p></li>
+<li><p><strong>Core Representation</strong>: AST-free, immutable three-address basic-block
+graphs (<code class="xref py py-class docutils literal notranslate"><span class="pre">IRScopeGraph</span></code>,
+<code class="xref py py-class docutils literal notranslate"><span class="pre">BasicBlock</span></code>, explicit <code class="docutils literal notranslate"><span class="pre">Reg</span></code> operands
+tagged by <code class="docutils literal notranslate"><span class="pre">StorageKind</span></code>, explicit instructions and terminators).</p></li>
+<li><p><strong>Consumers</strong>: <code class="docutils literal notranslate"><span class="pre">alias.kcfa</span></code>, <code class="docutils literal notranslate"><span class="pre">callgraph.constraint_based</span></code> (and
+<code class="docutils literal notranslate"><span class="pre">callgraph.ast_based</span></code>), <code class="docutils literal notranslate"><span class="pre">taint_policy</span></code>, <code class="docutils literal notranslate"><span class="pre">checker.capability</span></code>, and
+<code class="docutils literal notranslate"><span class="pre">checker.legacy_dataflow</span></code>.</p></li>
+</ul>
+</li>
+</ol>
+<p><em>(Standalone AST/manifest clients such as</em> <code class="docutils literal notranslate"><span class="pre">typeinfo</span></code><em>,</em> <code class="docutils literal notranslate"><span class="pre">checker.ast_rules</span></code><em>,</em>
+<code class="docutils literal notranslate"><span class="pre">checker.supply_chain</span></code><em>,</em> <code class="docutils literal notranslate"><span class="pre">concolic</span></code><em>, and</em> <code class="docutils literal notranslate"><span class="pre">lsp</span></code> <em>operate primarily on
+CPython ASTs or metadata rather than either lowered IR, though several consume
+or publish facts through</em> <code class="docutils literal notranslate"><span class="pre">IRCatalog</span></code> <em>.)</em></p>
+</section>
+<section id="relationship-bridges-and-limitations">
+<h1>Relationship, Bridges, and Limitations<a class="headerlink" href="#relationship-bridges-and-limitations" title="Link to this heading"></a></h1>
+<ul class="simple">
+<li><p><strong>No direct IR-to-IR converter</strong>: There is no translator from
+<code class="docutils literal notranslate"><span class="pre">ir.canonical</span></code> to <code class="docutils literal notranslate"><span class="pre">language.python.ast</span></code> / <code class="docutils literal notranslate"><span class="pre">ir.cfg</span></code> or vice versa. Both
+stacks lower independently from CPython ASTs parsed via <code class="docutils literal notranslate"><span class="pre">parse_source_cached</span></code>.</p></li>
+<li><p><strong>Fact publication bridges</strong>: Cross-stack integration happens through
+revisioned publication into <code class="xref py py-class docutils literal notranslate"><span class="pre">IRCatalog</span></code> rather than
+shared AST/block objects:</p>
+<ul>
+<li><p><code class="docutils literal notranslate"><span class="pre">pyflow.analysis.callgraph.publication</span></code> matches
+<code class="docutils literal notranslate"><span class="pre">callgraph.constraint_based</span></code> results (solved over <code class="docutils literal notranslate"><span class="pre">ir.canonical</span></code>) to
+classic <code class="docutils literal notranslate"><span class="pre">IRCatalog</span></code> operations by normalized file path, <code class="docutils literal notranslate"><span class="pre">SourceSpan</span></code>,
+scope name, and call ordinal, publishing <code class="docutils literal notranslate"><span class="pre">CALL_TARGETS</span></code> /
+<code class="docutils literal notranslate"><span class="pre">CALL_TARGET_CODES</span></code> for <code class="docutils literal notranslate"><span class="pre">ifds</span></code> and <code class="docutils literal notranslate"><span class="pre">api.queries</span></code>.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">pyflow.analysis.typeinfo.publication</span></code> publishes <code class="docutils literal notranslate"><span class="pre">PublishedTypeFact</span></code>
+records into <code class="docutils literal notranslate"><span class="pre">IRCatalog</span></code>, while <code class="docutils literal notranslate"><span class="pre">constraint_based</span></code> queries type hints
+via <code class="docutils literal notranslate"><span class="pre">TypeFactBridge</span></code>.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">pyflow.checker.legacy_dataflow</span></code> lowers scopes onto <code class="docutils literal notranslate"><span class="pre">ir.canonical</span></code>
+(<code class="docutils literal notranslate"><span class="pre">flow_sensitive_ssa=False</span></code>) and can optionally consult <code class="docutils literal notranslate"><span class="pre">flow_sensitive</span></code>
+heap refinement for singleton-receiver strong writes.</p></li>
+</ul>
+</li>
+<li><p><strong>Key trade-offs and limitations</strong>:</p>
+<ul>
+<li><p><strong>Why canonical cannot yet replace classic IR</strong>: <code class="docutils literal notranslate"><span class="pre">ir.canonical</span></code> graphs are
+immutable and read-only. They have no AST/CFG rewriting, decompilation,
+inlining, constant-folding, or clone passes (<code class="docutils literal notranslate"><span class="pre">pyflow.optimization</span></code>), and
+do not provide <code class="docutils literal notranslate"><span class="pre">CDG</span></code>, <code class="docutils literal notranslate"><span class="pre">DDG</span></code>, <code class="docutils literal notranslate"><span class="pre">PDG</span></code>, <code class="docutils literal notranslate"><span class="pre">CPG</span></code>, <code class="docutils literal notranslate"><span class="pre">StoreGraph</span></code>, or
+<code class="docutils literal notranslate"><span class="pre">IRCatalog</span></code> operation-level provenance/fact storage.</p></li>
+<li><p><strong>Why classic IR cannot yet replace canonical</strong>: Classic lowering relies on
+<code class="docutils literal notranslate"><span class="pre">Extractor</span></code> / <code class="docutils literal notranslate"><span class="pre">ObjectManager</span></code> / <code class="docutils literal notranslate"><span class="pre">Program</span></code> machinery, keeps structured
+expression trees inside <code class="docutils literal notranslate"><span class="pre">ir.cfg</span></code> <code class="docutils literal notranslate"><span class="pre">Suite.ops</span></code> (such as embedded
+<code class="docutils literal notranslate"><span class="pre">NamedExpr</span></code>), and lacks <code class="docutils literal notranslate"><span class="pre">ir.canonical</span></code>’s lightweight per-scope lazy
+Braun-SSA lowering without runtime object-model coupling.</p></li>
+<li><p><strong>Cost of dual stacks</strong>: Hybrid pipelines (such as <code class="docutils literal notranslate"><span class="pre">ifds</span></code> with constraint
+call graphs) parse once via <code class="docutils literal notranslate"><span class="pre">parse_source_cached</span></code> but still lower
+functions twice; span-based publication falls back to coarser scope/line
+matching if source spans differ; and Python lowering semantics (decorators,
+generators, descriptors, dynamic calls, exception cleanup) must be kept
+aligned across both frontends.</p></li>
+</ul>
+</li>
+</ul>
 </section>
 <section id="package-layout">
 <h1>Package Layout<a class="headerlink" href="#package-layout" title="Link to this heading"></a></h1>
@@ -152,12 +245,14 @@ with the algorithms that operate on them.</p>
 <li class="toctree-l1"><a class="reference internal" href="canonical.html">Canonical SSA IR</a><ul>
 <li class="toctree-l2"><a class="reference internal" href="canonical.html#overview">Overview</a></li>
 <li class="toctree-l2"><a class="reference internal" href="canonical.html#consumers">Consumers</a></li>
+<li class="toctree-l2"><a class="reference internal" href="canonical.html#relationship-limitations-vs-classic-compiler-ir">Relationship &amp; Limitations vs. Classic Compiler IR</a></li>
 <li class="toctree-l2"><a class="reference internal" href="canonical.html#see-also">See Also</a></li>
 </ul>
 </li>
 <li class="toctree-l1"><a class="reference internal" href="cfg.html">Control Flow Graph (CFG)</a><ul>
 <li class="toctree-l2"><a class="reference internal" href="cfg.html#key-features">Key Features</a></li>
 <li class="toctree-l2"><a class="reference internal" href="cfg.html#core-components">Core Components</a></li>
+<li class="toctree-l2"><a class="reference internal" href="cfg.html#relationship-and-limitations-vs-canonical-ssa-ir">Relationship and Limitations vs. Canonical SSA IR</a></li>
 </ul>
 </li>
 <li class="toctree-l1"><a class="reference internal" href="cdg.html">Control Dependence Graph (CDG)</a><ul>

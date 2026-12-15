@@ -84,34 +84,56 @@ forcing a single approach.
 IR Design
 =========
 
-Decision: Use Multiple IR Forms
---------------------------------
+Decision: Maintain Two Complementary IR Stacks Downstream of a Shared Base
+--------------------------------------------------------------------------
 
-**Decision**: PyFlow uses multiple intermediate representations for different
-purposes.
+**Decision**: PyFlow pairs a shared parsing, module-resolution, and
+project-discovery base (``language.modules``, ``frontend.resolution``) with two
+specialized IR stacks (:doc:`../ir/index`):
 
-**IR Forms**:
-
-1. **AST**: Preserves source structure, used for parsing
-2. **CFG**: Control flow representation, used for flow analysis
-3. **SSA**: Single Static Assignment form, used for optimizations
-4. **Store Graph**: Heap abstraction, used for pointer analysis
+1. **Classic Mutable Compiler IR Stack** (``frontend.extractor`` /
+   ``conversion`` → ``language.python.ast`` + ``ir.core.IRCatalog`` →
+   ``ir.{cfg,cdg,ddg,pdg,cpg,storegraph,gir}``): used by optimization passes,
+   ``ipa``, ``cpa``, ``shape``, ``lifetimeanalysis``,
+   ``alias.flow_sensitive``, ``ifds``, ``cpg`` taint, and query/dump APIs.
+2. **Canonical Immutable SSA Scope-Graph Stack** (``frontend.canonical`` →
+   ``ir.canonical`` ``IRScopeGraph``): used by lazy whole-program/interprocedural
+   clients including ``alias.kcfa``, ``callgraph.constraint_based``,
+   ``taint_policy``, ``checker.capability``, and ``checker.legacy_dataflow``.
 
 **Rationale**:
 
-- Each IR is optimized for specific analyses
-- No single IR works well for all purposes
-- Allows mixing analysis techniques
+- Optimization, transformation, PDG/CPG slicing, and IFDS supergraphs rely on
+  mutable CFGs, ``StoreGraph``, ``IRCatalog`` node/fact identities, and
+  provenance.
+- k-CFA pointer analysis, constraint call graphs, and capability auditing benefit
+  from AST-free, immutable three-address SSA graphs that lower lazily per scope
+  without instantiating runtime ``ObjectManager`` / ``Program`` state.
+- Cross-stack facts (such as constraint call targets and ``typeinfo`` summaries)
+  are bridged via publication into ``IRCatalog`` rather than requiring a single
+  lowest-common-denominator IR.
 
-**Trade-offs**:
+**Trade-offs and Limitations**:
 
-+----------------------+----------------------+
-| AST                  | SSA                  |
-+======================+======================+
-| Close to source      | Optimized for opt    |
-| Easy to understand   | Complex to build     |
-| Good for analysis    | Good for transform   |
-+----------------------+----------------------+
++------------------------------------+------------------------------------+
+| Classic Compiler IR Stack          | Canonical SSA IR Stack             |
++====================================+====================================+
+| Mutable; supports optimization,    | Immutable & read-only; no rewrite  |
+| cloning, and inlining passes       | or optimization pass pipeline      |
++------------------------------------+------------------------------------+
+| Provides CDG/DDG/PDG/CPG,          | No dependence/CPG graphs or        |
+| ``StoreGraph``, and ``IRCatalog``  | ``IRCatalog`` node-level fact keys |
++------------------------------------+------------------------------------+
+| Eager ``Extractor`` / runtime      | Lazy per-scope Braun-SSA lowering  |
+| object-model coupling              | (AST-free instructions & slots)    |
++------------------------------------+------------------------------------+
+
+Because there is no direct converter between the two IRs, hybrid pipelines
+(e.g., ``ifds`` consuming ``callgraph.constraint_based`` targets) lower the
+same CPython ASTs into both representations and align call sites via
+``SourceSpan`` / name publication in ``IRCatalog``; Python semantics lowering
+must also be maintained in parallel across ``frontend/conversion`` and
+``frontend/canonical``.
 
 Optimization Pipeline
 =====================

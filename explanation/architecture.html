@@ -110,6 +110,8 @@
 <li class="toctree-l1"><a class="reference internal" href="../api.html">PyFlow API</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../concolic.html">Concolic Execution</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../ir/index.html">Intermediate Representations</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../ir/index.html#two-ir-stacks">Two IR Stacks</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../ir/index.html#relationship-bridges-and-limitations">Relationship, Bridges, and Limitations</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../ir/index.html#package-layout">Package Layout</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../analysis/index.html">Analysis Modules</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../analysis/index.html#overview">Overview</a></li>
@@ -269,8 +271,9 @@ representing program structure and analysis results.</p>
 </section>
 <section id="canonical-ssa-ir">
 <h3>Canonical SSA IR<a class="headerlink" href="#canonical-ssa-ir" title="Link to this heading"></a></h3>
-<p>Represents Python scopes as AST-free three-address basic-block SSA graphs for
-pointer, callgraph, capability, and AST-dataflow analyses:</p>
+<p>Represents Python scopes as AST-free, immutable three-address basic-block SSA
+graphs for <code class="docutils literal notranslate"><span class="pre">alias.kcfa</span></code>, <code class="docutils literal notranslate"><span class="pre">callgraph.constraint_based</span></code>, <code class="docutils literal notranslate"><span class="pre">taint_policy</span></code>,
+<code class="docutils literal notranslate"><span class="pre">checker.capability</span></code>, and <code class="docutils literal notranslate"><span class="pre">checker.legacy_dataflow</span></code>:</p>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">pyflow.frontend.canonical</span><span class="w"> </span><span class="kn">import</span> <span class="n">lower_function_to_graph</span>
 
 <span class="n">ir_graph</span> <span class="o">=</span> <span class="n">lower_function_to_graph</span><span class="p">(</span><span class="n">func_def</span><span class="p">,</span> <span class="n">filename</span><span class="o">=</span><span class="s2">"input.py"</span><span class="p">)</span>
@@ -279,7 +282,7 @@ pointer, callgraph, capability, and AST-dataflow analyses:</p>
 <p>Key components:</p>
 <ul class="simple">
 <li><p><strong>IRScopeGraph / BasicBlock</strong>: Immutable scope graphs with explicit registers
-(<code class="docutils literal notranslate"><span class="pre">Reg</span></code>) and exception edges</p></li>
+(<code class="docutils literal notranslate"><span class="pre">Reg</span></code>) tagged by <code class="docutils literal notranslate"><span class="pre">StorageKind</span></code> and explicit exception edges</p></li>
 <li><p><strong>Flow-sensitive or non-SSA lowering</strong>: Toggleable via <code class="docutils literal notranslate"><span class="pre">flow_sensitive_ssa</span></code></p></li>
 <li><p><strong>CanonicalLoweringSession</strong>: Lazily lowers individual functions on demand</p></li>
 </ul>
@@ -288,7 +291,11 @@ pointer, callgraph, capability, and AST-dataflow analyses:</p>
 <h3>Shared IR Catalog &amp; Source Metadata<a class="headerlink" href="#shared-ir-catalog-source-metadata" title="Link to this heading"></a></h3>
 <p>Maintains deterministic code/node/symbol identities and parsed-once per-module
 metadata (<code class="docutils literal notranslate"><span class="pre">SourceModuleMetadata</span></code>) across <code class="docutils literal notranslate"><span class="pre">Extractor</span></code>, <code class="docutils literal notranslate"><span class="pre">CFG</span></code>, <code class="docutils literal notranslate"><span class="pre">DDG</span></code>,
-<code class="docutils literal notranslate"><span class="pre">PDG</span></code>, <code class="docutils literal notranslate"><span class="pre">CPG</span></code>, and <code class="docutils literal notranslate"><span class="pre">IFDS</span></code> via <code class="docutils literal notranslate"><span class="pre">pyflow.ir.core.IRCatalog</span></code>.</p>
+<code class="docutils literal notranslate"><span class="pre">PDG</span></code>, <code class="docutils literal notranslate"><span class="pre">CPG</span></code>, <code class="docutils literal notranslate"><span class="pre">alias.flow_sensitive</span></code>, and <code class="docutils literal notranslate"><span class="pre">IFDS</span></code> via
+<code class="docutils literal notranslate"><span class="pre">pyflow.ir.core.IRCatalog</span></code>, and serves as the fact-publication bridge
+(<code class="docutils literal notranslate"><span class="pre">CALL_TARGETS</span></code>, <code class="docutils literal notranslate"><span class="pre">PublishedTypeFact</span></code>) for analyses backed by
+<code class="docutils literal notranslate"><span class="pre">ir.canonical</span></code> and <code class="docutils literal notranslate"><span class="pre">typeinfo</span></code>. See <a class="reference internal" href="../ir/index.html"><span class="doc">Intermediate Representations</span></a> for the full
+comparison and limitations of the two IR stacks.</p>
 </section>
 <section id="store-graph">
 <h3>Store Graph<a class="headerlink" href="#store-graph" title="Link to this heading"></a></h3>

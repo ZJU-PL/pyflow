@@ -68,6 +68,8 @@
 <li class="toctree-l1"><a class="reference internal" href="../api.html">PyFlow API</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../concolic.html">Concolic Execution</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../ir/index.html">Intermediate Representations</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../ir/index.html#two-ir-stacks">Two IR Stacks</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../ir/index.html#relationship-bridges-and-limitations">Relationship, Bridges, and Limitations</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../ir/index.html#package-layout">Package Layout</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../analysis/index.html">Analysis Modules</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../analysis/index.html#overview">Overview</a></li>
@@ -149,30 +151,45 @@
 <li><p><strong>Object Management</strong>: Managing Python objects and representations</p></li>
 <li><p><strong>Intrinsic Models</strong>: Providing IR models for built-in interpreter operations</p></li>
 </ul>
-<p>The implementation is grouped into two intentional lowering stacks plus shared
-module/dependency resolution:</p>
+<p>The implementation is grouped into shared source/resolution utilities plus two
+intentional lowering stacks:</p>
 <ul class="simple">
-<li><p><code class="docutils literal notranslate"><span class="pre">pyflow.frontend.canonical</span></code> lowers CPython ASTs lazily into
-<code class="xref py py-class docutils literal notranslate"><span class="pre">IRScopeGraph</span></code> SSA graphs for k-CFA pointer
-analysis, constraint call graphs, capability checks, and AST-dataflow taint.</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">pyflow.frontend.extractor</span></code> and <code class="docutils literal notranslate"><span class="pre">pyflow.frontend.conversion</span></code> lower
-Python sources into compiler AST <code class="docutils literal notranslate"><span class="pre">Code</span></code> objects and <code class="docutils literal notranslate"><span class="pre">IRCatalog</span></code> entries
-(with parsed-once <code class="docutils literal notranslate"><span class="pre">SourceModuleMetadata</span></code>) for <code class="docutils literal notranslate"><span class="pre">cfg</span></code>/<code class="docutils literal notranslate"><span class="pre">ddg</span></code>/<code class="docutils literal notranslate"><span class="pre">pdg</span></code>/<code class="docutils literal notranslate"><span class="pre">cpg</span></code>,
-<code class="docutils literal notranslate"><span class="pre">ifds</span></code>, and optimization passes.</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">pyflow.frontend.resolution</span></code> and <code class="docutils literal notranslate"><span class="pre">pyflow.language.modules</span></code> coordinate
-project discovery, import/dependency resolution, class hierarchies, and
-type stubs.</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">pyflow.frontend.runtime</span></code> manages object representations and intrinsic models.</p></li>
+<li><p><strong>Shared source &amp; resolution base</strong>:
+<code class="docutils literal notranslate"><span class="pre">pyflow.frontend.source</span></code> / <code class="docutils literal notranslate"><span class="pre">pyflow.language.modules.workspace</span></code> provide
+PEP 263 source loading (<code class="docutils literal notranslate"><span class="pre">read_python_source</span></code>) and digest-keyed read-only
+AST/expression caching (<code class="docutils literal notranslate"><span class="pre">parse_source_cached</span></code>, <code class="docutils literal notranslate"><span class="pre">parse_expr_cached</span></code>);
+<code class="docutils literal notranslate"><span class="pre">pyflow.frontend.file_selection</span></code>, <code class="docutils literal notranslate"><span class="pre">pyflow.frontend.entry_discovery</span></code>,
+<code class="docutils literal notranslate"><span class="pre">pyflow.frontend.resolution</span></code>, and <code class="docutils literal notranslate"><span class="pre">pyflow.language.modules</span></code> coordinate
+file/entry discovery, project-root inference, import graphs, and <code class="docutils literal notranslate"><span class="pre">.pyi</span></code> stubs.</p></li>
+<li><p><strong>Canonical SSA stack</strong> (<code class="docutils literal notranslate"><span class="pre">pyflow.frontend.canonical</span></code>): lowers CPython ASTs
+lazily into immutable, AST-free <code class="xref py py-class docutils literal notranslate"><span class="pre">IRScopeGraph</span></code>
+graphs for k-CFA pointer analysis, constraint call graphs, capability checks,
+taint-policy classification, and <code class="docutils literal notranslate"><span class="pre">pyflow.checker.legacy_dataflow</span></code>.</p></li>
+<li><p><strong>Classic compiler stack</strong> (<code class="docutils literal notranslate"><span class="pre">pyflow.frontend.extractor</span></code>,
+<code class="docutils literal notranslate"><span class="pre">pyflow.frontend.conversion</span></code>, and <code class="docutils literal notranslate"><span class="pre">pyflow.frontend.runtime</span></code>): lowers
+Python sources into mutable compiler AST <code class="docutils literal notranslate"><span class="pre">Code</span></code> objects and <code class="docutils literal notranslate"><span class="pre">IRCatalog</span></code>
+entries (with parsed-once <code class="docutils literal notranslate"><span class="pre">SourceModuleMetadata</span></code>) for
+<code class="docutils literal notranslate"><span class="pre">cfg</span></code>/<code class="docutils literal notranslate"><span class="pre">ddg</span></code>/<code class="docutils literal notranslate"><span class="pre">pdg</span></code>/<code class="docutils literal notranslate"><span class="pre">cpg</span></code>, <code class="docutils literal notranslate"><span class="pre">ifds</span></code>, <code class="docutils literal notranslate"><span class="pre">ipa</span></code>/<code class="docutils literal notranslate"><span class="pre">cpa</span></code>/<code class="docutils literal notranslate"><span class="pre">shape</span></code>,
+<code class="docutils literal notranslate"><span class="pre">alias.flow_sensitive</span></code>, and optimization passes.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">pyflow.frontend.interface_builder</span></code> discovers analysis entry points from paths.</p></li>
 </ul>
+<section id="dual-stack-limitations">
+<h3>Dual-Stack Limitations<a class="headerlink" href="#dual-stack-limitations" title="Link to this heading"></a></h3>
+<p>Both frontends share AST parsing and module/stub resolution, but emit distinct
+IRs with no direct IR-to-IR converter. Hybrid workflows (for example,
+running <code class="docutils literal notranslate"><span class="pre">ifds</span></code> or API queries with constraint call graphs) therefore lower
+modules into both stacks and correlate call sites through <code class="docutils literal notranslate"><span class="pre">IRCatalog</span></code>
+source-span publication (<code class="docutils literal notranslate"><span class="pre">pyflow.analysis.callgraph.publication</span></code>). See
+<a class="reference internal" href="../ir/index.html"><span class="doc">Intermediate Representations</span></a> and <a class="reference internal" href="../ir/canonical.html"><span class="doc">Canonical SSA IR</span></a> for details.</p>
 <p>New code should import supported classes from <code class="docutils literal notranslate"><span class="pre">pyflow.frontend</span></code>. The package
 does not retain forwarding modules for its previous flat layout; imports
 should use the canonical locations shown below.</p>
+</section>
 <section id="canonical-ssa-frontend">
 <h3>Canonical SSA Frontend<a class="headerlink" href="#canonical-ssa-frontend" title="Link to this heading"></a></h3>
 <p><code class="docutils literal notranslate"><span class="pre">pyflow.frontend.canonical</span></code> lowers Python source modules lazily into AST-free
 <code class="xref py py-class docutils literal notranslate"><span class="pre">IRScopeGraph</span></code> graphs for k-CFA pointer analysis,
-constraint call graphs, capability checks, and AST-dataflow taint analysis.</p>
+constraint call graphs, capability checks, and <code class="docutils literal notranslate"><span class="pre">pyflow.checker.legacy_dataflow</span></code>.</p>
 <p><strong>Usage:</strong></p>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">pyflow.frontend.canonical</span><span class="w"> </span><span class="kn">import</span> <span class="n">lower_module_to_ir</span>
 

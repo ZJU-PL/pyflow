@@ -72,7 +72,7 @@
 </ul>
 </li>
 <li class="toctree-l3"><a class="reference internal" href="#ir-design">IR Design</a><ul>
-<li class="toctree-l4"><a class="reference internal" href="#decision-use-multiple-ir-forms">Decision: Use Multiple IR Forms</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#decision-maintain-two-complementary-ir-stacks-downstream-of-a-shared-base">Decision: Maintain Two Complementary IR Stacks Downstream of a Shared Base</a></li>
 </ul>
 </li>
 <li class="toctree-l3"><a class="reference internal" href="#optimization-pipeline">Optimization Pipeline</a><ul>
@@ -119,6 +119,8 @@
 <li class="toctree-l1"><a class="reference internal" href="../api.html">PyFlow API</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../concolic.html">Concolic Execution</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../ir/index.html">Intermediate Representations</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../ir/index.html#two-ir-stacks">Two IR Stacks</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../ir/index.html#relationship-bridges-and-limitations">Relationship, Bridges, and Limitations</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../ir/index.html#package-layout">Package Layout</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../analysis/index.html">Analysis Modules</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../analysis/index.html#overview">Overview</a></li>
@@ -246,40 +248,65 @@ pyflow<span class="w"> </span>callgraph<span class="w"> </span>input.py<span cla
 </section>
 <section id="ir-design">
 <h2>IR Design<a class="headerlink" href="#ir-design" title="Link to this heading"></a></h2>
-<section id="decision-use-multiple-ir-forms">
-<h3>Decision: Use Multiple IR Forms<a class="headerlink" href="#decision-use-multiple-ir-forms" title="Link to this heading"></a></h3>
-<p><strong>Decision</strong>: PyFlow uses multiple intermediate representations for different
-purposes.</p>
-<p><strong>IR Forms</strong>:</p>
+<section id="decision-maintain-two-complementary-ir-stacks-downstream-of-a-shared-base">
+<h3>Decision: Maintain Two Complementary IR Stacks Downstream of a Shared Base<a class="headerlink" href="#decision-maintain-two-complementary-ir-stacks-downstream-of-a-shared-base" title="Link to this heading"></a></h3>
+<p><strong>Decision</strong>: PyFlow pairs a shared parsing, module-resolution, and
+project-discovery base (<code class="docutils literal notranslate"><span class="pre">language.modules</span></code>, <code class="docutils literal notranslate"><span class="pre">frontend.resolution</span></code>) with two
+specialized IR stacks (<a class="reference internal" href="../ir/index.html"><span class="doc">Intermediate Representations</span></a>):</p>
 <ol class="arabic simple">
-<li><p><strong>AST</strong>: Preserves source structure, used for parsing</p></li>
-<li><p><strong>CFG</strong>: Control flow representation, used for flow analysis</p></li>
-<li><p><strong>SSA</strong>: Single Static Assignment form, used for optimizations</p></li>
-<li><p><strong>Store Graph</strong>: Heap abstraction, used for pointer analysis</p></li>
+<li><p><strong>Classic Mutable Compiler IR Stack</strong> (<code class="docutils literal notranslate"><span class="pre">frontend.extractor</span></code> /
+<code class="docutils literal notranslate"><span class="pre">conversion</span></code> → <code class="docutils literal notranslate"><span class="pre">language.python.ast</span></code> + <code class="docutils literal notranslate"><span class="pre">ir.core.IRCatalog</span></code> →
+<code class="docutils literal notranslate"><span class="pre">ir.{cfg,cdg,ddg,pdg,cpg,storegraph,gir}</span></code>): used by optimization passes,
+<code class="docutils literal notranslate"><span class="pre">ipa</span></code>, <code class="docutils literal notranslate"><span class="pre">cpa</span></code>, <code class="docutils literal notranslate"><span class="pre">shape</span></code>, <code class="docutils literal notranslate"><span class="pre">lifetimeanalysis</span></code>,
+<code class="docutils literal notranslate"><span class="pre">alias.flow_sensitive</span></code>, <code class="docutils literal notranslate"><span class="pre">ifds</span></code>, <code class="docutils literal notranslate"><span class="pre">cpg</span></code> taint, and query/dump APIs.</p></li>
+<li><p><strong>Canonical Immutable SSA Scope-Graph Stack</strong> (<code class="docutils literal notranslate"><span class="pre">frontend.canonical</span></code> →
+<code class="docutils literal notranslate"><span class="pre">ir.canonical</span></code> <code class="docutils literal notranslate"><span class="pre">IRScopeGraph</span></code>): used by lazy whole-program/interprocedural
+clients including <code class="docutils literal notranslate"><span class="pre">alias.kcfa</span></code>, <code class="docutils literal notranslate"><span class="pre">callgraph.constraint_based</span></code>,
+<code class="docutils literal notranslate"><span class="pre">taint_policy</span></code>, <code class="docutils literal notranslate"><span class="pre">checker.capability</span></code>, and <code class="docutils literal notranslate"><span class="pre">checker.legacy_dataflow</span></code>.</p></li>
 </ol>
 <p><strong>Rationale</strong>:</p>
 <ul class="simple">
-<li><p>Each IR is optimized for specific analyses</p></li>
-<li><p>No single IR works well for all purposes</p></li>
-<li><p>Allows mixing analysis techniques</p></li>
+<li><p>Optimization, transformation, PDG/CPG slicing, and IFDS supergraphs rely on
+mutable CFGs, <code class="docutils literal notranslate"><span class="pre">StoreGraph</span></code>, <code class="docutils literal notranslate"><span class="pre">IRCatalog</span></code> node/fact identities, and
+provenance.</p></li>
+<li><p>k-CFA pointer analysis, constraint call graphs, and capability auditing benefit
+from AST-free, immutable three-address SSA graphs that lower lazily per scope
+without instantiating runtime <code class="docutils literal notranslate"><span class="pre">ObjectManager</span></code> / <code class="docutils literal notranslate"><span class="pre">Program</span></code> state.</p></li>
+<li><p>Cross-stack facts (such as constraint call targets and <code class="docutils literal notranslate"><span class="pre">typeinfo</span></code> summaries)
+are bridged via publication into <code class="docutils literal notranslate"><span class="pre">IRCatalog</span></code> rather than requiring a single
+lowest-common-denominator IR.</p></li>
 </ul>
-<p><strong>Trade-offs</strong>:</p>
+<p><strong>Trade-offs and Limitations</strong>:</p>
 <table class="docutils align-default">
 <thead>
-<tr class="row-odd"><th class="head"><p>AST</p></th>
-<th class="head"><p>SSA</p></th>
+<tr class="row-odd"><th class="head"><p>Classic Compiler IR Stack</p></th>
+<th class="head"><p>Canonical SSA IR Stack</p></th>
 </tr>
 </thead>
 <tbody>
-<tr class="row-even"><td><p>Close to source
-Easy to understand
-Good for analysis</p></td>
-<td><p>Optimized for opt
-Complex to build
-Good for transform</p></td>
+<tr class="row-even"><td><p>Mutable; supports optimization,
+cloning, and inlining passes</p></td>
+<td><p>Immutable &amp; read-only; no rewrite
+or optimization pass pipeline</p></td>
+</tr>
+<tr class="row-odd"><td><p>Provides CDG/DDG/PDG/CPG,
+<code class="docutils literal notranslate"><span class="pre">StoreGraph</span></code>, and <code class="docutils literal notranslate"><span class="pre">IRCatalog</span></code></p></td>
+<td><p>No dependence/CPG graphs or
+<code class="docutils literal notranslate"><span class="pre">IRCatalog</span></code> node-level fact keys</p></td>
+</tr>
+<tr class="row-even"><td><p>Eager <code class="docutils literal notranslate"><span class="pre">Extractor</span></code> / runtime
+object-model coupling</p></td>
+<td><p>Lazy per-scope Braun-SSA lowering
+(AST-free instructions &amp; slots)</p></td>
 </tr>
 </tbody>
 </table>
+<p>Because there is no direct converter between the two IRs, hybrid pipelines
+(e.g., <code class="docutils literal notranslate"><span class="pre">ifds</span></code> consuming <code class="docutils literal notranslate"><span class="pre">callgraph.constraint_based</span></code> targets) lower the
+same CPython ASTs into both representations and align call sites via
+<code class="docutils literal notranslate"><span class="pre">SourceSpan</span></code> / name publication in <code class="docutils literal notranslate"><span class="pre">IRCatalog</span></code>; Python semantics lowering
+must also be maintained in parallel across <code class="docutils literal notranslate"><span class="pre">frontend/conversion</span></code> and
+<code class="docutils literal notranslate"><span class="pre">frontend/canonical</span></code>.</p>
 </section>
 </section>
 <section id="optimization-pipeline">

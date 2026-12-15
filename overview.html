@@ -72,6 +72,8 @@
 <li class="toctree-l1"><a class="reference internal" href="api.html">PyFlow API</a></li>
 <li class="toctree-l1"><a class="reference internal" href="concolic.html">Concolic Execution</a></li>
 <li class="toctree-l1"><a class="reference internal" href="ir/index.html">Intermediate Representations</a></li>
+<li class="toctree-l1"><a class="reference internal" href="ir/index.html#two-ir-stacks">Two IR Stacks</a></li>
+<li class="toctree-l1"><a class="reference internal" href="ir/index.html#relationship-bridges-and-limitations">Relationship, Bridges, and Limitations</a></li>
 <li class="toctree-l1"><a class="reference internal" href="ir/index.html#package-layout">Package Layout</a></li>
 <li class="toctree-l1"><a class="reference internal" href="analysis/index.html">Analysis Modules</a></li>
 <li class="toctree-l1"><a class="reference internal" href="analysis/index.html#overview">Overview</a></li>
@@ -221,9 +223,9 @@ the breadth of the implementation.</p>
 <p>PyFlow is built around a modular architecture with clear separation of concerns:</p>
 <dl class="simple">
 <dt><strong>IR Layer</strong> (<cite>src/pyflow/ir/</cite>)</dt><dd><ul class="simple">
-<li><p>CFG, CDG, DDG, PDG, and CPG representations</p></li>
-<li><p>Lowered data flow IR and shared store graph model</p></li>
-<li><p>Graph construction, transformation, traversal, and serialization support</p></li>
+<li><p>Canonical SSA IR (<code class="docutils literal notranslate"><span class="pre">ir.canonical</span></code>) and classic CFG, CDG, DDG, PDG, CPG, and GIR representations</p></li>
+<li><p>Shared <code class="docutils literal notranslate"><span class="pre">StoreGraph</span></code> model and <code class="docutils literal notranslate"><span class="pre">IRCatalog</span></code> provenance/fact store</p></li>
+<li><p>Graph construction, transformation, traversal, and serialization support (see <a class="reference internal" href="ir/index.html"><span class="doc">Intermediate Representations</span></a>)</p></li>
 </ul>
 </dd>
 <dt><strong>Analysis Layer</strong> (<cite>src/pyflow/analysis/</cite>)</dt><dd><ul class="simple">

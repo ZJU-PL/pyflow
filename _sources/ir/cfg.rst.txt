@@ -110,3 +110,26 @@ A return through ``finally`` evaluates and saves its values before cleanup.
 The final ``Return`` terminator executes after cleanup; a return or raise from
 cleanup overrides the pending completion. ``verify_cfg`` rejects operations
 after a Return and executable normal successors of a Return.
+
+Relationship and Limitations vs. Canonical SSA IR
+-------------------------------------------------
+
+``pyflow.ir.cfg`` is the control-flow layer of PyFlow's **classic compiler IR
+stack** (paired with ``pyflow.language.python.ast``, ``ir.core.IRCatalog``,
+``cdg``/``ddg``/``pdg``/``cpg``, ``storegraph``, ``optimization``, ``ipa``/``cpa``,
+``alias.flow_sensitive``, and ``ifds``). See :doc:`index` and :doc:`canonical`
+for how it differs from :mod:`pyflow.ir.canonical`:
+
+- **Mutable & optimization-ready vs. immutable**: ``ir.cfg`` supports CFG/SSA
+  transformations (``CFGTransformTransaction``), cloning, inlining, and
+  simplification, whereas ``ir.canonical`` is immutable.
+- **Expression-nested ops vs. flat three-address form**: Classic ``Suite.ops``
+  still contain nested PyFlow AST expression trees (e.g., ``NamedExpr`` inside
+  conditions), whereas ``ir.canonical`` flattens expressions into explicit
+  register/slot instructions.
+- **Heavier extraction coupling**: Constructing whole programs via
+  ``Extractor`` / ``ObjectManager`` / ``Program`` carries more upfront setup
+  than ``frontend.canonical``'s lazy per-scope lowering.
+- **Separate lowering**: Changes to classic AST/CFG lowering (``frontend.conversion``
+  and ``ir.cfg.transform``) do not apply to ``ir.canonical`` consumers (``kcfa``,
+  ``constraint_based``, ``capability``, ``legacy_dataflow``), and vice versa.

@@ -68,6 +68,8 @@
 <li class="toctree-l1"><a class="reference internal" href="../../api.html">PyFlow API</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../concolic.html">Concolic Execution</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../ir/index.html">Intermediate Representations</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../ir/index.html#two-ir-stacks">Two IR Stacks</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../ir/index.html#relationship-bridges-and-limitations">Relationship, Bridges, and Limitations</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../ir/index.html#package-layout">Package Layout</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../index.html">Analysis Modules</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../index.html#overview">Overview</a></li>
@@ -156,7 +158,28 @@ possible positional shifts. Variable lengths can introduce extra aliases
 in later parameters and <code class="docutils literal notranslate"><span class="pre">*args</span></code>, including possible keyword and default
 bindings for parameters left open by shorter expansions.
 Builtin summaries expand known tuple arguments and track alternative
-arities for operations such as <code class="docutils literal notranslate"><span class="pre">getattr</span></code>, <code class="docutils literal notranslate"><span class="pre">next</span></code> and <code class="docutils literal notranslate"><span class="pre">dict.get</span></code>.</p></li>
+arities for operations such as <code class="docutils literal notranslate"><span class="pre">getattr</span></code>, <code class="docutils literal notranslate"><span class="pre">next</span></code> and <code class="docutils literal notranslate"><span class="pre">dict.get</span></code>.
+Forwarding <code class="docutils literal notranslate"><span class="pre">**obj.__dict__</span></code> preserves named attributes. Calls can also
+observe changes to <code class="docutils literal notranslate"><span class="pre">__defaults__</span></code>, <code class="docutils literal notranslate"><span class="pre">__kwdefaults__</span></code> and closure cells.
+This includes defaults set from another module on functions and on
+constructor methods (<code class="docutils literal notranslate"><span class="pre">__new__</span></code> and <code class="docutils literal notranslate"><span class="pre">__init__</span></code>).
+As with other mutable state, older and newer values may both appear.</p></li>
+<li><p><strong>Attribute dictionaries</strong>: Function attributes are visible through
+bound methods, <code class="docutils literal notranslate"><span class="pre">vars(fn)</span></code> and <code class="docutils literal notranslate"><span class="pre">fn.__dict__</span></code>. Assigning a dictionary to
+an instance’s or function’s <code class="docutils literal notranslate"><span class="pre">__dict__</span></code> preserves flows in both directions.
+The <code class="docutils literal notranslate"><span class="pre">.mapping</span></code> proxies on keys, values and items views of an attribute
+dictionary track new attributes, including writes from other modules.</p></li>
+<li><p><strong>Bounded sequence positions</strong>: Lists and tuples retain individual
+positions 0 through 31 when known. Higher positions read the shared
+element set, which may include earlier elements. This also applies to
+normalized negative indices and sequence copies. Dictionary keys are
+independent of this limit. Slice objects preserve their original
+<code class="docutils literal notranslate"><span class="pre">start</span></code>, <code class="docutils literal notranslate"><span class="pre">stop</span></code> and <code class="docutils literal notranslate"><span class="pre">step</span></code> for user-defined subscription methods.</p></li>
+<li><p><strong>Command-line dispatch</strong>: The bundled <code class="docutils literal notranslate"><span class="pre">argparse</span></code> model propagates
+defaults and callbacks from parent parsers and nested subcommands to
+parsed namespaces. It joins possible subcommands without selecting a
+particular argument vector. Constant and repeated options can contribute
+values alongside defaults and converter results.</p></li>
 <li><p><strong>Generated Constructors</strong>: Dataclasses and named tuples track unpacked
 arguments, including dataclass <code class="docutils literal notranslate"><span class="pre">InitVar</span></code> values passed to <code class="docutils literal notranslate"><span class="pre">__post_init__</span></code>.
 The <code class="docutils literal notranslate"><span class="pre">dataclasses.replace</span></code> model invokes the constructor on the new object.
@@ -180,18 +203,37 @@ guards account for class reassignment and proxy <code class="docutils literal no
 attributes, bound methods and properties. Writes with an unknown name
 can reach declared slots and reads on subclasses.
 Direct calls to the builtin attribute accessors retain descriptor
-behavior without recursively re-entering instance interceptors.</p></li>
+behavior without recursively re-entering instance interceptors.
+Implicit calls such as <code class="docutils literal notranslate"><span class="pre">obj()</span></code> can reach descriptors and nested
+callable objects stored in <code class="docutils literal notranslate"><span class="pre">__call__</span></code>. For calls, arithmetic and
+comparisons, implicit special methods are looked up on the type,
+even if the instance has an attribute with the same name.</p></li>
+<li><p><strong>Exception propagation</strong>: A handler does not by itself prove that a
+callee’s exception cannot escape. Explicit raises propagate through
+enclosing calls, including causes constructed by <code class="docutils literal notranslate"><span class="pre">raise</span> <span class="pre">...</span> <span class="pre">from</span> <span class="pre">Type</span></code>.
+The analysis tracks builtin exception fields, notes, and traceback
+frames exposed by <code class="docutils literal notranslate"><span class="pre">__traceback__</span></code> and <code class="docutils literal notranslate"><span class="pre">sys.exc_info()</span></code>. Tracebacks
+summarize possible frames without preserving their exact stack order.
+Context manager exit hooks receive both the normal <code class="docutils literal notranslate"><span class="pre">None</span></code> arguments
+and possible exception types, values and tracebacks. Suppression can
+invoke truth hooks on the exit result, after awaiting an async exit.</p></li>
+<li><p><strong>Implicit truth tests</strong>: Conditions use the type’s truth protocol even
+when the name <code class="docutils literal notranslate"><span class="pre">bool</span></code> is shadowed. The analysis tracks inherited and
+dynamically supplied methods, including <code class="docutils literal notranslate"><span class="pre">__index__</span></code> on a length result.</p></li>
 <li><p><strong>Flow-Sensitive SSA Strong Updates</strong>: Exception-aware Braun SSA over
 local variables and non-escaped module globals kills dead overwrites before
 branch/loop joins while keeping loops, <code class="docutils literal notranslate"><span class="pre">try</span></code>/<code class="docutils literal notranslate"><span class="pre">except</span></code>/<code class="docutils literal notranslate"><span class="pre">finally</span></code>, and
 closure/<code class="docutils literal notranslate"><span class="pre">global</span></code>/<code class="docutils literal notranslate"><span class="pre">nonlocal</span></code> captures sound (<code class="docutils literal notranslate"><span class="pre">flow_sensitive_ssa</span></code>)</p></li>
 <li><p><strong>Compositional SCC Module Summaries</strong>: Analyzes non-entry strongly
 connected components in the static import graph in isolated per-SCC
-fixpoints (bounded by <code class="docutils literal notranslate"><span class="pre">summary_max_iterations</span></code>) with O(1) closed-function
+fixpoints (bounded by <code class="docutils literal notranslate"><span class="pre">summary_max_iterations</span></code>) with closed-function
 fast paths for pure helpers (<code class="docutils literal notranslate"><span class="pre">modular_summaries</span></code>) and canonical lexical-metadata
 lazy builtin initialization (<code class="docutils literal notranslate"><span class="pre">lazy_builtins</span></code>) over <code class="xref py py-class docutils literal notranslate"><span class="pre">IRScopeGraph</span></code></p></li>
 <li><p><strong>Cross-module Updates</strong>: Imported summaries reconnect dynamic attribute
-reads and class bindings to writes from other modules. Empty call targets
+reads, keyword mappings, awaitables and class bindings to writes from
+other modules. Parameter bindings remain queryable for summarized
+helpers; helpers assigning to named locals use ordinary propagation.
+Empty call targets
 are rechecked after those writes. A truncated dependency can leave reads
 of shared imports incomplete even when the entry solver reaches a fixed point.</p></li>
 <li><p><strong>Module Namespaces</strong>: <code class="docutils literal notranslate"><span class="pre">globals()</span></code>, module-level <code class="docutils literal notranslate"><span class="pre">locals()</span></code>,
@@ -244,6 +286,15 @@ model. Field factories run at construction, even for unread fields.
 Single-argument factories receive a view of the model’s field data.
 This can include later fields; the model does not enforce validation order.
 Updates and exports may retain extra values.</p></li>
+<li><p><strong>Suspended frames</strong>: <code class="docutils literal notranslate"><span class="pre">yield</span> <span class="pre">from</span></code> delegates to the iterator produced by
+<code class="docutils literal notranslate"><span class="pre">iter()</span></code>, including its <code class="docutils literal notranslate"><span class="pre">send</span></code>, <code class="docutils literal notranslate"><span class="pre">throw</span></code> and <code class="docutils literal notranslate"><span class="pre">close</span></code> hooks. Completion
+values from user iterators flow through <code class="docutils literal notranslate"><span class="pre">StopIteration.value</span></code> to
+<code class="docutils literal notranslate"><span class="pre">yield</span> <span class="pre">from</span></code> and <code class="docutils literal notranslate"><span class="pre">await</span></code>. Reads of <code class="docutils literal notranslate"><span class="pre">gi_frame</span></code>, <code class="docutils literal notranslate"><span class="pre">ag_frame</span></code> and
+<code class="docutils literal notranslate"><span class="pre">cr_frame</span></code> expose the frame’s globals and locals. Local values may
+include bindings from multiple suspension points and writes through
+Python 3.13’s frame locals proxy. Coroutine and async generator
+delegation is visible via <code class="docutils literal notranslate"><span class="pre">cr_await</span></code> and <code class="docutils literal notranslate"><span class="pre">ag_await</span></code>. Exceptions raised
+while resuming an async generator propagate to the awaiting caller.</p></li>
 <li><p><strong>Async Results</strong>: With <code class="docutils literal notranslate"><span class="pre">asyncio.gather(...,</span> <span class="pre">return_exceptions=True)</span></code>,
 exceptions raised by child coroutines can flow to the awaited result list.
 A dynamic flag or <code class="docutils literal notranslate"><span class="pre">**kwargs</span></code> can also enable this flow.
