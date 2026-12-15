@@ -1,6 +1,20 @@
 import posixpath as path
 
 
+def cpu_count():
+    # A count may be unavailable on the target platform.
+    return 1 if name else None
+
+
+def getpid():
+    return 1
+
+
+def kill(pid, signal, /):
+    # The signal stub models handler invocation at registration time.
+    return None
+
+
 class _StatResult:
     def __init__(self):
         self.st_mode = 0

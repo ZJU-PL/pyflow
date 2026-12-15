@@ -240,7 +240,7 @@ class _PrimitiveBuiltinsMixin:
     def _handle_slice(
         self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
     ) -> List["Constraint"]:
-        """Allocate a ``slice`` object recognized by container subscripting."""
+        """Retain raw bounds so custom __getitem__ implementations see their arguments."""
         for arg in call.args:
             self._install_user_special_method_call(scope, context, call, arg, "__index__")
         if not call.target:
@@ -258,7 +258,40 @@ class _PrimitiveBuiltinsMixin:
                 PointsToSet.singleton(slice_obj, arena=self.state.arena),
             )
         )
-        return []
+        names = ("stop",) if len(call.args) == 1 else ("start", "stop", "step")
+        bounds = dict(zip(names, call.args))
+        missing = self._make_temp_var("slice_none", call)
+        constraints = []
+        if len(bounds) < 3:
+            constraints.append(
+                AllocConstraint(
+                    target=missing,
+                    alloc_site=AllocSite.constant(None, token=missing.name, site=call.stmt),
+                )
+            )
+        for name in ("start", "stop", "step"):
+            constraints.append(
+                StoreConstraint(
+                    base=call.target, field=attr(name), source=bounds.get(name, missing)
+                )
+            )
+        return constraints
+
+    def _handle_slice_indices(self, scope, context, call, method_obj):
+        if call.args:
+            self._install_user_special_method_call(scope, context, call, call.args[0], "__index__")
+        if call.target is None:
+            return []
+        item = self._make_temp_var("slice_index", call)
+        return [
+            AllocConstraint(
+                target=call.target,
+                alloc_site=AllocSite(call.stmt, AllocKind.TUPLE, literal_length=3),
+            ),
+            AllocConstraint(target=item, alloc_site=AllocSite(call.stmt, AllocKind.INTEGER)),
+            StoreConstraint(base=call.target, field=elem(), source=item),
+            *(StoreConstraint(base=call.target, field=key(i), source=item) for i in range(3)),
+        ]
 
     @staticmethod
     def _binary_type(obj):
@@ -300,6 +333,76 @@ class _PrimitiveBuiltinsMixin:
         kind = self._binary_type(method_obj.receiver) or "bytes"
         self._emit_binary_value(scope, context, call, call.target, kind)
         return []
+
+    def _handle_int_conversion(self, scope, context, call, method_obj):
+        constraints = []
+        kwargs = dict(call.kwargs)
+        if "signed" in kwargs:
+            self._install_user_truth_protocol(scope, context, call, kwargs["signed"])
+        if method_obj.method_name == "to_bytes":
+            length = call.args[0] if call.args else kwargs.get("length")
+            if length is not None:
+                self._install_user_special_method_call(scope, context, call, length, "__index__")
+            self._emit_binary_value(scope, context, call, call.target, "bytes")
+            return constraints
+
+        if method_obj.method_name == "from_bytes":
+            source = call.args[0] if call.args else kwargs.get("bytes")
+            if source is not None:
+                self._install_user_special_method_call(scope, context, call, source, "__bytes__")
+                item = self._make_temp_var("int_from_bytes_item", call)
+                constraints.extend(
+                    self._emit_iterable_elem_reads(
+                        scope, context, call, source, item, "int_from_bytes"
+                    )
+                )
+                self._install_user_special_method_call(scope, context, call, item, "__index__")
+            # A subclass constructor can return a different object and can
+            # run arbitrary __new__ and __init__ hooks, even for unused results.
+            cls = method_obj.receiver
+            if isinstance(cls, InstanceObject):
+                cls = cls.class_obj
+            if isinstance(cls, ClassObject) and self._solver is not None:
+                constructor = self._make_temp_var("from_bytes_cls", call)
+                value = self._make_temp_var("from_bytes_int", call)
+                self._solver.handle_new_points_to(
+                    self.state.get_variable(scope, context, constructor),
+                    scope,
+                    PointsToSet.singleton(cls, arena=self.state.arena),
+                )
+                constraints.extend(
+                    [
+                        AllocConstraint(
+                            target=value, alloc_site=AllocSite(call.stmt, AllocKind.INTEGER)
+                        ),
+                        CallConstraint(
+                            callee=constructor,
+                            args=(value,),
+                            kwargs=(),
+                            target=call.target,
+                            call_site=call.call_site,
+                        ),
+                    ]
+                )
+                return constraints
+        if call.target:
+            kind = AllocKind.INTEGER
+            if method_obj.method_name == "from_bytes":
+                receiver = method_obj.receiver
+                if (
+                    any(
+                        getattr(receiver, name, None) == "bool"
+                        for name in ("builtin_type", "function_name", "builtin_name")
+                    )
+                    or isinstance(receiver, ConstantObject)
+                    and isinstance(receiver.value, bool)
+                    or receiver.alloc_site.kind is AllocKind.BOOLEAN
+                ):
+                    kind = AllocKind.BOOLEAN
+            constraints.append(
+                AllocConstraint(target=call.target, alloc_site=AllocSite(call.stmt, kind))
+            )
+        return constraints
 
     def _handle_bytes(
         self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
@@ -677,47 +780,66 @@ class _PrimitiveBuiltinsMixin:
         return constraints
 
     def _handle_exception_constructor(
-        self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        *,
+        exception_name,
     ) -> List["Constraint"]:
         """Allocate an exception and retain its constructor arguments in ``args``."""
         if not call.target:
             return []
 
-        exception_args = tuple(call.args) + tuple(argument for _, argument in call.kwargs)
-        args_var = Variable(
-            name=f"$exception_args@{call.call_site.short_id()}",
-            kind=VariableKind.TEMPORARY,
-        )
-        constraints: List["Constraint"] = [
+        from ..processor.calls.frame_channels import exception_arguments
+
+        return [
             AllocConstraint(
                 target=call.target,
-                alloc_site=AllocSite(stmt=call.stmt, kind=AllocKind.OBJECT),
+                alloc_site=AllocSite(
+                    call.stmt, AllocKind.OBJECT, site_name=exception_name, value=exception_name
+                ),
             ),
-            AllocConstraint(
-                target=args_var,
-                alloc_site=AllocSite(stmt=call.stmt, kind=AllocKind.TUPLE),
-            ),
-            StoreConstraint(base=call.target, field=attr("args"), source=args_var),
+            *exception_arguments(scope, context, call, self, exception_types=(exception_name,)),
         ]
-        for index, argument in enumerate(exception_args):
-            if index < len(call.starred) and call.starred[index]:
-                item = self._make_temp_var(f"exception_star_{index}", call)
-                constraints.extend(
-                    self._emit_iterable_elem_reads(
-                        scope, context, call, argument, item, f"exception_star_{index}"
-                    )
+
+    def _handle_exception_method(self, scope, context, call, method_obj):
+        receiver = method_obj.receiver_var
+        if receiver is None or not call.args:
+            return []
+        if method_obj.method_name == "with_traceback":
+            constraints = [
+                StoreConstraint(base=receiver, field=attr("__traceback__"), source=call.args[0])
+            ]
+            if call.target:
+                constraints.append(CopyConstraint(source=receiver, target=call.target))
+            return constraints
+        notes = self._make_temp_var("exception_notes", call)
+        constraints = [
+            AllocConstraint(target=notes, alloc_site=AllocSite(call.stmt, AllocKind.LIST)),
+            LoadConstraint(base=receiver, field=attr("__notes__"), target=notes),
+            StoreConstraint(base=receiver, field=attr("__notes__"), source=notes),
+            StoreConstraint(base=notes, field=elem(), source=call.args[0]),
+            StoreConstraint(base=notes, field=elem_only(), source=call.args[0]),
+        ]
+        if call.target:
+            constraints.append(
+                AllocConstraint(
+                    target=call.target,
+                    alloc_site=AllocSite.constant(
+                        None, token=("add_note", call.call_site), site=call.stmt
+                    ),
                 )
-                argument = item
-            position = elem_only() if any(call.starred[: index + 1]) else key(index)
-            constraints.append(StoreConstraint(base=args_var, field=position, source=argument))
-            constraints.append(StoreConstraint(base=args_var, field=elem(), source=argument))
+            )
         return constraints
 
     def _handle_exception_group_constructor(
         self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
     ) -> List["Constraint"]:
         """Model ``ExceptionGroup.exceptions`` as a tuple of its members."""
-        constraints = self._handle_exception_constructor(scope, context, call)
+        constraints = self._handle_exception_constructor(
+            scope, context, call, exception_name="ExceptionGroup"
+        )
         if not call.target:
             return constraints
         if self._solver is not None:

@@ -42,6 +42,9 @@ class date:
     def fromordinal(cls, ordinal):
         return cls(2024, 1, 1)
 
+    def isoformat(self):
+        return str(self)
+
     def replace(self, year=None, month=None, day=None):
         return date(
             year if year is not None else self.year,
@@ -69,6 +72,9 @@ class date:
 
 
 class time:
+    def isoformat(self, timespec="auto"):
+        return str(self)
+
     def __init__(self, hour=0, minute=0, second=0, microsecond=0, tzinfo=None, *, fold=0):
         self.hour = hour
         self.minute = minute
@@ -97,6 +103,9 @@ class time:
 
 
 class datetime(date):
+    def isoformat(self, sep="T", timespec="auto"):
+        return str(self)
+
     def __init__(
         self, year, month, day, hour=0, minute=0, second=0, microsecond=0, tzinfo=None, *, fold=0
     ):

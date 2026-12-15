@@ -10,6 +10,182 @@ def _points(result, name: str) -> set[str]:
     return set(result.points_to(name))
 
 
+def test_argparse_nested_commands_dispatch_registered_callbacks() -> None:
+    source = """
+import argparse
+class Token: pass
+marker = Token()
+def dispatch(ns):
+    return ns.payload
+parser = argparse.ArgumentParser()
+commands = parser.add_subparsers(dest="command")
+build = commands.add_parser("build", aliases=["b"])
+task = build.add_subparsers().add_parser("run")
+task.set_defaults(executor=dispatch)
+build.add_argument("--payload", default=marker)
+ns, rest = parser.parse_known_args(["b", "run"])
+out = ns.executor(ns)
+name = ns.command
+"""
+    for policy in ("fifo", "lifo"):
+        result = PointerAnalysis(source, worklist_policy=policy).run()
+        assert result.fixpoint_complete
+        assert _points(result, "marker") and _points(result, "marker") <= _points(result, "out")
+        assert any("'b'" in value for value in _points(result, "name"))
+        assert any("dispatch(" in callee for _, callee in result.call_edges())
+        assert not result.unknown_details()
+
+
+def test_argparse_omitted_subcommand_dest_does_not_write_unrelated_fields() -> None:
+    result = PointerAnalysis("""
+import argparse
+def route(ns): return ns
+parser = argparse.ArgumentParser()
+child = parser.add_subparsers().add_parser("build")
+child.set_defaults(executor=route)
+ns = parser.parse_args(["build"])
+callback = ns.executor
+unrelated = ns.other
+""").run()
+    assert _points(result, "callback") == _points(result, "route")
+    assert _points(result, "callback")
+    assert not _points(result, "unrelated")
+
+
+def test_argparse_inherited_defaults_constants_and_repeated_options() -> None:
+    result = PointerAnalysis("""
+import argparse
+class Base: pass
+class Token: pass
+class Item: pass
+base = Base()
+token = Token()
+item = Item()
+parent = argparse.ArgumentParser(add_help=False)
+parent.set_defaults(inherited=base)
+p = argparse.ArgumentParser(parents=[parent])
+p.add_argument("--flag", action="store_const", const=token)
+p.add_argument("--item", action="append", type=lambda value: item)
+ns = p.parse_intermixed_args(["--flag", "--item", "x"])
+inherited = ns.inherited
+flag = ns.flag
+value = ns.item[0]
+""").run()
+    assert result.fixpoint_complete
+    for source, dest in (("base", "inherited"), ("token", "flag"), ("item", "value")):
+        assert _points(result, source) and _points(result, source) <= _points(result, dest)
+
+
+def test_argparse_registered_action_and_converter_reach_nested_namespace() -> None:
+    source = """
+import argparse
+class Marker: pass
+marker = Marker()
+class Save(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        namespace.saved = values
+        namespace.owner = parser
+def convert(text): return marker
+root = argparse.ArgumentParser()
+child = root.add_subparsers().add_parser("build")
+child.register("action", "save", Save)
+child.register("type", "token", convert)
+child.add_argument("--value", action="save", type="token")
+ns = root.parse_args(["build", "--value", "x"])
+saved = ns.saved
+owner = ns.owner
+"""
+    for policy in ("fifo", "lifo"):
+        result = PointerAnalysis(source, worklist_policy=policy).run()
+        assert result.fixpoint_complete
+        assert _points(result, "marker") and _points(result, "marker") <= _points(result, "saved")
+        assert _points(result, "child") and _points(result, "child") <= _points(result, "owner")
+        assert any("__call__(" in callee for _, callee in result.call_edges())
+        assert not result.unknown_details()
+
+
+def test_argparse_repeated_multi_value_options_keep_nested_elements() -> None:
+    result = PointerAnalysis("""
+import argparse
+class Marker: pass
+marker = Marker()
+parser = argparse.ArgumentParser()
+parser.add_argument("--tokens", action="append", nargs="+", type=lambda s: marker)
+out = parser.parse_args(["--tokens", "a", "b"]).tokens[0][1]
+""").run()
+    assert _points(result, "marker") and _points(result, "marker") <= _points(result, "out")
+
+
+def test_signal_registration_preserves_previous_handler_and_lookup() -> None:
+    result = PointerAnalysis("""
+import signal
+def callback(signum, frame): pass
+signal.signal(signal.SIGINT, callback)
+current = signal.getsignal(signal.SIGINT)
+old = signal.signal(signal.SIGINT, signal.SIG_DFL)
+""").run()
+    callback = _points(result, "callback")
+    assert callback and callback <= _points(result, "current")
+    assert callback <= _points(result, "old")
+
+
+def test_urlopen_dispatches_handler_classes_instances_and_installed_opener() -> None:
+    source = """
+import urllib.request as u
+class Marker: pass
+marker = Marker()
+class Handler(u.BaseHandler):
+    def http_open(self, request):
+        return marker
+handler = Handler()
+opener = u.build_opener(handler)
+parent = handler.parent
+direct = opener.open("http://example.org")
+u.install_opener(opener)
+installed = u.urlopen("http://example.org")
+via_class = u.build_opener(Handler).open("http://example.org")
+proxy = u.ProxyHandler({"http": marker})
+option = proxy.proxies["http"]
+"""
+    for policy in ("fifo", "lifo"):
+        result = PointerAnalysis(source, worklist_policy=policy).run()
+        assert result.fixpoint_complete and not result.unknown_details()
+        assert _points(result, "opener") and _points(result, "opener") <= _points(result, "parent")
+        marker = _points(result, "marker")
+        for name in ("direct", "installed", "via_class", "option"):
+            assert marker and marker <= _points(result, name)
+
+
+def test_platform_and_response_values_used_by_cli_handlers() -> None:
+    result = PointerAnalysis("""
+from datetime import date, time, datetime
+import os, sys, http.client
+today = date.today().isoformat()
+clock = time().isoformat(timespec="seconds")
+stamp = datetime.now().isoformat(sep=" ")
+count = os.cpu_count()
+version = sys.winver.replace(".", "")
+connection = http.client.HTTPConnection("example.org")
+response = connection.getresponse()
+header = next(k.lower() for k, v in response.getheaders())
+""").run()
+    for name in ("today", "clock", "stamp", "count", "version", "header"):
+        assert _points(result, name), name
+    assert not result.unknown_details()
+
+
+def test_standard_stream_file_descriptors() -> None:
+    result = PointerAnalysis("""
+import sys
+stdin = sys.stdin.fileno()
+stdout = sys.stdout.fileno()
+stderr = sys.stderr.fileno()
+""").run()
+    for fd, name in enumerate(("stdin", "stdout", "stderr")):
+        assert any(f"<const:{fd}:" in value for value in _points(result, name))
+    assert not result.unknown_details()
+
+
 def test_core_stdlib_concurrency_subprocess_sqlite_argparse_contextvars_and_sys() -> None:
     result = PointerAnalysis(textwrap.dedent("""
             import argparse

@@ -84,6 +84,13 @@ class _MappingBuiltinsMixin:
         for kw_idx, (kw_name, kw_var) in enumerate(call.kwargs):
             if kw_name is None:
                 expanded_elem_var = self._make_temp_var(f"dict_ctor_kwargs_elem_{kw_idx}", call)
+                expanded_keys = self._make_temp_var(f"dict_ctor_kwargs_keys_{kw_idx}", call)
+                constraints.extend(
+                    [
+                        LoadConstraint(base=kw_var, field=dict_keys(), target=expanded_keys),
+                        StoreConstraint(base=target_var, field=dict_keys(), source=expanded_keys),
+                    ]
+                )
                 constraints.append(
                     LoadConstraint(
                         base=kw_var,
@@ -116,6 +123,20 @@ class _MappingBuiltinsMixin:
                     )
                 continue
 
+            kw_key = self._make_temp_var(f"dict_ctor_key_{kw_idx}", call)
+            constraints.extend(
+                [
+                    AllocConstraint(
+                        target=kw_key,
+                        alloc_site=AllocSite.constant(
+                            kw_name,
+                            token=("dict-key", call.call_site.short_id(), kw_idx),
+                            site=call.stmt,
+                        ),
+                    ),
+                    StoreConstraint(base=target_var, field=dict_keys(), source=kw_key),
+                ]
+            )
             constraints.append(
                 StoreConstraint(
                     base=target_var,
@@ -954,9 +975,17 @@ class _MappingBuiltinsMixin:
         )
         # Keep the edges live for writes made after the view was created.
         # The proxy summarizes all keys; it is not a precise literal dict.
+        receiver = method_obj.receiver
+        if isinstance(receiver, DictViewObject):
+            self.connect_attribute_mapping(scope, context, receiver.instance, receiver)
         for field in (dict_keys(), elem()):
+            source = (
+                receiver.instance
+                if isinstance(receiver, DictViewObject) and field == dict_keys()
+                else receiver
+            )
             self.state._add_var_points_flow(
-                self.state.raw_field(scope, context, method_obj.receiver, field),
+                self.state.raw_field(scope, context, source, field),
                 self.state.raw_field(scope, context, proxy, field),
             )
         return []

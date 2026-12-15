@@ -11,6 +11,7 @@ from pyflow.ir.canonical import (
     AllocSlice,
     AssignConst,
     Await,
+    Call,
     ConstOperand,
     ContainerKind,
     Copy,
@@ -54,7 +55,7 @@ from ..constraints import (
     YieldConstraint,
 )
 from ..context import CallSite
-from ..heap_model import attr, dict_keys, elem, elem_only, key
+from ..heap_model import SEQUENCE_POSITION_LIMIT, attr, dict_keys, elem, elem_only, key
 from ..object import AllocKind, AllocSite
 from ..stable_key import stable_token
 from ..variable import Variable
@@ -180,12 +181,18 @@ class _AssignmentsTranslationMixin:
         ]
 
     def _emit_starred_literal_elements(
-        self, site_instr: IRInstr, index: int, source_var: Variable, target_var: Variable
+        self,
+        site_instr: IRInstr,
+        index: int,
+        source_var: Variable,
+        target_var: Variable,
+        *,
+        iterator: Optional[Variable] = None,
     ) -> Tuple[Variable, List[Constraint]]:
         """Unpack ``*source`` inside sequences or slice writes via unshadowable ``iter()``."""
         tok = f"{stable_token(site_instr)}_{index}"
         iter_builtin = self._make_variable(f"$star_lit_iter_builtin@{tok}")
-        iter_obj = self._make_variable(f"$star_lit_iter_obj@{tok}")
+        iter_obj = iterator or self._make_variable(f"$star_lit_iter_obj@{tok}")
         elem_var = self._make_variable(f"$star_elem@{tok}")
         next_fn = self._make_variable(f"$optional_callee@star_lit_next@{tok}")
         site = CallSite(statement=site_instr, scope_name=self._get_current_scope_label())
@@ -203,7 +210,14 @@ class _AssignmentsTranslationMixin:
             ),
             LoadConstraint(base=iter_obj, field=elem(), target=elem_var),
             AttrReadConstraint(base=iter_obj, attr="__next__", target=next_fn, call_site=site),
-            CallConstraint(callee=next_fn, args=(), kwargs=(), target=elem_var, call_site=site),
+            CallConstraint(
+                callee=next_fn,
+                args=(),
+                kwargs=(),
+                target=elem_var,
+                call_site=site,
+                iteration_owner=iterator,
+            ),
             StoreConstraint(base=target_var, field=elem(), source=elem_var),
         ]
         return elem_var, constraints
@@ -237,7 +251,12 @@ class _AssignmentsTranslationMixin:
                 constraints.extend(star_constraints)
             else:
                 elt_var = self._operand_var(elt_op, constraints, instr, f"elt{i}")
-                if is_ordered and self.config.index_sensitive and not seen_starred:
+                if (
+                    is_ordered
+                    and self.config.index_sensitive
+                    and not seen_starred
+                    and i < SEQUENCE_POSITION_LIMIT
+                ):
                     constraints.append(
                         StoreConstraint(base=target_var, field=key(i), source=elt_var)
                     )
@@ -341,13 +360,18 @@ class _AssignmentsTranslationMixin:
         tok = stable_token(instr)
         site = CallSite(statement=instr, scope_name=self._get_current_scope_label())
         for label, bound_op in (
-            ("lower", instr.lower),
-            ("upper", instr.upper),
+            ("start", instr.lower),
+            ("stop", instr.upper),
             ("step", instr.step),
         ):
             if not isinstance(bound_op, Reg):
+                # Constant and omitted bounds are available directly on the
+                # allocation site. Materialize them only on attribute access.
                 continue
             bound_var = self._var_from_reg(bound_op)
+            constraints.append(
+                StoreConstraint(base=target_var, field=attr(label), source=bound_var)
+            )
             idx_fn = self._make_variable(f"$optional_callee@slice_index_{label}@{tok}")
             constraints.extend(
                 [
@@ -360,7 +384,7 @@ class _AssignmentsTranslationMixin:
         constraints.append(
             AllocConstraint(
                 target=target_var,
-                alloc_site=AllocSite.synthetic(AllocKind.SLICE, ("slice", tok), site=instr),
+                alloc_site=AllocSite.from_ir_node(instr, AllocKind.SLICE),
             )
         )
         self._record_class_member_var(target_var)
@@ -445,12 +469,26 @@ class _AssignmentsTranslationMixin:
         self._register_local_var(target_var)
         self._record_class_member_var(target_var)
         attr_value = instr.attr if instr.attr else "<unknown>"
+        type_only = False
+        if attr_value in {"__enter__", "__exit__", "__aenter__", "__aexit__"}:
+            # Only implicit with-protocol lookups bypass the instance.
+            # An explicit obj.__enter__() still uses ordinary attribute reads.
+            graph = self._current_graph
+            if graph is not None:
+                if graph not in self._optional_callees:
+                    self._optional_callees[graph] = {
+                        op.callee
+                        for _, op in graph.iter_instrs()
+                        if isinstance(op, Call) and op.is_optional and isinstance(op.callee, Reg)
+                    }
+                type_only = instr.target in self._optional_callees[graph]
         constraints.append(
             AttrReadConstraint(
                 base=base_var,
                 attr=attr_value,
                 target=target_var,
                 call_site=CallSite(statement=instr, scope_name=self._get_current_scope_label()),
+                type_only=type_only,
             )
         )
         return constraints
@@ -499,7 +537,6 @@ class _AssignmentsTranslationMixin:
             elem_var = self._make_variable(f"$slice_elem@{stable_token(instr)}")
             constraints.append(LoadConstraint(base=container_var, field=elem(), target=elem_var))
             constraints.append(StoreConstraint(base=target_var, field=elem(), source=elem_var))
-            return constraints
 
         index_var = self._operand_var(instr.index, constraints, instr, "sub_idx")
         if self.config.index_sensitive:
@@ -613,12 +650,17 @@ class _AssignmentsTranslationMixin:
         tok = stable_token(instr)
 
         if instr.is_yield_from and instr.value is not None:
-            delegated_var = self._operand_var(instr.value, constraints, instr, "yield_from")
+            iterable = self._operand_var(instr.value, constraints, instr, "yield_from")
+            # Delegate to iter(expr), which may be distinct from expr itself.
+            delegated_var = self._make_variable(f"$yf_iterator@{tok}")
             sent_tmp = self._make_variable(f"$yf_sent@{tok}")
             constraints.extend(
                 [
                     LoadConstraint(base=generator_var, field=attr(SENT_FIELD), target=sent_tmp),
                     StoreConstraint(base=delegated_var, field=attr(SENT_FIELD), source=sent_tmp),
+                    StoreConstraint(
+                        base=generator_var, field=attr("gi_yieldfrom"), source=delegated_var
+                    ),
                     StoreConstraint(
                         base=generator_var,
                         field=attr(YIELD_FROM_DELEGATE_FIELD),
@@ -627,7 +669,7 @@ class _AssignmentsTranslationMixin:
                 ]
             )
             elem_var, iter_constraints = self._emit_starred_literal_elements(
-                instr, 0, delegated_var, generator_var
+                instr, 0, iterable, generator_var, iterator=delegated_var
             )
             constraints.extend(iter_constraints)
             constraints.append(

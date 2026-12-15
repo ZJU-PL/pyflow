@@ -21,6 +21,189 @@ def _run(source: str, **kwargs) -> object:
     return PointerAnalysis(source, **kwargs).run()
 
 
+@pytest.mark.parametrize("policy", ["fifo", "lifo"])
+def test_integer_byte_conversions_reach_input_hooks_and_subclass_constructor(policy):
+    result = _run(
+        """
+class Marker: pass
+marker = Marker()
+class Buffer:
+    def __bytes__(self):
+        self.seen = marker
+        return b'x'
+class Index:
+    def __index__(self):
+        self.seen = marker
+        return 1
+class Sign:
+    def __bool__(self):
+        self.seen = marker
+        return True
+class Number(int):
+    def __new__(cls, value):
+        instance = super().__new__(cls, value)
+        instance.seen = marker
+        return instance
+buf = Buffer()
+item = Index()
+length = Index()
+sign = Sign()
+number = Number.from_bytes(buf, 'big')
+other = int.from_bytes(bytes=[item], signed=sign)
+byte = other.to_bytes(length, 'big')[0]
+bits = number.bit_length()
+count = int.bit_count(other)
+flag = bool.from_bytes(b'x')
+from_buffer = buf.seen
+from_item = item.seen
+from_length = length.seen
+from_sign = sign.seen
+from_new = number.seen
+""",
+        worklist_policy=policy,
+    )
+    marker = _points(result, "marker")
+    assert marker
+    for name in ("from_buffer", "from_item", "from_length", "from_sign", "from_new"):
+        assert marker <= _points(result, name), name
+    for name in ("byte", "bits", "count"):
+        assert _points(result, name), name
+    assert any("BOOLEAN" in value for value in _points(result, "flag"))
+    assert not result.unknown_details()
+
+
+def test_type_guard_distinguishes_user_classes_from_their_instances():
+    result = _run("""
+class Meta(type): pass
+class Handler(metaclass=Meta): pass
+instance = Handler()
+def split(candidate):
+    if isinstance(candidate, type):
+        factory = candidate
+    else:
+        ready = candidate
+split(Handler)
+split(instance)
+""")
+    assert _points(result, "Handler") and _points(result, "factory") == _points(result, "Handler")
+    assert _points(result, "instance") and _points(result, "ready") == _points(result, "instance")
+
+
+def test_implicit_operations_skip_instance_overrides_but_explicit_reads_keep_them():
+    result = _run("""
+class Marker: pass
+marker = Marker()
+class C:
+    def __call__(self): return marker
+    def __add__(self, other): return marker
+    def __neg__(self): return marker
+c = C()
+c.__eq__ = False
+c.__add__ = False
+c.__neg__ = False
+c.__call__ = False
+explicit = c.__eq__
+comparison = c == c
+called = c()
+added = c + c
+negated = -c
+""")
+    assert result.fixpoint_complete
+    assert any("False" in obj for obj in _points(result, "explicit"))
+    assert _points(result, "marker")
+    for name in ("called", "added", "negated"):
+        assert _points(result, "marker") <= _points(result, name)
+    assert not [d for d in result.unknown_details() if d["kind"] == "callee_empty"]
+
+
+@pytest.mark.parametrize(
+    "implementation",
+    [
+        "Descriptor()",
+        "property(lambda self: target)",
+        "staticmethod(target)",
+        "classmethod(lambda cls: marker)",
+        "Wrapper()",
+    ],
+)
+def test_implicit_call_resolves_descriptor_or_nested_callable(implementation):
+    result = _run(f"""
+class Marker: pass
+marker = Marker()
+def target(): return marker
+class Descriptor:
+    def __get__(self, instance, owner):
+        return target
+class Wrapper:
+    def __call__(self):
+        return marker
+class Caller:
+    __call__ = {implementation}
+result = Caller()()
+""")
+    assert _points(result, "marker") and _points(result, "marker") <= _points(result, "result")
+    assert result.fixpoint_complete
+
+
+@pytest.mark.parametrize("policy", ["fifo", "lifo"])
+def test_object_dispatch_reports_empty_only_if_all_alternatives_fail(policy):
+    result = _run(
+        """
+class Target:
+    def __call__(self): return self
+class Other: pass
+marker = Target()
+candidate = marker if flag else None
+success = candidate()
+unresolved = Other() if flag else None
+failed = unresolved()
+""",
+        worklist_policy=policy,
+    )
+    assert _points(result, "marker") and _points(result, "marker") <= _points(result, "success")
+    errors = [d for d in result.unknown_details() if d["kind"] == "callee_empty"]
+    assert len(errors) == 1 and "unresolved" in errors[0]["location"]
+
+
+def test_recursive_call_descriptors_do_not_grow_synthetic_names():
+    result = _run(
+        """
+class Left: pass
+class Right: pass
+left = Left()
+right = Right()
+Left.__call__ = right
+Right.__call__ = left
+result = left()
+""",
+        max_iterations=1000,
+    )
+    assert result.fixpoint_complete
+    assert not _points(result, "result")
+
+
+@pytest.mark.parametrize("policy", ["fifo", "lifo"])
+def test_constructor_and_namespace_views_expose_keys(policy):
+    result = _run(
+        """
+class Box: pass
+box = Box()
+keys_view = box.__dict__.keys()
+box.item = 1
+via_iter = next(iter(box.__dict__))
+via_keys = next(iter(keys_view))
+via_items = next(iter(box.__dict__.items()))[0]
+explicit = next(iter(dict(entry=1)))
+expanded = next(iter(dict(**{"other": 2})))
+""",
+        worklist_policy=policy,
+    )
+    for name in ("via_iter", "via_keys", "via_items"):
+        assert any("'item'" in obj for obj in _points(result, name))
+    assert any("'entry'" in obj for obj in _points(result, "explicit"))
+    assert any("'other'" in obj for obj in _points(result, "expanded"))
+
+
 # ---------------------------------------------------------------------------
 # Subscripts
 # ---------------------------------------------------------------------------

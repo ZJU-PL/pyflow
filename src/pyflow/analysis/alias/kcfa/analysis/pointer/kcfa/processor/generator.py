@@ -166,7 +166,13 @@ class GeneratorProcessor(Processor):
             leading_positional = 1
 
         binding = self._call_service._validate_call(
-            solver, scope, context, func_ir, call, leading_positional=leading_positional
+            solver,
+            scope,
+            context,
+            func_ir,
+            call,
+            leading_positional=leading_positional,
+            callee_obj=func_obj,
         )
         if binding.definitely_invalid:
             self._call_service._subscribe_invalid_star_call(

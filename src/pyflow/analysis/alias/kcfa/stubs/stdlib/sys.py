@@ -12,6 +12,7 @@ path_importer_cache = {}
 builtin_module_names = ("builtins", "sys")
 
 version = "3.13.0"
+winver = "3.13"
 hexversion = 0x030D00F0
 version_info = (3, 13, 0, "final", 0)
 platform = "linux"
@@ -39,6 +40,12 @@ implementation = _Implementation()
 class _TextStream:
     encoding = "utf-8"
     errors = "strict"
+
+    def __init__(self, fd):
+        self._fd = fd
+
+    def fileno(self):
+        return self._fd
 
     def read(self, size=-1):
         return ""
@@ -75,9 +82,9 @@ class _TextStream:
         return None
 
 
-stdin = _TextStream()
-stdout = _TextStream()
-stderr = _TextStream()
+stdin = _TextStream(0)
+stdout = _TextStream(1)
+stderr = _TextStream(2)
 __stdin__ = stdin
 __stdout__ = stdout
 __stderr__ = stderr

@@ -207,6 +207,15 @@ def compute_closed_function_summary(
     const_objects: Dict[Variable, Set[ConstantObject]] = defaultdict(set)
 
     for constraint in constraint_list:
+        # The shortcut represents inputs and returns, not assignments to
+        # source-level locals. Replay those bodies normally so queries can
+        # see constants, intermediate aliases and reassigned parameters.
+        if (
+            isinstance(constraint, (CopyConstraint, AllocConstraint))
+            and constraint.target.kind == VariableKind.LOCAL
+            and not constraint.target.name.startswith("$")
+        ):
+            return unclosed
         if isinstance(constraint, CopyConstraint):
             src = constraint.source
             tgt = constraint.target

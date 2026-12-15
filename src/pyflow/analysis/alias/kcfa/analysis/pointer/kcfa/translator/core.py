@@ -110,6 +110,8 @@ class IRTranslator(
         self._subscope_parents: Dict[object, object] = {}
         self._scope_const_values: Dict[Reg, object] = {}
         self._scope_slices: Dict[Reg, AllocSlice] = {}
+        self._truth_builtins: Dict[IRScopeGraph, Variable] = {}
+        self._optional_callees: Dict[IRScopeGraph, Set[Reg]] = {}
 
         self._class_used_variables: Dict[object, List[Variable]] = {}
         self._class_base_variables: Dict[object, Tuple[Variable, ...]] = {}
@@ -480,27 +482,30 @@ class IRTranslator(
         if self._current_scope is not None:
             self._local_vars.setdefault(self._current_scope, set()).add(name)
 
-    def _scope_binds_name(self, name: str) -> bool:
-        g = self._current_graph
-        if g is None:
-            return False
-        if name in g.lexical.locals or name in g.lexical.arg_names:
-            return True
-        if name in g.lexical.globals or name in g.lexical.nonlocals:
-            return True
-        if self._current_scope is not None:
-            return name in self._local_vars.get(self._current_scope, set())
-        return False
-
     def _connect_exception_edges(self, graph: IRScopeGraph, constraints: List[Constraint]) -> None:
-        handlers = [
-            edge
-            for edge in graph.exception_edges
-            if not edge.is_with_cleanup and not edge.is_finally
-        ]
-        if not handlers:
+        if not graph.exception_edges:
             return
         bmap = graph.block_map()
+        handlers = []
+        for edge in graph.exception_edges:
+            if edge.is_with_cleanup:
+                # Suppression tests the exit result (after awaiting an
+                # asynchronous exit), never the coroutine object itself.
+                block = bmap[edge.handler_block]
+                result = None
+                for ins in block.instrs:
+                    if isinstance(ins, Call) and ins.is_optional and len(ins.pos_args) == 3:
+                        result = ins.target
+                    elif isinstance(ins, Await) and ins.value == result:
+                        result = ins.target
+                if result is not None:
+                    constraints.extend(
+                        self._translate_truthiness(self._var_from_reg(result), block.terminator)
+                    )
+            elif not edge.is_finally:
+                handlers.append(edge)
+        if not handlers:
+            return
         caught = self._make_variable(CAUGHT_EXC_VAR)
         raised = self._make_variable(RAISED_EXC_VAR)
         for edge in handlers:

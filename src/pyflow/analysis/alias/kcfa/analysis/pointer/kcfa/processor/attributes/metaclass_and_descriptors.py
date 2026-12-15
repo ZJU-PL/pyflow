@@ -1287,4 +1287,11 @@ class _MetaclassAndDescriptorsMixin:
                 )
             )
 
+        if solver._is_summary_solver:
+            # An implicit protocol call has no AttrReadConstraint to replay
+            # when a sibling module installs the method after this solve.
+            binding = self._class_lookup_source(solver, class_obj, field)
+            state._summary_class_accesses.add(
+                binding, (scope, instance_obj, (field, target_ctx), class_obj)
+            )
         self._defer_on_class_binding(solver, class_obj, field, connect_instance_lookup)

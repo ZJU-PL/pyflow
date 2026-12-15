@@ -42,6 +42,7 @@ from ..constraints import (
     CallConstraint,
     Constraint,
     CopyConstraint,
+    LoadConstraint,
     RaiseConstraint,
     SemanticGapConstraint,
     StoreConstraint,
@@ -182,22 +183,39 @@ class _ControlAndOpsTranslationMixin:
             self.used_variables.append(target_var)
 
     def _translate_truthiness(self, value: Variable, site: object) -> List[Constraint]:
-        if self._scope_binds_name("bool"):
-            return [
-                SemanticGapConstraint(
-                    kind="shadowed_truth_builtin",
-                    message="truth protocol could not be resolved because bool is shadowed",
-                )
-            ]
-        return [
+        # Python invokes truth hooks directly; a user binding named bool
+        # affects explicit bool(x) calls only. Keep the normal builtin
+        # binding when it is known to be unshadowed.
+        graph = self._current_graph
+        builtin = self._truth_builtins.get(graph)
+        if builtin is None:
+            builtin = self._make_variable("bool")
+            module = self._enclosing_module()
+            module_ir = self._get_canonical_graph(module) if module is not None else None
+            if (
+                builtin.kind is not VariableKind.GLOBAL
+                or module_ir is None
+                or "bool" in module_ir.lexical.locals
+                or "bool" in module_ir.lexical.globals
+            ):
+                builtin = self._make_variable("$implicit_bool")
+            self._truth_builtins[graph] = builtin
+        constraints = []
+        if builtin.is_temporary:
+            constraints.append(
+                AllocConstraint(target=builtin, alloc_site=AllocSite.builtin("bool"))
+            )
+        constraints.append(
             CallConstraint(
-                callee=self._make_variable("bool"),
+                callee=builtin,
                 args=(value,),
                 kwargs=(),
                 target=None,
                 call_site=CallSite(statement=site, scope_name=self._get_current_scope_label()),
             )
-        ]
+        )
+
+        return constraints
 
     def _translate_call(self, instr: Call) -> List[Constraint]:
         constraints: List[Constraint] = []
@@ -212,6 +230,39 @@ class _ControlAndOpsTranslationMixin:
         for idx, (arg_op, is_starred) in enumerate(instr.pos_args):
             arg_vars.append(self._operand_var(arg_op, constraints, instr, f"arg{idx}"))
             starred.append(is_starred)
+
+        # Canonical with-cleanup calls carry (None, $caught_exception, None).
+        # Join the normal (None, None, None) and exceptional argument triples
+        # without putting a synthetic None into the ambient exception channel.
+        cleanup = instr.is_optional and len(arg_vars) == 3 and arg_vars[1].name == CAUGHT_EXC_VAR
+        if cleanup:
+            caught = arg_vars[1]
+            token = stable_token(instr)
+            none = arg_vars[0]
+            arg_vars[0] = self._make_variable(f"$exit_type@{token}")
+            arg_vars[1] = self._make_variable(f"$exit_value@{token}")
+            type_fn = self._make_variable(f"$exit_builtin_type@{token}")
+            constraints.extend(
+                [
+                    CopyConstraint(source=none, target=arg_vars[0]),
+                    CopyConstraint(source=caught, target=arg_vars[1]),
+                    CopyConstraint(source=none, target=arg_vars[1]),
+                    AllocConstraint(
+                        target=type_fn,
+                        alloc_site=AllocSite.builtin("type", token=type_fn.name, site=instr),
+                    ),
+                    CallConstraint(
+                        callee=type_fn,
+                        args=(caught,),
+                        kwargs=(),
+                        target=arg_vars[0],
+                        call_site=CallSite(
+                            statement=instr, scope_name=self._get_current_scope_label(), index=1
+                        ),
+                    ),
+                    LoadConstraint(base=caught, field=attr("__traceback__"), target=arg_vars[2]),
+                ]
+            )
 
         kw_vars = tuple(
             (kw_name, self._operand_var(kw_op, constraints, instr, f"kw{idx}"))
@@ -390,7 +441,7 @@ class _ControlAndOpsTranslationMixin:
                     call_site=CallSite(statement=term, scope_name=site_label),
                 )
             )
-        constraints.append(RaiseConstraint(exception=raised_var, cause=cause_var))
+        constraints.append(RaiseConstraint(exception=raised_var, cause=cause_var, site=term))
         return constraints
 
     def _is_known_exception_class(self, name: str, seen: Optional[Set[str]] = None) -> bool:
@@ -470,7 +521,11 @@ class _ControlAndOpsTranslationMixin:
         constraints.extend(
             [
                 AttrReadConstraint(
-                    base=left_var, attr=op_name, target=method_var, call_site=call_site
+                    base=left_var,
+                    attr=op_name,
+                    target=method_var,
+                    call_site=call_site,
+                    type_only=True,
                 ),
                 CallConstraint(
                     callee=method_var,
@@ -492,7 +547,11 @@ class _ControlAndOpsTranslationMixin:
             constraints.extend(
                 [
                     AttrReadConstraint(
-                        base=right_var, attr=rop_name, target=rmethod_var, call_site=rcall_site
+                        base=right_var,
+                        attr=rop_name,
+                        target=rmethod_var,
+                        call_site=rcall_site,
+                        type_only=True,
                     ),
                     CallConstraint(
                         callee=rmethod_var,
@@ -560,7 +619,11 @@ class _ControlAndOpsTranslationMixin:
             constraints.extend(
                 [
                     AttrReadConstraint(
-                        base=dunder_left, attr="__iter__", target=in_iter_fn, call_site=iter_site
+                        base=dunder_left,
+                        attr="__iter__",
+                        target=in_iter_fn,
+                        call_site=iter_site,
+                        type_only=True,
                     ),
                     CallConstraint(
                         callee=in_iter_fn,
@@ -570,7 +633,11 @@ class _ControlAndOpsTranslationMixin:
                         call_site=iter_site,
                     ),
                     AttrReadConstraint(
-                        base=in_iter_obj, attr="__next__", target=in_next_fn, call_site=iter_site
+                        base=in_iter_obj,
+                        attr="__next__",
+                        target=in_next_fn,
+                        call_site=iter_site,
+                        type_only=True,
                     ),
                     CallConstraint(
                         callee=in_next_fn, args=(), kwargs=(), target=None, call_site=iter_site
@@ -580,7 +647,11 @@ class _ControlAndOpsTranslationMixin:
                         alloc_site=AllocSite.constant(0, token=in_gi_idx.name, site=instr),
                     ),
                     AttrReadConstraint(
-                        base=dunder_left, attr="__getitem__", target=in_gi_fn, call_site=iter_site
+                        base=dunder_left,
+                        attr="__getitem__",
+                        target=in_gi_fn,
+                        call_site=iter_site,
+                        type_only=True,
                     ),
                     CallConstraint(
                         callee=in_gi_fn,
@@ -637,7 +708,11 @@ class _ControlAndOpsTranslationMixin:
                     alloc_site=AllocSite.from_ir_node(site, AllocKind.UNKNOWN),
                 ),
                 AttrReadConstraint(
-                    base=operand_var, attr=op_name, target=method_var, call_site=call_site
+                    base=operand_var,
+                    attr=op_name,
+                    target=method_var,
+                    call_site=call_site,
+                    type_only=True,
                 ),
                 CallConstraint(
                     callee=method_var,

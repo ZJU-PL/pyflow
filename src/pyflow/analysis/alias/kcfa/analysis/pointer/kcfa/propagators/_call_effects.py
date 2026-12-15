@@ -44,6 +44,7 @@ from ..processor.calls.frame_channels import (
     AWAIT_RESULT_FIELD,
     RAISED_EXC_FIELD,
     connect_awaitable_variable,
+    exception_arguments,
 )
 from ..stable_key import stable_token
 from ..unknown_tracker import UnknownKind
@@ -366,9 +367,27 @@ class _CallEffectsMixin:
         all_elem = self.state.raw_field(scope, context, tup_obj, elem())
         for slot in (k0, k1, k2, all_elem):
             self.solver.handle_new_points_to(slot, scope, none_pts)
+        traceback = Variable(f"$exc_info_tb@{call.call_site.short_id()}", VariableKind.TEMPORARY)
+        exc_type = Variable(f"$exc_info_type@{call.call_site.short_id()}", VariableKind.TEMPORARY)
         for exc_ctx in (caught_ctx, active_ctx):
             self.state._add_var_points_flow(exc_ctx, k1)
             self.state._add_var_points_flow(exc_ctx, all_elem)
+            self.add_constraint(
+                scope,
+                context,
+                LoadConstraint(base=exc_ctx.content, field=attr("__class__"), target=exc_type),
+            )
+            self.add_constraint(
+                scope,
+                context,
+                LoadConstraint(base=exc_ctx.content, field=attr("__traceback__"), target=traceback),
+            )
+        type_ctx = self.state.get_variable(scope, context, exc_type)
+        self.state._add_var_points_flow(type_ctx, k0)
+        self.state._add_var_points_flow(type_ctx, all_elem)
+        trace_ctx = self.state.get_variable(scope, context, traceback)
+        self.state._add_var_points_flow(trace_ctx, k2)
+        self.state._add_var_points_flow(trace_ctx, all_elem)
 
         def sync_exc_types() -> None:
             types = [
@@ -1348,7 +1367,7 @@ class _CallEffectsMixin:
                         handled = self._handle_object_new_call(scope, context, call)
                         if recv_builtin_name in BUILTIN_EXCEPTION_NAMES and call.target is not None:
                             self._populate_exception_args(
-                                scope, context, call, call.target, call.args[1:]
+                                scope, context, call, call.target, recv_builtin_name, 1
                             )
                         if (
                             recv_builtin_name in {"list", "dict", "set", "frozenset", "tuple"}
@@ -1389,17 +1408,18 @@ class _CallEffectsMixin:
                         return handled
                     if recv_builtin_name in BUILTIN_EXCEPTION_NAMES:
                         recv_var = getattr(builtin_obj, "receiver_var", None)
-                        is_bound_self = recv_var is not None and any(
-                            isinstance(obj, InstanceObject)
-                            for obj in self.state.get_points_to(
-                                self.state.get_variable(scope, context, recv_var)
-                            )
+                        # The synthetic receiver is already bound, even when its
+                        # instance has not reached the worklist yet (LIFO).
+                        is_bound_self = recv_var is not None and recv_var.name.startswith(
+                            "$super_exc_self@"
                         )
                         if is_bound_self:
-                            self._populate_exception_args(scope, context, call, recv_var, call.args)
+                            self._populate_exception_args(
+                                scope, context, call, recv_var, recv_builtin_name, 0
+                            )
                         elif call.args:
                             self._populate_exception_args(
-                                scope, context, call, call.args[0], call.args[1:]
+                                scope, context, call, call.args[0], recv_builtin_name, 1
                             )
                     return True
                 if recv_builtin_name == "type" and builtin_obj.method_name == "__new__":
@@ -1458,43 +1478,16 @@ class _CallEffectsMixin:
         context: "AbstractContext",
         call: "CallConstraint",
         exc_var: "Variable",
-        pos_args: Tuple["Variable", ...],
+        exception_name: str,
+        skip: int,
     ) -> None:
-        """Populate ``exc.args`` tuple when calling ``Exception.__new__``/``__init__``."""
-        all_args = tuple(pos_args) + tuple(arg for _, arg in call.kwargs)
-        args_var = self.variable_factory.make_variable(
-            f"$exc_super_args@{call.call_site.short_id()}"
-        )
-        self.add_constraint(
-            scope,
-            context,
-            AllocConstraint(
-                target=args_var,
-                alloc_site=AllocSite.synthetic(
-                    AllocKind.TUPLE,
-                    ("exc-super-args", call.call_site.short_id()),
-                    site=call.stmt,
-                    literal_length=len(all_args),
-                    positions_complete=True,
-                ),
-            ),
-        )
-        self.add_constraint(
-            scope,
-            context,
-            StoreConstraint(base=exc_var, field=attr("args"), source=args_var),
-        )
-        for index, argument in enumerate(all_args):
-            self.add_constraint(
-                scope,
-                context,
-                StoreConstraint(base=args_var, field=key(index), source=argument),
-            )
-            self.add_constraint(
-                scope,
-                context,
-                StoreConstraint(base=args_var, field=elem(), source=argument),
-            )
+        """Use the same argument and attribute flows for explicit base calls."""
+        bound = replace(call, target=exc_var, args=call.args[skip:], starred=call.starred[skip:])
+        handler = self.builtin_manager.get_handler() if self.builtin_manager else None
+        for constraint in exception_arguments(
+            scope, context, bound, handler, exception_types=(exception_name,)
+        ):
+            self.add_constraint(scope, context, constraint)
 
     def _handle_object_new_call(
         self,

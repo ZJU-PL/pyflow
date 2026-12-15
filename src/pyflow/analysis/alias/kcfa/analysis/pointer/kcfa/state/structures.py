@@ -10,6 +10,7 @@ from typing import Any, Callable, Deque, Dict, FrozenSet, Optional, Tuple, TYPE_
 from pyflow.analysis.alias.kcfa.graph.call_graph import AbstractCallGraph, CallEdge
 from pyflow.analysis.alias.kcfa.utils.common import Box
 
+from ..builtin_types import BUILTIN_EXCEPTION_NAMES, INT_CONVERSION_METHODS
 from ..context import CallSite, Ctx, Scope
 from ..heap_model import attr, dynamic_attr
 from ..pointer_flow_graph import NormalNode, PointerFlowNode
@@ -319,6 +320,9 @@ _BUILTIN_METHODS_BY_TYPE: Dict[str, FrozenSet[str]] = {
         }
     ),
 }
+_BUILTIN_METHODS_BY_TYPE["int"] |= INT_CONVERSION_METHODS
+_BUILTIN_METHODS_BY_TYPE["slice"] = frozenset({"indices"})
+_BUILTIN_METHODS_BY_TYPE["bool"] |= INT_CONVERSION_METHODS
 _BUILTIN_METHODS_BY_TYPE["dict_items"] = _BUILTIN_METHODS_BY_TYPE["dict_keys"]
 _BUILTIN_METHODS_BY_TYPE["bytes"] = _BUILTIN_METHODS_BY_TYPE["str"] | frozenset({"hex", "fromhex"})
 _BUILTIN_METHODS_BY_TYPE["bytearray"] = (
@@ -343,6 +347,11 @@ _BUILTIN_METHODS_BY_TYPE["memoryview"] = frozenset(
 _BUILTIN_METHODS_BY_TYPE["UnionType"] = frozenset({"__or__", "__ror__"})
 _BUILTIN_METHODS_BY_TYPE["ExceptionGroup"] = frozenset({"split", "subgroup", "derive"})
 _BUILTIN_METHODS_BY_TYPE["BaseExceptionGroup"] = _BUILTIN_METHODS_BY_TYPE["ExceptionGroup"]
+for _exc_name in BUILTIN_EXCEPTION_NAMES:
+    _BUILTIN_METHODS_BY_TYPE[_exc_name] = _BUILTIN_METHODS_BY_TYPE.get(_exc_name, frozenset()) | {
+        "add_note",
+        "with_traceback",
+    }
 _BUILTIN_METHODS_BY_TYPE["frozenset"] = _BUILTIN_METHODS_BY_TYPE["set"] - frozenset(
     {
         "add",

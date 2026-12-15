@@ -24,7 +24,7 @@ from pyflow.ir.canonical import (
     Reg,
 )
 
-from .object import ConstantObject, TupleObject
+from .object import AllocKind, ConstantObject, FunctionObject, MethodObject, TupleObject
 from .variable import VariableKind
 
 
@@ -38,10 +38,36 @@ class BindingStatus(Enum):
 class ArgumentBinding:
     status: BindingStatus
     diagnostics: Tuple[str, ...] = ()
+    missing: Tuple[str, ...] = ()
 
     @property
     def definitely_invalid(self) -> bool:
         return self.status is BindingStatus.DEFINITELY_INVALID
+
+
+def default_owner(func: FunctionObject) -> FunctionObject:
+    """Bound and inherited calls share defaults with the defining function."""
+    if isinstance(func, MethodObject):
+        if func.ir.is_class_method or func.alloc_site.kind is AllocKind.FUNCTION:
+            return FunctionObject(func.context, func.alloc_site, func.container_scope, func.ir)
+        return func.inherit_into(func.defining_class or func.class_obj)
+    return func
+
+
+def tuple_length(obj) -> Optional[int]:
+    if not isinstance(obj, TupleObject):
+        return None
+    lit_len = obj.alloc_site.literal_length
+    if lit_len is not None:
+        return lit_len
+    stmt = obj.alloc_site.stmt
+    if (
+        isinstance(stmt, AllocSequence)
+        and stmt.kind is ContainerKind.TUPLE
+        and not any(starred for _, starred in stmt.elements)
+    ):
+        return len(stmt.elements)
+    return None
 
 
 def star_lengths(state, source_var) -> Optional[FrozenSet[int]]:
@@ -51,21 +77,10 @@ def star_lengths(state, source_var) -> Optional[FrozenSet[int]]:
     if points_to.is_empty():
         return None
     for obj in points_to:
-        if not isinstance(obj, TupleObject):
+        length = tuple_length(obj)
+        if length is None:
             return None
-        lit_len = getattr(obj.alloc_site, "literal_length", None)
-        if lit_len is not None:
-            lengths.add(lit_len)
-            continue
-        stmt = getattr(obj.alloc_site, "stmt", None)
-        if (
-            isinstance(stmt, AllocSequence)
-            and stmt.kind is ContainerKind.TUPLE
-            and not any(starred for _, starred in stmt.elements)
-        ):
-            lengths.add(len(stmt.elements))
-            continue
-        return None
+        lengths.add(length)
     return frozenset(lengths)
 
 
@@ -194,36 +209,20 @@ def bind_arguments(state, scope, context, func_args, call, *, leading_positional
         possible_counts = {count + length for count, length in product(possible_counts, lengths)}
 
     explicit_keywords = [name for name, _ in call.kwargs if name is not None]
-    dstar_key_options = []
-    for name, source in call.kwargs:
-        if name is not None:
-            continue
-        source_var = state.get_variable(scope, context, source)
-        # Dicts are mutable and may alias; allocation-site keys cannot prove
-        # current presence or absence at the call.
-        uncertain = True
-
+    # Dicts are mutable and may alias; allocation-site keys cannot prove
+    # current presence or absence at the call.
+    has_mapping = any(name is None for name, _ in call.kwargs)
+    uncertain |= has_mapping
+    supplied = set(explicit_keywords)
     diagnostics = []
     invalid_for_all = False
 
-    guaranteed_keywords = set(explicit_keywords)
-    possible_keywords = set(explicit_keywords)
-    for options in dstar_key_options:
-        if not options:
-            continue
-        guaranteed_keywords.update(set.intersection(*(set(keys) for keys in options)))
-        possible_keywords.update(set.union(*(set(keys) for keys in options)))
-
     # A positional argument always binds before keywords are considered.
-    for name in possible_keywords & regular_names:
+    for name in sorted(supplied & regular_names):
         index = positional_names.index(name)
         if possible_counts is None:
             uncertain = True
-        elif (
-            name in guaranteed_keywords
-            and possible_counts
-            and all(count > index for count in possible_counts)
-        ):
+        elif possible_counts and all(count > index for count in possible_counts):
             diagnostics.append(f"multiple values for argument '{name}'")
             invalid_for_all = True
         elif any(count > index for count in possible_counts):
@@ -242,14 +241,6 @@ def bind_arguments(state, scope, context, func_args, call, *, leading_positional
         if unexpected:
             diagnostics.append("unexpected keyword argument(s): " + ", ".join(unexpected))
             invalid_for_all = True
-        for options in dstar_key_options:
-            if options and all(
-                any(key not in accepted_keyword_names for key in keys) for keys in options
-            ):
-                diagnostics.append("** mapping contains unexpected keyword(s)")
-                invalid_for_all = True
-            elif any(any(key not in accepted_keyword_names for key in keys) for keys in options):
-                uncertain = True
 
     # Positional-only names passed explicitly are unexpected unless **kwargs
     # collects them (PEP 570).
@@ -257,51 +248,30 @@ def bind_arguments(state, scope, context, func_args, call, *, leading_positional
         diagnostics.append("positional-only argument passed as keyword")
         invalid_for_all = True
 
-    # Duplicate known keyword keys, including across multiple ** mappings.
-    if all(len(options) == 1 for options in dstar_key_options):
-        seen = set(explicit_keywords)
-        for options in dstar_key_options:
-            keys = set(options[0])
-            overlap = seen & keys
-            if overlap:
-                diagnostics.append("multiple values for keyword(s): " + ", ".join(sorted(overlap)))
-                invalid_for_all = True
-            seen.update(keys)
-    elif dstar_key_options:
-        uncertain = True
-
-    positional_defaults = len(func_args.defaults)
-    required_positional = len(positional) - positional_defaults
-    supplied_known_keywords = set(explicit_keywords)
-    if all(len(options) == 1 for options in dstar_key_options):
-        for options in dstar_key_options:
-            supplied_known_keywords.update(options[0])
-    elif dstar_key_options:
-        uncertain = True
-
-    if possible_counts is not None and not uncertain:
-        missing_in_every_alternative = []
+    # An unknown *iterable can supply further positional arguments, but
+    # never a missing keyword-only one. A **mapping cannot supply posonly.
+    required_positional = len(positional) - len(func_args.defaults)
+    missing = []
+    if possible_counts is not None:
         for index, name in enumerate(positional_names[:required_positional]):
-            if name in posonly_names:
-                supplied = any(count > index for count in possible_counts)
-            else:
-                supplied = (
-                    any(count > index for count in possible_counts)
-                    or name in supplied_known_keywords
-                )
-            if not supplied:
-                missing_in_every_alternative.append(name)
+            if any(count > index for count in possible_counts):
+                continue
+            if name in posonly_names or (not has_mapping and name not in supplied):
+                missing.append(name)
+    if not has_mapping:
         required_kwonly = {
             param.arg
             for index, param in enumerate(func_args.kwonlyargs)
             if not func_args.kw_defaults or func_args.kw_defaults[index] is None
         }
-        missing_in_every_alternative.extend(sorted(required_kwonly - supplied_known_keywords))
-        if missing_in_every_alternative:
-            diagnostics.append(
-                "missing required argument(s): " + ", ".join(missing_in_every_alternative)
-            )
-            invalid_for_all = True
+        missing.extend(sorted(required_kwonly - supplied))
+    if missing:
+        diagnostics.append("missing required argument(s): " + ", ".join(missing))
+        return ArgumentBinding(
+            BindingStatus.DEFINITELY_INVALID,
+            tuple(diagnostics),
+            () if invalid_for_all else tuple(missing),
+        )
 
     if invalid_for_all:
         return ArgumentBinding(BindingStatus.DEFINITELY_INVALID, tuple(diagnostics))

@@ -7,10 +7,10 @@ from typing import Any, Optional, Set, Tuple, TYPE_CHECKING
 
 from pyflow.ir.canonical import IRScopeGraph
 
-from ...call_binding import mapping_key_hints, star_lengths
+from ...call_binding import default_owner, mapping_key_hints, star_lengths, tuple_length
 from ...constraints import AllocConstraint, CallConstraint, LoadConstraint
 from ...context import AbstractContext, Ctx, Scope
-from ...heap_model import Field, dict_keys, elem, elem_only, key, value
+from ...heap_model import Field, attr, dict_keys, dynamic_attr, elem, elem_only, key, value
 from ...object import (
     AbstractObject,
     AllocKind,
@@ -46,6 +46,58 @@ class _ParameterBindingMixin:
     @staticmethod
     def _mapping_key_sets(state, source_var: "Ctx[Variable]"):
         return mapping_key_hints(state, source_var)
+
+    @staticmethod
+    def _runtime_default_slot(solver, callee_obj, name, from_end=None):
+        """Expose defaults added by writes to a function's runtime metadata.
+
+        Tuple defaults align with the last N positional parameters, including
+        positional-only parameters. Keyword-only defaults are a mutable mapping.
+        Keep the same slot across calls and observe later container replacements.
+        """
+        state = solver.state
+        owner = default_owner(callee_obj)
+        if solver._is_summary_solver:
+            state._summary_default_slots.add((owner, name, from_end))
+        scope = owner.container_scope
+        metadata = "__kwdefaults__" if from_end is None else "__defaults__"
+        source = state.raw_field(scope, owner.context, owner, attr(metadata))
+        slot = state.raw_field(scope, owner.context, owner, attr(f"$default@{name}"))
+
+        def connect(container):
+            if from_end is None and isinstance(container, DictViewObject):
+                container = container.instance
+                fields = [attr(name), dynamic_attr()]
+            elif from_end is None:
+                if not isinstance(container, (DictObject, InstanceObject)):
+                    return
+                fields = [
+                    key(name),
+                    elem_only() if container in state._precise_container_objects else elem(),
+                ]
+            else:
+                if not isinstance(container, (TupleObject, InstanceObject)):
+                    return
+                length = tuple_length(container)
+                if length is None:
+                    fields = [elem()]
+                elif length < from_end:
+                    return
+                else:
+                    fields = [key(length - from_end), elem_only()]
+            for field in fields:
+                state._add_var_points_flow(
+                    state.raw_field(scope, owner.context, container, field), slot
+                )
+
+        state.on_each_object(("runtime-default", owner, name), source, connect, immediate=True)
+        state.on_each_object(
+            ("runtime-default-dynamic", owner, name),
+            state.raw_field(scope, owner.context, owner, dynamic_attr()),
+            connect,
+            immediate=True,
+        )
+        return slot
 
     def _expanded_argument(
         self,
@@ -182,6 +234,31 @@ class _ParameterBindingMixin:
             if func_args.args:
                 positional_params.extend(func_args.args)
 
+            # Suffix anchoring applies only to starred calls with no keyword
+            # arguments. Runtime defaults can make a shorter prefix valid.
+            required = 0
+            if any(call.starred) and not call.kwargs:
+                owner = default_owner(callee_obj)
+                defaults_field = state.raw_field(
+                    owner.container_scope, owner.context, owner, attr("__defaults__")
+                )
+                if state.get_points_to(defaults_field).is_empty():
+                    required = len(positional_params) - len(func_args.defaults)
+                    if required:
+                        state.dependencies.subscribe_once_nonempty(
+                            ("star-defaults", scope, context, call, callee_scope),
+                            (defaults_field,),
+                            lambda: self._install_parameter_flows(
+                                solver,
+                                callee_obj,
+                                call,
+                                scope,
+                                callee_scope,
+                                context,
+                                call_context,
+                                self_var,
+                            ),
+                        )
             slots, minimum, rest = self._positional_sources(
                 solver,
                 scope,
@@ -189,7 +266,7 @@ class _ParameterBindingMixin:
                 call,
                 self_var,
                 len(positional_params),
-                0 if call.kwargs else len(positional_params) - len(func_args.defaults),
+                required,
                 bool(func_args.vararg),
             )
 
@@ -205,25 +282,19 @@ class _ParameterBindingMixin:
             handler = (
                 solver.builtin_manager.get_handler() if solver.builtin_manager is not None else None
             )
-            dstar_custom_map_vars = []
             if dstar_sources and handler is not None:
                 for keyword_index, source, source_var in dstar_sources:
-                    installed_cm = False
 
                     def ensure_custom_mapping(
                         src: "Variable" = source,
                         src_v: "Ctx[Variable]" = source_var,
                         kw_idx: int = keyword_index,
                     ) -> None:
-                        nonlocal installed_cm
-                        if installed_cm:
-                            return
                         for src_obj in state.get_points_to(src_v):
                             if isinstance(src_obj, InstanceObject) and (
                                 state.builtin_base_name(src_obj.class_obj) != "dict"
                                 or handler._instance_has_mapping_keys(src_obj)
                             ):
-                                installed_cm = True
                                 handler._install_custom_mapping_kv(
                                     scope,
                                     context,
@@ -239,7 +310,6 @@ class _ParameterBindingMixin:
                         ensure_custom_mapping,
                         run_initial=True,
                     )
-                    dstar_custom_map_vars.append((keyword_index, source, source_var))
 
             keyword_parameters = [*positional_params, *func_args.kwonlyargs]
             maybe_dstar_params = set()
@@ -373,8 +443,14 @@ class _ParameterBindingMixin:
                     consumed_kwargs.add(param_name)
                     if param_name not in maybe_dstar_params:
                         continue
+                runtime_slot = self._runtime_default_slot(
+                    solver, callee_obj, param_name, len(positional_params) - index
+                )
+                state._add_var_points_flow(runtime_slot, param_var)
                 has_default = _bind_positional_default(param_name, param_var)
-                if not (has_default or has_keyword or slots[index]):
+                if not (
+                    has_default or has_keyword or slots[index] or state.get_points_to(runtime_slot)
+                ):
                     kind = "positional-only " if index < posonly_count else ""
                     solver._unknown_tracker.record(
                         UnknownKind.MISSING_ARGUMENT,
@@ -424,73 +500,41 @@ class _ParameterBindingMixin:
                     state._add_var_points_flow(source_var, element_var)
                     state._add_var_points_flow(source_var, generic_element)
 
-            # 4. Handle keyword-only parameters
-            # These MUST be provided by keyword arguments (or use defaults)
-            if func_args.kwonlyargs:
-                for kw_idx, param in enumerate(func_args.kwonlyargs):
-                    param_name = param.arg
-                    param_var = state.get_variable(
-                        callee_scope,
-                        call_context,
-                        solver.variable_factory.make_variable(param_name),
+            # A speculative **mapping entry need not be present, so both
+            # definition-time and subsequently installed defaults may apply.
+            for kw_idx, param in enumerate(func_args.kwonlyargs):
+                param_name = param.arg
+                param_var = state.get_variable(
+                    callee_scope, call_context, solver.variable_factory.make_variable(param_name)
+                )
+                if param_name in kwarg_vars:
+                    state._add_var_points_flow(kwarg_vars[param_name], param_var)
+                    consumed_kwargs.add(param_name)
+                    if param_name not in maybe_dstar_params:
+                        continue
+                runtime_slot = self._runtime_default_slot(solver, callee_obj, param_name)
+                state._add_var_points_flow(runtime_slot, param_var)
+                defaults = func_args.kw_defaults or ()
+                default = defaults[kw_idx] if kw_idx < len(defaults) else None
+                if default is not None:
+                    default_ctx = self._materialize_default(
+                        solver=solver,
+                        func_ir=func_ir,
+                        def_scope=callee_obj.container_scope,
+                        def_context=callee_obj.container_scope.context,
+                        param_name=param_name,
+                        default_index=kw_idx,
+                        default_expr=default,
+                        callee_obj=callee_obj,
                     )
-
-                    # Check if provided as keyword argument
-                    if param_name in kwarg_vars:
-                        # Bind keyword argument to parameter
-                        state._add_var_points_flow(kwarg_vars[param_name], param_var)
-                        consumed_kwargs.add(param_name)
-                        if (
-                            param_name in maybe_dstar_params
-                            and func_args.kw_defaults
-                            and kw_idx < len(func_args.kw_defaults)
-                            and func_args.kw_defaults[kw_idx] is not None
-                        ):
-                            default_ctx = self._materialize_default(
-                                solver=solver,
-                                func_ir=func_ir,
-                                def_scope=callee_obj.container_scope,
-                                def_context=callee_obj.container_scope.context,
-                                param_name=param_name,
-                                default_index=kw_idx,
-                                default_expr=func_args.kw_defaults[kw_idx],
-                                callee_obj=callee_obj,
-                            )
-                            state._add_var_points_flow(default_ctx, param_var)
-                    elif func_args.kw_defaults and kw_idx < len(func_args.kw_defaults):
-                        # Check if there's a default value
-                        kw_default = func_args.kw_defaults[kw_idx]
-                        if kw_default is not None:
-                            # Has a default value
-                            def_scope = callee_obj.container_scope
-                            def_context = def_scope.context
-                            default_ctx = self._materialize_default(
-                                solver=solver,
-                                func_ir=func_ir,
-                                def_scope=def_scope,
-                                def_context=def_context,
-                                param_name=param_name,
-                                default_index=kw_idx,
-                                default_expr=kw_default,
-                                callee_obj=callee_obj,
-                            )
-                            state._add_var_points_flow(default_ctx, param_var)
-                        else:
-                            # Missing required keyword-only parameter
-                            solver._unknown_tracker.record(
-                                UnknownKind.MISSING_ARGUMENT,
-                                str(call.call_site),
-                                f"Required keyword-only parameter {param_name} not provided",
-                                context=func_name,
-                            )
-                    else:
-                        # Missing required keyword-only parameter with no default
-                        solver._unknown_tracker.record(
-                            UnknownKind.MISSING_ARGUMENT,
-                            str(call.call_site),
-                            f"Required keyword-only parameter {param_name} not provided",
-                            context=func_name,
-                        )
+                    state._add_var_points_flow(default_ctx, param_var)
+                elif param_name not in maybe_dstar_params and not state.get_points_to(runtime_slot):
+                    solver._unknown_tracker.record(
+                        UnknownKind.MISSING_ARGUMENT,
+                        str(call.call_site),
+                        f"Required keyword-only parameter {param_name} not provided",
+                        context=func_name,
+                    )
 
             # 5. Handle **kwargs (kwarg) - collects remaining keyword arguments
             # ``maybe_dstar_params`` entries are *speculative* bindings read out
@@ -583,7 +627,6 @@ class _ParameterBindingMixin:
                 for keyword_index, source, source_var in dstar_sources:
                     seen_dstar_objs: Set[Any] = set()
                     wired_dstar_keys: Set[Tuple[Any, str]] = set()
-                    seen_dstar_key_objs: Set[Tuple[Any, Any]] = set()
 
                     def forward_dstar_to_kwargs(
                         src: "Variable" = source,
@@ -591,57 +634,62 @@ class _ParameterBindingMixin:
                         kw_idx: int = keyword_index,
                         seen: Set[Any] = seen_dstar_objs,
                         wired_keys: Set[Tuple[Any, str]] = wired_dstar_keys,
-                        seen_key_objs: Set[Tuple[Any, Any]] = seen_dstar_key_objs,
                     ) -> None:
                         for src_obj in state.get_points_to(src_var):
                             if src_obj in seen:
                                 continue
                             seen.add(src_obj)
-                            if isinstance(src_obj, DictObject):
-                                is_precise = src_obj in state._precise_container_objects
-                                src_elem_field = elem_only() if is_precise else elem()
-                                src_elem_var = state.raw_field(
-                                    scope, context, src_obj, src_elem_field
-                                )
-                                state._add_var_points_flow(src_elem_var, dict_value_var)
-                                state._add_var_points_flow(src_elem_var, dict_only_var)
-                                src_keys_ctx = state.raw_field(scope, context, src_obj, dict_keys())
-
-                                def copy_dict_dstar_keys(
-                                    s_obj: "AbstractObject" = src_obj,
-                                    k_ctx: "Ctx[Variable]" = src_keys_ctx,
-                                ) -> None:
-                                    for k_obj in state.get_points_to(k_ctx):
-                                        if not isinstance(k_obj, ConstantObject) or not isinstance(
-                                            k_obj.value, str
-                                        ):
-                                            continue
-                                        k_name = k_obj.value
-                                        if k_name in consumed_kwargs:
-                                            continue
-                                        key_obj_id = (s_obj, k_obj)
-                                        if key_obj_id not in seen_key_objs:
-                                            seen_key_objs.add(key_obj_id)
-                                            solver.handle_new_points_to(
-                                                dict_keys_var,
-                                                callee_scope,
-                                                PointsToSet.singleton(k_obj, arena=state.arena),
-                                            )
-                                        edge_id = (s_obj, k_name)
-                                        if edge_id in wired_keys:
-                                            continue
-                                        wired_keys.add(edge_id)
-                                        src_kf = state.raw_field(scope, context, s_obj, key(k_name))
-                                        dst_kf = state.get_field(
-                                            callee_scope,
-                                            call_context,
-                                            kwarg_dict_obj,
-                                            key(k_name),
+                            if isinstance(src_obj, (DictObject, DictViewObject)):
+                                # A namespace view stores attribute values and key
+                                # metadata on its owner, not the view itself.
+                                if isinstance(src_obj, DictViewObject):
+                                    owner = src_obj.instance
+                                    if handler is not None:
+                                        handler.connect_attribute_mapping(
+                                            scope, context, owner, src_obj
                                         )
-                                        state._add_var_points_flow(src_kf, dst_kf)
-                                        state._add_var_points_flow(src_kf, dict_value_var)
+                                    fallback_field = dynamic_attr()
+                                else:
+                                    owner = src_obj
+                                    fallback_field = (
+                                        elem_only()
+                                        if src_obj in state._precise_container_objects
+                                        else elem()
+                                    )
+                                fallback = state.raw_field(scope, context, owner, fallback_field)
+                                state._add_var_points_flow(fallback, dict_value_var)
+                                state._add_var_points_flow(fallback, dict_only_var)
+                                src_keys_ctx = state.raw_field(scope, context, owner, dict_keys())
 
-                                state.dependencies.subscribe(
+                                def copy_key(k_obj, source_obj=src_obj, source_owner=owner):
+                                    # Preserve nonliteral string objects in keyword
+                                    # iteration, even when no fixed key can be wired.
+                                    if isinstance(k_obj, ConstantObject) and isinstance(
+                                        k_obj.value, str
+                                    ):
+                                        name = k_obj.value
+                                        if name in consumed_kwargs:
+                                            return
+                                        field = (
+                                            attr(name)
+                                            if isinstance(source_obj, DictViewObject)
+                                            else key(name)
+                                        )
+                                        src_cell = state.raw_field(
+                                            scope, context, source_owner, field
+                                        )
+                                        dst_cell = state.get_field(
+                                            callee_scope, call_context, kwarg_dict_obj, key(name)
+                                        )
+                                        state._add_var_points_flow(src_cell, dst_cell)
+                                        state._add_var_points_flow(src_cell, dict_value_var)
+                                    solver.handle_new_points_to(
+                                        dict_keys_var,
+                                        callee_scope,
+                                        PointsToSet.singleton(k_obj, arena=state.arena),
+                                    )
+
+                                state.on_each_object(
                                     (
                                         "dstar-forward-keys",
                                         scope,
@@ -649,11 +697,10 @@ class _ParameterBindingMixin:
                                         call,
                                         kw_idx,
                                         src_obj,
-                                        callee_scope.obj,
+                                        kwarg_dict_obj,
                                     ),
-                                    (src_keys_ctx,),
-                                    copy_dict_dstar_keys,
-                                    run_initial=True,
+                                    src_keys_ctx,
+                                    copy_key,
                                 )
                             elif isinstance(src_obj, NativeObject):
                                 child_pts = PointsToSet.singleton(
@@ -661,10 +708,6 @@ class _ParameterBindingMixin:
                                 )
                                 solver.handle_new_points_to(dict_value_var, callee_scope, child_pts)
                                 solver.handle_new_points_to(dict_only_var, callee_scope, child_pts)
-                            elif isinstance(src_obj, DictViewObject):
-                                src_elem = state.raw_field(scope, context, src_obj.instance, elem())
-                                state._add_var_points_flow(src_elem, dict_value_var)
-                                state._add_var_points_flow(src_elem, dict_only_var)
                             elif (
                                 isinstance(src_obj, InstanceObject)
                                 and handler is not None
@@ -732,7 +775,7 @@ class _ParameterBindingMixin:
                                     state._add_var_points_flow(src_fld, dict_only_var)
 
                     state.dependencies.subscribe(
-                        ("dstar-forward", scope, context, call, keyword_index, callee_scope.obj),
+                        ("dstar-forward", scope, context, call, keyword_index, kwarg_dict_obj),
                         (source_var,),
                         forward_dstar_to_kwargs,
                         run_initial=True,

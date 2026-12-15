@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, List, Set, Tuple
 from ..builtin_types import BUILTIN_EXCEPTION_NAMES
 from ..constraints import (
     AllocConstraint,
+    AttrReadConstraint,
     CallConstraint,
     CopyConstraint,
     LoadConstraint,
@@ -25,6 +26,7 @@ from ..object import (
     CoroutineObject,
     DictObject,
     GeneratorObject,
+    InstanceObject,
     ListObject,
     TupleObject,
 )
@@ -509,6 +511,7 @@ class _GeneratorAndTupleBuiltinsMixin:
             site=call.stmt,
         )
         stop_var = self._make_temp_var("gen_stop_iteration", call)
+        args_var = self._make_temp_var("gen_stop_args", call)
         ret_var = self._make_temp_var("gen_stop_value", call)
         raised_var = self._make_temp_var("gen_body_raised", call)
         return [
@@ -536,6 +539,10 @@ class _GeneratorAndTupleBuiltinsMixin:
                 field=attr("value"),
                 source=ret_var,
             ),
+            AllocConstraint(target=args_var, alloc_site=AllocSite(call.stmt, AllocKind.TUPLE)),
+            StoreConstraint(base=args_var, field=key(0), source=ret_var),
+            StoreConstraint(base=args_var, field=elem(), source=ret_var),
+            StoreConstraint(base=stop_var, field=attr("args"), source=args_var),
             CopyConstraint(
                 source=stop_var,
                 target=Variable(name=RAISED_EXC_VAR, kind=VariableKind.TEMPORARY),
@@ -592,6 +599,72 @@ class _GeneratorAndTupleBuiltinsMixin:
     def _is_gen_or_coro(obj: Any) -> bool:
         return is_suspendable_object(obj)
 
+    def _forward_delegate_method(self, scope, context, call, method_obj):
+        """Follow live yield-from chains to user iterators, including late delegates."""
+        solver = self._solver
+        if solver is None:
+            return
+        seen = set()
+        name = method_obj.method_name
+
+        def visit(obj):
+            if obj in seen:
+                return
+            seen.add(obj)
+            if self._is_gen_or_coro(obj):
+                field = self.state.raw_field(scope, context, obj, attr(YIELD_FROM_DELEGATE_FIELD))
+                self.state.on_each_object(
+                    ("delegate-method", scope, context, call, name, obj), field, visit
+                )
+            elif isinstance(obj, InstanceObject):
+                # Do not synthesize another generator.send/throw on a cycle.
+                token = stable_token(obj, name)
+                receiver = self._make_temp_var(f"delegate@{token}", call)
+                fn = self._make_temp_var(f"optional_callee@delegate@{token}", call)
+                solver.handle_new_points_to(
+                    self.state.get_variable(scope, context, receiver),
+                    scope,
+                    PointsToSet.singleton(obj, arena=self.state.arena),
+                )
+                solver.add_constraint(
+                    scope, context, AttrReadConstraint(receiver, name, fn, call.call_site)
+                )
+                solver.add_constraint(
+                    scope,
+                    context,
+                    CallConstraint(
+                        callee=fn,
+                        args=call.args,
+                        kwargs=call.kwargs,
+                        target=None if name == "close" else call.target,
+                        iteration_owner=None if name == "close" else receiver,
+                        call_site=call.call_site,
+                        starred=call.starred,
+                    ),
+                )
+
+        visit(method_obj.receiver)
+
+    def _handle_generator_close(self, scope, context, call, method_obj):
+        if not self._is_gen_or_coro(method_obj.receiver):
+            return self._handle_generic_method(scope, context, call, method_obj)
+        self._forward_delegate_method(scope, context, call, method_obj)
+        if call.target is None or method_obj.receiver_var is None:
+            return []
+        return [
+            AllocConstraint(
+                target=call.target,
+                alloc_site=AllocSite.constant(
+                    None, token=("generator-close", call.call_site), site=call.stmt
+                ),
+            ),
+            LoadConstraint(
+                base=method_obj.receiver_var,
+                field=attr(YIELD_FROM_RETURN_FIELD),
+                target=call.target,
+            ),
+        ]
+
     def _handle_generator_send(
         self,
         scope: "Scope",
@@ -608,6 +681,7 @@ class _GeneratorAndTupleBuiltinsMixin:
             call, method_obj.receiver_var
         )
         if len(call.args) > 0:
+            self._forward_delegate_method(scope, context, call, method_obj)
             constraints.append(
                 StoreConstraint(
                     base=method_obj.receiver_var,
@@ -637,15 +711,33 @@ class _GeneratorAndTupleBuiltinsMixin:
             return self._handle_generic_method(scope, context, call, method_obj)
         if method_obj.receiver_var is None:
             return []
-        constraints: List["Constraint"] = self._emit_generator_stop_iteration(
-            call, method_obj.receiver_var
+        asynchronous = method_obj.method_name == "athrow"
+        constraints = (
+            self._handle_async_generator_next(scope, context, call, method_obj)
+            if asynchronous
+            else self._emit_generator_stop_iteration(call, method_obj.receiver_var)
         )
         solver = self._solver
         if solver is not None and len(call.args) > 0:
+            if not asynchronous:
+                self._forward_delegate_method(scope, context, call, method_obj)
             recv_ctx = self.state.get_variable(scope, context, method_obj.receiver_var)
             exc_args = [self.state.get_variable(scope, context, call.args[0])]
             if len(call.args) > 1:
                 exc_args.append(self.state.get_variable(scope, context, call.args[1]))
+                # Legacy throw(exc_type, value, traceback) constructs the
+                # exception when value is not already an exception instance.
+                instance = self._make_temp_var("throw_exception", call)
+                constraints.append(
+                    CallConstraint(
+                        callee=call.args[0],
+                        args=(call.args[1],),
+                        kwargs=(),
+                        target=instance,
+                        call_site=call.call_site,
+                    )
+                )
+                exc_args.append(self.state.get_variable(scope, context, instance))
             wired_gens: Set[Any] = set()
 
             def route_into_gen(gen_obj: Any) -> None:
@@ -693,7 +785,7 @@ class _GeneratorAndTupleBuiltinsMixin:
                 route_throw,
                 run_initial=True,
             )
-        if call.target is not None:
+        if not asynchronous and call.target is not None:
             constraints.append(
                 LoadConstraint(
                     base=method_obj.receiver_var,
@@ -717,6 +809,16 @@ class _GeneratorAndTupleBuiltinsMixin:
             return [CopyConstraint(source=method_obj.receiver_var, target=call.target)]
         return self._handle_generic_method(scope, context, call, method_obj)
 
+    def _async_generator_exceptions(self, call, receiver):
+        """Propagate frame exceptions through the awaitable returned by a resume."""
+        if receiver is None or call.target is None:
+            return []
+        raised = self._make_temp_var("async_generator_raised", call)
+        return [
+            LoadConstraint(base=receiver, field=attr(RAISED_EXC_FIELD), target=raised),
+            StoreConstraint(base=call.target, field=attr(RAISED_EXC_FIELD), source=raised),
+        ]
+
     def _handle_async_generator_next(
         self,
         scope: "Scope",
@@ -732,6 +834,7 @@ class _GeneratorAndTupleBuiltinsMixin:
 
         yielded_var = self._make_temp_var("async_generator_yield", call)
         return [
+            *self._async_generator_exceptions(call, method_obj.receiver_var),
             AllocConstraint(
                 target=call.target,
                 alloc_site=AllocSite(stmt=call.stmt, kind=AllocKind.COROUTINE),
@@ -791,6 +894,7 @@ class _GeneratorAndTupleBuiltinsMixin:
             )
         )
         return [
+            *self._async_generator_exceptions(call, method_obj.receiver_var),
             AllocConstraint(
                 target=call.target,
                 alloc_site=AllocSite(stmt=call.stmt, kind=AllocKind.COROUTINE),

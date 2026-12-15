@@ -10,16 +10,23 @@ from pyflow.analysis.alias.kcfa.graph.call_graph import CallEdge, CallKind
 from pyflow.ir.canonical import IRScopeGraph, MakeClass, MakeFunc, Raise
 
 from ..processor import Processor
-from .frame_channels import ACTIVE_EXC_VAR, CAUGHT_EXC_VAR, RAISED_EXC_VAR, RETURN_VAR
-from ...call_binding import bind_arguments
+from .frame_channels import (
+    ACTIVE_EXC_VAR,
+    CAUGHT_EXC_VAR,
+    RAISED_EXC_VAR,
+    RETURN_VAR,
+    YIELD_FROM_RETURN_FIELD,
+)
+from ...call_binding import ArgumentBinding, BindingStatus, bind_arguments
 from ...constraints import (
     AllocConstraint,
     CallConstraint,
+    LoadConstraint,
     StoreConstraint,
     argument_source_signature,
 )
 from ...context import AbstractContext, CallStringContext, Ctx, Scope
-from ...heap_model import elem, key, value
+from ...heap_model import attr, elem, key, value
 from ...object import (
     AbstractObject,
     AllocKind,
@@ -418,47 +425,73 @@ class PythonCallService(
             run_initial=False,
         )
 
-    @staticmethod
-    def _validate_call(solver, scope, context, func_ir, call, *, leading_positional=0):
-        binding = bind_arguments(
-            solver.state,
-            scope,
-            context,
-            func_ir.args,
-            call,
-            leading_positional=leading_positional,
+    def runtime_default_slots(self, solver, callee_obj, names):
+        """Return the live replacement defaults that could supply missing parameters."""
+        args = callee_obj.ir.args
+        positional = [*getattr(args, "posonlyargs", ()), *args.args]
+        from_end = {param.arg: len(positional) - i for i, param in enumerate(positional)}
+        return tuple(
+            self._runtime_default_slot(solver, callee_obj, name, from_end.get(name))
+            for name in names
         )
-        if binding.definitely_invalid:
-            if any(call.starred):
-                # Starred argument points-to sets grow monotonically; defer
-                # recording ``INVALID_CALL`` until fixpoint so transient
-                # partial tuple sets do not emit stale diagnostics once a valid
-                # alternative arrives.
-                def _check_star_invalid() -> None:
-                    final = bind_arguments(
-                        solver.state,
-                        scope,
-                        context,
-                        func_ir.args,
-                        call,
-                        leading_positional=leading_positional,
-                    )
-                    if final.definitely_invalid:
-                        solver._unknown_tracker.record(
-                            UnknownKind.INVALID_CALL,
-                            str(call.call_site),
-                            "; ".join(final.diagnostics) or "definitely invalid call",
-                            context=func_ir.get_qualname(),
-                        )
 
-                solver.register_post_fixpoint_check(_check_star_invalid)
-            else:
-                solver._unknown_tracker.record(
-                    UnknownKind.INVALID_CALL,
-                    str(call.call_site),
-                    "; ".join(binding.diagnostics) or "definitely invalid call",
-                    context=func_ir.get_qualname(),
-                )
+    def _validate_call(
+        self, solver, scope, context, func_ir, call, *, callee_obj, leading_positional=0
+    ):
+        state = solver.state
+
+        def validate():
+            return bind_arguments(
+                state, scope, context, func_ir.args, call, leading_positional=leading_positional
+            )
+
+        binding = validate()
+        if not binding.definitely_invalid:
+            return binding
+        if binding.missing:
+            slots = self.runtime_default_slots(solver, callee_obj, binding.missing)
+            if all(state.get_points_to(slot) for slot in slots):
+                return ArgumentBinding(BindingStatus.MAYBE_VALID)
+
+            def retry():
+                if all(state.get_points_to(slot) for slot in slots):
+                    solver._apply_call(
+                        scope,
+                        state.get_variable(scope, context, call.callee),
+                        call,
+                        PointsToSet.singleton(callee_obj, arena=state.arena),
+                    )
+
+            state.dependencies.subscribe(
+                ("runtime-default-retry", scope, context, call, callee_obj, binding.missing),
+                slots,
+                retry,
+            )
+
+        def record_invalid():
+            final = validate()
+            if not final.definitely_invalid:
+                return
+            if final.missing and all(
+                state.get_points_to(slot)
+                for slot in self.runtime_default_slots(solver, callee_obj, final.missing)
+            ):
+                return
+            if final.missing and solver._is_summary_solver:
+                state._summary_default_calls.add((scope, context, call, callee_obj))
+                return
+            solver._unknown_tracker.record(
+                UnknownKind.INVALID_CALL,
+                str(call.call_site),
+                "; ".join(final.diagnostics) or "definitely invalid call",
+                context=func_ir.get_qualname(),
+            )
+
+        # Both starred sources and replacement defaults may still grow.
+        if any(call.starred) or binding.missing:
+            solver.register_post_fixpoint_check(record_invalid)
+        else:
+            record_invalid()
         return binding
 
     def _connect_call_return_target(
@@ -533,7 +566,7 @@ class PythonCallService(
 
     @staticmethod
     def _connect_raised_exception(
-        solver, caller_scope, caller_context, callee_scope, callee_context
+        solver, caller_scope, caller_context, callee_scope, callee_context, call
     ):
         """Flow explicit exceptions from an analyzed callee into its caller."""
         callee_raised = solver.variable_factory.make_variable(
@@ -544,32 +577,44 @@ class PythonCallService(
             CAUGHT_EXC_VAR, VariableKind.TEMPORARY
         )
         caller_caught_var = solver.state.get_variable(caller_scope, caller_context, caller_caught)
+        solver.state._traceback_sources.add(caller_caught_var)
+        solver.state._traceback_sources.add(callee_raised_var)
         solver.state._add_var_points_flow(callee_raised_var, caller_caught_var)
+        if call.iteration_owner is not None:
+            # Project just this protocol call's exceptions. Reading the
+            # caller-wide exception variable would join unrelated iterators.
+            token = stable_token(call, callee_scope)
+            exc = solver.variable_factory.make_variable(
+                f"$iterator_exc@{token}", VariableKind.TEMPORARY
+            )
+            result = solver.variable_factory.make_variable(
+                f"$iterator_result@{token}", VariableKind.TEMPORARY
+            )
+            solver.state._add_var_points_flow(
+                callee_raised_var, solver.state.get_variable(caller_scope, caller_context, exc)
+            )
+            solver.add_constraint(
+                caller_scope,
+                caller_context,
+                LoadConstraint(base=exc, field=attr("value"), target=result),
+            )
+            solver.add_constraint(
+                caller_scope,
+                caller_context,
+                StoreConstraint(
+                    base=call.iteration_owner, field=attr(YIELD_FROM_RETURN_FIELD), source=result
+                ),
+            )
 
-        caller_ir = getattr(caller_scope, "stmt", None)
+        # A handler elsewhere in the caller (or for an unrelated type)
+        # cannot prove that this particular exception is caught.
+        caller_raised = solver.state.get_variable(caller_scope, caller_context, callee_raised)
+        solver.state._add_var_points_flow(callee_raised_var, caller_raised)
+
         callee_ir = getattr(callee_scope, "stmt", None)
         scope_mgr = getattr(solver.state, "scope_manager", None)
-        if caller_ir is not None and scope_mgr is not None:
-            caller_ir = scope_mgr.get_ir(caller_ir, "canonical_ir") or caller_ir
         if callee_ir is not None and scope_mgr is not None:
             callee_ir = scope_mgr.get_ir(callee_ir, "canonical_ir") or callee_ir
-        if caller_ir is not None:
-            if isinstance(caller_ir, IRScopeGraph):
-                caller_has_catch = any(
-                    not edge.is_with_cleanup and not edge.is_finally
-                    for edge in caller_ir.exception_edges
-                )
-            else:
-                caller_has_catch = False
-            if not caller_has_catch:
-                caller_raised = solver.variable_factory.make_variable(
-                    RAISED_EXC_VAR, VariableKind.TEMPORARY
-                )
-                caller_raised_var = solver.state.get_variable(
-                    caller_scope, caller_context, caller_raised
-                )
-                solver.state._add_var_points_flow(callee_raised_var, caller_raised_var)
-
         callee_caught = solver.variable_factory.make_variable(
             CAUGHT_EXC_VAR, VariableKind.TEMPORARY
         )
@@ -688,7 +733,9 @@ class PythonCallService(
             self_var, scope, PointsToSet.singleton(holder_obj, arena=solver.state.arena)
         )
 
-        binding = self._validate_call(solver, scope, context, func_ir, call, leading_positional=1)
+        binding = self._validate_call(
+            solver, scope, context, func_ir, call, leading_positional=1, callee_obj=method_obj
+        )
         if binding.definitely_invalid:
             self._subscribe_invalid_star_call(
                 solver,
@@ -775,7 +822,7 @@ class PythonCallService(
             ret_var = solver.state.get_variable(callee_scope, call_context, ret)
             self._connect_call_return_target(solver, scope, context, call, ret_var)
 
-        self._connect_raised_exception(solver, scope, context, callee_scope, call_context)
+        self._connect_raised_exception(solver, scope, context, callee_scope, call_context, call)
 
         solver.state.call_graph.add_edge(call_edge)
         logger.debug(f"Adding call edge: {call_edge}")
@@ -863,7 +910,7 @@ class PythonCallService(
         ):
             return True
 
-        binding = self._validate_call(solver, scope, context, func_ir, call)
+        binding = self._validate_call(solver, scope, context, func_ir, call, callee_obj=func_obj)
         if binding.definitely_invalid:
             self._subscribe_invalid_star_call(
                 solver,
@@ -952,7 +999,7 @@ class PythonCallService(
                 logger.info(f"  Call target var: {call.target.name}, kind={call.target.kind}")
             self._connect_call_return_target(solver, scope, context, call, ret_var)
 
-        self._connect_raised_exception(solver, scope, context, callee_scope, call_context)
+        self._connect_raised_exception(solver, scope, context, callee_scope, call_context, call)
 
         solver.state.call_graph.add_edge(call_edge)
         logger.debug(f"Adding call edge: {call_edge}")
@@ -1097,6 +1144,14 @@ class PythonCallService(
             func_ir,
             definition_scope,
         )
+        # Preserve parameter bindings even when we skip the body. A bare
+        # name query can otherwise see only an unrelated same-named global
+        # and incorrectly conclude that the argument cannot alias it.
+        for name, actual in zip(summary.params, matched_vars):
+            formal = solver.state.get_variable(
+                callee_scope, call_context, solver.variable_factory.make_variable(name)
+            )
+            solver.state._add_var_points_flow(actual, formal)
         if func_ir.is_static_method:
             call_kind = CallKind.STATIC
         elif self_var is not None and func_ir.is_class_method:

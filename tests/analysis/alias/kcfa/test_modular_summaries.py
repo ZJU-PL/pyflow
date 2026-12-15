@@ -14,6 +14,99 @@ from pyflow.checker.capability import DefensiveCapabilityAnalysis
 
 
 @pytest.mark.parametrize("order", ["reader, writer", "writer, reader"])
+def test_sibling_modules_share_replaced_attribute_dict(tmp_path, order):
+    (tmp_path / "shared.py").write_text(
+        "def fn(): pass\nclass C: pass\nobj = C()\n"
+        "a = {}\nb = {}\nfn.__dict__ = a\nobj.__dict__ = b\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "writer.py").write_text(
+        "from shared import fn, obj, a, b\nmarker = object()\n"
+        "fn.x = marker\nobj.x = marker\na['y'] = marker\nb['y'] = marker\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "reader.py").write_text(
+        "from shared import fn, obj, a, b\n" "p = a['x']\nq = b['x']\nr = fn.y\ns = obj.y\n",
+        encoding="utf-8",
+    )
+    entry = tmp_path / "entry.py"
+    entry.write_text(
+        f"import {order}\nfrom reader import p,q,r,s\nfrom writer import marker\n",
+        encoding="utf-8",
+    )
+    result = PointerAnalysis.from_project(
+        entry, project_path=tmp_path, max_import_depth=-1, modular_summaries=True
+    ).run()
+    marker = result.points_to("marker")
+    assert marker and result.fixpoint_complete
+    for name in "pqrs":
+        assert marker <= result.points_to(name), name
+
+
+@pytest.mark.parametrize("order", ["reader, writer", "writer, reader"])
+@pytest.mark.parametrize("policy", ["fifo", "lifo"])
+def test_sibling_summaries_rebind_runtime_defaults(tmp_path, order, policy):
+    (tmp_path / "shared.py").write_text(
+        """
+class Marker: pass
+def required(x): return x
+def keyword(*, y): return y
+def optional(x=None): return x
+class Box:
+    def __init__(self, x): self.x = x
+class Factory:
+    def __new__(cls, x): return x
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "writer.py").write_text(
+        """
+from shared import Marker, required, keyword, optional, Box, Factory
+marker = Marker()
+required.__defaults__ = (marker,)
+keyword.__kwdefaults__ = {"y": marker}
+optional.__defaults__ = (marker,)
+Box.__init__.__defaults__ = (marker,)
+Factory.__new__.__defaults__ = (marker,)
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "reader.py").write_text(
+        """
+from shared import required, keyword, optional, Box, Factory
+a = required()
+b = keyword()
+c = optional()
+d = Box().x
+e = Factory()
+def bad(x): return x
+bad()
+""",
+        encoding="utf-8",
+    )
+    entry = tmp_path / "entry.py"
+    entry.write_text(
+        f"import {order}\nfrom reader import a,b,c,d,e\nfrom writer import marker\n",
+        encoding="utf-8",
+    )
+    result = PointerAnalysis.from_project(
+        entry,
+        project_path=tmp_path,
+        max_import_depth=-1,
+        modular_summaries=True,
+        worklist_policy=policy,
+    ).run()
+    assert result.fixpoint_complete
+    marker = result.points_to("marker")
+    assert marker
+    for name in "abcde":
+        assert marker <= result.points_to(name), name
+    assert {d["context"] for d in result.unknown_details() if d["kind"] == "invalid_call"} == {
+        "reader.bad"
+    }
+
+
+@pytest.mark.parametrize("order", ["reader, writer", "writer, reader"])
 @pytest.mark.parametrize("policy", ["fifo", "lifo"])
 def test_sibling_summaries_reconnect_dynamic_reads_and_late_methods(tmp_path, order, policy):
     (tmp_path / "shared.py").write_text(
@@ -36,6 +129,7 @@ Box.shared_value = later
 def read(self):
     return self.added
 Box.read = read
+Box.__call__ = read
 """,
         encoding="utf-8",
     )
@@ -47,6 +141,7 @@ namespace = vars(box)[input()]
 class_dynamic = getattr(Box, input())
 inherited = box.shared_value
 called = box.read()
+implicit = box()
 """,
         encoding="utf-8",
     )
@@ -56,7 +151,7 @@ called = box.read()
 import {order}
 from shared import initial, box
 from writer import later
-from reader import dynamic, namespace, class_dynamic, inherited, called
+from reader import dynamic, namespace, class_dynamic, inherited, called, implicit
 in_entry = getattr(box, input())
 """,
         encoding="utf-8",
@@ -73,9 +168,76 @@ in_entry = getattr(box, input())
         assert initial and later and initial.isdisjoint(later)
         for name in ("dynamic", "namespace", "in_entry"):
             assert initial | later <= result.points_to(name), (modular, name)
-        for name in ("class_dynamic", "inherited", "called"):
+        for name in ("class_dynamic", "inherited", "called", "implicit"):
             assert later <= result.points_to(name), (modular, name)
         assert result.complete and not result.unknown_details()
+
+
+@pytest.mark.parametrize("order", ["reader, writer", "writer, reader"])
+@pytest.mark.parametrize("policy", ["fifo", "lifo"])
+def test_summary_reconnects_implicit_protocols_and_mapping_keys(tmp_path, order, policy):
+    (tmp_path / "shared.py").write_text(
+        """
+class Parent: pass
+class State: pass
+state = State()
+settings = {}
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "writer.py").write_text(
+        """
+from shared import Parent, State, state, settings
+class Child(Parent): pass
+class Marker: pass
+marker = Marker()
+class Awaitable:
+    def __await__(self):
+        if False:
+            yield
+        return marker
+state.pending = Awaitable()
+State.field = marker
+settings["value"] = marker
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "reader.py").write_text(
+        """
+import asyncio
+from shared import Parent, State, state, settings
+async def consume():
+    return await state.pending
+def collect(**kwargs):
+    return kwargs["value"]
+received = consume()
+awaited = asyncio.run(received)
+forwarded = collect(**settings)
+copied = {}
+copied.update(settings)
+updated = copied["value"]
+via_class = vars(State)["field"]
+child_type = Parent.__subclasses__()[0]
+""",
+        encoding="utf-8",
+    )
+    entry = tmp_path / "entry.py"
+    entry.write_text(
+        f"""
+import {order}
+from writer import marker, Child
+from reader import awaited, forwarded, updated, via_class, child_type
+""",
+        encoding="utf-8",
+    )
+    result = PointerAnalysis.from_project(
+        entry, project_path=tmp_path, worklist_policy=policy, max_import_depth=-1
+    ).run()
+    marker = result.points_to("marker")
+    assert marker and result.fixpoint_complete
+    for name in ("awaited", "forwarded", "updated", "via_class"):
+        assert marker <= result.points_to(name), name
+    assert result.alias_status("child_type", "Child") is AliasStatus.ALIASES
 
 
 @pytest.mark.parametrize("policy", ["fifo", "lifo"])
@@ -464,6 +626,54 @@ res = child.safe()
             and hasattr(getattr(getattr(m, "scope", None), "module", None), "stmt")
             and hasattr(m.scope.module.stmt, "get_filename")
         }
+
+
+@pytest.mark.parametrize("ssa", [True, False])
+def test_closed_helpers_preserve_bindings_and_parameter_cycles(tmp_path, ssa):
+    (tmp_path / "helpers.py").write_text(
+        """
+def plain(argument):
+    return argument
+def copied(parameter):
+    local = parameter
+    return local
+def cycle(value):
+    temp = value
+    value = temp
+    return value
+def unused(unused_arg):
+    local_const = 42
+    return local_const
+""",
+        encoding="utf-8",
+    )
+    entry = tmp_path / "main.py"
+    entry.write_text(
+        """
+from helpers import plain, copied, cycle, unused
+class Marker: pass
+marker = Marker()
+argument = []
+parameter = []
+local = []
+plain(marker)
+copied(marker)
+result = cycle(marker)
+constant = unused(marker)
+""",
+        encoding="utf-8",
+    )
+    for modular in (True, False):
+        result = PointerAnalysis.from_project(
+            entry,
+            project_path=tmp_path,
+            max_import_depth=-1,
+            modular_summaries=modular,
+            flow_sensitive_ssa=ssa,
+        ).run()
+        for name in ("argument", "parameter", "local", "result", "unused_arg"):
+            assert result.alias_status("marker", name) is AliasStatus.ALIASES, name
+        assert result.alias_status("local_const", "constant") is AliasStatus.ALIASES
 
 
 def test_closed_pure_helpers_preserve_context_sensitivity_and_reduce_work(tmp_path) -> None:

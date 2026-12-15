@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import ast
+from dataclasses import asdict, replace
+import pickle
+
 import pytest
 
 from pyflow.ir.canonical import (
@@ -43,6 +46,36 @@ from pyflow.ir.canonical import (
     verify_scope_graph,
 )
 from pyflow.ir.canonical.source_span import SourceSpan
+
+
+@pytest.mark.parametrize(
+    "literal",
+    [
+        AllocDict(Reg("d"), ((ConstOperand("k"), Reg("v")), (None, Reg("extras")))),
+        AllocSequence(Reg("s"), ContainerKind.LIST, ((ConstOperand(1), False), (Reg("v"), True))),
+    ],
+)
+def test_literal_hash_does_not_rescan_operands_or_change_serialization(literal, monkeypatch):
+    original_hash = ConstOperand.__hash__
+    visits = 0
+
+    def counted_hash(operand):
+        nonlocal visits
+        visits += 1
+        return original_hash(operand)
+
+    monkeypatch.setattr(ConstOperand, "__hash__", counted_hash)
+    serialized = pickle.dumps(literal)
+    before = asdict(literal)
+    lookup = {literal: "value"}
+    first_visits = visits
+    for _ in range(32):
+        assert lookup[literal] == "value"
+    assert visits == first_visits
+    assert asdict(literal) == before
+    assert pickle.dumps(literal) == serialized
+    assert lookup[pickle.loads(serialized)] == "value"
+    assert replace(literal, target=Reg("other")) not in lookup
 
 
 def test_const_operand_preserves_bool_int_identity():

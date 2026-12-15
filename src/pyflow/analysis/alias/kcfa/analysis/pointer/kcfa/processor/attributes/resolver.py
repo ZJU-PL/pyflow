@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, Optional, Set, Tuple, TYPE_CHECKING
 
-from pyflow.ir.canonical import IRScopeGraph
+from pyflow.ir.canonical import AllocSlice, ConstOperand, IRScopeGraph
 
 from ..processor import Processor
 from ...constraints import AllocConstraint
@@ -45,7 +45,6 @@ from ...type_ref import TypeRef, TypeRefKind
 from ...variable import Variable, VariableKind
 
 if TYPE_CHECKING:
-    from ...constraints import Constraint
     from ...context import AbstractContext, Scope
     from ...object import AbstractObject
     from ...solver import PointerSolver
@@ -255,7 +254,37 @@ class AttributeResolver(
             "$optional_callee@fstr_"
         ) and not isinstance(base_obj, InstanceObject):
             return True
-        if isinstance(base_obj, (InstanceObject, ClassObject)) and field.name == "__dict__":
+        if isinstance(base_obj, BuiltinInstanceObject) and base_obj.builtin_type == "slice":
+            site = base_obj.alloc_site.stmt
+            if isinstance(site, AllocSlice) and field.name in {"start", "stop", "step"}:
+                bound = {"start": site.lower, "stop": site.upper, "step": site.step}[field.name]
+                if bound is None or isinstance(bound, ConstOperand):
+                    value = None if bound is None else bound.value
+                    obj = ConstantObject(
+                        base_obj.context,
+                        AllocSite.constant(value, token=("slice", field.name), site=site),
+                        value,
+                    )
+                    solver.handle_new_points_to(
+                        target_ctx, scope, PointsToSet.singleton(obj, arena=state.arena)
+                    )
+                    return True
+        if isinstance(base_obj, FunctionObject) and field.name in {
+            "__defaults__",
+            "__kwdefaults__",
+            "__closure__",
+        }:
+            if self._install_function_introspection_attr(
+                solver, scope, context, base_obj, field.name, target_ctx
+            ):
+                return True
+        if field.name == "__dict__" and isinstance(
+            base_obj, (InstanceObject, ClassObject, FunctionObject)
+        ):
+            if isinstance(base_obj, MethodObject):
+                from ...call_binding import default_owner
+
+                base_obj = default_owner(base_obj)
             # ``obj.__dict__`` / ``Cls.__dict__`` is a live view over the
             # object's attribute cells, not an independent dictionary.
             # Redirecting reads and writes through this view keeps
@@ -299,11 +328,6 @@ class AttributeResolver(
                     ),
                 )
                 return True
-            if field.name in {"__defaults__", "__kwdefaults__", "__closure__"}:
-                if self._install_function_introspection_attr(
-                    solver, scope, context, base_obj, field.name, target_ctx
-                ):
-                    return True
         if isinstance(base_obj, BuiltinMethodObject) and field.name in {
             "__self__",
             "__call__",
@@ -671,7 +695,7 @@ class AttributeResolver(
                             ):
                                 recv_obj = (
                                     base_obj
-                                    if field.name == "fromkeys"
+                                    if field.name in {"fromkeys", "from_bytes"}
                                     else ObjectFactory.create_builtin_function(
                                         ref.name, base_obj.context
                                     )
@@ -929,7 +953,10 @@ class AttributeResolver(
         target_ctx: Ctx,
     ) -> bool:
         """Model ``fn.__defaults__``, ``fn.__kwdefaults__``, and ``fn.__closure__``."""
+        from ...call_binding import default_owner
+
         state = solver.state
+        func_obj = default_owner(func_obj)
         func_ir = getattr(func_obj, "ir", None)
         if func_ir is None:
             return False
@@ -948,6 +975,12 @@ class AttributeResolver(
         )
         def_scope = func_obj.container_scope
         def_context = def_scope.context
+        if attr_name in {"__defaults__", "__kwdefaults__"}:
+            # Writes replace the entire tuple/dict. Share the original mapping
+            # with call binding as well, since its entries can change in place.
+            metadata = state.raw_field(scope, context, func_obj, attr(attr_name))
+            state._add_var_points_flow(metadata, target_ctx)
+            state.register_dynamic_attr_reader(scope, context, func_obj, target_ctx)
 
         if attr_name == "__defaults__":
             func_args = getattr(func_ir, "args", None)
@@ -968,7 +1001,13 @@ class AttributeResolver(
             first_default_idx = len(positional_params) - len(defaults)
             tup_obj = TupleObject(
                 func_obj.context,
-                AllocSite(f"<func-defaults:{stable_token(func_obj)}>", AllocKind.TUPLE),
+                AllocSite.synthetic(
+                    AllocKind.TUPLE,
+                    ("func-defaults", stable_token(func_obj)),
+                    site=func_ir,
+                    literal_length=len(defaults),
+                    positions_complete=True,
+                ),
             )
             state._precise_container_objects.add(tup_obj)
             tup_elem = state.raw_field(scope, context, tup_obj, elem())
@@ -1046,7 +1085,7 @@ class AttributeResolver(
                     dict_key_field, scope, PointsToSet.singleton(key_const, arena=state.arena)
                 )
             solver.handle_new_points_to(
-                target_ctx, scope, PointsToSet.singleton(dict_obj, arena=state.arena)
+                metadata, scope, PointsToSet.singleton(dict_obj, arena=state.arena)
             )
             return True
 
@@ -1081,13 +1120,14 @@ class AttributeResolver(
                 cell_obj = BuiltinInstanceObject(
                     context=func_obj.context,
                     alloc_site=AllocSite(
-                        f"<closure-cell:{stable_token(func_obj)}:{var_name}>",
+                        f"<closure-cell:{stable_token(outer_ctx)}:{var_name}>",
                         AllocKind.OBJECT,
                     ),
                     builtin_type="cell",
                 )
                 contents_field = state.raw_field(scope, context, cell_obj, attr("cell_contents"))
                 state._add_var_points_flow(outer_ctx, contents_field)
+                state._add_var_points_flow(contents_field, outer_ctx)
                 cell_pts = PointsToSet.singleton(cell_obj, arena=state.arena)
                 solver.handle_new_points_to(
                     state.raw_field(scope, context, closure_tuple, key(idx)),

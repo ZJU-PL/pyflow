@@ -644,6 +644,17 @@ class _SequenceBuiltinsMixin:
         if len(call.args) > 1 and method_obj.receiver_var:
             key_var = call.args[0]
             value_var = call.args[1]
+            container = self._infer_container_type(method_obj.receiver)
+            if container in {"list", "bytearray", "memoryview"}:
+                self._install_user_special_method_call(scope, context, call, key_var, "__index__")
+            if (
+                container in {"bytearray", "memoryview"}
+                or self._binary_type(method_obj.receiver) == "bytearray"
+            ):
+                self._install_user_special_method_call(scope, context, call, value_var, "__index__")
+                item = self._make_temp_var("byte_store_item", call)
+                constraints.append(LoadConstraint(base=value_var, field=elem(), target=item))
+                self._install_user_special_method_call(scope, context, call, item, "__index__")
             # Add StoreSubscrConstraint
             constraints.append(
                 StoreSubscrConstraint(
@@ -851,8 +862,6 @@ class _SequenceBuiltinsMixin:
             store_into_recv = method_obj.method_name not in {
                 "difference_update",
                 "__isub__",
-                "intersection_update",
-                "__iand__",
             }
             for idx, (argument, is_starred) in enumerate(call.iter_args()):
                 if is_starred:
@@ -1020,8 +1029,6 @@ class _SequenceBuiltinsMixin:
         is_set_filter_op = method_obj.method_name in {
             "difference",
             "__sub__",
-            "intersection",
-            "__and__",
         }
         if not is_set_filter_op:
             sources.extend((argument, f"arg{index}") for index, argument in enumerate(call.args))
@@ -1038,7 +1045,8 @@ class _SequenceBuiltinsMixin:
             if (
                 label != "recv"
                 and container_type in {"set", "frozenset"}
-                and method_obj.method_name in {"union", "symmetric_difference", "__or__", "__xor__"}
+                and method_obj.method_name
+                in {"union", "symmetric_difference", "intersection", "__and__", "__or__", "__xor__"}
             ):
                 constraints.extend(
                     self._emit_iterable_elem_reads(
@@ -1296,6 +1304,8 @@ class _SequenceBuiltinsMixin:
         if not call.args or method_obj.receiver_var is None:
             return constraints
         ctype = self._infer_container_type(method_obj.receiver)
+        if self._binary_type(method_obj.receiver):
+            self._install_user_special_method_call(scope, context, call, call.args[0], "__index__")
         if ctype in {"dict", "set", "frozenset"}:
             self._install_user_special_method_call(scope, context, call, call.args[0], "__hash__")
             member_field = dict_keys() if ctype == "dict" else elem()
@@ -1368,10 +1378,13 @@ class _SequenceBuiltinsMixin:
         method_obj: "BuiltinMethodObject",
     ) -> List["Constraint"]:
         """Handle ``seq.index(x[, start[, stop]])`` and ``seq.count(x)``."""
-        if method_obj.method_name == "index" and len(call.args) > 1:
-            for bound_arg in call.args[1:]:
-                self._install_user_special_method_call(scope, context, call, bound_arg, "__index__")
-        constraints = self._emit_container_eq_hooks(scope, context, call, method_obj)
+        # Bytes accept an integer-like needle as well as integer bounds.
+        start = 0 if self._binary_type(method_obj.receiver) else 1
+        for arg in call.args[start:]:
+            self._install_user_special_method_call(scope, context, call, arg, "__index__")
+        constraints = []
+        if method_obj.method_name in {"index", "count"} and start:
+            constraints.extend(self._emit_container_eq_hooks(scope, context, call, method_obj))
         constraints.extend(self._handle_len_method(scope, context, call, method_obj))
         return constraints
 
@@ -1383,6 +1396,8 @@ class _SequenceBuiltinsMixin:
         method_obj: "BuiltinMethodObject",
     ) -> List["Constraint"]:
         """Handle ``set.remove(x)`` and ``list.remove(x)``."""
+        if call.args and self._binary_type(method_obj.receiver) == "bytearray":
+            self._install_user_special_method_call(scope, context, call, call.args[0], "__index__")
         if call.args and self._infer_container_type(method_obj.receiver) == "set":
             self._install_user_special_method_call(scope, context, call, call.args[0], "__hash__")
         constraints = self._emit_container_eq_hooks(scope, context, call, method_obj)

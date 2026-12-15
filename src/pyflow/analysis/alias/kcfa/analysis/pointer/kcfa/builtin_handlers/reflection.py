@@ -32,6 +32,7 @@ from ..object import (
     ConstantObject,
     DictObject,
     DictViewObject,
+    FunctionObject,
     InstanceObject,
     ListObject,
     ModuleObject,
@@ -926,6 +927,52 @@ class _ReflectionBuiltinsMixin:
                 names.update(sub.lexical.globals)
         return {name for name in names if name.isidentifier() and not name.startswith("$")}
 
+    def frame_namespace(self, frame, scope):
+        """Expose a suspended frame's own bindings, including captured cells."""
+        state = self.state
+        context = scope.context
+        namespace = DictObject(
+            context, AllocSite.synthetic(AllocKind.DICT, ("frame-locals", stable_token(frame)))
+        )
+        if namespace in state._precise_container_objects:
+            return namespace
+        state._precise_container_objects.add(namespace)
+        lex = scope.stmt.lexical
+        names = (
+            set(lex.locals)
+            | set(lex.arg_names)
+            | set(lex.cell_vars)
+            | set(lex.free_vars)
+            | set(lex.nonlocals)
+        )
+        values = state.raw_field(scope, context, namespace, elem())
+        dynamic = state.raw_field(scope, context, namespace, elem_only())
+        # A frame may be observed at any suspension point. Exit bindings
+        # alone miss assignments superseded after an earlier yield.
+        versions = {}
+        for binding in state._heap.get_all_variables(scope, context):
+            var = binding.content
+            if var.ssa_version is not None and var.kind == VariableKind.LOCAL:
+                versions.setdefault(var.name, set()).add(binding)
+        for name in sorted(names):
+            if not name.isidentifier():
+                continue
+            kind = VariableKind.LOCAL
+            if name in lex.nonlocals or name in lex.free_vars:
+                kind = VariableKind.NONLOCAL
+            elif name in lex.cell_vars:
+                kind = VariableKind.CELL
+            source = state.get_variable(scope, context, Variable(name, kind))
+            cell = state.raw_field(scope, context, namespace, key(name))
+            state._add_var_points_flow(cell, values)
+            # Python 3.13 exposes a write-through proxy for optimized scopes.
+            for binding in (source, *versions.get(name, ())):
+                state._add_var_points_flow(binding, cell)
+                state._add_var_points_flow(cell, binding)
+                state._add_var_points_flow(dynamic, binding)
+            self.publish_module_key(scope, namespace, name)
+        return namespace
+
     def module_namespace(self, module_scope):
         """Share one live mapping between globals(), vars(module) and module.__dict__."""
         state = self.state
@@ -1049,6 +1096,63 @@ class _ReflectionBuiltinsMixin:
     ) -> List["Constraint"]:
         return self._scope_dict(scope, context, call, globals_only=False)
 
+    def connect_attribute_mapping(self, scope, context, obj, plain_dict):
+        """Expose own attributes to vars() and live __dict__ views."""
+        solver = self._solver
+        view = isinstance(plain_dict, DictViewObject)
+        if view and solver._is_summary_solver:
+            self.state._summary_namespace_views.add((scope, context, plain_dict))
+        plain_elem = self.state.raw_field(scope, context, plain_dict, elem())
+        plain_keys = self.state.raw_field(scope, context, obj if view else plain_dict, dict_keys())
+
+        wired_obj_attrs: Set[str] = set()
+        emitted_key_names: Set[str] = set()
+
+        def emit_key_name(name: str) -> None:
+            if name in emitted_key_names:
+                return
+            emitted_key_names.add(name)
+            key_const = ConstantObject(
+                context, AllocSite(f"<vars-key:{name}>", AllocKind.CONSTANT), name
+            )
+            solver.handle_new_points_to(
+                plain_keys, scope, PointsToSet.singleton(key_const, arena=self.state.arena)
+            )
+
+        def sync_own_attrs() -> None:
+            for name in sorted(self.state._object_attr_fields.get(obj, ())):
+                if name in wired_obj_attrs:
+                    continue
+                wired_obj_attrs.add(name)
+                src_field = self.state.raw_field(scope, context, obj, attr(name))
+                self.state._add_var_points_flow(src_field, plain_elem)
+                if view and not isinstance(obj, ClassObject) and not name.startswith("__"):
+                    # Named instance writers already publish these names.
+                    continue
+                if not view:
+                    dst_key = self.state.raw_field(scope, context, plain_dict, key(name))
+                    self.state._add_var_points_flow(src_field, dst_key)
+
+                def publish_key(sf=src_field, n=name) -> None:
+                    if not self.state.get_points_to(sf).is_empty():
+                        emit_key_name(n)
+
+                self.state.dependencies.subscribe(
+                    ("vars-attr-key", plain_dict, obj, name),
+                    (src_field,),
+                    publish_key,
+                    run_initial=True,
+                )
+
+        dyn_src = self.state.raw_field(scope, context, obj, dynamic_attr())
+        self.state._add_var_points_flow(dyn_src, plain_elem)
+        self.state.dependencies.subscribe(
+            ("vars-own-attrs", plain_dict, obj),
+            (("object-attr-fields", obj),),
+            sync_own_attrs,
+            run_initial=True,
+        )
+
     def _handle_vars(
         self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
     ) -> List["Constraint"]:
@@ -1067,44 +1171,7 @@ class _ReflectionBuiltinsMixin:
         plain_dict = DictObject(context, AllocSite(stmt=call.stmt, kind=AllocKind.DICT))
         target_ctx = self.state.get_variable(scope, context, call.target)
         plain_elem = self.state.raw_field(scope, context, plain_dict, elem())
-        plain_keys = self.state.raw_field(scope, context, plain_dict, dict_keys())
         base_ctx = self.state.get_variable(scope, context, base_var)
-
-        wired_obj_attrs: Set[Tuple[object, str]] = set()
-        emitted_key_names: Set[str] = set()
-
-        def emit_key_name(name: str) -> None:
-            if name in emitted_key_names:
-                return
-            emitted_key_names.add(name)
-            key_const = ConstantObject(
-                context, AllocSite(f"<vars-key:{name}>", AllocKind.CONSTANT), name
-            )
-            solver.handle_new_points_to(
-                plain_keys, scope, PointsToSet.singleton(key_const, arena=self.state.arena)
-            )
-
-        def sync_own_attrs(obj: "AbstractObject") -> None:
-            for name in sorted(self.state._object_attr_fields.get(obj, ())):
-                pair = (obj, name)
-                if pair in wired_obj_attrs:
-                    continue
-                wired_obj_attrs.add(pair)
-                src_field = self.state.raw_field(scope, context, obj, attr(name))
-                dst_key = self.state.raw_field(scope, context, plain_dict, key(name))
-                self.state._add_var_points_flow(src_field, dst_key)
-                self.state._add_var_points_flow(src_field, plain_elem)
-
-                def publish_key(sf=src_field, n=name) -> None:
-                    if not self.state.get_points_to(sf).is_empty():
-                        emit_key_name(n)
-
-                self.state.dependencies.subscribe(
-                    ("vars-attr-key", scope, context, call, obj, name),
-                    (src_field,),
-                    publish_key,
-                    run_initial=True,
-                )
 
         def on_base_obj(obj: "AbstractObject") -> None:
             if isinstance(obj, ModuleObject):
@@ -1118,8 +1185,12 @@ class _ReflectionBuiltinsMixin:
             solver.handle_new_points_to(
                 target_ctx, scope, PointsToSet.singleton(plain_dict, arena=self.state.arena)
             )
-            if isinstance(obj, InstanceObject):
-                # ``vars(inst)`` is a live view of the instance's own
+            if isinstance(obj, (InstanceObject, FunctionObject)):
+                if isinstance(obj, FunctionObject):
+                    from ..call_binding import default_owner
+
+                    obj = default_owner(obj)
+                # ``vars(obj)`` is a live view of the object's own
                 # ``__dict__``; writes through ``vars(inst)`` reach the
                 # instance's attribute cells, while reads from
                 # ``plain_dict`` expose own instance attributes only (never
@@ -1134,23 +1205,9 @@ class _ReflectionBuiltinsMixin:
                     scope,
                     PointsToSet.singleton(view, arena=self.state.arena),
                 )
-                dyn_src = self.state.raw_field(scope, context, obj, dynamic_attr())
-                self.state._add_var_points_flow(dyn_src, plain_elem)
-                self.state.dependencies.subscribe(
-                    ("vars-own-attrs", scope, context, call, obj),
-                    (("object-attr-fields", obj),),
-                    lambda o=obj: sync_own_attrs(o),
-                    run_initial=True,
-                )
+                self.connect_attribute_mapping(scope, context, obj, plain_dict)
             elif isinstance(obj, ClassObject):
-                dyn_src = self.state.raw_field(scope, context, obj, dynamic_attr())
-                self.state._add_var_points_flow(dyn_src, plain_elem)
-                self.state.dependencies.subscribe(
-                    ("vars-own-attrs", scope, context, call, obj),
-                    (("object-attr-fields", obj),),
-                    lambda o=obj: sync_own_attrs(o),
-                    run_initial=True,
-                )
+                self.connect_attribute_mapping(scope, context, obj, plain_dict)
             elif isinstance(obj, NativeObject):
                 solver.handle_new_points_to(
                     plain_elem,

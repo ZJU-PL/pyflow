@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass, field, fields
 from enum import Enum
+from functools import cached_property
 from typing import Any, Dict, FrozenSet, Iterable, Literal, Optional, Set, Tuple, Union
 
 from .source_span import SourceSpan
@@ -370,12 +371,35 @@ class AllocSequence(IRInstr):
     elements: Tuple[Tuple[Operand, bool], ...] = ()
     span: SourceSpan = _EMPTY_SPAN
 
+    # Each element can produce several constraints keyed by this instruction.
+    # Cache only on demand, outside the dataclass fields and serialized state.
+    @cached_property
+    def _literal_hash(self) -> int:
+        return hash((self.target, self.kind, self.elements, self.span))
+
+    def __hash__(self) -> int:
+        return self._literal_hash
+
+    def __getstate__(self) -> Dict[str, Any]:
+        return {f.name: getattr(self, f.name) for f in fields(self)}
+
 
 @dataclass(frozen=True)
 class AllocDict(IRInstr):
     target: Reg
     entries: Tuple[Tuple[Optional[Operand], Operand], ...] = ()
     span: SourceSpan = _EMPTY_SPAN
+
+    # Like AllocSequence, avoid rehashing every entry for every store.
+    @cached_property
+    def _literal_hash(self) -> int:
+        return hash((self.target, self.entries, self.span))
+
+    def __hash__(self) -> int:
+        return self._literal_hash
+
+    def __getstate__(self) -> Dict[str, Any]:
+        return {f.name: getattr(self, f.name) for f in fields(self)}
 
 
 @dataclass(frozen=True)

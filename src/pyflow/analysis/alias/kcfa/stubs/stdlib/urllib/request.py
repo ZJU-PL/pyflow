@@ -87,25 +87,46 @@ class HTTPSHandler(BaseHandler):
     pass
 
 
+class ProxyHandler(BaseHandler):
+    def __init__(self, proxies=None):
+        self.proxies = proxies if proxies is not None else {}
+
+
+def _no_response(request):
+    return None
+
+
 class OpenerDirector:
     def __init__(self):
         self.handlers = []
 
     def add_handler(self, handler):
         self.handlers.append(handler)
+        handler.add_parent(self)
 
     def open(self, fullurl, data=None, timeout=None):
-        return urlopen(fullurl, data=data, timeout=timeout)
+        request = fullurl if isinstance(fullurl, Request) else Request(fullurl, data)
+        response = _default_response(request, data)
+        # The URL scheme and first handler returning a response may be
+        # unknown. Preserve each supported hook's possible return value.
+        for handler in self.handlers:
+            for name in ("default_open", "http_open", "https_open", "unknown_open"):
+                candidate = getattr(handler, name, _no_response)(request)
+                if candidate is not None:
+                    response = candidate
+        return response
 
 
 def build_opener(*handlers):
     opener = OpenerDirector()
     for handler in handlers:
+        if isinstance(handler, type):
+            handler = handler()
         opener.add_handler(handler)
     return opener
 
 
-_default_opener = None
+_default_opener = OpenerDirector()
 
 
 def install_opener(opener):
@@ -116,6 +137,10 @@ def install_opener(opener):
 def urlopen(
     url, data=None, timeout=None, *, cafile=None, capath=None, cadefault=False, context=None
 ):
+    return _default_opener.open(url, data, timeout)
+
+
+def _default_response(url, data):
     target_url = getattr(url, "full_url", url)
     payload = data if data is not None else getattr(url, "data", b"")
     headers = getattr(url, "headers", None)

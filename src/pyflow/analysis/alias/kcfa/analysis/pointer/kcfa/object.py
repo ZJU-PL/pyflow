@@ -709,7 +709,7 @@ class BuiltinFunctionObject(AbstractObject):
 
 @dataclass(frozen=True, eq=False)
 class DictViewObject(AbstractObject):
-    """A view of an instance's attribute namespace (``obj.__dict__``).
+    """A view of an object's attribute namespace (``obj.__dict__``).
 
     Reads and writes through the view are redirected to the owning
     instance's attribute cells, so ``obj.__dict__["x"] = v`` and
@@ -718,7 +718,7 @@ class DictViewObject(AbstractObject):
 
     __hash__ = AbstractObject.__hash__
 
-    instance: "InstanceObject"
+    instance: "InstanceObject | ClassObject | FunctionObject"
 
     def __str__(self) -> str:
         return f"<__dict__ of {self.instance}>"

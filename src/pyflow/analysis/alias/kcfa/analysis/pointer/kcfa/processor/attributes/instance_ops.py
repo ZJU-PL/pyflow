@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Set, Tuple, TYPE_CHECKING
+from typing import Any, TYPE_CHECKING
 
 
 from ...constraints import (
@@ -13,6 +13,7 @@ from ...constraints import (
     LoadConstraint,
     StoreConstraint,
 )
+from ...call_binding import default_owner
 from ...context import CallSite, Ctx
 from ...heap_model import Field, attr, dict_keys, elem, elem_only, is_dunder_name, key
 from ...object import (
@@ -23,6 +24,7 @@ from ...object import (
     ConstantObject,
     DictObject,
     DictViewObject,
+    FunctionObject,
     InstanceObject,
     MethodObject,
 )
@@ -33,8 +35,7 @@ from ...variable import Variable, VariableKind
 
 if TYPE_CHECKING:
     from ...constraints import Constraint
-    from ...context import AbstractContext, Scope
-    from ...object import AbstractObject
+    from ...context import Scope
     from ...solver import PointerSolver
 
 
@@ -133,6 +134,11 @@ class _InstanceAttributeOpsMixin:
             if isinstance(base_obj, InstanceObject):
                 self.apply_instance_access(solver, scope, base_obj, constraint)
             else:
+                if isinstance(base_obj, FunctionObject) and attr_name == "__dict__":
+                    source = solver.state.get_variable(scope, scope.context, constraint.source)
+                    self._assign_attr_dict(
+                        solver.state, scope, default_owner(base_obj), source, constraint.call_site
+                    )
                 if isinstance(base_obj, ClassObject):
                     self._apply_class_metaclass_setattr(
                         solver=solver,
@@ -197,8 +203,10 @@ class _InstanceAttributeOpsMixin:
         args = (solver, scope, obj, field, name)
         options = (operation.call_site, operation.direct, lookup_class)
         if isinstance(operation, AttrReadConstraint):
-            self._apply_instance_attr_read(*args, operation.target, *options)
-            hooks = (self._DUNDER_GETATTRIBUTE, self._DUNDER_GETATTR)
+            self._apply_instance_attr_read(
+                *args, operation.target, *options, type_only=operation.type_only
+            )
+            hooks = () if operation.type_only else (self._DUNDER_GETATTRIBUTE, self._DUNDER_GETATTR)
         elif isinstance(operation, AttrWriteConstraint):
             self._apply_instance_attr_write(*args, operation.source, *options)
             hooks = (self._DUNDER_SETATTR,)
@@ -253,6 +261,8 @@ class _InstanceAttributeOpsMixin:
         call_site,
         direct: bool = False,
         lookup_class: ClassObject | None = None,
+        *,
+        type_only: bool = False,
     ) -> None:
         state = solver.state
         context = scope.context
@@ -267,6 +277,7 @@ class _InstanceAttributeOpsMixin:
             target_ctx,
             call_site,
             direct,
+            type_only,
         )
         if lookup_key in self._installed_field_lookups:
             return
@@ -368,7 +379,7 @@ class _InstanceAttributeOpsMixin:
                     PointsToSet.singleton(method_obj, arena=state.arena),
                 )
             )
-        if not direct and attr_name not in self._READ_INTERCEPT_SKIP:
+        if not direct and not type_only and attr_name not in self._READ_INTERCEPT_SKIP:
             self._defer_instance_hook(
                 solver,
                 base_obj,
@@ -391,7 +402,7 @@ class _InstanceAttributeOpsMixin:
         # Join directly into the result instead of scheduling an extra union node.
         result_node = state.normal_node(target_ctx)
 
-        if state.instance_field_allowed(class_obj, attr_field):
+        if not type_only and state.instance_field_allowed(class_obj, attr_field):
             instance_field = state.raw_field(scope, context, base_obj, attr_field)
             # Suppressing an instance value requires proving that the class
             # field is a data descriptor on every abstract execution.  Until
@@ -406,7 +417,7 @@ class _InstanceAttributeOpsMixin:
 
         if attr_field == self._DYNAMIC_ATTR_FIELD:
             state.register_dynamic_attr_wildcard_reader(base_obj, target_ctx)
-        elif state.instance_field_allowed(class_obj, attr_field):
+        elif not type_only and state.instance_field_allowed(class_obj, attr_field):
             # ``setattr(obj, <non-constant name>, value)`` writes the dynamic
             # cell; any named read may observe it.
             state.register_dynamic_attr_reader(scope, context, base_obj, target_ctx)
@@ -505,6 +516,7 @@ class _InstanceAttributeOpsMixin:
 
         if (
             not direct
+            and not type_only
             and attr_name not in self._READ_INTERCEPT_SKIP
             and attr_name not in self._OBJECT_OWNED_ATTRS
         ):
@@ -533,6 +545,64 @@ class _InstanceAttributeOpsMixin:
                 install_getattr_if_missing,
                 class_obj=class_obj,
             )
+
+    def _assign_attr_dict(self, state, scope, base_obj, source_ctx, call_site):
+        """Link replacement dictionary entries to instance or function attributes."""
+        context = scope.context
+
+        def cell(obj, field):
+            return state.raw_field(scope, context, obj, field)
+
+        def link(left, right):
+            state._add_var_points_flow(left, right)
+            state._add_var_points_flow(right, left)
+
+        def connect(mapping):
+            view = isinstance(mapping, DictViewObject)
+            owner = mapping.instance if view else mapping
+            if owner == base_obj:
+                return
+            # A replacement aliases the original mapping, including names
+            # that only become known after the assignment.
+            keys = cell(owner, dict_keys())
+            link(cell(base_obj, dict_keys()), keys)
+            dynamic = cell(base_obj, self._DYNAMIC_ATTR_FIELD)
+            if view:
+                link(dynamic, cell(owner, self._DYNAMIC_ATTR_FIELD))
+            else:
+                unknown = elem_only() if owner in state._precise_container_objects else elem()
+                state._add_var_points_flow(cell(owner, unknown), dynamic)
+                state._add_var_points_flow(dynamic, cell(owner, elem_only()))
+                state._add_var_points_flow(dynamic, cell(owner, elem()))
+
+            def connect_key(k):
+                if not isinstance(k, ConstantObject) or not isinstance(k.value, str):
+                    return
+                field = attr(k.value)
+                dst = cell(base_obj, field)
+                src = cell(owner, field if view else key(k.value))
+                link(src, dst)
+                if not view:
+                    state._add_var_points_flow(dst, cell(owner, elem()))
+                if not is_dunder_name(k.value):
+                    state.register_named_attr_writer(base_obj, dst)
+                    if view:
+                        state.register_named_attr_writer(owner, src)
+
+            state.on_each_object(
+                ("instance-dict-keys", scope, base_obj, mapping, call_site),
+                keys,
+                connect_key,
+                immediate=True,
+            )
+
+        state.on_each_object(
+            ("instance-dict-assign", scope, base_obj, source_ctx, call_site),
+            source_ctx,
+            connect,
+            obj_types=(DictObject, DictViewObject),
+            immediate=True,
+        )
 
     def _apply_instance_attr_write(
         self,
@@ -582,85 +652,7 @@ class _InstanceAttributeOpsMixin:
             )
 
         if attr_name == "__dict__":
-            seen_dicts: Set[DictObject] = set()
-            wired_dict_keys: Set[Tuple[DictObject, str]] = set()
-            wired_views: Set[Any] = set()
-
-            def sync_dunder_dict() -> None:
-                for src_obj in state.get_points_to(source_ctx):
-                    if isinstance(src_obj, DictViewObject):
-                        if src_obj in wired_views:
-                            continue
-                        wired_views.add(src_obj)
-                        dyn_writer = state.activate_dynamic_attr_writer(scope, context, base_obj)
-                        state._add_var_points_flow(
-                            state.raw_field(scope, context, src_obj.instance, elem()),
-                            dyn_writer,
-                        )
-                        state._add_var_points_flow(
-                            state.raw_field(
-                                scope, context, src_obj.instance, self._DYNAMIC_ATTR_FIELD
-                            ),
-                            dyn_writer,
-                        )
-                        state.register_dynamic_attr_wildcard_reader(src_obj.instance, dyn_writer)
-                        continue
-                    if not isinstance(src_obj, DictObject):
-                        continue
-                    if src_obj not in seen_dicts:
-                        seen_dicts.add(src_obj)
-                        keys_ctx = state.raw_field(scope, context, src_obj, dict_keys())
-
-                        def copy_dict_keys(
-                            d_obj: DictObject = src_obj, kc: "Ctx[Any]" = keys_ctx
-                        ) -> None:
-                            for k_obj in state.get_points_to(kc):
-                                if not isinstance(k_obj, ConstantObject) or not isinstance(
-                                    k_obj.value, str
-                                ):
-                                    continue
-                                edge_id = (d_obj, k_obj.value)
-                                if edge_id in wired_dict_keys:
-                                    continue
-                                wired_dict_keys.add(edge_id)
-                                src_kf = state.raw_field(scope, context, d_obj, key(k_obj.value))
-                                dst_af = state.raw_field(
-                                    scope, context, base_obj, attr(k_obj.value)
-                                )
-                                state._add_var_points_flow(src_kf, dst_af)
-                                if not is_dunder_name(k_obj.value):
-                                    state.register_named_attr_writer(base_obj, dst_af)
-
-                        state.dependencies.subscribe(
-                            ("instance-dict-keys", scope, context, base_obj, src_obj, call_site),
-                            (keys_ctx,),
-                            copy_dict_keys,
-                            run_initial=True,
-                        )
-                    unk_field = (
-                        elem_only() if src_obj in state._precise_container_objects else elem()
-                    )
-                    unk_ctx = state.raw_field(scope, context, src_obj, unk_field)
-
-                    def sync_unknown(uc: "Ctx[Any]" = unk_ctx) -> None:
-                        if not state.get_points_to(uc):
-                            return
-                        dyn_writer = state.activate_dynamic_attr_writer(scope, context, base_obj)
-                        state._add_var_points_flow(uc, dyn_writer)
-
-                    state.dependencies.subscribe(
-                        ("instance-dict-unk", scope, context, base_obj, src_obj, call_site),
-                        (unk_ctx,),
-                        sync_unknown,
-                        run_initial=True,
-                    )
-
-            state.dependencies.subscribe(
-                ("instance-dict-assign", scope, context, base_obj, source_ctx, call_site),
-                (source_ctx,),
-                sync_dunder_dict,
-                run_initial=True,
-            )
+            self._assign_attr_dict(state, scope, base_obj, source_ctx, call_site)
 
         # Keep the ordinary instance write unless a data descriptor is known on
         # every abstract execution.  The PFG cannot retract a write that escaped

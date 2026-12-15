@@ -77,11 +77,6 @@ GENERIC_OBJECT_METHOD_SPEC = BuiltinFlowSpec(alloc_kind=AllocKind.OBJECT)
 
 _NONE_METHOD_SPEC = BuiltinFlowSpec(return_const_none=True)
 
-_INDEX_SEARCH_LEN_METHOD_SPEC = BuiltinFlowSpec(
-    hooks=(DunderHookSpec(arg_slice_start=1, min_args=2, methods=("__index__",)),),
-    delegate_spec="len",
-)
-
 _INDEX_PREFIX_BOOL_METHOD_SPEC = BuiltinFlowSpec(
     hooks=(DunderHookSpec(arg_slice_start=1, min_args=2, methods=("__index__",)),),
     delegate_spec="bool",
@@ -194,9 +189,6 @@ METHOD_FLOW_SPECS: Dict[str, BuiltinFlowSpec] = {
     "__index__": _DELEGATE_LEN_METHOD_SPEC,
     "__hash__": _DELEGATE_LEN_METHOD_SPEC,
     "__int__": _DELEGATE_LEN_METHOD_SPEC,
-    "find": _INDEX_SEARCH_LEN_METHOD_SPEC,
-    "rfind": _INDEX_SEARCH_LEN_METHOD_SPEC,
-    "rindex": _INDEX_SEARCH_LEN_METHOD_SPEC,
     # Dunder / predicate methods returning boolean
     "__bool__": _DELEGATE_BOOL_METHOD_SPEC,
     "startswith": _INDEX_PREFIX_BOOL_METHOD_SPEC,

@@ -18,8 +18,15 @@ from pyflow.ir.canonical import (
     StorageKind,
 )
 
+from .frame_channels import exception_arguments
 from ...builtin_types import BUILTIN_EXCEPTION_NAMES
-from ...constraints import AllocConstraint, CallConstraint, LoadConstraint, StoreConstraint
+from ...constraints import (
+    AllocConstraint,
+    AttrReadConstraint,
+    CallConstraint,
+    LoadConstraint,
+    StoreConstraint,
+)
 from ...context import AbstractContext, Ctx, Scope
 from ...heap_model import attr, dict_keys, elem, key, value
 from ...object import (
@@ -135,34 +142,17 @@ class _ClassCallsMixin:
         if not is_exception or call.target is None:
             return
 
-        arguments = tuple(call.args) + tuple(argument for _, argument in call.kwargs)
-        args_var = solver.variable_factory.make_variable(
-            f"$exception_args@{call.call_site.short_id()}", VariableKind.TEMPORARY
-        )
-        solver.add_constraint(
-            scope,
-            context,
-            AllocConstraint(
-                target=args_var,
-                alloc_site=AllocSite(call.call_site.statement, AllocKind.TUPLE),
-            ),
-        )
-        for index, argument in enumerate(arguments):
-            solver.add_constraint(
-                scope,
-                context,
-                StoreConstraint(base=args_var, field=key(index), source=argument),
-            )
-            solver.add_constraint(
-                scope,
-                context,
-                StoreConstraint(base=args_var, field=elem(), source=argument),
-            )
-        solver.add_constraint(
-            scope,
-            context,
-            StoreConstraint(base=call.target, field=attr("args"), source=args_var),
-        )
+        exception_types = {
+            ref.name
+            for variant in variants
+            for ref in variant.mro
+            if ref.kind is TypeRefKind.BUILTIN
+        }
+        handler = solver.builtin_manager.get_handler() if solver.builtin_manager else None
+        for constraint in exception_arguments(
+            scope, context, call, handler, exception_types=exception_types
+        ):
+            solver.add_constraint(scope, context, constraint)
 
     def _apply_metaclass_object(
         self,
@@ -539,14 +529,28 @@ class _ClassCallsMixin:
         call: "CallConstraint",
         callee_obj: "AbstractObject",
     ) -> bool:
-        if call.callee.name.startswith("$call@"):
-            return False
-        call_tok = stable_token(call.callee, call.args, call.kwargs, call.target, call.starred)
+        # Keep one dispatch target for all alternatives of the source
+        # callee (e.g. None or a callable instance). For nested __call__
+        # objects key by receiver instead of the synthetic variable: a
+        # cycle then reuses its constraint instead of growing names.
+        dispatch_key = callee_obj if call.callee.name.startswith("$call@") else call.callee
+        call_tok = stable_token(dispatch_key, call.args, call.kwargs, call.target, call.starred)
         call_var = solver.variable_factory.make_variable(
             f"$call@{call.call_site.short_id()}@{call_tok}"
         )
         ctx_call_var = solver.state.get_variable(scope, context, call_var)
-        if not solver.processor.handle_field_read(
+        if isinstance(callee_obj, InstanceObject) and not solver._custom_processor:
+            # Special-method lookup bypasses __getattribute__ but still
+            # invokes descriptors on the class, including property objects.
+            solver.attributes.resolver.apply_instance_access(
+                solver,
+                scope,
+                callee_obj,
+                AttrReadConstraint(
+                    call.callee, "__call__", call_var, call.call_site, type_only=True
+                ),
+            )
+        elif not solver.processor.handle_field_read(
             solver,
             scope,
             context,
@@ -566,6 +570,7 @@ class _ClassCallsMixin:
                 target=call.target,
                 call_site=call.call_site,
                 starred=call.starred,
+                iteration_owner=call.iteration_owner,
             ),
         )
         return True
@@ -638,6 +643,12 @@ class _ClassCallsMixin:
             if isinstance(owner_class, ClassObject)
             else None
         )
+        # Static methods are FunctionObjects, so their lexical closure skips
+        # the class. Defaults still evaluate in the allocating class body.
+        if class_scope is None and callee_obj is not None:
+            allocation_scope = solver.state.obj_scope.get(callee_obj)
+            if allocation_scope is not None and allocation_scope.kind == "class":
+                class_scope = allocation_scope
         eval_scope = class_scope if class_scope is not None else def_scope
         eval_context = eval_scope.context if class_scope is not None else def_context
 
@@ -649,8 +660,9 @@ class _ClassCallsMixin:
             is_temp = default_expr.storage is StorageKind.TEMPORARY or default_expr.name.startswith(
                 "$"
             )
-            target_scope = eval_scope if is_temp else def_scope
-            target_context = eval_context if is_temp else def_context
+            in_class = is_temp or default_expr.storage is StorageKind.CLASS_SLOT
+            target_scope = eval_scope if in_class else def_scope
+            target_context = eval_context if in_class else def_context
             def_stmt = getattr(target_scope, "stmt", None)
             is_module_scope = (
                 getattr(getattr(def_stmt, "lexical", None), "kind", None) == "module"
@@ -674,12 +686,6 @@ class _ClassCallsMixin:
             )
             source_ctx = solver.state.get_variable(target_scope, target_context, source_var)
             solver.state._add_var_points_flow(source_ctx, default_ctx_var)
-            if not is_temp and class_scope is not None:
-                cls_var = solver.variable_factory.make_variable(
-                    default_expr.name, VariableKind.LOCAL
-                )
-                cls_ctx = solver.state.get_variable(class_scope, class_scope.context, cls_var)
-                solver.state._add_var_points_flow(cls_ctx, default_ctx_var)
             return default_ctx_var
 
         alloc_site = self._make_default_alloc_site(

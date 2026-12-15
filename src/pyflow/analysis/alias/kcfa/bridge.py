@@ -803,10 +803,9 @@ class PointerAnalysis:
                             "type": "pointer analysis",
                             "k": self._k,
                             "context_policy": self._context_policy,
-                            # The high-level alias query promises precise
-                            # literal container positions/keys.  Keep that
-                            # opt-in explicit now that Config.from_dict({})
-                            # correctly matches Config()'s False default.
+                            # Keep mapping keys and a bounded prefix of sequence
+                            # positions distinct. The low-level default also
+                            # disables literal and container specialization.
                             "index_sensitive": True,
                             "native_effects": list(self._native_effects),
                             "max_iterations": self._max_iterations,

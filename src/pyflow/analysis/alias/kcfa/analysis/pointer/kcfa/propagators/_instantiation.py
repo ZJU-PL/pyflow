@@ -122,45 +122,94 @@ class _ClassInstantiationMixin:
                             candidate_irs.add(sub)
             return candidate_irs
 
-        def bindings_for(candidate_irs):
-            return [
-                bind_arguments(
-                    self.state,
-                    scope,
-                    context,
-                    candidate_ir.args,
-                    call,
-                    leading_positional=1,
-                )
-                for candidate_ir in candidate_irs
-            ]
+        def check_constructor(name, candidate_irs, on_valid):
+            """Do not reject a constructor before its callable and defaults settle."""
+            if not candidate_irs:
+                return None
+            state = self.state
+            dep_key = ("constructor-signature", scope, context, class_obj, call, name)
+            sources = set()
+            recovered = False
 
-        new_irs = special_irs("__new__")
-        init_irs = special_irs("__init__")
-        new_bindings = bindings_for(new_irs)
-        init_bindings = bindings_for(init_irs)
-        new_invalid = bool(new_bindings) and all(
-            binding.definitely_invalid for binding in new_bindings
-        )
-        init_invalid = bool(init_bindings) and all(
-            binding.definitely_invalid for binding in init_bindings
-        )
+            def problem():
+                bindings = [
+                    bind_arguments(state, scope, context, ir.args, call, leading_positional=1)
+                    for ir in candidate_irs
+                ]
+                if not all(binding.definitely_invalid for binding in bindings):
+                    return None
+                # The actual __new__/__init__ may be inherited, rebound or
+                # have its defaults replaced after the definition was lowered.
+                for owner in constructor_owners:
+                    if not isinstance(owner, ClassObject):
+                        continue
+                    cell = state.raw_field(scope, context, owner, attr(name))
+                    sources.add(cell)
+                    for func in state.get_points_to(cell):
+                        if not isinstance(func, FunctionObject):
+                            continue
+                        binding = bind_arguments(
+                            state, scope, context, func.ir.args, call, leading_positional=1
+                        )
+                        if not binding.definitely_invalid:
+                            return None
+                        if binding.missing:
+                            slots = self.calls.call_service.runtime_default_slots(
+                                self.solver, func, binding.missing
+                            )
+                            sources.update(slots)
+                            if all(state.get_points_to(slot) for slot in slots):
+                                return None
+                return bindings[0]
 
-        if new_invalid or (not has_custom_new and init_invalid):
-            invalid_bindings = new_bindings if new_invalid else init_bindings
-            special_name = "__new__" if new_invalid else "__init__"
-            self._unknown_tracker.record(
-                UnknownKind.INVALID_CALL,
-                str(call.call_site),
-                "; ".join(invalid_bindings[0].diagnostics)
-                or f"invalid constructor {special_name} arguments",
-                context=class_obj.ir.get_qualname(),
+            invalid = problem()
+            if invalid is None:
+                return None
+            sources.update(
+                state.get_variable(scope, context, arg)
+                for arg, starred in call.iter_args()
+                if starred
             )
-            return True
 
-        # Defer recording invalid __init__ under a custom __new__ until
-        # _guard_constructed_instances observes a constructed instance of
-        # ``class_obj`` (custom __new__ may return a foreign value instead).
+            def retry():
+                nonlocal recovered
+                if recovered:
+                    return
+                if problem() is None:
+                    recovered = True
+                    on_valid()
+                else:
+                    state.dependencies.add_sources(dep_key, sources)
+
+            state.dependencies.subscribe(dep_key, sources, retry)
+
+            def report():
+                if not recovered:
+                    if invalid.missing and self.solver._is_summary_solver:
+                        state._summary_default_calls.add((scope, context, call, class_obj))
+                        return
+                    self._unknown_tracker.record(
+                        UnknownKind.INVALID_CALL,
+                        str(call.call_site),
+                        "; ".join(invalid.diagnostics) or f"invalid constructor {name} arguments",
+                        context=class_obj.ir.get_qualname(),
+                    )
+
+            return report
+
+        def retry_construction():
+            self._handle_class_instantiation(scope, context, call, class_obj)
+
+        new_error = check_constructor("__new__", special_irs("__new__"), retry_construction)
+        if new_error is not None:
+            self.solver.register_post_fixpoint_check(new_error)
+            return True
+        init_irs = special_irs("__init__")
+        init_error = check_constructor("__init__", init_irs, retry_construction)
+        init_invalid = init_error is not None
+        if init_invalid and not has_custom_new:
+            self.solver.register_post_fixpoint_check(init_error)
+            return True
 
         def init_may_return_none(func_ir):
             if not isinstance(func_ir, IRScopeGraph):
@@ -395,13 +444,8 @@ class _ClassInstantiationMixin:
             constructed = [obj for obj in pts if is_constructed_class_instance(obj)]
             if constructed and has_custom_new and init_invalid and not invalid_init_recorded:
                 invalid_init_recorded = True
-                self._unknown_tracker.record(
-                    UnknownKind.INVALID_CALL,
-                    str(call.call_site),
-                    "; ".join(init_bindings[0].diagnostics)
-                    or "invalid constructor __init__ arguments",
-                    context=class_obj.ir.get_qualname(),
-                )
+                # A foreign __new__ result does not need a valid __init__.
+                self.solver.register_post_fixpoint_check(init_error)
             return PointsToSet.from_objects(
                 constructed,
                 arena=self.state.arena,

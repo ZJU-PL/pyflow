@@ -392,6 +392,7 @@ class _IterationBuiltinsMixin:
                             kwargs=(),
                             target=call.target,
                             call_site=call.call_site,
+                            iteration_owner=call.iteration_owner,
                         ),
                     )
 
@@ -468,6 +469,7 @@ class _IterationBuiltinsMixin:
         iterator_var = call.args[0]
         yielded_var = self._make_temp_var("anext_elem", call)
         constraints: List["Constraint"] = [
+            *self._async_generator_exceptions(call, iterator_var),
             AllocConstraint(
                 target=call.target,
                 alloc_site=AllocSite(stmt=call.stmt, kind=AllocKind.COROUTINE),

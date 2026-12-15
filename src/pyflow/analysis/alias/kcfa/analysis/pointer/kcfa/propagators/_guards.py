@@ -12,6 +12,7 @@ from ..heap_model import attr
 from ..object import (
     AbstractObject,
     BuiltinClassObject,
+    BuiltinFunctionObject,
     BuiltinInstanceObject,
     ClassObject,
     ConstantObject,
@@ -36,6 +37,13 @@ _DEFINITE_EXCLUDABLE_BUILTIN_TYPES = frozenset(
 
 class _GuardsMixin:
     """Type-guard narrowing and callable/isinstance predicate helpers."""
+
+    @staticmethod
+    def _is_type_builtin(obj):
+        # The callable form of type() also denotes the metaclass in isinstance.
+        return (isinstance(obj, BuiltinFunctionObject) and obj.function_name == "type") or (
+            isinstance(obj, BuiltinClassObject) and obj.builtin_name == "type"
+        )
 
     @staticmethod
     def _is_protocol_class(cls_obj: ClassObject) -> bool:
@@ -92,7 +100,10 @@ class _GuardsMixin:
         """Conservatively test whether ``obj`` can satisfy ``isinstance(obj, allowed_types)``."""
         if not allowed_types:
             return True
-        if not all(isinstance(t, (ClassObject, BuiltinClassObject)) for t in allowed_types):
+        if not all(
+            isinstance(t, (ClassObject, BuiltinClassObject)) or self._is_type_builtin(t)
+            for t in allowed_types
+        ):
             return True
         if not isinstance(
             obj,
@@ -109,6 +120,8 @@ class _GuardsMixin:
             # Preserve NativeObject, AllocKind.UNKNOWN, AbstractObject, functions, etc.
             return True
         builtin_names = {t.builtin_name for t in allowed_types if isinstance(t, BuiltinClassObject)}
+        if any(self._is_type_builtin(t) for t in allowed_types):
+            builtin_names.add("type")
         class_objs = {t for t in allowed_types if isinstance(t, ClassObject)}
         if "object" in builtin_names:
             return True
@@ -154,6 +167,8 @@ class _GuardsMixin:
 
     def _object_definitely_matches_type(self, obj: AbstractObject, t_obj: AbstractObject) -> bool:
         """Conservatively test whether ``isinstance(obj, t_obj)`` is definitely True."""
+        if self._is_type_builtin(t_obj):
+            return isinstance(obj, (ClassObject, BuiltinClassObject)) or self._is_type_builtin(obj)
         if isinstance(t_obj, ClassObject):
             if self._class_has_dynamic_instancecheck(t_obj):
                 return False

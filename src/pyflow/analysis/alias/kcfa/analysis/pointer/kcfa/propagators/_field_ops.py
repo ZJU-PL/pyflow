@@ -8,6 +8,7 @@ from typing import Optional, Set, TYPE_CHECKING
 
 
 from ..builtin_types import BUILTIN_EXCEPTION_NAMES
+from ..call_binding import default_owner
 from ..constraints import (
     AttrReadConstraint,
     CallConstraint,
@@ -42,10 +43,12 @@ from ..object import (
     DictObject,
     FrozenSetObject,
     DictViewObject,
+    FunctionObject,
     GeneratorObject,
     InstanceObject,
     ByteArrayObject,
     ListObject,
+    MethodObject,
     ModuleObject,
     NativeObject,
     SetObject,
@@ -206,6 +209,13 @@ class _FieldOperationsMixin:
                     )
                     continue
                 view_field = self._dict_view_field(c.field)
+                if view_field in (dict_keys(), elem()) and self.builtin_manager is not None:
+                    handler = self.builtin_manager.get_handler()
+                    handler.connect_attribute_mapping(scope, context, base_obj.instance, base_obj)
+                    if view_field == elem():
+                        self.state._add_var_points_flow(
+                            self.state.raw_field(scope, context, base_obj, elem()), target_var
+                        )
                 field_access = self.state.raw_field(scope, context, base_obj.instance, view_field)
                 self.state._add_var_points_flow(field_access, target_var)
                 if view_field.kind is FieldKind.ATTRIBUTE and not is_dunder_name(view_field.name):
@@ -365,6 +375,45 @@ class _FieldOperationsMixin:
 
             # Special handling for builtin methods on container objects
             if c.field and c.field.kind == FieldKind.ATTRIBUTE and c.field.name:
+                if isinstance(base_obj, (GeneratorObject, CoroutineObject)) and c.field.name == (
+                    "cr_frame"
+                    if isinstance(base_obj, CoroutineObject)
+                    else "ag_frame" if base_obj.func_obj.ir.is_async else "gi_frame"
+                ):
+                    frame_scope = self.state.obj_scope.get(base_obj)
+                    if frame_scope is not None:
+                        frame = BuiltinInstanceObject(
+                            frame_scope.context,
+                            AllocSite.synthetic(
+                                AllocKind.OBJECT, ("frame", stable_token(base_obj))
+                            ),
+                            "frame",
+                        )
+                        self.state.obj_scope[frame] = frame_scope
+                        self.solver.handle_new_points_to(
+                            target_var, scope, PointsToSet.singleton(frame, arena=self.state.arena)
+                        )
+                        continue
+                elif (
+                    isinstance(base_obj, BuiltinInstanceObject)
+                    and base_obj.builtin_type == "frame"
+                    and c.field.name in {"f_locals", "f_globals"}
+                    and self.builtin_manager is not None
+                ):
+                    frame_scope = self.state.obj_scope.get(base_obj)
+                    if frame_scope is not None:
+                        handler = self.builtin_manager.get_handler()
+                        namespace = (
+                            handler.module_namespace(frame_scope.module)
+                            if c.field.name == "f_globals" or frame_scope is frame_scope.module
+                            else handler.frame_namespace(base_obj, frame_scope)
+                        )
+                        self.solver.handle_new_points_to(
+                            target_var,
+                            scope,
+                            PointsToSet.singleton(namespace, arena=self.state.arena),
+                        )
+                        continue
                 builtin_type = None
                 if isinstance(base_obj, ListObject):
                     builtin_type = "bytearray" if isinstance(base_obj, ByteArrayObject) else "list"
@@ -393,6 +442,8 @@ class _FieldOperationsMixin:
                                 else None
                             ),
                         )
+                elif base_obj.alloc_site.site_name in BUILTIN_EXCEPTION_NAMES:
+                    builtin_type = base_obj.alloc_site.site_name
                 elif isinstance(base_obj, GeneratorObject):
                     builtin_type = (
                         "async_generator" if base_obj.func_obj.ir.is_async else "generator"
@@ -612,6 +663,9 @@ class _FieldOperationsMixin:
                 ):
                     continue
 
+            if isinstance(base_obj, MethodObject) and c.field.kind is FieldKind.ATTRIBUTE:
+                base_obj = default_owner(base_obj)
+                self.state.register_dynamic_attr_reader(scope, context, base_obj, target_var)
             field_access = self.state.raw_field(scope, context, base_obj, c.field)
             self.state._add_var_points_flow(field_access, target_var)
 
@@ -673,6 +727,18 @@ class _FieldOperationsMixin:
                 continue
             if c.field == self._DYNAMIC_ATTR_FIELD:
                 field_access = self.state.activate_dynamic_attr_writer(scope, context, base_obj)
+                if isinstance(base_obj, MethodObject):
+                    owner = default_owner(base_obj)
+                    if owner != base_obj:
+                        self.state._add_var_points_flow(
+                            source_var,
+                            self.state.activate_dynamic_attr_writer(scope, context, owner),
+                        )
+            elif isinstance(base_obj, FunctionObject) and c.field.kind is FieldKind.ATTRIBUTE:
+                owner = default_owner(base_obj)
+                field_access = self.state.raw_field(scope, context, owner, c.field)
+                if not is_dunder_name(c.field.name) and not c.field.name.startswith("$"):
+                    self.state.register_named_attr_writer(owner, field_access)
             else:
                 field_access = self.state.raw_field(scope, context, base_obj, c.field)
             self.state._add_var_points_flow(source_var, field_access)
@@ -686,7 +752,7 @@ class _FieldOperationsMixin:
             if (isinstance(base_obj, DictObject) and c.field == dict_keys()) or (
                 isinstance(base_obj, SetObject) and c.field == elem()
             ):
-                self._watch_hashable_store(scope, context, c, source_var)
+                self._watch_hashable_store(scope, context, c, source_var, base_obj)
 
     def _watch_hashable_store(
         self,
@@ -694,10 +760,11 @@ class _FieldOperationsMixin:
         context: "AbstractContext",
         c: "StoreConstraint",
         source_ctx: "Ctx",
+        container: AbstractObject,
     ) -> None:
         """Invoke user-defined ``__hash__`` when instances are used as dict keys or set elements."""
         state = self.state
-        watch_key = ("hashable-store", scope, context, c, source_ctx)
+        watch_key = ("hashable-store", scope, context, c, source_ctx, container)
         if watch_key in self._scheduled_optional_calls:
             return
         self._scheduled_optional_calls.add(watch_key)
@@ -711,6 +778,8 @@ class _FieldOperationsMixin:
                 val_cls = getattr(val, "class_obj", None)
                 if not isinstance(val_cls, ClassObject):
                     continue
+                if self.builtin_manager is not None:
+                    self.builtin_manager.get_handler().watch_key_comparisons(scope, container)
                 if val_cls not in watched_classes:
                     watched_classes.add(val_cls)
                     state.dependencies.subscribe(

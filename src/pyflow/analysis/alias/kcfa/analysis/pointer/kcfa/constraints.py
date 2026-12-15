@@ -197,6 +197,7 @@ class AttrReadConstraint(Constraint):
         attr: Attribute name or field key
         target: Target variable receiving the attribute value
         call_site: Call site metadata for context-sensitive processing
+        type_only: Resolve implicit special methods on the type, bypassing instance attributes and hooks.
         direct: Bypass interception for explicit object.__getattribute__ calls.
     """
 
@@ -205,13 +206,14 @@ class AttrReadConstraint(Constraint):
     target: "Variable"
     call_site: "CallSite"
     direct: bool = False
+    type_only: bool = False
     _cached_hash: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(
             self,
             "_cached_hash",
-            hash((self.base, self.attr, self.target, self.call_site, self.direct)),
+            hash((self.base, self.attr, self.target, self.call_site, self.direct, self.type_only)),
         )
 
     def __hash__(self) -> int:
@@ -230,6 +232,7 @@ class AttrReadConstraint(Constraint):
             and self.target == other.target
             and self.call_site == other.call_site
             and self.direct == other.direct
+            and self.type_only == other.type_only
         )
 
     def variables(self) -> Set["Variable"]:
@@ -661,6 +664,8 @@ class CallConstraint(Constraint):
     target: Optional["Variable"]
     call_site: "CallSite"
     starred: Tuple[bool, ...] = ()
+    # Iterator whose completion receives StopIteration.value from this call.
+    iteration_owner: Optional["Variable"] = None
     _cached_hash: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -673,7 +678,17 @@ class CallConstraint(Constraint):
         object.__setattr__(
             self,
             "_cached_hash",
-            hash((self.callee, self.args, self.kwargs, self.target, self.call_site, self.starred)),
+            hash(
+                (
+                    self.callee,
+                    self.args,
+                    self.kwargs,
+                    self.target,
+                    self.call_site,
+                    self.starred,
+                    self.iteration_owner,
+                )
+            ),
         )
 
     def __hash__(self) -> int:
@@ -693,6 +708,7 @@ class CallConstraint(Constraint):
             and self.target == other.target
             and self.call_site == other.call_site
             and self.starred == other.starred
+            and self.iteration_owner == other.iteration_owner
         )
 
     def iter_args(self):
@@ -706,6 +722,8 @@ class CallConstraint(Constraint):
         """Get variables involved."""
         vars = {self.callee, *self.args}
         vars.update(var for _, var in self.kwargs)
+        if self.iteration_owner is not None:
+            vars.add(self.iteration_owner)
         if self.target:
             vars.add(self.target)
         return vars

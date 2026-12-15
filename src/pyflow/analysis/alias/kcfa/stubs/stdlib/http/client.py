@@ -51,6 +51,9 @@ class HTTPResponse:
         self.status = 200
         self.reason = "OK"
         self.headers = HTTPMessage()
+        # Model a representative incoming header even when no local code
+        # has written to the response's message object.
+        self.headers["Content-Type"] = "text/plain"
         self.version = 11
         self.closed = False
 

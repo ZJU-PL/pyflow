@@ -4,7 +4,14 @@ from __future__ import annotations
 
 from typing import Any, Dict, Optional, Set, TYPE_CHECKING
 
-from ..constraints import AwaitConstraint, CallConstraint
+from ..builtin_types import BUILTIN_EXCEPTION_NAMES
+from ..constraints import AwaitConstraint, CallConstraint, RaiseConstraint, StoreConstraint
+from ..context import CallSite
+from ..heap_model import attr
+from ..object import BuiltinClassObject, BuiltinFunctionObject, ClassObject
+from ..points_to_set import PointsToSet
+from ..stable_key import stable_token
+from ..variable import Variable, VariableKind
 from ..processor.calls import PythonCallService, connect_awaitable_variable
 from ..processor.generator import GeneratorProcessor
 from ._call_effects import _CallEffectsMixin
@@ -15,7 +22,6 @@ if TYPE_CHECKING:
     from ..constraints import Constraint
     from ..context import AbstractContext, Ctx, Scope
     from ..object import AbstractObject, FunctionObject
-    from ..points_to_set import PointsToSet
     from ..solver import PointerSolver
 
 __all__ = ["CallAndCoroutinePropagator"]
@@ -64,6 +70,59 @@ class CallAndCoroutinePropagator(_CallEffectsMixin, _CallableAllocMixin, Semanti
         context: "AbstractContext",
         constraint: "Constraint",
     ) -> bool:
+        if isinstance(constraint, RaiseConstraint):
+            if constraint.exception is not None:
+                solver.state._traceback_sources.add(
+                    solver.state.get_variable(scope, context, constraint.exception)
+                )
+            if constraint.cause is None or constraint.exception is None:
+                return True
+            # "raise exc from Error" instantiates the class. An instance,
+            # even a callable one, is used directly without a second call.
+            state = solver.state
+            cause = state.get_variable(scope, context, constraint.cause)
+
+            def instantiate(cls):
+                if not isinstance(cls, ClassObject) and not (
+                    isinstance(cls, BuiltinClassObject)
+                    and cls.builtin_name in BUILTIN_EXCEPTION_NAMES
+                    or isinstance(cls, BuiltinFunctionObject)
+                    and cls.function_name in BUILTIN_EXCEPTION_NAMES
+                ):
+                    return
+                token = stable_token(constraint)
+                factory = Variable(f"$cause_class@{token}", VariableKind.TEMPORARY)
+                instance = Variable(f"$cause_instance@{token}", VariableKind.TEMPORARY)
+                solver.handle_new_points_to(
+                    state.get_variable(scope, context, factory),
+                    scope,
+                    PointsToSet.singleton(cls, arena=state.arena),
+                )
+                solver.add_constraint(
+                    scope,
+                    context,
+                    CallConstraint(
+                        callee=factory,
+                        args=(),
+                        kwargs=(),
+                        target=instance,
+                        call_site=CallSite(
+                            constraint.site or scope.stmt, scope.stmt.get_qualname()
+                        ),
+                    ),
+                )
+                solver.add_constraint(
+                    scope,
+                    context,
+                    StoreConstraint(
+                        base=constraint.exception,
+                        field=attr("__cause__"),
+                        source=instance,
+                    ),
+                )
+
+            state.on_each_object(("raise-cause", scope, context, constraint), cause, instantiate)
+            return True
         if isinstance(constraint, AwaitConstraint):
             connect_awaitable_variable(
                 solver,

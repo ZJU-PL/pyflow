@@ -23,15 +23,17 @@ from pyflow.ir.canonical.frame_slots import (
     YIELD_FROM_DELEGATE_FIELD,
     YIELD_FROM_RETURN_FIELD,
 )
+from ...builtin_types import OS_ERROR_NAMES
 from ...constraints import (
     AllocConstraint,
     AttrReadConstraint,
     CallConstraint,
     LoadConstraint,
+    LoadSubscrConstraint,
     StoreConstraint,
 )
 from ...context import CallSite
-from ...heap_model import attr, elem
+from ...heap_model import attr, elem, elem_only, key
 from ...object import (
     AllocKind,
     AllocSite,
@@ -55,6 +57,121 @@ def is_suspendable_object(obj: "AbstractObject") -> bool:
     return isinstance(obj, (CoroutineObject, GeneratorObject)) or (
         getattr(getattr(obj, "alloc_site", None), "kind", None) is AllocKind.COROUTINE
     )
+
+
+_EXCEPTION_FIELDS = {
+    "StopIteration": ("value",),
+    "SystemExit": ("code",),
+    "ImportError": ("msg",),
+    "ModuleNotFoundError": ("msg",),
+    "SyntaxError": ("msg",),
+    "IndentationError": ("msg",),
+    "TabError": ("msg",),
+    "ExceptionGroup": ("message",),
+    "BaseExceptionGroup": ("message",),
+    "UnicodeEncodeError": ("encoding", "object", "start", "end", "reason"),
+    "UnicodeDecodeError": ("encoding", "object", "start", "end", "reason"),
+    "UnicodeTranslateError": ("object", "start", "end", "reason"),
+}
+
+_EXCEPTION_KEYWORDS = {
+    "AttributeError": ("name", "obj"),
+    "NameError": ("name",),
+    "UnboundLocalError": ("name",),
+    "ImportError": ("name", "path", "name_from"),
+    "ModuleNotFoundError": ("name", "path", "name_from"),
+}
+
+
+def exception_arguments(scope, context, call, handler, *, exception_types):
+    """Retain exception arguments and the named attributes exposed by builtin types."""
+
+    def temp(name):
+        return Variable(f"${name}@{call.call_site.short_id()}", VariableKind.TEMPORARY)
+
+    args = temp("exception_args")
+    constraints = [
+        AllocConstraint(target=args, alloc_site=AllocSite(call.stmt, AllocKind.TUPLE)),
+        StoreConstraint(base=call.target, field=attr("args"), source=args),
+    ]
+    fields = set()
+    keywords = set()
+    for name in exception_types:
+        fields.update(enumerate(_EXCEPTION_FIELDS.get(name, ())))
+        keywords.update(_EXCEPTION_KEYWORDS.get(name, ()))
+        if name in OS_ERROR_NAMES:
+            fields.update(((0, "errno"), (1, "strerror"), (2, "filename"), (4, "filename2")))
+    for kw_index, (name, source) in enumerate(call.kwargs):
+        if name in keywords:
+            constraints.append(StoreConstraint(base=call.target, field=attr(name), source=source))
+        elif name is None:
+            for keyword in sorted(keywords):
+                value = temp(f"exception_kw_{keyword}")
+                index = temp(f"exception_index_{kw_index}_{keyword}")
+                constraints.extend(
+                    [
+                        AllocConstraint(
+                            target=index,
+                            alloc_site=AllocSite.constant(
+                                keyword, token=index.name, site=call.stmt
+                            ),
+                        ),
+                        LoadSubscrConstraint(
+                            base=source, index=index, target=value, site=call.stmt
+                        ),
+                        StoreConstraint(base=call.target, field=attr(keyword), source=value),
+                    ]
+                )
+    shifted = False
+    for index, argument in enumerate((*call.args, *(arg for _, arg in call.kwargs))):
+        if index < len(call.starred) and call.starred[index]:
+            shifted = True
+            item = temp(f"exception_star_{index}")
+            if handler is None:
+                constraints.append(LoadConstraint(base=argument, field=elem(), target=item))
+            else:
+                constraints.extend(
+                    handler._emit_iterable_elem_reads(
+                        scope, context, call, argument, item, f"exception_star_{index}"
+                    )
+                )
+            argument = item
+        position = elem_only() if shifted else key(index)
+        constraints.append(StoreConstraint(base=args, field=position, source=argument))
+        constraints.append(StoreConstraint(base=args, field=elem(), source=argument))
+        for position, name in fields:
+            if index < len(call.args) and (shifted or position == index):
+                constraints.append(
+                    StoreConstraint(base=call.target, field=attr(name), source=argument)
+                )
+        if (index == 1 or shifted) and {"SyntaxError", "IndentationError", "TabError"}.intersection(
+            exception_types
+        ):
+            for offset, field in enumerate(
+                ("filename", "lineno", "offset", "text", "end_lineno", "end_offset")
+            ):
+                part = temp(f"syntax_{field}")
+                constraints.extend(
+                    [
+                        LoadConstraint(base=argument, field=key(offset), target=part),
+                        LoadConstraint(base=argument, field=elem_only(), target=part),
+                        StoreConstraint(base=call.target, field=attr(field), source=part),
+                    ]
+                )
+    if "SystemExit" in exception_types and (len(call.args) > 1 or any(call.starred)):
+        constraints.append(StoreConstraint(base=call.target, field=attr("code"), source=args))
+    if "StopIteration" in exception_types and all(call.starred):
+        none = temp("stop_none")
+        constraints.extend(
+            [
+                AllocConstraint(
+                    target=none,
+                    alloc_site=AllocSite.constant(None, token=none.name, site=call.stmt),
+                ),
+                StoreConstraint(base=call.target, field=attr("value"), source=none),
+            ]
+        )
+    return constraints
 
 
 def bind_suspendable_frame_exceptions(
@@ -171,6 +288,65 @@ def connect_awaitable_variable(
             solver.variable_factory.make_variable(RAISED_EXC_VAR, VariableKind.TEMPORARY),
         )
 
+    def connect_delegate(iterator):
+        """Drive the iterator returned by __await__, not its wrapper object."""
+        if key_prefix != "await-protocol" or not getattr(scope.stmt, "is_async", False):
+            return
+        async_gen = scope.stmt.is_generator
+        frame = Variable(GENERATOR_VAR if async_gen else COROUTINE_VAR, VariableKind.TEMPORARY)
+        token = stable_token(frame, iterator, site_statement)
+        sent = Variable(f"$await_sent@{token}", VariableKind.TEMPORARY)
+        for field in ("ag_await" if async_gen else "cr_await", YIELD_FROM_DELEGATE_FIELD):
+            solver.add_constraint(
+                scope,
+                context,
+                StoreConstraint(
+                    base=frame,
+                    field=attr(field),
+                    source=iterator,
+                ),
+            )
+        solver.add_constraint(
+            scope,
+            context,
+            LoadConstraint(
+                base=frame,
+                field=attr(SENT_FIELD),
+                target=sent,
+            ),
+        )
+        solver.add_constraint(
+            scope,
+            context,
+            StoreConstraint(
+                base=iterator,
+                field=attr(SENT_FIELD),
+                source=sent,
+            ),
+        )
+        if not async_gen:
+            # For an async generator elem() represents explicit yields, not
+            # the objects temporarily yielded by an underlying await.
+            yielded = Variable(f"$await_yielded@{token}", VariableKind.TEMPORARY)
+            solver.add_constraint(
+                scope,
+                context,
+                LoadConstraint(
+                    base=iterator,
+                    field=elem(),
+                    target=yielded,
+                ),
+            )
+            solver.add_constraint(
+                scope,
+                context,
+                StoreConstraint(
+                    base=frame,
+                    field=elem(),
+                    source=yielded,
+                ),
+            )
+
     def handle_awaitable(awaitable_obj: "AbstractObject") -> None:
         is_task = (
             isinstance(awaitable_obj, InstanceObject)
@@ -192,6 +368,7 @@ def connect_awaitable_variable(
 
             state.on_each_object(("asyncio-task-frame", awaitable_obj), wrapped, forward_frame)
         if is_task or is_suspendable_object(awaitable_obj):
+            connect_delegate(awaitable_var)
             connect_suspendable_object_effects(
                 solver,
                 scope,
@@ -240,6 +417,7 @@ def connect_awaitable_variable(
         iterator = solver.variable_factory.make_variable(
             f"$await_iterator@{stable_token(protocol_key)}", VariableKind.TEMPORARY
         )
+        connect_delegate(iterator)
         solver.add_constraint(
             scope,
             context,
@@ -279,6 +457,7 @@ def connect_awaitable_variable(
             CallConstraint(
                 callee=next_function,
                 args=(iterator,),
+                iteration_owner=iterator,
                 kwargs=(),
                 target=target,
                 call_site=call_site,

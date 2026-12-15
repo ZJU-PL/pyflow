@@ -129,6 +129,18 @@ class PointerAnalysisState(
         self._summary_class_accesses = self.facts.get_or_create_multimap(
             "summary_class_accesses", hydrate_in_summary=False
         )
+        self._summary_default_slots = self.facts.get_or_create_set(
+            "summary_default_slots", hydrate_in_summary=False
+        )
+        self._summary_key_comparisons = self.facts.get_or_create_set(
+            "summary_key_comparisons", hydrate_in_summary=False
+        )
+        self._summary_namespace_views = self.facts.get_or_create_set(
+            "summary_namespace_views", hydrate_in_summary=False
+        )
+        self._summary_default_calls = self.facts.get_or_create_set(
+            "summary_default_calls", hydrate_in_summary=False
+        )
         self._class_reassignment_accesses = self.facts.get_or_create_multimap(
             "class_reassignment_accesses", ordered=True
         )
@@ -203,6 +215,9 @@ class PointerAnalysisState(
         self._canon_constant_assigns: Dict[Any, Dict[str, Any]] = {}
         self._internal_scope = self.facts.get_or_create_map("internal_scopes")
         self.obj_scope = self.facts.get_or_create_map("obj_scopes")
+        self._traceback_sources = self.facts.get_or_create_set("traceback_sources")
+        self._traceback_scopes = None
+        self._traceback_frames = {}
         self.class_hierarchy = None
         self._semantic_events = self.facts.get_or_create_seq(
             "semantic_events",

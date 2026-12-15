@@ -6,6 +6,7 @@ from itertools import product
 from typing import FrozenSet, Iterable, Optional, Set, Tuple, TYPE_CHECKING
 
 
+from ..builtin_types import BUILTIN_EXCEPTION_NAMES
 from ..context import Ctx, Scope
 from ..heap_model import Field, FieldKind, attr, dynamic_attr, key
 from ..object import AbstractObject, ClassObject
@@ -32,8 +33,8 @@ class _ClassStateMixin:
     MAX_BASE_COMBINATIONS = 64
 
     #: Builtin bases whose method tables the solver models.
-    BUILTIN_METHOD_BASES = frozenset(
-        {"list", "dict", "set", "frozenset", "tuple", "str", "bytes", "bytearray"}
+    BUILTIN_METHOD_BASES = BUILTIN_EXCEPTION_NAMES | frozenset(
+        {"list", "dict", "set", "frozenset", "tuple", "str", "bytes", "bytearray", "int", "bool"}
     )
 
     def record_class_slots(self, class_obj: "ClassObject", names: Iterable[str]) -> None:

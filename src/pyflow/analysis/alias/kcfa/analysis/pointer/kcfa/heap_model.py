@@ -41,6 +41,7 @@ class FieldKind(Enum):
     UNKNOWN = "unknown"
     POSITION = "position"
     KEY = "key"
+    DICT_KEYS = "dict_keys"
 
 
 @dataclass(frozen=True, eq=False)
@@ -111,21 +112,21 @@ class Field:
 #: could not be determined statically (``setattr(obj, key, value)``).
 DYNAMIC_ATTR_NAME = "<unknown>"
 
-#: Name of the synthetic field that holds the *key objects* stored in a
-#: mapping.  ``dict.keys()``/``items()``/iteration need the keys themselves,
-#: which the per-name ``key(name)`` cells cannot enumerate.
-DICT_KEYS_FIELD_NAME = "*keys*"
-
 _ELEM_FIELD = Field(FieldKind.ELEMENT, None, None)
 _ELEM_ONLY_FIELD = Field(FieldKind.ELEMENT_ONLY, None, None)
 _VALUE_FIELD = Field(FieldKind.VALUE, None, None)
 _UNKNOWN_FIELD = Field(FieldKind.UNKNOWN, None, None)
-_DICT_KEYS_FIELD = Field(FieldKind.KEY, DICT_KEYS_FIELD_NAME, None)
+# Enumeration metadata must never collide with a legal dictionary key.
+_DICT_KEYS_FIELD = Field(FieldKind.DICT_KEYS)
 _DYNAMIC_ATTR_FIELD = Field(FieldKind.ATTRIBUTE, DYNAMIC_ATTR_NAME, None)
 
 _ATTR_FIELD_CACHE: Dict[str, Field] = {DYNAMIC_ATTR_NAME: _DYNAMIC_ATTR_FIELD}
-_KEY_FIELD_CACHE: Dict[str, Field] = {DICT_KEYS_FIELD_NAME: _DICT_KEYS_FIELD}
+_KEY_FIELD_CACHE: Dict[str, Field] = {}
 _MAX_FIELD_CACHE_SIZE = 65536
+
+# Keep common tuple destructuring and short argument lists precise. Long
+# sequences already have a live element summary; avoid a second cell per item.
+SEQUENCE_POSITION_LIMIT = 32
 
 
 def key(key_name: str) -> Field:
@@ -139,8 +140,13 @@ def key(key_name: str) -> Field:
     Returns:
         Field for specific key access
     """
+    if isinstance(key_name, complex) and not key_name.imag:
+        key_name = key_name.real
     if isinstance(key_name, bool):
         # Python treats ``False``/``True`` as integer keys 0/1.
+        key_name = str(int(key_name))
+    elif isinstance(key_name, float) and key_name.is_integer():
+        # Python mappings use the same entry for equal numeric keys.
         key_name = str(int(key_name))
     elif not isinstance(key_name, str):
         key_name = str(key_name)

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import logging
+from functools import partial
 from typing import TYPE_CHECKING, Dict, List, Optional, Set, Tuple
 
 from ..builtin_types import BUILTIN_EXCEPTION_NAMES
-from ..constraints import AllocConstraint, CallConstraint
+from ..constraints import AllocConstraint, AttrReadConstraint, CallConstraint
+from ..context import CallSite
 from ..heap_model import Field, FieldKind, attr, dict_keys, elem
 from ..object import (
     AllocKind,
@@ -111,6 +113,8 @@ class BuiltinAPIHandler(
         self.config = config
         self._solver: Optional["PointerSolver"] = None
         self._installed_iteration_helpers: Set = set()
+        self._key_comparisons = {}
+        self._pending_key_probes = {}
         self._method_handlers: Dict[str, callable] = self._init_method_handlers()
         self._function_handlers: Dict[str, callable] = self._init_function_handlers()
 
@@ -133,7 +137,7 @@ class BuiltinAPIHandler(
         """
         fields: Set["Field"] = set()
         for obj in points:
-            if isinstance(obj, DictObject):
+            if isinstance(obj, (DictObject, DictViewObject)):
                 fields.add(dict_keys())
             else:
                 fields.add(elem())
@@ -259,6 +263,8 @@ class BuiltinAPIHandler(
         method_name: str,
         call_args: Tuple["Variable", ...] = (),
         forward_result: bool = False,
+        *,
+        truth_fallback: bool = False,
     ) -> None:
         """Model user special-method side effects behind scalar builtins."""
         solver = self._solver
@@ -273,6 +279,48 @@ class BuiltinAPIHandler(
         dispatched_meta: Set[Tuple[ClassObject, ClassObject]] = set()
         installed_call = False
 
+        def protocol_result():
+            if method_name != "__len__":
+                return call.target if forward_result else None
+            # PyNumber_AsSsize_t converts a user-defined length via __index__.
+            # This result is internal; bool() and len() return scalars.
+            length = self._make_temp_var(f"length_result_{stable_token(receiver)}", call)
+            # Keep the conversion as constraints: a different module may
+            # provide __len__ after the original solver has been discarded.
+            index = self._make_temp_var(
+                f"optional_callee@protocol_index_{stable_token(receiver)}", call
+            )
+            solver.add_constraint(
+                scope,
+                context,
+                AttrReadConstraint(length, "__index__", index, call.call_site, type_only=True),
+            )
+            solver.add_constraint(
+                scope,
+                context,
+                CallConstraint(
+                    callee=index,
+                    args=(),
+                    kwargs=(),
+                    target=None,
+                    call_site=call.call_site,
+                ),
+            )
+            return length
+
+        def bool_declared(cls):
+            variants = self.state.class_variants(cls)
+            return bool(variants) and all(
+                not variant.widened
+                and any(
+                    ref.kind is TypeRefKind.USER
+                    and isinstance(ref.target, ClassObject)
+                    and "__bool__" in ref.target.ir.get_definitely_declared_names()
+                    for ref in variant.mro
+                )
+                for variant in variants
+            )
+
         def dispatch_meta_variants(cls_obj: ClassObject) -> None:
             for variant in self.state.class_variants(cls_obj):
                 meta_ref = variant.metaclass
@@ -284,7 +332,9 @@ class BuiltinAPIHandler(
                 pair = (cls_obj, meta_cls)
                 if pair in dispatched_meta:
                     continue
-                if not any(
+                if truth_fallback and bool_declared(meta_cls):
+                    continue
+                if method_name not in {"__bool__", "__len__", "__index__"} and not any(
                     ref.kind is TypeRefKind.USER
                     and isinstance(ref.target, ClassObject)
                     and method_name in ref.target.ir.get_definitely_declared_names()
@@ -321,7 +371,7 @@ class BuiltinAPIHandler(
                         callee=meta_fn,
                         args=(cls_holder, *call_args),
                         kwargs=(),
-                        target=call.target if forward_result else None,
+                        target=protocol_result(),
                         call_site=call.call_site,
                     ),
                 )
@@ -329,7 +379,28 @@ class BuiltinAPIHandler(
         def on_receiver_obj(obj: "AbstractObject") -> None:
             nonlocal installed_call
             if isinstance(obj, InstanceObject):
-                if not solver.processor.handle_dunder_read(
+                if truth_fallback and bool_declared(obj.class_obj):
+                    assigned = self.state.raw_field(scope, context, obj, attr("__class__"))
+                    if not self.state.get_points_to(assigned):
+                        self.state.dependencies.subscribe_once_nonempty(
+                            ("truth-reassigned", scope, context, call, receiver, obj),
+                            (assigned,),
+                            lambda: on_receiver_obj(obj),
+                        )
+                        return
+                if (
+                    method_name in {"__bool__", "__len__", "__index__"}
+                    and not solver._custom_processor
+                ):
+                    solver.attributes.resolver.apply_instance_access(
+                        solver,
+                        scope,
+                        obj,
+                        AttrReadConstraint(
+                            receiver, method_name, method_var, call.call_site, type_only=True
+                        ),
+                    )
+                elif not solver.processor.handle_dunder_read(
                     solver, scope, context, obj, attr(method_name), method_var
                 ):
                     raw_field = self.state.raw_field(scope, context, obj, attr(method_name))
@@ -343,7 +414,7 @@ class BuiltinAPIHandler(
                             callee=method_var,
                             args=call_args,
                             kwargs=(),
-                            target=call.target if forward_result else None,
+                            target=protocol_result(),
                             call_site=call.call_site,
                         ),
                     )
@@ -374,11 +445,62 @@ class BuiltinAPIHandler(
                 method_name,
                 call_args,
                 forward_result,
+                truth_fallback,
             ),
             receiver_ctx,
             on_receiver_obj,
             immediate=True,
         )
+
+    def watch_key_comparisons(self, scope, container, probe=None):
+        """Join possible operands of hash collisions without enumerating key pairs."""
+        if self._solver is None:
+            return
+        state = self.state
+        if self._solver._is_summary_solver:
+            state._summary_key_comparisons.add((scope, container, probe))
+        if container in self._key_comparisons:
+            if probe is not None:
+                state._add_var_points_flow(probe, self._key_comparisons[container])
+            return
+
+        def install(_obj):
+            if container in self._key_comparisons:
+                return
+            field = dict_keys() if isinstance(container, DictObject) else elem()
+            # Use the allocation site so the first key to reach the
+            # worklist doesn't decide the context of all comparisons.
+            owner = state.obj_scope.get(container, scope)
+            context = owner.context
+            site = CallSite(
+                statement=container.alloc_site.stmt, scope_name=owner.stmt.get_qualname()
+            )
+            members = state.raw_field(owner, context, container, field)
+            operand = Variable(f"$hash_operand@{stable_token(container)}", VariableKind.TEMPORARY)
+            operands = state.get_variable(owner, context, operand)
+            self._key_comparisons[container] = operands
+            state._add_var_points_flow(members, operands)
+            for pending in self._pending_key_probes.pop(container, ()):
+                state._add_var_points_flow(pending, operands)
+            call = CallConstraint(
+                callee=operand, args=(operand,), kwargs=(), target=None, call_site=site
+            )
+            self._install_user_special_method_call(
+                owner, context, call, operand, "__eq__", call_args=(operand,)
+            )
+
+        if probe is None:
+            # The store watcher has already seen a user-defined key.
+            install(None)
+        else:
+            self._pending_key_probes.setdefault(container, set()).add(probe)
+            state.on_each_object(
+                ("key-comparison", container, probe),
+                probe,
+                install,
+                obj_types=InstanceObject,
+                immediate=True,
+            )
 
     def _emit_user_format_hooks(
         self,
@@ -420,160 +542,17 @@ class BuiltinAPIHandler(
                 scope, context, call, receiver, name, forward_result=forward_result
             )
 
-    def _user_truth_method(self, instance: InstanceObject) -> Optional[str]:
-        """Resolve Python's ``__bool__``-before-``__len__`` truth protocol."""
-        for variant in self.state.class_variants(instance.class_obj):
-            for type_ref in variant.mro:
-                if type_ref.kind is TypeRefKind.USER and isinstance(type_ref.target, ClassObject):
-                    ir = type_ref.target.ir
-                    if hasattr(ir, "subscopes"):
-                        methods = {
-                            sub.name
-                            for sub in ir.subscopes
-                            if getattr(getattr(sub, "lexical", None), "kind", None) == "function"
-                        }
-                    else:
-                        methods = set()
-                    if "__bool__" in methods:
-                        return "__bool__"
-                    if "__len__" in methods:
-                        return "__len__"
-                elif type_ref.kind is TypeRefKind.BUILTIN and type_ref.name in {
-                    "list",
-                    "dict",
-                    "set",
-                    "tuple",
-                    "str",
-                }:
-                    return "__len__"
-        return None
-
     def _install_user_truth_protocol(
         self,
-        scope: "Scope",
-        context: "AbstractContext",
-        call: "CallConstraint",
-        receiver: "Variable",
+        scope,
+        context,
+        call,
+        receiver,
     ) -> None:
-        """Invoke only the special method Python selects for each user type."""
-        solver = self._solver
-        if solver is None:
-            return
-
-        method_vars: Dict[str, Variable] = {}
-        seen_pairs: Set[Tuple[InstanceObject, str]] = set()
-        seen_meta_classes: Set[ClassObject] = set()
-        dispatched_meta: Set[Tuple[ClassObject, ClassObject, str]] = set()
-
-        def emit() -> None:
-            receiver_ctx = self.state.get_variable(scope, context, receiver)
-            for obj in self.state.get_points_to(receiver_ctx):
-                if isinstance(obj, ClassObject):
-                    if obj not in seen_meta_classes:
-                        seen_meta_classes.add(obj)
-                        self.state.dependencies.subscribe(
-                            ("builtin-user-meta-truth", scope, context, call, receiver, obj),
-                            (("class-variants", obj),),
-                            emit,
-                            run_initial=False,
-                        )
-                    for variant in self.state.class_variants(obj):
-                        meta_ref = variant.metaclass
-                        if meta_ref.kind is not TypeRefKind.USER or not isinstance(
-                            meta_ref.target, ClassObject
-                        ):
-                            continue
-                        meta_cls = meta_ref.target
-                        mro_classes = [
-                            ref.target
-                            for ref in self.state.types.mro(self.state.types.ref(meta_cls))
-                            if ref.kind is TypeRefKind.USER and isinstance(ref.target, ClassObject)
-                        ]
-                        meta_method = None
-                        for candidate_name in ("__bool__", "__len__"):
-                            if any(
-                                candidate_name in mc.ir.get_definitely_declared_names()
-                                for mc in mro_classes
-                            ):
-                                meta_method = candidate_name
-                                break
-                        if meta_method is None:
-                            continue
-                        m_key = (obj, meta_cls, meta_method)
-                        if m_key in dispatched_meta:
-                            continue
-                        dispatched_meta.add(m_key)
-                        tok = stable_token((scope, context, call, obj, meta_cls, meta_method))
-                        cls_holder = self._make_temp_var(f"meta_truth_cls_{tok}", call)
-                        cls_holder_ctx = self.state.get_variable(scope, context, cls_holder)
-                        solver.handle_new_points_to(
-                            cls_holder_ctx,
-                            scope,
-                            PointsToSet.singleton(obj, arena=self.state.arena),
-                        )
-                        meta_fn = self._make_temp_var(
-                            f"optional_callee@meta_truth_{meta_method}_{tok}", call
-                        )
-                        meta_fn_ctx = self.state.get_variable(scope, context, meta_fn)
-                        if not solver.processor.handle_field_read(
-                            solver, scope, context, meta_cls, attr(meta_method), meta_fn
-                        ):
-                            meta_field = self.state.raw_field(
-                                meta_cls.container_scope,
-                                meta_cls.container_scope.context,
-                                meta_cls,
-                                attr(meta_method),
-                            )
-                            self.state._add_var_points_flow(meta_field, meta_fn_ctx)
-                        solver.add_constraint(
-                            scope,
-                            context,
-                            CallConstraint(
-                                callee=meta_fn,
-                                args=(cls_holder,),
-                                kwargs=(),
-                                target=None,
-                                call_site=call.call_site,
-                            ),
-                        )
-                    continue
-                if not isinstance(obj, InstanceObject):
-                    continue
-                method_name = self._user_truth_method(obj)
-                if method_name is None:
-                    continue
-                pair = (obj, method_name)
-                if pair in seen_pairs:
-                    continue
-                seen_pairs.add(pair)
-                method_var = method_vars.get(method_name)
-                if method_var is None:
-                    method_var = self._make_temp_var(f"optional_callee@truth_{method_name}", call)
-                    method_vars[method_name] = method_var
-                    solver.add_constraint(
-                        scope,
-                        context,
-                        CallConstraint(
-                            callee=method_var,
-                            args=(),
-                            kwargs=(),
-                            target=None,
-                            call_site=call.call_site,
-                        ),
-                    )
-                if not solver.processor.handle_dunder_read(
-                    solver, scope, context, obj, attr(method_name), method_var
-                ):
-                    raw_field = self.state.raw_field(scope, context, obj, attr(method_name))
-                    method_ctx = self.state.get_variable(scope, context, method_var)
-                    self.state._add_var_points_flow(raw_field, method_ctx)
-
-        self._defer_on_source(
-            ("builtin-truth-protocol", scope, context, call),
-            scope,
-            context,
-            receiver,
-            emit,
+        """Truth tests can invoke __bool__ or fall back to __len__."""
+        self._install_user_special_method_call(scope, context, call, receiver, "__bool__")
+        self._install_user_special_method_call(
+            scope, context, call, receiver, "__len__", truth_fallback=True
         )
 
     def _mark_opaque_truth_protocol_incomplete(
@@ -849,12 +828,13 @@ class BuiltinAPIHandler(
                 "symmetric_difference": self._handle_container_binop,
                 "pop": self._handle_container_pop,
                 "send": self._handle_generator_send,
+                "close": self._handle_generator_close,
                 "throw": self._handle_generator_throw,
                 "sort": self._handle_list_sort,
                 "fromkeys": self._handle_dict_fromkeys,
                 "asend": self._handle_async_generator_send,
                 "aclose": self._handle_async_generator_close,
-                "athrow": self._handle_async_generator_next,
+                "athrow": self._handle_generator_throw,
                 "__subclasses__": self._handle_class_subclasses,
                 "__class_getitem__": self._handle_class_getitem,
                 "_make": self._handle_namedtuple_make,
@@ -913,6 +893,10 @@ class BuiltinAPIHandler(
                 "expandtabs": self._handle_string_result,
                 "encode": self._handle_binary_result,
                 "fromhex": self._handle_binary_result,
+                "from_bytes": self._handle_int_conversion,
+                "to_bytes": self._handle_int_conversion,
+                "bit_length": self._handle_int_conversion,
+                "bit_count": self._handle_int_conversion,
                 "tobytes": self._handle_binary_result,
                 "hex": self._handle_string_result,
                 "decode": self._handle_string_result,
@@ -920,6 +904,8 @@ class BuiltinAPIHandler(
                 "__repr__": self._handle_string_result,
                 "split": self._handle_string_split,
                 "subgroup": self._handle_exception_group_subgroup,
+                "add_note": self._handle_exception_method,
+                "with_traceback": self._handle_exception_method,
                 "derive": self._handle_exception_group_subgroup,
                 "__get__": self._handle_slot_descriptor_get,
                 "__set__": self._handle_slot_descriptor_set,
@@ -929,7 +915,11 @@ class BuiltinAPIHandler(
                 "partition": self._handle_string_split,
                 "rpartition": self._handle_string_split,
                 "index": self._handle_sequence_search,
+                "rindex": self._handle_sequence_search,
+                "find": self._handle_sequence_search,
+                "rfind": self._handle_sequence_search,
                 "count": self._handle_sequence_search,
+                "indices": self._handle_slice_indices,
                 # Memoryview buffer methods
                 "tolist": self._handle_memoryview_tolist,
                 "toreadonly": self._handle_memoryview_view,
@@ -1002,7 +992,10 @@ class BuiltinAPIHandler(
             }
         )
         for exception_name in EXCEPTION_BUILTINS:
-            handlers.setdefault(exception_name, self._handle_exception_constructor)
+            handlers.setdefault(
+                exception_name,
+                partial(self._handle_exception_constructor, exception_name=exception_name),
+            )
         return handlers
 
     def is_precise_builtin(self, builtin_obj: "AbstractObject") -> bool:
@@ -1083,6 +1076,7 @@ class BuiltinAPIHandler(
                         "__subclasses__",
                         "fromkeys",
                         "fromhex",
+                        "from_bytes",
                     }
                     and not (
                         builtin_obj.method_name in {"__or__", "__ror__"} and len(call.args) == 1
@@ -1116,6 +1110,17 @@ class BuiltinAPIHandler(
                 and builtin_obj.method_name in {"read", "readline", "readlines", "__next__"}
             ):
                 return self._handle_file_read(scope, context, call, builtin_obj)
+            if (
+                isinstance(builtin_obj.receiver, DictObject)
+                and call.args
+                and builtin_obj.method_name
+                in {"__getitem__", "__delitem__", "get", "pop", "setdefault"}
+            ):
+                self.watch_key_comparisons(
+                    scope,
+                    builtin_obj.receiver,
+                    self.state.get_variable(scope, context, call.args[0]),
+                )
             handler = self._method_handlers.get(builtin_obj.method_name)
             if handler:
                 # Pass both the receiver object and the method object (which has receiver_var)

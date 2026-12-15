@@ -4,22 +4,26 @@ from __future__ import annotations
 
 import logging
 from collections import deque
-from typing import Any, TYPE_CHECKING
+from typing import Any
 
 from pyflow.analysis.alias.kcfa.ir import IRModule
 from pyflow.ir.canonical import ImportModule
 
 from ..constraints import (
     AllocConstraint,
+    AttrWriteConstraint,
+    AwaitConstraint,
     BaseResolutionConstraint,
     CallConstraint,
     Constraint,
     LoadSubscrConstraint,
+    RaiseConstraint,
     SuperResolveConstraint,
 )
 from ..context import AbstractContext, Ctx, Scope
-from ..object import AllocKind, AllocSite, ModuleObject
+from ..object import AllocKind, AllocSite, BuiltinFunctionObject, BuiltinMethodObject, ModuleObject
 from ..pointer_flow_graph import NormalNode
+from ..points_to_set import PointsToSet
 from ..unknown_tracker import UnknownKind
 from ..variable import Variable, VariableKind
 
@@ -97,7 +101,6 @@ class _SolverModulesMixin:
             return None
         try:
             from pyflow.analysis.alias.kcfa.world.world import World
-            from pyflow.analysis.alias.kcfa.world.namespace import Namespace
 
             world = World()
             resolved = world.namespace_manager.resolve_import(name)
@@ -234,11 +237,21 @@ class _SolverModulesMixin:
         transient sub-solver and are discarded once extracted.  If a secondary
         input (such as ``getattr``'s attribute-name argument or a subscript base)
         later grows in the parent solver, re-attaching those subscriptions
-        with ``run_initial=False`` triggers incremental updates without any
-        upfront cost on closed scopes.
+        triggers incremental updates. Operations that also observe mutable
+        keys or class registrations need an initial pass to restore those
+        listeners even when argument identities do not change.
         """
         state = self.state
         context = c_scope.context
+        if isinstance(constraint, AttrWriteConstraint) and (
+            getattr(constraint.attr, "name", constraint.attr) == "__dict__"
+        ):
+            # Keys added in a sibling module need new attribute/key edges
+            # even when the identities of both objects were already known.
+            self.attributes.handle_constraint(
+                self, trigger_var, c_scope, constraint, state.get_points_to(trigger_var)
+            )
+            return
         if isinstance(constraint, LoadSubscrConstraint):
             base_ctx = state.get_variable(c_scope, context, constraint.base)
             state.dependencies.subscribe(
@@ -279,7 +292,18 @@ class _SolverModulesMixin:
         if isinstance(constraint, CallConstraint):
             watch = [state.get_variable(c_scope, context, arg) for arg in constraint.args]
             watch.extend(state.get_variable(c_scope, context, arg) for _, arg in constraint.kwargs)
-            if not watch:
+            restore_listeners = not self._is_summary_solver and (
+                any(name is None for name, _ in constraint.kwargs)
+                or any(
+                    (isinstance(obj, BuiltinFunctionObject) and obj.function_name == "vars")
+                    or (
+                        isinstance(obj, BuiltinMethodObject)
+                        and obj.method_name in {"update", "__subclasses__"}
+                    )
+                    for obj in state.get_points_to(trigger_var)
+                )
+            )
+            if not watch and not restore_listeners:
                 return
             state.dependencies.subscribe(
                 ("hydrated-call-args", c_scope, constraint),
@@ -289,7 +313,7 @@ class _SolverModulesMixin:
                     if state.get_points_to(tv).is_empty()
                     else self._apply_call(s, tv, c, state.get_points_to(tv))
                 ),
-                run_initial=False,
+                run_initial=restore_listeners,
             )
 
     def _apply_module_summary(self, summary, context: "AbstractContext") -> "ModuleObject":
@@ -428,6 +452,10 @@ class _SolverModulesMixin:
         def _on_constraint_definitions(added):
             for c_scope, c_context, constraint in added:
                 state._index_constraint_definition(c_scope, c_context, constraint)
+                if isinstance(constraint, (AwaitConstraint, RaiseConstraint)):
+                    # Restore watchers for awaitables and exception causes
+                    # supplied by a different SCC.
+                    self.calls.on_new_constraint(self, c_scope, c_context, constraint)
                 if (
                     isinstance(constraint, AllocConstraint)
                     and constraint.alloc_site.kind is AllocKind.MODULE
@@ -442,6 +470,7 @@ class _SolverModulesMixin:
             summary_mode=is_summary_solver,
             on_hydrate={
                 "field_accesses": _on_field_accesses,
+                "traceback_sources": state._connect_traceback_sources,
                 "dynamic_attr_written": _on_dynamic_attr_written,
                 "populated_protocol_fields": _on_protocol_fields,
                 "length_mutated_lists": _on_length_mutated_lists,
@@ -576,6 +605,26 @@ class _SolverModulesMixin:
             self.attributes.resolver.connect_reassigned_class_accesses(self, obj, reads)
 
         if not is_summary_solver:
+            if self.builtin_manager is not None:
+                for owner, ctx, view in applied_facts.get("summary_namespace_views", ()):
+                    self.builtin_manager.get_handler().connect_attribute_mapping(
+                        owner, ctx, view.instance, view
+                    )
+                for owner, container, probe in applied_facts.get("summary_key_comparisons", ()):
+                    self.builtin_manager.get_handler().watch_key_comparisons(
+                        owner, container, probe
+                    )
+            for owner, name, offset in applied_facts.get("summary_default_slots", ()):
+                self.calls.call_service._runtime_default_slot(self, owner, name, offset)
+            # An isolated summary cannot rule out defaults supplied by other
+            # imported modules. Repeat signature checks in the composed state.
+            for caller, ctx, call, callee in applied_facts.get("summary_default_calls", ()):
+                self._apply_call(
+                    caller,
+                    state.get_variable(caller, ctx, call.callee),
+                    call,
+                    PointsToSet.singleton(callee, arena=arena),
+                )
             if payload.pfg_node_pts:
                 for node, pts in payload.pfg_node_pts.items():
                     if not arena_matches and pts.arena is not arena:

@@ -22,18 +22,34 @@ from pyflow.ir.canonical import IRScopeGraph
 from pyflow.analysis.alias.kcfa.ir import IRModule
 
 from ..context import AbstractContext, Ctx, Scope
-from ..heap_model import Field, FieldKind, dynamic_attr, elem_only, key
+from ..heap_model import (
+    SEQUENCE_POSITION_LIMIT,
+    Field,
+    FieldKind,
+    attr,
+    dict_keys,
+    dynamic_attr,
+    elem,
+    elem_only,
+    key,
+)
 from ..object import (
     AbstractObject,
+    AllocKind,
+    AllocSite,
+    BuiltinInstanceObject,
+    ConstantObject,
     CoroutineObject,
     FunctionObject,
     GeneratorObject,
+    InstanceObject,
     ListObject,
     MethodObject,
     TupleObject,
 )
 from ..pointer_flow_graph import NormalNode, PointerFlowEdge, PointerFlowKind, PointerFlowNode
 from ..points_to_set import PointsToSet
+from ..stable_key import stable_token
 from ..variable import FieldAccess, Variable, VariableKind
 
 if TYPE_CHECKING:
@@ -46,6 +62,17 @@ from .structures import (
     _EMPTY_BUILTIN_METHODS,
     _PROTOCOL_HOOK_FIELDS,
 )
+
+_PRECISE_POSITIONS = frozenset(str(i) for i in range(SEQUENCE_POSITION_LIMIT))
+
+
+def _storage_field(obj, field):
+    """Map large sequence positions to elem(), without changing mapping keys."""
+    if field.kind is FieldKind.KEY and isinstance(obj, (ListObject, TupleObject)):
+        name = field.name
+        if name not in _PRECISE_POSITIONS and name.isdecimal():
+            return elem()
+    return field
 
 
 class _FieldsAndVarsStateMixin:
@@ -127,9 +154,24 @@ class _FieldsAndVarsStateMixin:
 
     def _connect_new_named_writers(self, added):
         for obj, writers in added.items():
+            if isinstance(obj, (InstanceObject, FunctionObject)):
+                keys = self._field_ctx_cache.get((obj, dict_keys()))
+                if keys is not None:
+                    self._publish_attr_keys(obj, keys, writers)
             for target in self._dynamic_attr_wildcard_readers.get(obj, ()):
                 for source in writers:
                     self._add_var_points_flow(source, target)
+
+    def _publish_attr_keys(self, obj, keys, writers):
+        """Expose names lazily, only when a namespace view needs its keys."""
+        for writer in writers:
+            name = writer.content.field.name
+            key_obj = ConstantObject(
+                obj.context, AllocSite.constant(name, token=("instance-key", name)), name
+            )
+            self._worklist.add(
+                (None, self.normal_node(keys), PointsToSet.singleton(key_obj, arena=self.arena))
+            )
 
     def is_protocol_field_populated(self, obj: "AbstractObject", field: "Field") -> bool:
         return (obj, field) in self._populated_protocol_fields
@@ -260,7 +302,7 @@ class _FieldsAndVarsStateMixin:
         """
         # TODO here is just a trivial mock and did not consider the complex features such as inheritance and MRO.
 
-        field_access = self._field_accesses.get((obj, field), None)
+        field_access = self._field_accesses.get((obj, _storage_field(obj, field)), None)
         return field_access
 
     def mark_field_presence(
@@ -271,7 +313,7 @@ class _FieldsAndVarsStateMixin:
         must_exist: bool = False,
     ) -> None:
         """Record a monotone may/must-exist fact for ``obj.field``."""
-        key_pair = (obj, field)
+        key_pair = (obj, _storage_field(obj, field))
         self._field_presence.put(key_pair, (True, bool(must_exist)))
 
     def get_attribute_presence(
@@ -279,6 +321,7 @@ class _FieldsAndVarsStateMixin:
         obj: "AbstractObject",
         field: "Field",
     ) -> AttributePresence:
+        field = _storage_field(obj, field)
         may_exist, must_exist = self._field_presence.get((obj, field), (False, False))
         field_ctx = self._field_ctx_cache.get((obj, field))
         if field_ctx is not None:
@@ -334,6 +377,8 @@ class _FieldsAndVarsStateMixin:
 
     def ensure_sequence_copy_index(self, seq_obj: "AbstractObject", index: int) -> None:
         """Demand-propagate positional ``key(index)`` across ``list(src)``/``tuple(src)`` copies."""
+        if index >= SEQUENCE_POSITION_LIMIT:
+            return
         pending = [seq_obj]
         seen = set()
         while pending:
@@ -380,6 +425,9 @@ class _FieldsAndVarsStateMixin:
         cached_ctx = self._field_ctx_cache.get((obj, field))
         if cached_ctx is not None:
             return cached_ctx
+        storage = _storage_field(obj, field)
+        if storage is not field:
+            return self.raw_field(scope, context, obj, storage)
         field_access = self._field_accesses.get((obj, field))
         if field_access is None:
             field_access = self._variable_factory.make_field_access(obj, field)
@@ -400,6 +448,7 @@ class _FieldsAndVarsStateMixin:
         does not allocate a field cell, install pointer-flow edges, or notify
         dependencies when the requested field has never been observed.
         """
+        field = _storage_field(obj, field)
         field_ctx = self._field_ctx_cache.get((obj, field))
         if field_ctx is None:
             field_access = self._field_accesses.get((obj, field))
@@ -457,8 +506,82 @@ class _FieldsAndVarsStateMixin:
         self._field_ctx_cache[key_pair] = Ctx(obj.context, None, field_access)
         self.record_object_attr_field(obj, field)
 
+    def _connect_traceback_sources(self, sources):
+        if self._traceback_scopes is None:
+            return
+        for source in sources:
+
+            def observe(exc, scope=source.scope):
+                scopes = self._traceback_scopes.setdefault(exc, set())
+                if scope not in scopes:
+                    scopes.add(scope)
+                    if exc in self._traceback_frames:
+                        self._publish_traceback_frame(exc, scope)
+
+            self.on_each_object(("traceback", source), source, observe)
+
+    def _publish_traceback_frame(self, exc, scope):
+        frame = BuiltinInstanceObject(
+            scope.context,
+            AllocSite.synthetic(AllocKind.OBJECT, ("frame", stable_token(scope))),
+            "frame",
+        )
+        self.obj_scope[frame] = scope
+        self._worklist.add(
+            (
+                scope,
+                self.normal_node(self._traceback_frames[exc]),
+                PointsToSet.singleton(frame, arena=self.arena),
+            )
+        )
+
+    def _connect_traceback_field(self, obj, field):
+        # One traceback object per exception summarizes the possible stack
+        # positions. Passing it (e.g. to __exit__) need not materialize frames.
+        cell = self._field_ctx_cache[(obj, field)]
+        is_trace = isinstance(obj, BuiltinInstanceObject) and obj.builtin_type == "traceback"
+        if field.name == "__traceback__" and not is_trace:
+            trace = BuiltinInstanceObject(
+                obj.context,
+                AllocSite.synthetic(AllocKind.OBJECT, "traceback", value=obj),
+                "traceback",
+            )
+            self._worklist.add(
+                (
+                    None,
+                    self.normal_node(cell),
+                    PointsToSet.singleton(trace, arena=self.arena),
+                )
+            )
+        elif is_trace:
+            exc = obj.alloc_site.value
+            if field.name == "tb_next":
+                # Include explicit chains installed by with_traceback as well
+                # as the summarized frames of the same exception.
+                self._add_var_points_flow(
+                    self.raw_field(None, obj.context, exc, attr("__traceback__")), cell
+                )
+            elif field.name == "tb_frame":
+                self._traceback_frames[exc] = cell
+                if self._traceback_scopes is None:
+                    self._traceback_scopes = {}
+                    self._traceback_sources.subscribe(self._connect_traceback_sources)
+                    self._connect_traceback_sources(self._traceback_sources)
+                for scope in self._traceback_scopes.get(exc, ()):
+                    self._publish_traceback_frame(exc, scope)
+
     def record_object_attr_field(self, obj: "AbstractObject", field: "Field") -> None:
         """Index a concrete attribute field on ``obj`` and notify listeners."""
+        if field.kind is FieldKind.ATTRIBUTE and field.name in {
+            "__traceback__",
+            "tb_frame",
+            "tb_next",
+        }:
+            self._connect_traceback_field(obj, field)
+        if field == dict_keys() and isinstance(obj, (InstanceObject, FunctionObject)):
+            self._publish_attr_keys(
+                obj, self._field_ctx_cache[(obj, field)], self._named_attr_writers.get(obj, ())
+            )
         if (
             field.kind is FieldKind.ATTRIBUTE
             and field.name
