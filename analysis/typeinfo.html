@@ -91,6 +91,7 @@
 <li class="toctree-l3 current"><a class="current reference internal" href="#">Type Information System</a><ul>
 <li class="toctree-l4"><a class="reference internal" href="#key-features">Key Features</a></li>
 <li class="toctree-l4"><a class="reference internal" href="#package-layout">Package Layout</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#supplying-operand-evidence-to-k-cfa">Supplying operand evidence to k-CFA</a></li>
 <li class="toctree-l4"><a class="reference internal" href="#see-also">See Also</a></li>
 </ul>
 </li>
@@ -352,6 +353,37 @@ in <code class="docutils literal notranslate"><span class="pre">ProjectContext(.
 </pre></div>
 </div>
 </section>
+</section>
+<section id="supplying-operand-evidence-to-k-cfa">
+<h2>Supplying operand evidence to k-CFA<a class="headerlink" href="#supplying-operand-evidence-to-k-cfa" title="Link to this heading"></a></h2>
+<p><code class="docutils literal notranslate"><span class="pre">OperandEvidence</span></code> exposes expression types and adjacent non-null tests.
+It does not emit diagnostics. The k-CFA client remains responsible for
+operator compatibility and verdicts. Use the same source text and module
+name for both analyses:</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">pyflow.analysis.typeinfo</span><span class="w"> </span><span class="kn">import</span> <span class="n">OperandEvidence</span><span class="p">,</span> <span class="n">StaticTypeInferenceEngine</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">pyflow.analysis.alias.kcfa</span><span class="w"> </span><span class="kn">import</span> <span class="n">PointerAnalysis</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">pyflow.analysis.alias.kcfa.derived</span><span class="w"> </span><span class="kn">import</span> <span class="n">DerivedFacts</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">pyflow.analysis.alias.kcfa.clients</span><span class="w"> </span><span class="kn">import</span> <span class="n">check_type_errors</span><span class="p">,</span> <span class="n">Verdict</span>
+
+<span class="n">source</span> <span class="o">=</span> <span class="s2">"""</span>
+<span class="s2">def extend(value):</span>
+<span class="s2">    if isinstance(value, (list, tuple)):</span>
+<span class="s2">        return [0] + value</span>
+<span class="s2">"""</span>
+<span class="n">result</span> <span class="o">=</span> <span class="n">PointerAnalysis</span><span class="p">(</span><span class="n">source</span><span class="p">,</span> <span class="n">analyze_all_scopes</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span><span class="o">.</span><span class="n">run</span><span class="p">()</span>
+<span class="n">inferred</span> <span class="o">=</span> <span class="n">StaticTypeInferenceEngine</span><span class="p">()</span><span class="o">.</span><span class="n">infer_source</span><span class="p">(</span><span class="s2">"__main__"</span><span class="p">,</span> <span class="n">source</span><span class="p">)</span>
+<span class="n">report</span> <span class="o">=</span> <span class="n">check_type_errors</span><span class="p">(</span>
+    <span class="n">DerivedFacts</span><span class="p">(</span><span class="n">result</span><span class="p">),</span> <span class="n">typeinfo</span><span class="o">=</span><span class="n">OperandEvidence</span><span class="p">(</span><span class="n">source</span><span class="p">,</span> <span class="n">inferred</span><span class="p">)</span>
+<span class="p">)</span>
+<span class="k">assert</span> <span class="n">report</span><span class="o">.</span><span class="n">findings</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span><span class="o">.</span><span class="n">verdict</span> <span class="o">==</span> <span class="n">Verdict</span><span class="o">.</span><span class="n">POSSIBLY_INVALID</span>
+</pre></div>
+</div>
+<p>The client looks up exact operand spans for unary, binary and single
+comparison operations. It fills at most one missing operand when the
+other has a single known type, keeping context-specific PTA facts intact.
+Supplemental types can suggest a possible error, never a definitive
+verdict. A nearby guard can downgrade a speculative None warning to
+unknown. Neither analysis writes to the other’s solved state.</p>
 </section>
 <section id="see-also">
 <h2>See Also<a class="headerlink" href="#see-also" title="Link to this heading"></a></h2>

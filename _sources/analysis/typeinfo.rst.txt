@@ -231,6 +231,40 @@ in ``ProjectContext(..., added_sys_path=[...])``.
    project_result = project_engine.infer_project(["package.entrypoint"])
    assert project_result.converged
 
+Supplying operand evidence to k-CFA
+-----------------------------------
+
+``OperandEvidence`` exposes expression types and adjacent non-null tests.
+It does not emit diagnostics. The k-CFA client remains responsible for
+operator compatibility and verdicts. Use the same source text and module
+name for both analyses:
+
+.. code-block:: python
+
+   from pyflow.analysis.typeinfo import OperandEvidence, StaticTypeInferenceEngine
+   from pyflow.analysis.alias.kcfa import PointerAnalysis
+   from pyflow.analysis.alias.kcfa.derived import DerivedFacts
+   from pyflow.analysis.alias.kcfa.clients import check_type_errors, Verdict
+
+   source = """
+   def extend(value):
+       if isinstance(value, (list, tuple)):
+           return [0] + value
+   """
+   result = PointerAnalysis(source, analyze_all_scopes=True).run()
+   inferred = StaticTypeInferenceEngine().infer_source("__main__", source)
+   report = check_type_errors(
+       DerivedFacts(result), typeinfo=OperandEvidence(source, inferred)
+   )
+   assert report.findings[0].verdict == Verdict.POSSIBLY_INVALID
+
+The client looks up exact operand spans for unary, binary and single
+comparison operations. It fills at most one missing operand when the
+other has a single known type, keeping context-specific PTA facts intact.
+Supplemental types can suggest a possible error, never a definitive
+verdict. A nearby guard can downgrade a speculative None warning to
+unknown. Neither analysis writes to the other's solved state.
+
 See Also
 --------
 

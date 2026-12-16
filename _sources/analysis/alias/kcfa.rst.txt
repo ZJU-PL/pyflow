@@ -217,6 +217,128 @@ completion is explicit on the returned result:
            results.statistics(),
        )
 
+Read-only relations and validation
+----------------------------------
+
+Every result exposes typed relations over the solved identities. Keep
+context-qualified objects for joins: printable object labels may omit
+receiver or heap identity.
+
+.. code-block:: python
+
+   from pyflow.analysis.alias.kcfa import PointerAnalysis, validate_analysis
+
+   result = PointerAnalysis("def identity(x): return x\na = identity([])").run()
+   relations = result.relations
+   for row in relations.argument_bindings():
+       print(row.source, row.formal, row.destination)
+   assert any(row.callee.stmt.name == "identity" for row in relations.return_flows())
+   audit = validate_analysis(result)
+   assert audit.valid and not audit.skipped
+
+* ``bindings()`` groups variables with immutable points-to sets.
+  ``var_points_to()`` and ``field_points_to()`` yield individual
+  (variable, object) and (owner, field, object) rows.
+* ``allocations()`` provides allocation sites and objects.
+  ``reachable_contexts()`` and ``call_edges()`` expose the resolved scopes
+  and calls. ``argument_bindings()`` records the actual source, formal and
+  destination (a field for packed arguments). ``return_flows()`` includes
+  direct argument-to-result shortcuts from closed summaries.
+* ``attribute_reads()`` and ``attribute_writes()`` resolve modeled
+  attribute constraints to receivers. Writes include deletes.
+* ``relations.export(directory)`` writes nine sorted TSV relations with
+  column headers and returns the row counts. Use the object and scope
+  columns as join keys. Check the result's completeness before interpreting
+  missing rows.
+
+Validation checks ownership of bitsets, allocation and context identities,
+field owners, graph indexes, propagation through calls and returns,
+collapsed cycles, hydrated summaries, uncertainty and query immutability.
+Guard outputs are checked without replaying callbacks. ``valid`` means
+the executed checks passed; ``skipped`` identifies exclusions for partial
+fixpoints and widening. It does not certify semantic completeness.
+
+Local completeness
+~~~~~~~~~~~~~~~~~~
+
+``result.complete`` applies to the program. Use ``result.completeness``
+to ask about a smaller region. Each query returns ``complete`` and
+``reasons``. Global solver budgets and failed frontend translation affect
+all queries. Otherwise the analysis follows dependencies, including
+reachable fields, call arguments and bound receivers. A missing call
+can make a write check inconclusive even when its argument's identity
+is known.
+
+.. code-block:: python
+
+   from pyflow.analysis.alias.kcfa import PointerAnalysis
+   from pyflow.analysis.alias.kcfa.derived import DerivedFacts
+
+   result = PointerAnalysis("items = []\nother = {}\nmissing(items)").run()
+   facts = DerivedFacts(result)
+   (items,) = facts.modref.objects("items")
+   (other,) = facts.modref.objects("other")
+   coverage = result.completeness
+   assert not result.complete
+   assert coverage.for_variable("items").complete
+   assert not coverage.for_object(items).complete
+   assert coverage.for_object(other).complete
+
+``for_function(scope)`` accepts a scope or fully qualified function name.
+``for_effect(access)`` accepts an object access from Mod/Ref.
+``for_client_query(objects=..., variables=..., scopes=..., sites=...)``
+combines these dependencies. Site selection restricts the initial scopes;
+resolved callees contribute their full bodies.
+
+Independent heap sensitivity
+----------------------------
+
+Set ``k`` (or ``context_policy``) to select calling contexts and ``h``
+(or ``heap_context_policy``) for the suffix retained on data allocations.
+Omitting both heap options preserves the original policy. Zero merges
+contexts at each allocation site. Depth must not exceed the available
+history. For example, ``context_policy="2-obj", heap_context_policy="1-obj"``
+uses two levels for calls and one for heap objects. For a hybrid policy,
+numeric ``h`` caps each component. Positive named policies must use the
+same context family; the solver cannot reconstruct discarded history.
+
+.. code-block:: python
+
+   from pyflow.analysis.alias.kcfa import AliasStatus, HeapAbstraction, PointerAnalysis
+
+   source = """
+   def make(x): return [x]
+   def relay(arg): return make(arg)
+   a = relay(1)
+   b = relay(2)
+   """
+   merged = PointerAnalysis(source, k=2, h=1).run()
+   split = PointerAnalysis(source, k=2, heap_context_policy="2-cfa").run()
+   assert len(merged.binding_ids_for_name("x")) == 2
+   assert merged.alias_status("a", "b") == AliasStatus.ALIASES
+   assert split.alias_status("a", "b") == AliasStatus.DOES_NOT_ALIAS
+
+   heap = HeapAbstraction(containers="call-context", integers="type")
+   custom = PointerAnalysis(source, k=2, h=0, heap_abstraction=heap).run()
+   assert custom.alias_status("a", "b") == AliasStatus.DOES_NOT_ALIAS
+
+Both source and project analysis accept ``heap_abstraction``:
+
+* ``instances``, ``containers`` and ``immutable_containers`` default to
+  ``context-sensitive`` (follow the heap policy). Choose
+  ``allocation-site`` to discard history, or ``call-context`` to keep
+  the calling context even if the heap depth is smaller.
+* ``strings`` and ``integers`` support ``allocation-site`` (default),
+  ``value`` and ``type``. Structural integer keys and literal indexes
+  retain their values. For strings, ``selective-constant`` keeps
+  identifiers, direct literal keys and indexes, and ``keep_strings``
+  entries; other strings are merged by type. Booleans and None stay distinct.
+* ``functions="definition-site"`` merges closed function definitions.
+  Functions with captured bindings, defaults or decorators retain their
+  lexical environment. ``closures="capture-context"`` preserves cells.
+  ``native_objects="access-path"`` merges native objects with the same
+  access path. Classes and suspended frames retain their dispatch contexts.
+
 Derived facts, clients and statistics
 --------------------------------------
 
@@ -321,8 +443,80 @@ A finding represents a possible effect. Heap fields may join writes from
 different times; custom iterators and unmodeled native effects may be
 missed. Check ``report.unknown`` before interpreting negative results.
 
-Statistics and evaluation
+Runtime type-error checks
 ~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``check_type_errors`` checks canonical operations separately in each reached
+calling context. It reports the operation, source location, operand type
+sets and any missing or inferred evidence. For example, the same function
+can contain an invalid addition for one caller and a valid one for another:
+
+.. code-block:: python
+
+   from pyflow.analysis.alias.kcfa import PointerAnalysis
+   from pyflow.analysis.alias.kcfa.clients import check_type_errors, Verdict
+   from pyflow.analysis.alias.kcfa.derived import DerivedFacts
+
+   result = PointerAnalysis("""
+   def append_suffix(value):
+       return value + "!"
+   items = [42, "ok"]
+   bad = append_suffix(items[0])
+   good = append_suffix(items[1])
+   """, k=1).run()
+   facts = DerivedFacts(result)
+   report = check_type_errors(facts)
+   (issue,) = report.findings
+   assert issue.verdict == Verdict.DEFINITELY_INVALID
+   assert issue.operands == (("int",), ("str",))
+   print(issue.function, issue.line, issue.context, issue.code)
+
+``report.checks`` includes all four verdicts:
+
+* ``definitely_invalid``: every modeled type combination at this operation
+  fails the check, with no missing or speculative operand evidence.
+* ``possibly_invalid``: at least one combination fails but the evidence
+  is mixed, incomplete or speculative. Independent type sets can include
+  combinations that never occur together.
+* ``valid``: all modeled combinations pass this check.
+* ``unknown``: insufficient evidence. Empty points-to sets, opaque objects
+  and unmodeled protocols cannot establish validity.
+
+A verdict is about type compatibility **if the operation is reached**.
+It does not establish path feasibility or exclude value errors. A mismatch
+with a Python annotation is a contract violation and need not raise at
+runtime. ``report.findings`` contains only the two invalid verdicts.
+``report.to_dict()`` includes the findings, statistics and solver status.
+
+The checker covers builtin arithmetic, ordering, membership, unary
+operators, subscriptions and writes, hashability, iteration, callability,
+selected builtin arguments, context managers and awaiting. It checks
+Python call binding, explicit argument and return annotations, and
+supported external signatures from the stub resolver. Annotation checks
+compare runtime classes, not all generic parameters. Unrecognized custom
+operators, including possible reflected methods, remain unknown.
+A literal ``**kwargs`` mapping can support a possible binding diagnostic
+even if the analysis cannot rule out intervening changes.
+
+``facts.runtime_types.operand(scope, operand)`` provides the underlying
+type projection. The checker keeps the following hints separate from
+these facts:
+
+* With ``analyze_all_scopes=True``, the entry module's uncalled functions
+  are also analyzed. Unbound parameters can obtain hints from defaults,
+  annotations, surviving None branches or method use. Usage scoring
+  prefers a unique class matching method names, positional arity and
+  named keywords. Ties remain unresolved.
+* Class member defaults and None checks supply tentative types. When
+  the caller and receiver are unique, simple straight-line setter calls
+  can narrow a field read. This is not general temporal heap analysis.
+
+Use ``infer_usage=False`` or ``refine_members=False`` to disable receiver
+scoring or call-order refinement, respectively. The hints never change
+the solver or establish a definite verdict.
+
+Analysis statistics
+~~~~~~~~~~~~~~~~~~~
 
 Use ``kcfa.statistics.collect_statistics(result)`` for call graph, cast,
 points-to, alias and escape metrics. ``effect_statistics(facts)`` counts
@@ -330,13 +524,6 @@ function contexts separately from distinct functions. ``compare_statistics``
 compares two labeled statistics objects. ``compare_checks(before, after)``
 compares complete, common checks from two write reports. Fewer matches
 alone do not establish that false positives decreased.
-
-Run ``python evaluation/kcfa/run.py app.py --stats full --functions --modref``
-to export facts and metrics, or select clients with repeated ``--client``
-options. Run ``python evaluation/kcfa/bench_object_writes.py`` for the
-22 paired examples with CPython-checked labels. The benchmark isolates
-specific precision mechanisms; its scores do not estimate precision on
-production projects.
 
 Modelled patterns
 -----------------

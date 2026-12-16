@@ -355,6 +355,121 @@ completion is explicit on the returned result:</p>
 </pre></div>
 </div>
 </section>
+<section id="read-only-relations-and-validation">
+<h2>Read-only relations and validation<a class="headerlink" href="#read-only-relations-and-validation" title="Link to this heading"></a></h2>
+<p>Every result exposes typed relations over the solved identities. Keep
+context-qualified objects for joins: printable object labels may omit
+receiver or heap identity.</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">pyflow.analysis.alias.kcfa</span><span class="w"> </span><span class="kn">import</span> <span class="n">PointerAnalysis</span><span class="p">,</span> <span class="n">validate_analysis</span>
+
+<span class="n">result</span> <span class="o">=</span> <span class="n">PointerAnalysis</span><span class="p">(</span><span class="s2">"def identity(x): return x</span><span class="se">\n</span><span class="s2">a = identity([])"</span><span class="p">)</span><span class="o">.</span><span class="n">run</span><span class="p">()</span>
+<span class="n">relations</span> <span class="o">=</span> <span class="n">result</span><span class="o">.</span><span class="n">relations</span>
+<span class="k">for</span> <span class="n">row</span> <span class="ow">in</span> <span class="n">relations</span><span class="o">.</span><span class="n">argument_bindings</span><span class="p">():</span>
+    <span class="nb">print</span><span class="p">(</span><span class="n">row</span><span class="o">.</span><span class="n">source</span><span class="p">,</span> <span class="n">row</span><span class="o">.</span><span class="n">formal</span><span class="p">,</span> <span class="n">row</span><span class="o">.</span><span class="n">destination</span><span class="p">)</span>
+<span class="k">assert</span> <span class="nb">any</span><span class="p">(</span><span class="n">row</span><span class="o">.</span><span class="n">callee</span><span class="o">.</span><span class="n">stmt</span><span class="o">.</span><span class="n">name</span> <span class="o">==</span> <span class="s2">"identity"</span> <span class="k">for</span> <span class="n">row</span> <span class="ow">in</span> <span class="n">relations</span><span class="o">.</span><span class="n">return_flows</span><span class="p">())</span>
+<span class="n">audit</span> <span class="o">=</span> <span class="n">validate_analysis</span><span class="p">(</span><span class="n">result</span><span class="p">)</span>
+<span class="k">assert</span> <span class="n">audit</span><span class="o">.</span><span class="n">valid</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">audit</span><span class="o">.</span><span class="n">skipped</span>
+</pre></div>
+</div>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">bindings()</span></code> groups variables with immutable points-to sets.
+<code class="docutils literal notranslate"><span class="pre">var_points_to()</span></code> and <code class="docutils literal notranslate"><span class="pre">field_points_to()</span></code> yield individual
+(variable, object) and (owner, field, object) rows.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">allocations()</span></code> provides allocation sites and objects.
+<code class="docutils literal notranslate"><span class="pre">reachable_contexts()</span></code> and <code class="docutils literal notranslate"><span class="pre">call_edges()</span></code> expose the resolved scopes
+and calls. <code class="docutils literal notranslate"><span class="pre">argument_bindings()</span></code> records the actual source, formal and
+destination (a field for packed arguments). <code class="docutils literal notranslate"><span class="pre">return_flows()</span></code> includes
+direct argument-to-result shortcuts from closed summaries.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">attribute_reads()</span></code> and <code class="docutils literal notranslate"><span class="pre">attribute_writes()</span></code> resolve modeled
+attribute constraints to receivers. Writes include deletes.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">relations.export(directory)</span></code> writes nine sorted TSV relations with
+column headers and returns the row counts. Use the object and scope
+columns as join keys. Check the result’s completeness before interpreting
+missing rows.</p></li>
+</ul>
+<p>Validation checks ownership of bitsets, allocation and context identities,
+field owners, graph indexes, propagation through calls and returns,
+collapsed cycles, hydrated summaries, uncertainty and query immutability.
+Guard outputs are checked without replaying callbacks. <code class="docutils literal notranslate"><span class="pre">valid</span></code> means
+the executed checks passed; <code class="docutils literal notranslate"><span class="pre">skipped</span></code> identifies exclusions for partial
+fixpoints and widening. It does not certify semantic completeness.</p>
+<section id="local-completeness">
+<h3>Local completeness<a class="headerlink" href="#local-completeness" title="Link to this heading"></a></h3>
+<p><code class="docutils literal notranslate"><span class="pre">result.complete</span></code> applies to the program. Use <code class="docutils literal notranslate"><span class="pre">result.completeness</span></code>
+to ask about a smaller region. Each query returns <code class="docutils literal notranslate"><span class="pre">complete</span></code> and
+<code class="docutils literal notranslate"><span class="pre">reasons</span></code>. Global solver budgets and failed frontend translation affect
+all queries. Otherwise the analysis follows dependencies, including
+reachable fields, call arguments and bound receivers. A missing call
+can make a write check inconclusive even when its argument’s identity
+is known.</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">pyflow.analysis.alias.kcfa</span><span class="w"> </span><span class="kn">import</span> <span class="n">PointerAnalysis</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">pyflow.analysis.alias.kcfa.derived</span><span class="w"> </span><span class="kn">import</span> <span class="n">DerivedFacts</span>
+
+<span class="n">result</span> <span class="o">=</span> <span class="n">PointerAnalysis</span><span class="p">(</span><span class="s2">"items = []</span><span class="se">\n</span><span class="s2">other = </span><span class="si">{}</span><span class="se">\n</span><span class="s2">missing(items)"</span><span class="p">)</span><span class="o">.</span><span class="n">run</span><span class="p">()</span>
+<span class="n">facts</span> <span class="o">=</span> <span class="n">DerivedFacts</span><span class="p">(</span><span class="n">result</span><span class="p">)</span>
+<span class="p">(</span><span class="n">items</span><span class="p">,)</span> <span class="o">=</span> <span class="n">facts</span><span class="o">.</span><span class="n">modref</span><span class="o">.</span><span class="n">objects</span><span class="p">(</span><span class="s2">"items"</span><span class="p">)</span>
+<span class="p">(</span><span class="n">other</span><span class="p">,)</span> <span class="o">=</span> <span class="n">facts</span><span class="o">.</span><span class="n">modref</span><span class="o">.</span><span class="n">objects</span><span class="p">(</span><span class="s2">"other"</span><span class="p">)</span>
+<span class="n">coverage</span> <span class="o">=</span> <span class="n">result</span><span class="o">.</span><span class="n">completeness</span>
+<span class="k">assert</span> <span class="ow">not</span> <span class="n">result</span><span class="o">.</span><span class="n">complete</span>
+<span class="k">assert</span> <span class="n">coverage</span><span class="o">.</span><span class="n">for_variable</span><span class="p">(</span><span class="s2">"items"</span><span class="p">)</span><span class="o">.</span><span class="n">complete</span>
+<span class="k">assert</span> <span class="ow">not</span> <span class="n">coverage</span><span class="o">.</span><span class="n">for_object</span><span class="p">(</span><span class="n">items</span><span class="p">)</span><span class="o">.</span><span class="n">complete</span>
+<span class="k">assert</span> <span class="n">coverage</span><span class="o">.</span><span class="n">for_object</span><span class="p">(</span><span class="n">other</span><span class="p">)</span><span class="o">.</span><span class="n">complete</span>
+</pre></div>
+</div>
+<p><code class="docutils literal notranslate"><span class="pre">for_function(scope)</span></code> accepts a scope or fully qualified function name.
+<code class="docutils literal notranslate"><span class="pre">for_effect(access)</span></code> accepts an object access from Mod/Ref.
+<code class="docutils literal notranslate"><span class="pre">for_client_query(objects=...,</span> <span class="pre">variables=...,</span> <span class="pre">scopes=...,</span> <span class="pre">sites=...)</span></code>
+combines these dependencies. Site selection restricts the initial scopes;
+resolved callees contribute their full bodies.</p>
+</section>
+</section>
+<section id="independent-heap-sensitivity">
+<h2>Independent heap sensitivity<a class="headerlink" href="#independent-heap-sensitivity" title="Link to this heading"></a></h2>
+<p>Set <code class="docutils literal notranslate"><span class="pre">k</span></code> (or <code class="docutils literal notranslate"><span class="pre">context_policy</span></code>) to select calling contexts and <code class="docutils literal notranslate"><span class="pre">h</span></code>
+(or <code class="docutils literal notranslate"><span class="pre">heap_context_policy</span></code>) for the suffix retained on data allocations.
+Omitting both heap options preserves the original policy. Zero merges
+contexts at each allocation site. Depth must not exceed the available
+history. For example, <code class="docutils literal notranslate"><span class="pre">context_policy=&quot;2-obj&quot;,</span> <span class="pre">heap_context_policy=&quot;1-obj&quot;</span></code>
+uses two levels for calls and one for heap objects. For a hybrid policy,
+numeric <code class="docutils literal notranslate"><span class="pre">h</span></code> caps each component. Positive named policies must use the
+same context family; the solver cannot reconstruct discarded history.</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">pyflow.analysis.alias.kcfa</span><span class="w"> </span><span class="kn">import</span> <span class="n">AliasStatus</span><span class="p">,</span> <span class="n">HeapAbstraction</span><span class="p">,</span> <span class="n">PointerAnalysis</span>
+
+<span class="n">source</span> <span class="o">=</span> <span class="s2">"""</span>
+<span class="s2">def make(x): return [x]</span>
+<span class="s2">def relay(arg): return make(arg)</span>
+<span class="s2">a = relay(1)</span>
+<span class="s2">b = relay(2)</span>
+<span class="s2">"""</span>
+<span class="n">merged</span> <span class="o">=</span> <span class="n">PointerAnalysis</span><span class="p">(</span><span class="n">source</span><span class="p">,</span> <span class="n">k</span><span class="o">=</span><span class="mi">2</span><span class="p">,</span> <span class="n">h</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">run</span><span class="p">()</span>
+<span class="n">split</span> <span class="o">=</span> <span class="n">PointerAnalysis</span><span class="p">(</span><span class="n">source</span><span class="p">,</span> <span class="n">k</span><span class="o">=</span><span class="mi">2</span><span class="p">,</span> <span class="n">heap_context_policy</span><span class="o">=</span><span class="s2">"2-cfa"</span><span class="p">)</span><span class="o">.</span><span class="n">run</span><span class="p">()</span>
+<span class="k">assert</span> <span class="nb">len</span><span class="p">(</span><span class="n">merged</span><span class="o">.</span><span class="n">binding_ids_for_name</span><span class="p">(</span><span class="s2">"x"</span><span class="p">))</span> <span class="o">==</span> <span class="mi">2</span>
+<span class="k">assert</span> <span class="n">merged</span><span class="o">.</span><span class="n">alias_status</span><span class="p">(</span><span class="s2">"a"</span><span class="p">,</span> <span class="s2">"b"</span><span class="p">)</span> <span class="o">==</span> <span class="n">AliasStatus</span><span class="o">.</span><span class="n">ALIASES</span>
+<span class="k">assert</span> <span class="n">split</span><span class="o">.</span><span class="n">alias_status</span><span class="p">(</span><span class="s2">"a"</span><span class="p">,</span> <span class="s2">"b"</span><span class="p">)</span> <span class="o">==</span> <span class="n">AliasStatus</span><span class="o">.</span><span class="n">DOES_NOT_ALIAS</span>
+
+<span class="n">heap</span> <span class="o">=</span> <span class="n">HeapAbstraction</span><span class="p">(</span><span class="n">containers</span><span class="o">=</span><span class="s2">"call-context"</span><span class="p">,</span> <span class="n">integers</span><span class="o">=</span><span class="s2">"type"</span><span class="p">)</span>
+<span class="n">custom</span> <span class="o">=</span> <span class="n">PointerAnalysis</span><span class="p">(</span><span class="n">source</span><span class="p">,</span> <span class="n">k</span><span class="o">=</span><span class="mi">2</span><span class="p">,</span> <span class="n">h</span><span class="o">=</span><span class="mi">0</span><span class="p">,</span> <span class="n">heap_abstraction</span><span class="o">=</span><span class="n">heap</span><span class="p">)</span><span class="o">.</span><span class="n">run</span><span class="p">()</span>
+<span class="k">assert</span> <span class="n">custom</span><span class="o">.</span><span class="n">alias_status</span><span class="p">(</span><span class="s2">"a"</span><span class="p">,</span> <span class="s2">"b"</span><span class="p">)</span> <span class="o">==</span> <span class="n">AliasStatus</span><span class="o">.</span><span class="n">DOES_NOT_ALIAS</span>
+</pre></div>
+</div>
+<p>Both source and project analysis accept <code class="docutils literal notranslate"><span class="pre">heap_abstraction</span></code>:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">instances</span></code>, <code class="docutils literal notranslate"><span class="pre">containers</span></code> and <code class="docutils literal notranslate"><span class="pre">immutable_containers</span></code> default to
+<code class="docutils literal notranslate"><span class="pre">context-sensitive</span></code> (follow the heap policy). Choose
+<code class="docutils literal notranslate"><span class="pre">allocation-site</span></code> to discard history, or <code class="docutils literal notranslate"><span class="pre">call-context</span></code> to keep
+the calling context even if the heap depth is smaller.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">strings</span></code> and <code class="docutils literal notranslate"><span class="pre">integers</span></code> support <code class="docutils literal notranslate"><span class="pre">allocation-site</span></code> (default),
+<code class="docutils literal notranslate"><span class="pre">value</span></code> and <code class="docutils literal notranslate"><span class="pre">type</span></code>. Structural integer keys and literal indexes
+retain their values. For strings, <code class="docutils literal notranslate"><span class="pre">selective-constant</span></code> keeps
+identifiers, direct literal keys and indexes, and <code class="docutils literal notranslate"><span class="pre">keep_strings</span></code>
+entries; other strings are merged by type. Booleans and None stay distinct.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">functions=&quot;definition-site&quot;</span></code> merges closed function definitions.
+Functions with captured bindings, defaults or decorators retain their
+lexical environment. <code class="docutils literal notranslate"><span class="pre">closures=&quot;capture-context&quot;</span></code> preserves cells.
+<code class="docutils literal notranslate"><span class="pre">native_objects=&quot;access-path&quot;</span></code> merges native objects with the same
+access path. Classes and suspended frames retain their dispatch contexts.</p></li>
+</ul>
+</section>
 <section id="derived-facts-clients-and-statistics">
 <h2>Derived facts, clients and statistics<a class="headerlink" href="#derived-facts-clients-and-statistics" title="Link to this heading"></a></h2>
 <p>The solver produces points-to sets, heap fields and resolved calls.
@@ -452,20 +567,81 @@ The facts themselves do not interpret decorators as policies.</p></li>
 different times; custom iterators and unmodeled native effects may be
 missed. Check <code class="docutils literal notranslate"><span class="pre">report.unknown</span></code> before interpreting negative results.</p>
 </section>
-<section id="statistics-and-evaluation">
-<h3>Statistics and evaluation<a class="headerlink" href="#statistics-and-evaluation" title="Link to this heading"></a></h3>
+<section id="runtime-type-error-checks">
+<h3>Runtime type-error checks<a class="headerlink" href="#runtime-type-error-checks" title="Link to this heading"></a></h3>
+<p><code class="docutils literal notranslate"><span class="pre">check_type_errors</span></code> checks canonical operations separately in each reached
+calling context. It reports the operation, source location, operand type
+sets and any missing or inferred evidence. For example, the same function
+can contain an invalid addition for one caller and a valid one for another:</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">pyflow.analysis.alias.kcfa</span><span class="w"> </span><span class="kn">import</span> <span class="n">PointerAnalysis</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">pyflow.analysis.alias.kcfa.clients</span><span class="w"> </span><span class="kn">import</span> <span class="n">check_type_errors</span><span class="p">,</span> <span class="n">Verdict</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">pyflow.analysis.alias.kcfa.derived</span><span class="w"> </span><span class="kn">import</span> <span class="n">DerivedFacts</span>
+
+<span class="n">result</span> <span class="o">=</span> <span class="n">PointerAnalysis</span><span class="p">(</span><span class="s2">"""</span>
+<span class="s2">def append_suffix(value):</span>
+<span class="s2">    return value + "!"</span>
+<span class="s2">items = [42, "ok"]</span>
+<span class="s2">bad = append_suffix(items[0])</span>
+<span class="s2">good = append_suffix(items[1])</span>
+<span class="s2">"""</span><span class="p">,</span> <span class="n">k</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">run</span><span class="p">()</span>
+<span class="n">facts</span> <span class="o">=</span> <span class="n">DerivedFacts</span><span class="p">(</span><span class="n">result</span><span class="p">)</span>
+<span class="n">report</span> <span class="o">=</span> <span class="n">check_type_errors</span><span class="p">(</span><span class="n">facts</span><span class="p">)</span>
+<span class="p">(</span><span class="n">issue</span><span class="p">,)</span> <span class="o">=</span> <span class="n">report</span><span class="o">.</span><span class="n">findings</span>
+<span class="k">assert</span> <span class="n">issue</span><span class="o">.</span><span class="n">verdict</span> <span class="o">==</span> <span class="n">Verdict</span><span class="o">.</span><span class="n">DEFINITELY_INVALID</span>
+<span class="k">assert</span> <span class="n">issue</span><span class="o">.</span><span class="n">operands</span> <span class="o">==</span> <span class="p">((</span><span class="s2">"int"</span><span class="p">,),</span> <span class="p">(</span><span class="s2">"str"</span><span class="p">,))</span>
+<span class="nb">print</span><span class="p">(</span><span class="n">issue</span><span class="o">.</span><span class="n">function</span><span class="p">,</span> <span class="n">issue</span><span class="o">.</span><span class="n">line</span><span class="p">,</span> <span class="n">issue</span><span class="o">.</span><span class="n">context</span><span class="p">,</span> <span class="n">issue</span><span class="o">.</span><span class="n">code</span><span class="p">)</span>
+</pre></div>
+</div>
+<p><code class="docutils literal notranslate"><span class="pre">report.checks</span></code> includes all four verdicts:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">definitely_invalid</span></code>: every modeled type combination at this operation
+fails the check, with no missing or speculative operand evidence.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">possibly_invalid</span></code>: at least one combination fails but the evidence
+is mixed, incomplete or speculative. Independent type sets can include
+combinations that never occur together.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">valid</span></code>: all modeled combinations pass this check.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">unknown</span></code>: insufficient evidence. Empty points-to sets, opaque objects
+and unmodeled protocols cannot establish validity.</p></li>
+</ul>
+<p>A verdict is about type compatibility <strong>if the operation is reached</strong>.
+It does not establish path feasibility or exclude value errors. A mismatch
+with a Python annotation is a contract violation and need not raise at
+runtime. <code class="docutils literal notranslate"><span class="pre">report.findings</span></code> contains only the two invalid verdicts.
+<code class="docutils literal notranslate"><span class="pre">report.to_dict()</span></code> includes the findings, statistics and solver status.</p>
+<p>The checker covers builtin arithmetic, ordering, membership, unary
+operators, subscriptions and writes, hashability, iteration, callability,
+selected builtin arguments, context managers and awaiting. It checks
+Python call binding, explicit argument and return annotations, and
+supported external signatures from the stub resolver. Annotation checks
+compare runtime classes, not all generic parameters. Unrecognized custom
+operators, including possible reflected methods, remain unknown.
+A literal <code class="docutils literal notranslate"><span class="pre">**kwargs</span></code> mapping can support a possible binding diagnostic
+even if the analysis cannot rule out intervening changes.</p>
+<p><code class="docutils literal notranslate"><span class="pre">facts.runtime_types.operand(scope,</span> <span class="pre">operand)</span></code> provides the underlying
+type projection. The checker keeps the following hints separate from
+these facts:</p>
+<ul class="simple">
+<li><p>With <code class="docutils literal notranslate"><span class="pre">analyze_all_scopes=True</span></code>, the entry module’s uncalled functions
+are also analyzed. Unbound parameters can obtain hints from defaults,
+annotations, surviving None branches or method use. Usage scoring
+prefers a unique class matching method names, positional arity and
+named keywords. Ties remain unresolved.</p></li>
+<li><p>Class member defaults and None checks supply tentative types. When
+the caller and receiver are unique, simple straight-line setter calls
+can narrow a field read. This is not general temporal heap analysis.</p></li>
+</ul>
+<p>Use <code class="docutils literal notranslate"><span class="pre">infer_usage=False</span></code> or <code class="docutils literal notranslate"><span class="pre">refine_members=False</span></code> to disable receiver
+scoring or call-order refinement, respectively. The hints never change
+the solver or establish a definite verdict.</p>
+</section>
+<section id="analysis-statistics">
+<h3>Analysis statistics<a class="headerlink" href="#analysis-statistics" title="Link to this heading"></a></h3>
 <p>Use <code class="docutils literal notranslate"><span class="pre">kcfa.statistics.collect_statistics(result)</span></code> for call graph, cast,
 points-to, alias and escape metrics. <code class="docutils literal notranslate"><span class="pre">effect_statistics(facts)</span></code> counts
 function contexts separately from distinct functions. <code class="docutils literal notranslate"><span class="pre">compare_statistics</span></code>
 compares two labeled statistics objects. <code class="docutils literal notranslate"><span class="pre">compare_checks(before,</span> <span class="pre">after)</span></code>
 compares complete, common checks from two write reports. Fewer matches
 alone do not establish that false positives decreased.</p>
-<p>Run <code class="docutils literal notranslate"><span class="pre">python</span> <span class="pre">evaluation/kcfa/run.py</span> <span class="pre">app.py</span> <span class="pre">--stats</span> <span class="pre">full</span> <span class="pre">--functions</span> <span class="pre">--modref</span></code>
-to export facts and metrics, or select clients with repeated <code class="docutils literal notranslate"><span class="pre">--client</span></code>
-options. Run <code class="docutils literal notranslate"><span class="pre">python</span> <span class="pre">evaluation/kcfa/bench_object_writes.py</span></code> for the
-22 paired examples with CPython-checked labels. The benchmark isolates
-specific precision mechanisms; its scores do not estimate precision on
-production projects.</p>
 </section>
 </section>
 <section id="modelled-patterns">
