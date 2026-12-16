@@ -1507,6 +1507,7 @@ class _CallEffectsMixin:
             if self.context_selector:
                 alloc_context = self.context_selector.select_alloc_context(context, alloc_site, obj)
             instance = InstanceObject(alloc_context, alloc_site, obj)
+            self.state.instance_origins.add((scope, instance))
             self.solver.handle_new_points_to(
                 target, scope, PointsToSet.singleton(instance, arena=self.state.arena)
             )

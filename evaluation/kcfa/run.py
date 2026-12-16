@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import asdict
 import json
 from pathlib import Path
 from time import perf_counter
 
-from pyflow.analysis.alias.kcfa import PointerAnalysis
+from pyflow.analysis.alias.kcfa import HeapAbstraction, PointerAnalysis, validate_analysis
 from pyflow.analysis.alias.kcfa.clients import (
     check_effect_contracts,
     check_iteration_invalidation,
@@ -28,10 +29,18 @@ def measure(
     modref=False,
     clients=(),
     protected_roots=(),
+    heap_depth=None,
+    heap_abstraction=HeapAbstraction(),
+    validate=False,
+    relations_dir=None,
 ):
     start = perf_counter()
     result = PointerAnalysis.from_project(
-        entry, project_path=project_path, context_policy=policy
+        entry,
+        project_path=project_path,
+        context_policy=policy,
+        h=heap_depth,
+        heap_abstraction=heap_abstraction,
     ).run()
     solved = perf_counter()
     facts = DerivedFacts(result)
@@ -67,8 +76,20 @@ def measure(
         reports["protected_object_writes"] = check_protected_object_writes(
             facts, roots=tuple(protected_roots)
         ).to_dict()
+    validation = validate_analysis(result).to_dict() if validate else None
+    if relations_dir:
+        directory = (
+            relations_dir / f"{policy}-h{heap_depth if heap_depth is not None else 'default'}"
+        )
+        relations["export"] = {
+            "directory": str(directory),
+            "counts": result.relations.export(directory),
+        }
     return {
         "policy": policy,
+        "heap_depth": heap_depth,
+        "heap_abstraction": asdict(heap_abstraction),
+        "validation": validation,
         "complete": result.complete,
         "stop_reason": result.stop_reason,
         "incomplete_reasons": result.incomplete_reasons(),
@@ -84,6 +105,21 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("entry", type=Path)
     parser.add_argument("--project-path", type=Path)
+    parser.add_argument(
+        "--heap-depth",
+        type=int,
+        action="append",
+        help="Heap suffix depth; repeat to compare depths for each policy",
+    )
+    parser.add_argument(
+        "--heap-abstraction",
+        type=json.loads,
+        default={},
+        metavar="JSON",
+        help="HeapAbstraction options as a JSON object",
+    )
+    parser.add_argument("--validate", action="store_true", help="Check fixed-point invariants")
+    parser.add_argument("--relations-dir", type=Path, help="Write TSV facts per configuration")
     parser.add_argument(
         "--policy", action="append", help="Context policy; repeat to compare (default: 1-cfa)"
     )
@@ -117,6 +153,17 @@ def main():
         help="Name to protect; enables protected_object_writes",
     )
     args = parser.parse_args()
+    try:
+        abstraction = HeapAbstraction(**args.heap_abstraction)
+        from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.heap_policy import heap_depth
+        from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.context_selector import parse_policy
+
+        for policy in args.policy or ["1-cfa"]:
+            parse_policy(policy)
+            for depth in args.heap_depth or [None]:
+                heap_depth(policy, None, depth)
+    except (TypeError, ValueError) as exc:
+        parser.error(str(exc))
     if "protected_object_writes" in args.client and not args.protected_root:
         parser.error("protected_object_writes requires at least one --protected-root")
     runs = [
@@ -129,10 +176,17 @@ def main():
             modref=args.modref,
             clients=args.client,
             protected_roots=args.protected_root,
+            heap_depth=depth,
+            heap_abstraction=abstraction,
+            validate=args.validate,
+            relations_dir=args.relations_dir,
         )
         for policy in args.policy or ["1-cfa"]
+        for depth in args.heap_depth or [None]
     ]
     print(json.dumps({"entry": str(args.entry), "runs": runs}, indent=2))
+    if args.validate and any(not row["validation"]["valid"] for row in runs):
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

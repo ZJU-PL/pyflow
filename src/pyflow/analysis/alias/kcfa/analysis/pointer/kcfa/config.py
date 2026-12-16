@@ -3,7 +3,8 @@
 This module defines the configuration options for k-CFA pointer analysis.
 """
 
-from dataclasses import dataclass, fields
+from dataclasses import asdict, dataclass, fields
+from .heap_policy import AllocationPolicy, HeapAbstraction, heap_depth
 import json
 import re
 from typing import Optional, List, Dict
@@ -42,6 +43,9 @@ class Config:
     """
 
     context_policy: str = "2-cfa"
+    heap_context_policy: Optional[str] = None
+    h: Optional[int] = None
+    heap_abstraction: HeapAbstraction = HeapAbstraction()
     max_iterations: int = DEFAULT_MAX_ITERATIONS
     max_points_to_size: Optional[int] = None
     verbose: bool = False
@@ -101,11 +105,22 @@ class Config:
                         "conflicting context depth: "
                         f"k={k} but context_policy={values['context_policy']!r}"
                     )
+        if isinstance(values["heap_abstraction"], dict):
+            values["heap_abstraction"] = HeapAbstraction(**values["heap_abstraction"])
         return cls(**values)
+
+    @property
+    def allocation_policy(self):
+        return AllocationPolicy(
+            heap_depth(self.context_policy, self.heap_context_policy, self.h), self.heap_abstraction
+        )
 
     def to_dict(self) -> Dict:
         return {
             "context_policy": self.context_policy,
+            "heap_context_policy": self.heap_context_policy,
+            "h": self.h,
+            "heap_abstraction": asdict(self.heap_abstraction),
             "max_iterations": self.max_iterations,
             "max_points_to_size": self.max_points_to_size,
             "verbose": self.verbose,
@@ -146,6 +161,9 @@ class Config:
 
     def __post_init__(self):
         """Validate configuration."""
+        if not isinstance(self.heap_abstraction, HeapAbstraction):
+            raise ValueError("heap_abstraction must be a HeapAbstraction")
+        heap_depth(self.context_policy, self.heap_context_policy, self.h)
         if self.max_iterations <= 0:
             raise ValueError("max_iterations must be positive")
 

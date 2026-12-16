@@ -314,7 +314,7 @@ def evaluate_dynamic_recall(
             static_by_file_line[(caller_file, line)].add(cls_q)
             static_by_caller_qual[caller_q].add(cls_q)
 
-    for event in result.state._semantic_events:
+    for event in result.relations.events():
         if event.kind is not PointerEventKind.CALL:
             continue
         constraint = event.constraint

@@ -42,7 +42,7 @@ from ..analysis.pointer.kcfa.object import (
     ModuleObject,
     SetObject,
 )
-from ..analysis.pointer.kcfa.variable import Variable, VariableKind
+from ..analysis.pointer.kcfa.variable import Variable
 from ..bridge import BindingId, PointerAnalysisResult
 
 Binding = str | BindingId
@@ -100,7 +100,7 @@ class ModRefQuery:
 
     def __init__(self, result: PointerAnalysisResult, *, exclude_stubs: bool = True):
         self.result = result
-        state = result.state
+        relations = result.relations
         self.accesses = defaultdict(set)
         self.writes_by_target = defaultdict(set)
         self.calls = defaultdict(set)
@@ -108,11 +108,14 @@ class ModRefQuery:
         self.key_views = set()
         self.copies = []
         self.loops = []
+        self.allocators = defaultdict(set)
+        for scope, obj in relations.allocation_origins():
+            self.allocators[obj].add(scope)
         self._fields = defaultdict(list)
         self._regs = defaultdict(set)
         self.scopes = set()
         self._bindings = defaultdict(set)
-        for var, pts in state._env.items():
+        for var, pts in relations.bindings():
             content = getattr(var, "content", None)
             if not isinstance(content, Variable):
                 continue
@@ -122,15 +125,14 @@ class ModRefQuery:
             ):
                 self._bindings[result._binding_id(var)].update(pts)
 
-        for (owner, field), cell in state._field_ctx_cache.items():
+        for owner, field, child in relations.field_points_to():
             # Prefer a named field over a summary edge of equal length.
             summary = field.kind not in (FieldKind.KEY, FieldKind.ATTRIBUTE, FieldKind.POSITION)
-            for child in state.get_points_to(cell):
-                self._fields[owner].append((summary, str(field), child))
+            self._fields[owner].append((summary, str(field), child))
         for edges in self._fields.values():
             edges.sort(key=lambda e: (e[0], e[1], str(e[2])))
 
-        for edge in result.raw.query().call_graph().get_edges():
+        for edge in relations.call_edges():
             self.calls[edge.callsite.scope].add((edge.callsite.content.statement, edge.callee))
             # A reached no-op body may generate no constraints at all.
             if not exclude_stubs or "/kcfa/stubs/" not in edge.callee.stmt.get_filename().replace(
@@ -138,7 +140,7 @@ class ModRefQuery:
             ):
                 self.scopes.add(edge.callee)
 
-        for scope, _, c in state.constraint_definitions:
+        for scope, _, c in relations.constraints():
             if exclude_stubs and "/kcfa/stubs/" in scope.stmt.get_filename().replace("\\", "/"):
                 continue
             self.scopes.add(scope)
@@ -217,20 +219,8 @@ class ModRefQuery:
     def _points(self, scope, var):
         if var is None:
             return frozenset()
-        # get_variable may allocate a missing register on a budget-limited
-        # result. Only consult solved bindings and recorded closure links.
-        if var.kind == VariableKind.GLOBAL:
-            scope = scope.module
-        elif var.kind in (VariableKind.CELL, VariableKind.NONLOCAL):
-            heap = self.result.state._heap
-            captured = heap.get_cell_vars(scope.obj).get(var.name) or heap.get_nonlocal_vars(
-                scope.obj
-            ).get(var.name)
-            if captured is not None:
-                return frozenset(self.result.state.get_points_to(captured))
-            while scope.parent and (scope, var.name, var.ssa_version) not in self._regs:
-                scope = scope.parent
-        return frozenset(self._regs.get((scope, var.name, var.ssa_version), ()))
+        binding = self.result.relations.resolve(scope, scope.context, var)
+        return frozenset(self.result.state.get_points_to(binding))
 
     def register_objects(self, scope, reg):
         """Resolve a canonical SSA operand without falling back to a name union."""
@@ -302,8 +292,10 @@ class ModRefQuery:
     def may_modify(self, scope, obj: AbstractObject) -> bool | None:
         if obj in self.modified_objects(scope):
             return True
-        if self.result.complete and any(
-            s == scope or s.stmt.get_qualname() == scope for s in self.scopes
+        if (
+            self.result.completeness.for_function(scope).complete
+            and self.result.completeness.for_object(obj).complete
+            and any(s == scope or s.stmt.get_qualname() == scope for s in self.scopes)
         ):
             return False
         return None

@@ -35,7 +35,12 @@ from pyflow.analysis.alias.kcfa.bridge import (
     PointerAnalysisResult,
 )
 
+from .analysis.pointer.kcfa.heap_policy import HeapAbstraction
+from .validation import validate_analysis
+
 __all__ = [
+    "HeapAbstraction",
+    "validate_analysis",
     "AliasStatus",
     "BindingId",
     "PointerAnalysis",

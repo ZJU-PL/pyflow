@@ -200,7 +200,7 @@ def bind_arguments(state, scope, context, func_args, call, *, leading_positional
         if not is_starred:
             possible_counts = {count + 1 for count in possible_counts}
             continue
-        source_var = state.get_variable(scope, context, source)
+        source_var = state.lookup_variable(scope, context, source)
         lengths = star_lengths(state, source_var)
         if lengths is None:
             uncertain = True

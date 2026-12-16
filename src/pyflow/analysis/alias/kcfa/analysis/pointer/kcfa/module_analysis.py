@@ -28,7 +28,7 @@ from .context_selector import ContextSelector, parse_policy
 from .builtin_handlers import BuiltinSummaryManager
 from .translator import IRTranslator
 from .module_summary import ClassSummary, FunctionSummary, ModuleSummary, SCCSummaryPayload
-from .object import AllocKind, AllocSite, ConstantObject, ModuleObject
+from .object import AbstractObject, AllocKind, AllocSite, ModuleObject
 from .pointer_flow_graph import NormalNode, PointerFlowGraph
 from .points_to_set import PointsToSet
 from .state import PointerAnalysisState
@@ -159,6 +159,7 @@ def compute_closed_function_summary(
     scope_manager: Any = None,
     arena: Any = None,
     empty_context: Any = None,
+    allocation_policy=None,
 ) -> FunctionSummary:
     """Summarize pure local-flow helper functions for O(1) call application.
 
@@ -167,6 +168,10 @@ def compute_closed_function_summary(
     generators, async suspends, raises, or variadics.
     """
     from .constraints import AllocConstraint, CopyConstraint
+    from .heap_policy import AllocationPolicy, HeapAbstraction
+
+    if allocation_policy is None:
+        allocation_policy = AllocationPolicy(None, HeapAbstraction())
 
     func_name = func_ir.get_name() if hasattr(func_ir, "get_name") else str(func_ir)
     param_names = _formal_param_names(func_ir)
@@ -204,7 +209,7 @@ def compute_closed_function_summary(
 
     constraint_list = list(constraints)
     reverse_edges: Dict[Variable, List[Variable]] = defaultdict(list)
-    const_objects: Dict[Variable, Set[ConstantObject]] = defaultdict(set)
+    const_objects: Dict[Variable, Set[AbstractObject]] = defaultdict(set)
 
     for constraint in constraint_list:
         # The shortcut represents inputs and returns, not assignments to
@@ -235,8 +240,8 @@ def compute_closed_function_summary(
                 return unclosed
             if not constraint.alloc_site.has_constant_value:
                 return unclosed
-            const_obj = ConstantObject(
-                empty_context, constraint.alloc_site, constraint.alloc_site.constant_value
+            const_obj = allocation_policy.literal(
+                empty_context, constraint.alloc_site, constraint.target.name
             )
             const_objects[constraint.target].add(const_obj)
         else:
@@ -248,7 +253,7 @@ def compute_closed_function_summary(
     visited: Set[Variable] = set()
     queue: deque[Variable] = deque([ret_var])
     param_indices: Set[int] = set()
-    collected_consts: Set[ConstantObject] = set()
+    collected_consts: Set[AbstractObject] = set()
 
     while queue:
         cur = queue.popleft()
@@ -560,6 +565,7 @@ def extract_scc_summaries(
                     fn_ir,
                     cached_constraints,
                     index_sensitive=sub_solver.config.index_sensitive,
+                    allocation_policy=sub_solver.config.allocation_policy,
                     scope_manager=scope_manager,
                     arena=arena,
                     empty_context=empty_context,
@@ -700,7 +706,9 @@ class ModuleAnalyzer:
 
         state = PointerAnalysisState()
         policy = parse_policy(self.config.context_policy)
-        context_selector = ContextSelector(policy=policy)
+        context_selector = ContextSelector(
+            policy=policy, allocation_policy=self.config.allocation_policy
+        )
         class_hierarchy = ClassHierarchyManager() if self.config.build_class_hierarchy else None
         builtin_manager = BuiltinSummaryManager(self.config)
         translator = IRTranslator(self.config)

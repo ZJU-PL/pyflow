@@ -244,11 +244,9 @@ class _AllocationsMixin:
 
     def _alloc_constant(
         self, scope: "Scope", context: "AbstractContext", c: "AllocConstraint"
-    ) -> "ConstantObject":
-        return ConstantObject(
-            self.context_selector.empty_context(),
-            c.alloc_site,
-            c.alloc_site.constant_value,
+    ) -> "AbstractObject":
+        return self.context_selector.allocation_policy.literal(
+            self.context_selector.empty_context(), c.alloc_site, c.target.name
         )
 
     def _watch_star_exports(self, scope, context, c):

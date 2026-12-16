@@ -79,7 +79,9 @@ class PointerAnalysis(AnalysisDriver):
         self.state._pointer_flow_graph = PointerFlowGraph(debug_monitor=self.debug_monitor)
 
         policy = parse_policy(self.kcfa_config.context_policy)
-        self.context_selector = ContextSelector(policy=policy)
+        self.context_selector = ContextSelector(
+            policy=policy, allocation_policy=self.kcfa_config.allocation_policy
+        )
         self.translator = IRTranslator(self.kcfa_config)
         self.class_hierarchy = ClassHierarchyManager()
         self.builtin_manager = BuiltinSummaryManager(self.kcfa_config)
@@ -98,6 +100,12 @@ class PointerAnalysis(AnalysisDriver):
         )
 
     def analyze(self, entry_scope: IRScope, prev_results: Dict[str, Any]) -> "AnalysisResult":
+        from .heap_policy import allocating
+
+        with allocating(self.context_selector.allocation_policy):
+            return self._analyze(entry_scope, prev_results)
+
+    def _analyze(self, entry_scope: IRScope, prev_results: Dict[str, Any]) -> "AnalysisResult":
         """Run pointer analysis on module.
 
         Args:

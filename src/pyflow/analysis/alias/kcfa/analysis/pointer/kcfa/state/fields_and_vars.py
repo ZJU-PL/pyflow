@@ -455,7 +455,6 @@ class _FieldsAndVarsStateMixin:
             if field_access is None:
                 return self._empty_pts
             field_ctx = Ctx(obj.context, None, field_access)
-            self._field_ctx_cache[(obj, field)] = field_ctx
         return self.get_points_to(field_ctx)
 
     def get_field(
@@ -596,7 +595,7 @@ class _FieldsAndVarsStateMixin:
                 self.dependencies.notify_growth(("object-attr-fields", obj))
 
     def get_variable(
-        self, scope: "Scope", context: "AbstractContext", var: "Variable"
+        self, scope: "Scope", context: "AbstractContext", var: "Variable", *, create: bool = True
     ) -> "Ctx[Variable]":
         var_kind = var.kind
         var_name = var.name
@@ -617,6 +616,8 @@ class _FieldsAndVarsStateMixin:
                 else self._variable_factory.make_variable(var_name, var_kind)
             )
             cvar = Ctx(context, scope, resolved_var)
+            if not create:
+                return cvar
             if registers is None:
                 self._heap.heap[(context, scope)] = {var_name: cvar}
             else:
@@ -669,6 +670,7 @@ class _FieldsAndVarsStateMixin:
                             cur,
                             cur.context,
                             self._variable_factory.make_variable(var.name, VariableKind.LOCAL),
+                            create=create,
                         )
                 cur = getattr(cur, "parent", None)
             if first_func is not None:
@@ -676,6 +678,7 @@ class _FieldsAndVarsStateMixin:
                     first_func,
                     first_func.context,
                     self._variable_factory.make_variable(var.name, VariableKind.LOCAL),
+                    create=create,
                 )
             owner_scope = scope.parent
             owner_context = scope.parent.context
@@ -761,6 +764,7 @@ class _FieldsAndVarsStateMixin:
                             cur,
                             cur.context,
                             self._variable_factory.make_variable(var.name, VariableKind.LOCAL),
+                            create=create,
                         )
                     cur = getattr(cur, "parent", None)
                 module_scope = (
@@ -773,6 +777,7 @@ class _FieldsAndVarsStateMixin:
                         module_scope,
                         module_scope.context,
                         self._variable_factory.make_variable(var.name, VariableKind.GLOBAL),
+                        create=create,
                     )
         else:
             owner_scope = scope
@@ -812,8 +817,13 @@ class _FieldsAndVarsStateMixin:
                 )
             )
             cvar = Ctx(owner_context, owner_scope, resolved_var)
-            self.set_variable(owner_scope, owner_context, resolved_var, cvar)
+            if create:
+                self.set_variable(owner_scope, owner_context, resolved_var, cvar)
         return cvar
+
+    def lookup_variable(self, scope, context, var):
+        """Resolve a binding without registering missing variables in the heap."""
+        return self.get_variable(scope, context, var, create=False)
 
     def _ir_func_binds_name(self, func_ir: Any, name: str) -> bool:
         """Return whether ``name`` is bound as a local/parameter in ``func_ir``."""

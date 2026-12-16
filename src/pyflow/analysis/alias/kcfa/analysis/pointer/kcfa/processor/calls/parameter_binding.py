@@ -221,6 +221,14 @@ class _ParameterBindingMixin:
         """Install flows for a call already accepted by ``bind_arguments``."""
         state = solver.state
 
+        def bind(source, target, formal=None):
+            # For packed arguments the value flows into a tuple/dict cell,
+            # not into the formal that holds the container itself.
+            state.argument_bindings.add(
+                (Ctx(context, scope, call.call_site), source, formal or target, target)
+            )
+            state._add_var_points_flow(source, target)
+
         method_obj = callee_obj
         func_ir: IRScopeGraph = method_obj.alloc_site.stmt
         func_name = func_ir.get_qualname()
@@ -420,7 +428,7 @@ class _ParameterBindingMixin:
                     default_expr=default_expr,
                     callee_obj=callee_obj,
                 )
-                state._add_var_points_flow(default_ctx, target_var)
+                bind(default_ctx, target_var)
                 return True
 
             consumed_kwargs = set()
@@ -431,21 +439,21 @@ class _ParameterBindingMixin:
                     callee_scope, call_context, solver.variable_factory.make_variable(param_name)
                 )
                 for source_var in slots[index]:
-                    state._add_var_points_flow(source_var, param_var)
+                    bind(source_var, param_var)
                 if index < minimum:
                     continue
 
                 # A shorter expansion may leave this slot open for a keyword or default.
                 has_keyword = index >= posonly_count and param_name in kwarg_vars
                 if has_keyword:
-                    state._add_var_points_flow(kwarg_vars[param_name], param_var)
+                    bind(kwarg_vars[param_name], param_var)
                     consumed_kwargs.add(param_name)
                     if param_name not in maybe_dstar_params:
                         continue
                 runtime_slot = self._runtime_default_slot(
                     solver, callee_obj, param_name, len(positional_params) - index
                 )
-                state._add_var_points_flow(runtime_slot, param_var)
+                bind(runtime_slot, param_var)
                 has_default = _bind_positional_default(param_name, param_var)
                 if not (
                     has_default or has_keyword or slots[index] or state.get_points_to(runtime_slot)
@@ -496,7 +504,7 @@ class _ParameterBindingMixin:
                             callee_scope, call_context, vararg_tuple_obj, key(offset)
                         )
                     )
-                    state._add_var_points_flow(source_var, element_var)
+                    bind(source_var, element_var, vararg_var)
                     state._add_var_points_flow(source_var, generic_element)
 
             # A speculative **mapping entry need not be present, so both
@@ -507,12 +515,12 @@ class _ParameterBindingMixin:
                     callee_scope, call_context, solver.variable_factory.make_variable(param_name)
                 )
                 if param_name in kwarg_vars:
-                    state._add_var_points_flow(kwarg_vars[param_name], param_var)
+                    bind(kwarg_vars[param_name], param_var)
                     consumed_kwargs.add(param_name)
                     if param_name not in maybe_dstar_params:
                         continue
                 runtime_slot = self._runtime_default_slot(solver, callee_obj, param_name)
-                state._add_var_points_flow(runtime_slot, param_var)
+                bind(runtime_slot, param_var)
                 defaults = func_args.kw_defaults or ()
                 default = defaults[kw_idx] if kw_idx < len(defaults) else None
                 if default is not None:
@@ -526,7 +534,7 @@ class _ParameterBindingMixin:
                         default_expr=default,
                         callee_obj=callee_obj,
                     )
-                    state._add_var_points_flow(default_ctx, param_var)
+                    bind(default_ctx, param_var)
                 elif param_name not in maybe_dstar_params and not state.get_points_to(runtime_slot):
                     solver._unknown_tracker.record(
                         UnknownKind.MISSING_ARGUMENT,
@@ -575,7 +583,7 @@ class _ParameterBindingMixin:
                     dict_value_var = state.get_field(
                         callee_scope, call_context, kwarg_dict_obj, field
                     )
-                    state._add_var_points_flow(kw_var, dict_value_var)
+                    bind(kw_var, dict_value_var, kwarg_var)
                     # Also expose the value through ``elem()`` so that
                     # ``kwargs.items()`` / ``values()`` / iteration see the
                     # keyword arguments (dict literals do the same).

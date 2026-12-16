@@ -31,6 +31,9 @@ from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.object import (
     TypeNewObject,
 )
 from pyflow.analysis.alias.kcfa.world.pipeline import Pipeline
+from .analysis.pointer.kcfa.heap_policy import HeapAbstraction
+from .relations import PointerRelations
+from .completeness import QueryCompleteness
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -277,6 +280,8 @@ class PointerAnalysisResult:
         self._inner = inner
         self._state = state
         self._query = inner.query()
+        self.relations = PointerRelations(state)
+        self.completeness = QueryCompleteness(self)
 
     @staticmethod
     def _visible_objects(pts) -> set[str]:
@@ -329,7 +334,7 @@ class PointerAnalysisResult:
 
     def _iter_named_bindings(self, var_name: str, *, include_stubs: bool = True):
         seen = set()
-        for cvar, pts in self._state._env.items():
+        for cvar, pts in self.relations.bindings():
             content = getattr(cvar, "content", cvar)
             if (
                 getattr(content, "name", None) == var_name
@@ -353,7 +358,7 @@ class PointerAnalysisResult:
             for variable in candidates:
                 if getattr(variable, "name", None) != var_name:
                     continue
-                cvar = self._state.get_variable(scope, context, variable)
+                cvar = self._state.lookup_variable(scope, context, variable)
                 if (
                     cvar in seen
                     or (not include_stubs and self._is_stub_cvar(cvar))
@@ -428,7 +433,7 @@ class PointerAnalysisResult:
         the printable abstract objects in that binding's points-to set.
         """
         bindings: list[tuple[str, set[str]]] = []
-        for cvar, pts in self._state._env.items():
+        for cvar, pts in self.relations.bindings():
             content = getattr(cvar, "content", cvar)
             if (
                 getattr(content, "name", None) == var_name
@@ -443,7 +448,7 @@ class PointerAnalysisResult:
     ) -> dict[str, list[tuple[str, set[str]]]]:
         """Group context-qualified bindings of ``var_name`` by lexical scope."""
         grouped: dict[str, list[tuple[str, set[str]]]] = {}
-        for cvar, pts in self._state._env.items():
+        for cvar, pts in self.relations.bindings():
             content = getattr(cvar, "content", cvar)
             if (
                 getattr(content, "name", None) == var_name
@@ -497,13 +502,15 @@ class PointerAnalysisResult:
             reasons=_summarize_incomplete_reasons(reasons),
         )
 
-    def _binding_exists(self, binding: str | BindingId) -> bool:
-        """Whether a query names an analyzed binding at all."""
-        if isinstance(binding, BindingId):
-            return any(
-                candidate == binding for candidate in self.binding_ids_for_name(binding.name)
-            )
-        return bool(self.binding_ids_for_name(binding))
+    def _binding_objects(self, binding: str | BindingId):
+        name = binding.name if isinstance(binding, BindingId) else binding
+        return {
+            obj
+            for identity, _, points in self._iter_named_bindings(name)
+            if not isinstance(binding, BindingId) or identity == binding
+            for obj in points
+            if not isinstance(obj, TypeNewObject)
+        }
 
     def alias_status(
         self,
@@ -516,9 +523,9 @@ class PointerAnalysisResult:
         or out-of-scope names previously produced ``DOES_NOT_ALIAS`` with an
         empty, "complete" points-to set.
         """
-        if not self._binding_exists(left) or not self._binding_exists(right):
-            return AliasStatus.UNKNOWN
-        if self.points_to(left).intersection(self.points_to(right)):
+        # Display strings may omit heap contexts, receivers or defining
+        # scopes. Compare abstract identities before rendering any values.
+        if self._binding_objects(left) & self._binding_objects(right):
             return AliasStatus.ALIASES
         left_query = self.points_to_query(left)
         right_query = self.points_to_query(right)
@@ -622,6 +629,9 @@ class PointerAnalysis:
         *,
         k: int | None = None,
         context_policy: str | None = None,
+        h: int | None = None,
+        heap_context_policy: str | None = None,
+        heap_abstraction: HeapAbstraction = HeapAbstraction(),
         native_effects: Sequence[dict] = (),
         max_iterations: int = DEFAULT_MAX_ITERATIONS,
         max_points_to_size: int | None = None,
@@ -653,6 +663,9 @@ class PointerAnalysis:
             )
             k = int(policy_match.group(1)) if policy_match is not None else 1
         self._k = k
+        self._h = h
+        self._heap_context_policy = heap_context_policy
+        self._heap_abstraction = heap_abstraction
         self._context_policy = context_policy or f"{k}-cfa"
         self._native_effects = tuple(
             dict(effect) for effect in (*_merged_default_native_effects(), *native_effects)
@@ -687,6 +700,9 @@ class PointerAnalysis:
         library_paths: Sequence[str | Path] = (),
         k: int | None = None,
         context_policy: str | None = None,
+        h: int | None = None,
+        heap_context_policy: str | None = None,
+        heap_abstraction: HeapAbstraction = HeapAbstraction(),
         native_effects: Sequence[dict] = (),
         max_iterations: int = DEFAULT_MAX_ITERATIONS,
         max_points_to_size: int | None = None,
@@ -731,6 +747,9 @@ class PointerAnalysis:
             entry_source,
             k=k,
             context_policy=context_policy,
+            h=h,
+            heap_context_policy=heap_context_policy,
+            heap_abstraction=heap_abstraction,
             native_effects=native_effects,
             max_iterations=max_iterations,
             max_points_to_size=max_points_to_size,
@@ -807,6 +826,9 @@ class PointerAnalysis:
                             "type": "pointer analysis",
                             "k": self._k,
                             "context_policy": self._context_policy,
+                            "h": self._h,
+                            "heap_context_policy": self._heap_context_policy,
+                            "heap_abstraction": self._heap_abstraction,
                             # Keep mapping keys and a bounded prefix of sequence
                             # positions distinct. The low-level default also
                             # disables literal and container specialization.

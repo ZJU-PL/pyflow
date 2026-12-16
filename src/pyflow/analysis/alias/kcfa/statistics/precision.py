@@ -453,7 +453,7 @@ def _evaluate_call_graph(
 
     internal_sites: Set[Tuple[Any, Any]] = set()
     scopes_by_stmt: Dict[Any, Set[Any]] = defaultdict(set)
-    for scope, _context, constraint in state._constraint_definitions:
+    for scope, _context, constraint in result.relations.constraints():
         stmt_scope = getattr(scope, "stmt", None)
         if stmt_scope is not None:
             scopes_by_stmt[stmt_scope].add(scope)
@@ -482,7 +482,7 @@ def _evaluate_call_graph(
         site_targets[site_key].add(callee_label)
 
     all_site_targets: Dict[str, Set[str]] = defaultdict(set)
-    for event in state._semantic_events:
+    for event in result.relations.events():
         if event.kind is not PointerEventKind.CALL:
             continue
         if exclude_stubs and _is_stub_scope(event.scope):
@@ -621,9 +621,10 @@ def _is_dunder_name(name: str) -> bool:
     return len(name) >= 4 and name.startswith("__") and name.endswith("__")
 
 
-def _evaluate_attribute_safety(state: Any, *, exclude_stubs: bool) -> AttributeSafetyMetrics:
+def _evaluate_attribute_safety(result: Any, *, exclude_stubs: bool) -> AttributeSafetyMetrics:
+    state = result.state
     site_bases: Dict[str, Tuple[Field, Set[Any]]] = {}
-    for scope, context, constraint in state._constraint_definitions:
+    for scope, context, constraint in result.relations.constraints():
         if exclude_stubs and _is_stub_scope(scope):
             continue
         if isinstance(constraint, LoadConstraint):
@@ -648,7 +649,7 @@ def _evaluate_attribute_safety(state: Any, *, exclude_stubs: bool) -> AttributeS
         if entry is None:
             entry = (fld, set())
             site_bases[site_key] = entry
-        base_cvar = state.get_variable(scope, context, constraint.base)
+        base_cvar = state.lookup_variable(scope, context, constraint.base)
         pts = state.get_points_to(base_cvar)
         if not pts.is_empty():
             entry[1].update(pts)
@@ -709,7 +710,7 @@ def _evaluate_call_binding_and_isinstance(
     call_binding_states: Dict[str, Set[BindingStatus]] = defaultdict(set)
     isinstance_outcomes: Dict[str, Set[bool]] = defaultdict(set)
 
-    for event in state._semantic_events:
+    for event in result.relations.events():
         if event.kind is not PointerEventKind.CALL:
             continue
         if exclude_stubs and _is_stub_scope(event.scope):
@@ -748,8 +749,8 @@ def _evaluate_call_binding_and_isinstance(
             "issubclass",
         ):
             if len(constraint.args) >= 2 and not any(constraint.starred[:2]):
-                arg0_var = state.get_variable(event.scope, event.context, constraint.args[0])
-                arg1_var = state.get_variable(event.scope, event.context, constraint.args[1])
+                arg0_var = state.lookup_variable(event.scope, event.context, constraint.args[0])
+                arg1_var = state.lookup_variable(event.scope, event.context, constraint.args[1])
                 arg0_pts = state.get_points_to(arg0_var)
                 arg1_pts = state.get_points_to(arg1_var)
                 as_type = obj.function_name == "issubclass"
@@ -761,8 +762,7 @@ def _evaluate_call_binding_and_isinstance(
                 unknown_target = False
                 for t_obj in arg1_pts:
                     if isinstance(t_obj, TupleObject):
-                        elem_ctx = state.get_field(event.scope, event.context, t_obj, elem())
-                        elem_pts = state.get_points_to(elem_ctx)
+                        elem_pts = state.raw_field_points_to(t_obj, elem())
                         if elem_pts.is_empty():
                             unknown_target = True
                             break
@@ -853,13 +853,7 @@ def _evaluate_alias_and_points_to(
 
     syntactic_union: Dict[Tuple[str, str, str], PointsToSet] = {}
     scope_vars_map: Dict[str, Dict[str, PointsToSet]] = defaultdict(dict)
-    incomplete_var_cvars = set(getattr(result._query, "_incomplete_variables", {}).keys())
-    incomplete_scopes_map = set(getattr(result._query, "_incomplete_scopes", {}).keys())
-    has_global_incomplete = (
-        bool(getattr(result._query, "_global_incomplete_reasons", ()))
-        or not result.fixpoint_complete
-    )
-    incomplete_syntactic_vars: Set[Tuple[str, str, str]] = set()
+    incomplete_bindings: Set[Tuple[str, str]] = set()
 
     def _record_cvar(cvar: Any, pts: PointsToSet) -> None:
         nonlocal empty_count, singleton_count
@@ -896,20 +890,19 @@ def _evaluate_alias_and_points_to(
             scope_vars_map[scope_label][content.name] = (
                 pts if prev_sc is None else prev_sc.union(pts)
             )
-        if has_global_incomplete or cvar in incomplete_var_cvars or scope in incomplete_scopes_map:
-            incomplete_syntactic_vars.add(syn_key)
+        if not result.complete and not result.completeness.for_variable(cvar).complete:
+            incomplete_bindings.add((scope_label, content.name))
 
-    for cvar, pts in list(state._env.items()):
-        if hasattr(cvar, "scope") and isinstance(getattr(cvar, "content", None), Variable):
-            _record_cvar(cvar, pts)
+    for cvar, pts in result.relations.bindings():
+        _record_cvar(cvar, pts)
 
-    for scope, context, constraint in state._constraint_definitions:
+    for scope, context, constraint in result.relations.constraints():
         if exclude_stubs and _is_stub_scope(scope):
             continue
         for attr_name in ("target", "source", "base", "callee"):
             var = getattr(constraint, attr_name, None)
             if isinstance(var, Variable) and not var.name.startswith("$"):
-                cvar = state.get_variable(scope, context, var)
+                cvar = state.lookup_variable(scope, context, var)
                 if cvar not in seen_cvars:
                     _record_cvar(cvar, state.get_points_to(cvar))
 
@@ -960,13 +953,10 @@ def _evaluate_alias_and_points_to(
                     overlaps = not p1.intersection(p2).is_empty()
                 if overlaps:
                     may_alias += 1
-                elif not result.complete and (
-                    has_global_incomplete
-                    or any(
-                        k[0] == scope_label and k[2] in (names[i], names[j])
-                        for k in incomplete_syntactic_vars
-                    )
-                ):
+                elif (scope_label, names[i]) in incomplete_bindings or (
+                    scope_label,
+                    names[j],
+                ) in incomplete_bindings:
                     unknown_alias += 1
                 else:
                     does_not_alias += 1
@@ -1000,7 +990,7 @@ def _evaluate_escape(result: Any, *, exclude_stubs: bool) -> EscapeMetrics:
     state = result.state
     stub_alloc_stmts: Set[Any] = set()
     if exclude_stubs:
-        for scope, _context, constraint in state._constraint_definitions:
+        for scope, _context, constraint in result.relations.constraints():
             if not _is_stub_scope(scope):
                 continue
             alloc_site = getattr(constraint, "alloc_site", None)
@@ -1022,9 +1012,10 @@ def _evaluate_escape(result: Any, *, exclude_stubs: bool) -> EscapeMetrics:
 
     user_allocs: Set[Any] = set()
 
-    global_closure_roots: Set[Any] = set(state._escaped_objects)
+    escaped = result.relations.escaped_objects()
+    global_closure_roots: Set[Any] = set(escaped)
     return_roots: Set[Any] = set()
-    for cvar, pts in state._env.items():
+    for cvar, pts in result.relations.bindings():
         if not hasattr(cvar, "scope"):
             continue
         content = getattr(cvar, "content", None)
@@ -1051,26 +1042,15 @@ def _evaluate_escape(result: Any, *, exclude_stubs: bool) -> EscapeMetrics:
                 if _is_user_alloc(obj):
                     user_allocs.add(obj)
 
-    for vars_map in (*state._heap.cell_vars.values(), *state._heap.nonlocal_vars.values()):
-        for captured_cvar in vars_map.values():
-            if captured_cvar is None:
-                continue
-            for obj in state.get_points_to(captured_cvar):
-                if isinstance(obj, _USER_HEAP_ALLOC_TYPES):
-                    global_closure_roots.add(obj)
+    for captured_cvar in result.relations.captured_variables():
+        for obj in state.get_points_to(captured_cvar):
+            if isinstance(obj, _USER_HEAP_ALLOC_TYPES):
+                global_closure_roots.add(obj)
 
     field_adj: Dict[Any, Set[Any]] = defaultdict(set)
-    for (owner_obj, _fld), fa in state._field_accesses.items():
-        field_ctx = state._field_ctx_cache.get((owner_obj, _fld))
-        if field_ctx is None:
-            continue
-        pts = state.get_points_to(field_ctx)
-        if pts.is_empty():
-            continue
-        targets = field_adj[owner_obj]
-        for child in pts:
-            if isinstance(child, _USER_HEAP_ALLOC_TYPES):
-                targets.add(child)
+    for owner_obj, _, child in result.relations.field_points_to():
+        if isinstance(child, _USER_HEAP_ALLOC_TYPES):
+            field_adj[owner_obj].add(child)
 
     def _bfs(seeds: Set[Any]) -> Set[Any]:
         visited = set(seeds)
@@ -1086,7 +1066,7 @@ def _evaluate_escape(result: Any, *, exclude_stubs: bool) -> EscapeMetrics:
     global_escaped = _bfs(global_closure_roots)
     scope_escaped = _bfs(global_closure_roots | return_roots)
 
-    native_cnt = sum(1 for o in user_allocs if o in state._escaped_objects)
+    native_cnt = sum(1 for o in user_allocs if o in escaped)
     global_cnt = sum(1 for o in user_allocs if o in global_escaped)
     scope_esc_cnt = sum(1 for o in user_allocs if o in scope_escaped)
     total = len(user_allocs)
@@ -1106,7 +1086,7 @@ def collect_statistics(
 ) -> AnalysisStatistics:
     """Aggregate solver, call, attribute, alias and escape metrics."""
     cg_metrics, _ = _evaluate_call_graph(result, exclude_stubs=exclude_stubs)
-    attr_metrics = _evaluate_attribute_safety(result.state, exclude_stubs=exclude_stubs)
+    attr_metrics = _evaluate_attribute_safety(result, exclude_stubs=exclude_stubs)
     bind_metrics, isinst_metrics = _evaluate_call_binding_and_isinstance(
         result, exclude_stubs=exclude_stubs
     )

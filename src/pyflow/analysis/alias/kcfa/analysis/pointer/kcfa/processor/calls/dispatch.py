@@ -510,6 +510,9 @@ class PythonCallService(
             and "_bare_decorated@" in call.target.name
             and len(call.args) == 1
         ):
+            solver.state.return_flows.add(
+                (Ctx(context, scope, call.call_site), ret_var.scope, ret_var, target_var)
+            )
             solver.state._add_var_points_flow(ret_var, target_var)
             return
 
@@ -1098,6 +1101,7 @@ class PythonCallService(
                 func_ir,
                 body_constraints,
                 index_sensitive=solver.config.index_sensitive,
+                allocation_policy=solver.config.allocation_policy,
                 scope_manager=solver.state.scope_manager,
                 arena=solver.state.arena,
                 empty_context=empty_ctx,
@@ -1122,6 +1126,9 @@ class PythonCallService(
             formal = solver.state.get_variable(
                 callee_scope, call_context, solver.variable_factory.make_variable(name)
             )
+            solver.state.argument_bindings.add(
+                (Ctx(context, scope, call.call_site), actual, formal, formal)
+            )
             solver.state._add_var_points_flow(actual, formal)
         if func_ir.is_static_method:
             call_kind = CallKind.STATIC
@@ -1140,8 +1147,22 @@ class PythonCallService(
         if call.target is not None:
             target_var = solver.state.get_variable(scope, context, call.target)
             for param_idx in summary.param_to_return:
+                solver.state.return_flows.add(
+                    (call_edge.callsite, callee_scope, matched_vars[param_idx], target_var)
+                )
                 solver.state._add_var_points_flow(matched_vars[param_idx], target_var)
             if summary.return_objects is not None and not summary.return_objects.is_empty():
+                # Closed helpers bypass translation of the body. Publish the
+                # constant component independently of per-call argument flows.
+                constant = solver.state.get_variable(
+                    callee_scope,
+                    call_context,
+                    Variable("$summary_constant", VariableKind.TEMPORARY),
+                )
+                solver.state.set_points_to(constant, summary.return_objects)
+                solver.state.return_flows.add(
+                    (call_edge.callsite, callee_scope, constant, target_var)
+                )
                 solver.handle_new_points_to(target_var, scope, summary.return_objects)
 
         solver.state.call_graph.add_edge(call_edge)

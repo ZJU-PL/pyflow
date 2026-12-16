@@ -29,6 +29,25 @@ The effect contract check interprets decorators named `pure` or `readonly`.
 Review `complete`, `incomplete_reasons` and each check's unknowns. An
 incomplete run cannot establish the absence of writes.
 
+## Check invariants and compare heap policies
+
+```sh
+python evaluation/kcfa/run.py app.py --policy 2-cfa \
+    --heap-depth 0 --heap-depth 1 --heap-depth 2 \
+    --validate --relations-dir out/kcfa --stats full
+python evaluation/kcfa/run.py app.py --policy 2-obj --heap-depth 1 \
+    --heap-abstraction '{"instances":"allocation-site","strings":"selective-constant","integers":"type"}'
+```
+
+Each policy/depth combination gets a separate run. The depth must fit
+the calling history. Omitting it preserves the original allocation policy.
+The first command writes nine TSV tables in each of `out/kcfa/2-cfa-h0`,
+`out/kcfa/2-cfa-h1` and `out/kcfa/2-cfa-h2`. Use separate output roots
+when varying inputs or object abstractions. The JSON includes row counts
+and diagnostics. A failed invariant makes the command exit with status 1;
+check `validation.skipped` and `complete` separately. A local check can
+still be conclusive when an unrelated call is unresolved.
+
 ## Compare labeled examples
 
 ```sh

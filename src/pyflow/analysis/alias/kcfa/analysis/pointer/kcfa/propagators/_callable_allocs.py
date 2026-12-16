@@ -264,8 +264,22 @@ class _CallableAllocMixin:
         ), f"AllocSite to be allocated as function {c.alloc_site} should be IRScopeGraph, {type(ir_func)} got!"
 
         lexical_scope = self._enclosing_lexical_scope(scope)
+        # Captured cells, default expressions and decorators are bound in
+        # the defining environment. Never discard their lexical owner.
+        meta = ir_func.func_meta
+        closed = (
+            not ir_func.lexical.free_vars
+            and not ir_func.lexical.nonlocals
+            and meta is not None
+            and not meta.decorators
+            and not any(param.has_default for param in meta.params)
+        )
+        identity_context = context
+        if closed and self.config.heap_abstraction.functions == "definition-site":
+            identity_context = self.context_selector.empty_context()
+            lexical_scope = lexical_scope.module
         obj = FunctionObject(
-            context,
+            identity_context,
             c.alloc_site,
             lexical_scope,
             c.alloc_site.stmt,

@@ -71,3 +71,25 @@ def test_clients_are_independently_selectable(run, client):
         assert report[0]["status"] == "may_violate"
     else:
         assert report["complete"] and report["findings"]
+
+
+def test_validation_and_relation_export_for_multiple_heap_depths(run, tmp_path):
+    rows = run(
+        "--policy",
+        "2-cfa",
+        "--heap-depth",
+        "0",
+        "--heap-depth",
+        "1",
+        "--heap-abstraction",
+        '{"strings":"value"}',
+        "--validate",
+        "--relations-dir",
+        str(tmp_path),
+    )
+    assert [row["heap_depth"] for row in rows] == [0, 1]
+    for row in rows:
+        assert row["validation"]["valid"]
+        assert row["heap_abstraction"]["strings"] == "value"
+        assert row["facts"]["export"]["counts"]["VarPointsTo"] > 0
+        assert (tmp_path / f"2-cfa-h{row['heap_depth']}" / "VarPointsTo.tsv").is_file()

@@ -173,8 +173,7 @@ def _binding_write(site):
 
 
 def _captured_owner(query, scope, name):
-    heap = query.result.state._heap
-    var = heap.get_cell_vars(scope.obj).get(name) or heap.get_nonlocal_vars(scope.obj).get(name)
+    var = query.result.relations.captured_binding(scope.obj, name)
     if var is not None:
         return var.scope
     parent = scope.parent
@@ -274,9 +273,7 @@ def _summarize(query, scope, external, gaps):
     callees = query.reachable_scopes(scope)
     reached = {s for s in callees if s in query.scopes and isinstance(s.stmt, IRScopeGraph)}
     effects = set()
-    unknown = set()
-    if not query.result.complete:
-        unknown.add(query.result.incomplete_reason or "incomplete solver")
+    unknown = set(query.result.completeness.for_function(scope).reasons)
     for child in callees - reached:
         unknown.add(f"excluded callee: {child.stmt.get_qualname()}")
     for child in reached:
@@ -304,6 +301,11 @@ def _summarize(query, scope, external, gaps):
     owners = {(s.stmt.get_qualname(), s.context) for s in reached}
 
     def allocated_here(obj):
+        # Several calling contexts may deliberately share a heap identity.
+        # A single last-writer owner would make freshness schedule-dependent.
+        origins = query.allocators.get(obj)
+        if origins:
+            return origins.issubset(reached)
         owner = query.result.state.obj_scope.get(obj)
         if owner is not None:
             return owner in reached

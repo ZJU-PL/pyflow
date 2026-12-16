@@ -97,7 +97,12 @@ def check_iteration_invalidation(facts: DerivedFacts) -> WriteReport:
         if objects and not owners:
             continue
         key = checks.check(
-            "iteration_invalidation", _location(scope, site), known=bool(owners and loop)
+            "iteration_invalidation",
+            _location(scope, site),
+            known=bool(owners and loop),
+            objects=owners,
+            scopes=(scope,),
+            sites=({site} | loop[0]) if loop else {site},
         )
         if not loop:
             continue

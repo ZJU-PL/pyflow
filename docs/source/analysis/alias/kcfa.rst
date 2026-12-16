@@ -217,6 +217,128 @@ completion is explicit on the returned result:
            results.statistics(),
        )
 
+Read-only relations and validation
+----------------------------------
+
+Every result exposes typed relations over the solved identities. Keep
+context-qualified objects for joins: printable object labels may omit
+receiver or heap identity.
+
+.. code-block:: python
+
+   from pyflow.analysis.alias.kcfa import PointerAnalysis, validate_analysis
+
+   result = PointerAnalysis("def identity(x): return x\na = identity([])").run()
+   relations = result.relations
+   for row in relations.argument_bindings():
+       print(row.source, row.formal, row.destination)
+   assert any(row.callee.stmt.name == "identity" for row in relations.return_flows())
+   audit = validate_analysis(result)
+   assert audit.valid and not audit.skipped
+
+* ``bindings()`` groups variables with immutable points-to sets.
+  ``var_points_to()`` and ``field_points_to()`` yield individual
+  (variable, object) and (owner, field, object) rows.
+* ``allocations()`` provides allocation sites and objects.
+  ``reachable_contexts()`` and ``call_edges()`` expose the resolved scopes
+  and calls. ``argument_bindings()`` records the actual source, formal and
+  destination (a field for packed arguments). ``return_flows()`` includes
+  direct argument-to-result shortcuts from closed summaries.
+* ``attribute_reads()`` and ``attribute_writes()`` resolve modeled
+  attribute constraints to receivers. Writes include deletes.
+* ``relations.export(directory)`` writes nine sorted TSV relations with
+  column headers and returns the row counts. Use the object and scope
+  columns as join keys. Check the result's completeness before interpreting
+  missing rows.
+
+Validation checks ownership of bitsets, allocation and context identities,
+field owners, graph indexes, propagation through calls and returns,
+collapsed cycles, hydrated summaries, uncertainty and query immutability.
+Guard outputs are checked without replaying callbacks. ``valid`` means
+the executed checks passed; ``skipped`` identifies exclusions for partial
+fixpoints and widening. It does not certify semantic completeness.
+
+Local completeness
+~~~~~~~~~~~~~~~~~~
+
+``result.complete`` applies to the program. Use ``result.completeness``
+to ask about a smaller region. Each query returns ``complete`` and
+``reasons``. Global solver budgets and failed frontend translation affect
+all queries. Otherwise the analysis follows dependencies, including
+reachable fields, call arguments and bound receivers. A missing call
+can make a write check inconclusive even when its argument's identity
+is known.
+
+.. code-block:: python
+
+   from pyflow.analysis.alias.kcfa import PointerAnalysis
+   from pyflow.analysis.alias.kcfa.derived import DerivedFacts
+
+   result = PointerAnalysis("items = []\nother = {}\nmissing(items)").run()
+   facts = DerivedFacts(result)
+   (items,) = facts.modref.objects("items")
+   (other,) = facts.modref.objects("other")
+   coverage = result.completeness
+   assert not result.complete
+   assert coverage.for_variable("items").complete
+   assert not coverage.for_object(items).complete
+   assert coverage.for_object(other).complete
+
+``for_function(scope)`` accepts a scope or fully qualified function name.
+``for_effect(access)`` accepts an object access from Mod/Ref.
+``for_client_query(objects=..., variables=..., scopes=..., sites=...)``
+combines these dependencies. Site selection restricts the initial scopes;
+resolved callees contribute their full bodies.
+
+Independent heap sensitivity
+----------------------------
+
+Set ``k`` (or ``context_policy``) to select calling contexts and ``h``
+(or ``heap_context_policy``) for the suffix retained on data allocations.
+Omitting both heap options preserves the original policy. Zero merges
+contexts at each allocation site. Depth must not exceed the available
+history. For example, ``context_policy="2-obj", heap_context_policy="1-obj"``
+uses two levels for calls and one for heap objects. For a hybrid policy,
+numeric ``h`` caps each component. Positive named policies must use the
+same context family; the solver cannot reconstruct discarded history.
+
+.. code-block:: python
+
+   from pyflow.analysis.alias.kcfa import AliasStatus, HeapAbstraction, PointerAnalysis
+
+   source = """
+   def make(x): return [x]
+   def relay(arg): return make(arg)
+   a = relay(1)
+   b = relay(2)
+   """
+   merged = PointerAnalysis(source, k=2, h=1).run()
+   split = PointerAnalysis(source, k=2, heap_context_policy="2-cfa").run()
+   assert len(merged.binding_ids_for_name("x")) == 2
+   assert merged.alias_status("a", "b") == AliasStatus.ALIASES
+   assert split.alias_status("a", "b") == AliasStatus.DOES_NOT_ALIAS
+
+   heap = HeapAbstraction(containers="call-context", integers="type")
+   custom = PointerAnalysis(source, k=2, h=0, heap_abstraction=heap).run()
+   assert custom.alias_status("a", "b") == AliasStatus.DOES_NOT_ALIAS
+
+Both source and project analysis accept ``heap_abstraction``:
+
+* ``instances``, ``containers`` and ``immutable_containers`` default to
+  ``context-sensitive`` (follow the heap policy). Choose
+  ``allocation-site`` to discard history, or ``call-context`` to keep
+  the calling context even if the heap depth is smaller.
+* ``strings`` and ``integers`` support ``allocation-site`` (default),
+  ``value`` and ``type``. Structural integer keys and literal indexes
+  retain their values. For strings, ``selective-constant`` keeps
+  identifiers, direct literal keys and indexes, and ``keep_strings``
+  entries; other strings are merged by type. Booleans and None stay distinct.
+* ``functions="definition-site"`` merges closed function definitions.
+  Functions with captured bindings, defaults or decorators retain their
+  lexical environment. ``closures="capture-context"`` preserves cells.
+  ``native_objects="access-path"`` merges native objects with the same
+  access path. Classes and suspended frames retain their dispatch contexts.
+
 Derived facts, clients and statistics
 --------------------------------------
 

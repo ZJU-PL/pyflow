@@ -324,6 +324,9 @@ class _SolverModulesMixin:
                 (payload.query_scope_vars, False),
             )
 
+        # Keep the original immutable summary rows to audit inclusion after
+        # hydration. Do not copy or combine their analysis-local bit masks.
+        state.hydrated_points.extend(items for items, _ in item_groups if items)
         super_mask = arena.super_mask
         has_super_vars = bool(payload.fact_delta.get("super_vars"))
         has_proto_listeners = bool(state._protocol_field_listeners)

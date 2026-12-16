@@ -69,6 +69,7 @@ class _ClassInstantiationMixin:
             # instance and report the gap instead of crashing.
             alloc_site = AllocSite(call.call_site.statement, AllocKind.INSTANCE)
             instance = InstanceObject(context, alloc_site, class_obj)
+            self.state.instance_origins.add((scope, instance))
             if call.target is not None:
                 target = self.state.get_variable(scope, context, call.target)
                 self.solver.handle_new_points_to(
@@ -262,6 +263,7 @@ class _ClassInstantiationMixin:
         else:
             alloc_context = context
         instance_obj = InstanceObject(alloc_context, instance_alloc, class_obj)
+        self.state.instance_origins.add((scope, instance_obj))
 
         contextual_args = tuple(
             (self.state.get_variable(scope, context, arg), is_starred)

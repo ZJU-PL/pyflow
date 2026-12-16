@@ -202,6 +202,9 @@ class GuardNode(PointerFlowNode):
 
     def __init__(self, guard: "Callable[[PointerFlowEdge, PointsToSet], PointsToSet]"):
         self.guard = guard
+        # Guards may bind methods or depend on solver state. Retain the
+        # accepted bits so validation never replays their callbacks.
+        self.accepted_mask = 0
 
     def __hash__(self):
         return id(self)
@@ -210,7 +213,11 @@ class GuardNode(PointerFlowNode):
         return self is other
 
     def flow_through(self, edge: PointerFlowEdge, pts: "PointsToSet") -> "PointsToSet":
-        return self.guard(edge, pts)
+        accepted = self.guard(edge, pts)
+        self.accepted_mask |= (
+            accepted.objs_mask | accepted.classmethods_mask | accepted.instancemethods_mask
+        )
+        return accepted
 
 
 class SelectorNode(PointerFlowNode):
@@ -332,6 +339,12 @@ class PointerFlowGraph:
                 if not succ_pts.is_empty():
                     result.append((target, succ_pts))
         return result
+
+    def representative(self, node: PointerFlowNode) -> PointerFlowNode:
+        """Read a representative without rewriting parent links during queries."""
+        while node in self._redirections:
+            node = self._redirections[node]
+        return node
 
     def get_representative(self, node: PointerFlowNode) -> PointerFlowNode:
         """Return the current cycle-collapsed representative for ``node``."""

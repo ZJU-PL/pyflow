@@ -52,9 +52,14 @@ class WriteChecks:
         self.checks = {}
         self.unknown = set()
 
-    def check(self, kind, origin, *, known=True):
+    def check(self, kind, origin, *, known=True, objects=(), bindings=(), scopes=(), sites=None):
         key = f"{kind}:{origin}"
-        if not known or not self.q.result.complete:
+        coverage = self.q.result.completeness
+        if (
+            not known
+            or not coverage.for_client_query(objects=objects, scopes=scopes, sites=sites).complete
+            or any(not coverage.for_variable(b).complete for b in bindings)
+        ):
             self.unknown.add(key)
         self.checks.setdefault(key, "no_match")
         return key
@@ -85,7 +90,8 @@ class WriteChecks:
         for key in self.unknown:
             if self.checks[key] != "may_match":
                 self.checks[key] = "unknown"
-        if not self.q.result.complete:
+        self.unknown.update(self.q.result.completeness.global_coverage.reasons)
+        if not self.checks and not self.q.result.complete:
             self.unknown.add(self.q.result.incomplete_reason or "incomplete")
         return WriteReport(
             tuple(sorted(self.findings)),

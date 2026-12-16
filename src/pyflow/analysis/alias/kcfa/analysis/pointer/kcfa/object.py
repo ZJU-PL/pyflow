@@ -5,6 +5,7 @@ Objects are context-sensitive and identified by their allocation site and contex
 """
 
 from dataclasses import dataclass, field, fields
+from .heap_policy import active_policy
 from enum import Enum
 from typing import Any, Optional, Tuple, Union, Dict, TYPE_CHECKING
 
@@ -334,6 +335,11 @@ class AbstractObject:
     _cached_identity: Tuple[Any, ...] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
+        policy = active_policy.get()
+        if policy is not None:
+            context, site = policy.identity(self)
+            object.__setattr__(self, "context", context)
+            object.__setattr__(self, "alloc_site", site)
         # Include subclass identity (receiver, defining scope, class, etc.).
         # Rehashing that immutable tree at every PFG/dependency lookup is
         # particularly costly for nested bound methods and suspended objects.

@@ -18,6 +18,7 @@ from .context import (
     CallSite,
 )
 from .object import AbstractObject, InstanceObject, AllocSite
+from .heap_policy import AllocationPolicy, HeapAbstraction
 
 __all__ = ["ContextPolicy", "CallStringPolicy", "ContextSelector", "parse_policy"]
 
@@ -60,13 +61,19 @@ class CallStringPolicy:
 class ContextSelector:
     """Selects contexts based on policy."""
 
-    def __init__(self, policy: ContextPolicy | CallStringPolicy = ContextPolicy.CALL_2):
+    def __init__(
+        self,
+        policy: ContextPolicy | CallStringPolicy = ContextPolicy.CALL_2,
+        *,
+        allocation_policy: AllocationPolicy | None = None,
+    ):
         """Initialize context selector.
 
         Args:
             policy: Context sensitivity policy
         """
         self.policy = policy
+        self.allocation_policy = allocation_policy or AllocationPolicy(None, HeapAbstraction())
         self._empty_context = self._create_empty_context()
 
     def _create_empty_context(self) -> AbstractContext:
@@ -220,6 +227,26 @@ class ContextSelector:
         Returns:
             Context for the allocated object
         """
+        # With explicit heap depth retain the incoming history, not a
+        # history extended by the allocation site itself. Control scopes
+        # (classes and frames) keep their original dispatch policy.
+        from .object import AllocKind
+
+        kind = getattr(alloc_site, "kind", None)
+        family = {
+            AllocKind.INSTANCE: "instances",
+            AllocKind.LIST: "containers",
+            AllocKind.DICT: "containers",
+            AllocKind.SET: "containers",
+            AllocKind.TUPLE: "immutable_containers",
+        }.get(kind)
+        if family:
+            if (
+                self.allocation_policy.depth is not None
+                or getattr(self.allocation_policy.abstraction, family) != "context-sensitive"
+            ):
+                return self.allocation_policy.context(current_ctx, family)
+
         if self.policy in (ContextPolicy.OBJ_1, ContextPolicy.OBJ_2, ContextPolicy.OBJ_3):
             if isinstance(current_ctx, ObjectContext):
                 return current_ctx.append(alloc_site)

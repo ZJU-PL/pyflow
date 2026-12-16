@@ -64,8 +64,11 @@ class SolverQuery(ISolverQuery):
 
         if not pts1.intersection(pts2).is_empty():
             return True
-        # A negative answer from a partial fixed point is not sound.
-        return not self._complete
+        # An unrelated unresolved call need not invalidate these bindings.
+        if not all(hasattr(v, "scope") for v in (v1, v2)):
+            return not self._complete
+        complete, _ = self.completeness_for((v1, v2))
+        return not complete
 
     def call_graph(self) -> "AbstractCallGraph":
         return self._state.call_graph
@@ -111,9 +114,9 @@ class SolverQuery(ISolverQuery):
         # Non-normal edges can still point to a node redirected during cycle
         # elimination. Normalize both ends before walking backwards.
         for source, edges in graph.succs.items():
-            origin = graph.get_representative(source)
+            origin = graph.representative(source)
             for edge in edges:
-                predecessors[graph.get_representative(edge.target)].add(origin)
+                predecessors[graph.representative(edge.target)].add(origin)
 
         for scope, context, constraint in self._state.constraint_definitions:
             if isinstance(constraint, (LoadConstraint, AttrReadConstraint)):
@@ -129,7 +132,7 @@ class SolverQuery(ISolverQuery):
                 # Builtin summaries can inspect an argument without installing
                 # a copy edge (e.g. getattr's name or list's iterable). Missing
                 # input facts then affect the result even if a fallback ran.
-                callee = self._state.get_variable(scope, context, constraint.callee)
+                callee = self._state.lookup_variable(scope, context, constraint.callee)
                 if any(
                     isinstance(
                         obj, (BuiltinClassObject, BuiltinFunctionObject, BuiltinMethodObject)
@@ -143,18 +146,18 @@ class SolverQuery(ISolverQuery):
                 target = constraint.target
             else:
                 continue
-            target_node = graph.get_representative(
-                NormalNode(self._state.get_variable(scope, context, target))
+            target_node = graph.representative(
+                NormalNode(self._state.lookup_variable(scope, context, target))
             )
             for base in bases:
-                base_node = graph.get_representative(
-                    NormalNode(self._state.get_variable(scope, context, base))
+                base_node = graph.representative(
+                    NormalNode(self._state.lookup_variable(scope, context, base))
                 )
                 predecessors[target_node].add(base_node)
         self._completeness_predecessors = predecessors
         return predecessors
 
-    def completeness_for(self, variables) -> Tuple[bool, Tuple[Dict, ...]]:
+    def completeness_for(self, variables, *, scopes=()) -> Tuple[bool, Tuple[Dict, ...]]:
         """Return completeness for the dataflow region reaching variables."""
         reasons = list(self._global_incomplete_reasons)
         if not self._fixpoint_complete:
@@ -178,7 +181,7 @@ class SolverQuery(ISolverQuery):
         graph = self._state.pointer_flow_graph
         predecessors = self._load_completeness_predecessors()
         targets = set(variables)
-        reaching = {graph.get_representative(NormalNode(target)) for target in targets}
+        reaching = {graph.representative(NormalNode(target)) for target in targets}
         queue = deque(reaching)
         while queue:
             for source in predecessors.get(queue.popleft(), ()):
@@ -187,11 +190,11 @@ class SolverQuery(ISolverQuery):
                     queue.append(source)
 
         if self._incomplete_scopes:
-            scopes = {target.scope for target in targets}
+            scopes = set(scopes) | {target.scope for target in targets}
             for node in self._state._normal_nodes.values():
                 if (
                     node.var.scope in self._incomplete_scopes
-                    and graph.get_representative(node) in reaching
+                    and graph.representative(node) in reaching
                 ):
                     scopes.add(node.var.scope)
             for scope, scope_reasons in self._incomplete_scopes.items():
@@ -199,7 +202,7 @@ class SolverQuery(ISolverQuery):
                     reasons.extend(scope_reasons)
 
         for source, source_reasons in self._incomplete_variables.items():
-            if graph.get_representative(NormalNode(source)) in reaching:
+            if graph.representative(NormalNode(source)) in reaching:
                 reasons.extend(source_reasons)
 
         unique = []

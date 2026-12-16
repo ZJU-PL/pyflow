@@ -98,6 +98,8 @@ class PointerAnalysisState(
         self._call_graph: "PointerCallGraph" = PointerCallGraph()
         self._constraints: ConstraintManager = ConstraintManager()
         self.dependencies = DependencyManager()
+        self.argument_bindings = self.facts.get_or_create_set("argument_bindings")
+        self.return_flows = self.facts.get_or_create_set("return_flows")
         self._call_edges = []  # List of CallEdge objects tracked during analysis
         self._pointer_flow_graph: PointerFlowGraph = PointerFlowGraph()
         self._field_accesses = self.facts.get_or_create_map("field_accesses")
@@ -200,6 +202,7 @@ class PointerAnalysisState(
         self._canon_constant_assigns: Dict[Any, Dict[str, Any]] = {}
         self._internal_scope = self.facts.get_or_create_map("internal_scopes")
         self.obj_scope = self.facts.get_or_create_map("obj_scopes")
+        self.instance_origins = self.facts.get_or_create_set("instance_origins")
         self._traceback_sources = self.facts.get_or_create_set("traceback_sources")
         self._traceback_scopes = None
         self._traceback_frames = {}
@@ -209,6 +212,7 @@ class PointerAnalysisState(
             hydrate_in_summary=False,
         )
         self._escaped_objects = self.facts.get_or_create_set("escaped_objects")
+        self.hydrated_points = []
         self._construction_inputs_sealed = False
         self._ssa_live_bindings = self.facts.get_or_create_map(
             "ssa_live_bindings",

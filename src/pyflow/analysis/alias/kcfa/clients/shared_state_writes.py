@@ -9,8 +9,18 @@ from .reports import WriteChecks, WriteReport, _location
 
 
 class _SharedWrites(WriteChecks):
-    def shared(self, kind, origin, left, right, *, scope=None, site=None, nested=False):
-        key = self.check(kind, origin, known=bool(left and right))
+    def shared(
+        self, kind, origin, left, right, *, scope=None, site=None, nested=False, bindings=()
+    ):
+        key = self.check(
+            kind,
+            origin,
+            known=bool(left and right),
+            objects=left | right,
+            bindings=bindings,
+            scopes=(scope,) if scope else (),
+            sites={site},
+        )
         paths = self.q.paths(left)
         other = self.q.paths(right)
         for obj in paths.keys() & other.keys():
@@ -23,7 +33,13 @@ class _SharedWrites(WriteChecks):
 
     def collect(self, pairs):
         for a, b in pairs:
-            self.shared("shared_state_write", f"{a} & {b}", self.q.objects(a), self.q.objects(b))
+            self.shared(
+                "shared_state_write",
+                f"{a} & {b}",
+                self.q.objects(a),
+                self.q.objects(b),
+                bindings=(a, b),
+            )
         for scope, site, sources, copies in self.q.copies:
             # The copy.copy stub can alias the outer root itself. Require
             # a nested mutable target, not merely a write to the new shell.
@@ -50,7 +66,7 @@ class _SharedWrites(WriteChecks):
                     if not shared:
                         continue
                     origin = f"{scope.stmt.get_qualname()}.{param.name}"
-                    key = self.check("mutable_default", origin)
+                    key = self.check("mutable_default", origin, objects=shared, scopes=(scope,))
                     paths = self.q.paths(shared)
                     for access in self.q.effects(scope):
                         if access.write and access.target in paths and is_mutable(access.target):
@@ -85,7 +101,9 @@ class _SharedWrites(WriteChecks):
                     returned = fields & self.q.entry_objects(scope, RETURN_VAR)
                     if not any(is_mutable(o) for o in returned):
                         continue
-                    key = self.check("returned_field", _location(scope, site))
+                    key = self.check(
+                        "returned_field", _location(scope, site), objects=returned, scopes=(scope,)
+                    )
                     for obj, path in self.q.paths(returned).items():
                         for access in self.q.writes_by_target.get(obj, ()):
                             if access.scope != scope:

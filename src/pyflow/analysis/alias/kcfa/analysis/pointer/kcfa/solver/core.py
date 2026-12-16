@@ -270,6 +270,7 @@ class PointerSolver(_SolverModulesMixin):
         self.processor = processor
         self.ir_translator = ir_translator
         self.context_selector = context_selector
+        self.state.context_selector = context_selector
         self.class_hierarchy = class_hierarchy
         self.builtin_manager = builtin_manager
         self.variable_factory = variable_factory or VariableFactory()
@@ -778,6 +779,13 @@ class PointerSolver(_SolverModulesMixin):
             self._kernel_chain.dispatch_new_constraint(self, scope, context, constraint)
 
     def solve_to_fixpoint(self) -> None:
+        from ..heap_policy import allocating
+
+        # Low-level callers and isolated SCC solvers can bypass the driver.
+        with allocating(self.config.allocation_policy):
+            self._solve()
+
+    def _solve(self) -> None:
         logger.info("Starting constraint solving")
         max_iter = self.config.max_iterations
 

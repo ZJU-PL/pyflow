@@ -16,7 +16,13 @@ def check_protected_object_writes(
     checks = WriteChecks(query)
     for binding in roots:
         objects = query.objects(binding)
-        key = checks.check("protected_object_write", str(binding), known=bool(objects))
+        key = checks.check(
+            "protected_object_write",
+            str(binding),
+            known=bool(objects),
+            objects=objects,
+            bindings=(binding,),
+        )
         for obj, path in query.paths(objects).items():
             for access in query.writes_by_target.get(obj, ()):
                 name = access.scope.stmt.get_qualname()
