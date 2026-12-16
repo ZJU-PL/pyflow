@@ -85,10 +85,13 @@ for details.
 
 ## Evaluation results
 
+See [evaluation/](evaluation/README.md) for the call-graph and PySASTBench
+suites, their inputs, and commands for running them.
+
 Security engines evaluated on the 240-file PySASTBench microbenchmark (960 runs):
 
 ```bash
-.venv/bin/python evaluation/pysastbench/bench_micro.py --timeout 45 --workers 8
+.venv/bin/python evaluation/pysastbench/synthetic.py --timeout 45 --workers 8
 ```
 
 | Engine | Precision | Recall | F1 | Accuracy | Partial / 240 |

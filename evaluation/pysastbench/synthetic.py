@@ -35,7 +35,7 @@ CWE_ALIASES = {"77": frozenset({"77", "78"}), "94": frozenset({"94", "95"})}
 def _parse_args() -> argparse.Namespace:
     script = Path(__file__).resolve()
     repo_default = script.parents[2]
-    dataset_default = script.parent / "SyntheticDataset"
+    dataset_default = script.parent / "data" / "SyntheticDataset"
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo-root", type=Path, default=repo_default)
     parser.add_argument("--dataset", type=Path, default=dataset_default)

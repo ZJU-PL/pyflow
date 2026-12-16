@@ -51,10 +51,7 @@ def main() -> int:
     output.mkdir(parents=True, exist_ok=True)
     print(f"archives={len(archives)} workers={args.workers} output={output}", flush=True)
     with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
-        futures = {
-            pool.submit(_extract, archive, source, output): archive
-            for archive in archives
-        }
+        futures = {pool.submit(_extract, archive, source, output): archive for archive in archives}
         for index, future in enumerate(as_completed(futures), 1):
             future.result()
             if index % 10 == 0 or index == len(archives):

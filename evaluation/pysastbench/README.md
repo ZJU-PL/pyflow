@@ -1,13 +1,13 @@
-# PySASTBench synthetic microbenchmark
+# PySASTBench
 
 This directory contains the 240-file synthetic subset of PySASTBench used for
 the PyFlow security-engine comparison: six CWE families, with paired
-`*_vul.py` and `*_fix.py` files, plus `SyntheticDataset.csv` describing the
+`*_vul.py` and `*_fix.py` files, plus `data/SyntheticDataset.csv` describing the
 expected CWE and vulnerable function for each pair.
 
 ## Source and provenance
 
-The benchmark is copied from the `SyntheticDataset` directory and metadata in
+The benchmark is copied from the upstream `SyntheticDataset` directory and metadata in
 the PySASTBench repository:
 
 <https://github.com/Victor725/PySASTBench>
@@ -15,23 +15,23 @@ the PySASTBench repository:
 That project is the benchmark accompanying “An Empirical Study on Static
 Application Security Testing (SAST) Tools for Python” by Liu Zhuohang, Zhi
 Wang, Haotong Liu, and Wanpeng Li (ICSE 2026 work). The repository is also
-listed in [`evaluation/Tools.md`](../Tools.md) under “Benchmarks for Python
-Code Analysis / Security Bug Finding”. The copy here is kept as evaluation
+listed in the [reference catalog](../references.md). The copy here is kept as evaluation
 input; the benchmark’s synthetic code is not production-quality application
 code and should not be treated as a standalone security oracle.
 
-## Running the harness
+## Synthetic files
 
+The runner reads `data/SyntheticDataset/` and its sibling CSV by default.
 From the repository root:
 
 ```bash
-./.venv/bin/python evaluation/pysastbench/bench_micro.py
+./.venv/bin/python evaluation/pysastbench/synthetic.py
 ```
 
 Useful options:
 
 ```bash
-./.venv/bin/python evaluation/pysastbench/bench_micro.py \
+./.venv/bin/python evaluation/pysastbench/synthetic.py \
   --output /tmp/pyflow-pysastbench-results \
   --workers 8 --timeout 45
 ```
@@ -63,7 +63,7 @@ are reported separately; a partial result is not evidence that a fixed file
 was proven safe. The README comparison is a dated measurement, not a guarantee
 of current or production accuracy.
 
-## Running the real-world projects
+## Real-world projects
 
 RealworldDataset is distributed as project archives. Extract it once before
 running repeated engine comparisons:
@@ -77,16 +77,16 @@ Then analyze the extracted `<CVE>/<project>-vul` and `<CVE>/<project>-fix`
 directories:
 
 ```bash
-./.venv/bin/python evaluation/pysastbench/bench_realworld.py \
+./.venv/bin/python evaluation/pysastbench/realworld.py \
   /path/to/PySASTBench-main \
   --workers 4 --timeout 60
 ```
 
-Run only selected engines with --engines. Repeat the option or provide a
+Run only selected engines with `--engines`. Repeat the option or provide a
 comma-separated list:
 
 ```bash
-./.venv/bin/python evaluation/pysastbench/bench_realworld.py /path/to/PySASTBench-main --engines ast-scanner --engines ifds
+./.venv/bin/python evaluation/pysastbench/realworld.py /path/to/PySASTBench-main --engines ast-scanner --engines ifds
 ```
 
 Available engines are ast-scanner, legacy-dataflow, cpg, and ifds.

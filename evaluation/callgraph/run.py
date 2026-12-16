@@ -4,8 +4,8 @@
 Compares PyFlow's constraint engine and the external PyCG engine against
 ground-truth callgraph.json files in each project directory.
 
-Choose ``--suite snippets`` for isolated language features or ``--suite
-repositories`` for multi-file, cross-module projects. External baselines may
+Choose ``snippets`` for isolated language features or ``repositories``
+for multi-file, cross-module projects. External baselines may
 provide pre-computed repository results via ``--external-result-dir``.
 """
 
@@ -27,6 +27,9 @@ from pyflow.analysis.callgraph.pycg_based import PYCG_AVAILABLE, extract_call_gr
 
 Edge = Tuple[str, str]
 Graph = Dict[str, Iterable[str]]
+SUITE_ROOT = Path(__file__).resolve().parent
+DEFAULT_SNIPPETS = SUITE_ROOT.parents[1] / "tests" / "analysis" / "callgraph" / "snippets"
+DEFAULT_CORPUS = SUITE_ROOT / "data"
 
 
 @dataclass(frozen=True)
@@ -39,17 +42,13 @@ def _adjacency_to_edges(graph: Graph) -> Set[Edge]:
     return {(caller, callee) for caller, callees in graph.items() for callee in callees}
 
 
-def _score_edges(
-    predicted: Set[Edge], expected: Set[Edge]
-) -> Tuple[float, float, int, int, int]:
+def _score_edges(predicted: Set[Edge], expected: Set[Edge]) -> Tuple[float, float, int, int, int]:
     """Return precision, recall, and the true/false positive and negative counts."""
 
     true_positives = len(predicted & expected)
     false_positives = len(predicted - expected)
     false_negatives = len(expected - predicted)
-    precision = (
-        true_positives / (true_positives + false_positives) if predicted else 1.0
-    )
+    precision = true_positives / (true_positives + false_positives) if predicted else 1.0
     recall = true_positives / (true_positives + false_negatives) if expected else 1.0
     return precision, recall, true_positives, false_positives, false_negatives
 
@@ -74,9 +73,7 @@ def _run_with_timeout(runner: Callable[[], Graph], timeout_seconds: float) -> Gr
     if threading.current_thread() is not threading.main_thread() or not hasattr(
         signal, "setitimer"
     ):
-        raise RuntimeError(
-            "--timeout requires a POSIX main-thread execution environment"
-        )
+        raise RuntimeError("--timeout requires a POSIX main-thread execution environment")
 
     def raise_timeout(_signum: int, _frame: object) -> None:
         raise AnalysisTimeoutError(f"analysis exceeded {timeout_seconds:g} seconds")
@@ -173,9 +170,7 @@ def _run_snippet_case(
             lambda: runner(source, case.main_file), repeats, timeout_seconds
         )
         predicted_edges = _adjacency_to_edges(timed_graph.graph)
-        precision, recall, tp, fp, fn = _score_edges(
-            predicted_edges, case.expected_edges
-        )
+        precision, recall, tp, fp, fn = _score_edges(predicted_edges, case.expected_edges)
         return SnippetResult(
             engine=engine_name,
             feature=case.feature,
@@ -221,22 +216,15 @@ def _run_snippet_benchmark(
 
 def _print_snippet_summary(results: Sequence[SnippetResult]) -> None:
     print("\nSINGLE-FILE FEATURE FIXTURES")
-    print(
-        f"{'Engine':<12}{'Cases':>7}{'Precision':>12}{'Recall':>9}{'Runtime(ms)':>13}"
-    )
+    print(f"{'Engine':<12}{'Cases':>7}{'Precision':>12}{'Recall':>9}{'Runtime(ms)':>13}")
     for engine in sorted({result.engine for result in results}):
-        rows = [
-            result for result in results if result.engine == engine and not result.error
-        ]
+        rows = [result for result in results if result.engine == engine and not result.error]
         if not rows:
             continue
         precision = statistics.mean(row.precision for row in rows)
         recall = statistics.mean(row.recall for row in rows)
         runtime_ms = statistics.mean(row.runtime_ms for row in rows)
-        print(
-            f"{engine:<12}{len(rows):>7}{precision:>12.3f}{recall:>9.3f}"
-            f"{runtime_ms:>13.2f}"
-        )
+        print(f"{engine:<12}{len(rows):>7}{precision:>12.3f}{recall:>9.3f}" f"{runtime_ms:>13.2f}")
     failed = [result for result in results if result.error]
     for result in failed:
         print(f"  [{result.engine}] {result.case}: {result.error}")
@@ -495,9 +483,7 @@ def _pycg_runner(source: str, source_path: Path) -> Dict[str, Iterable[str]]:
     ).get()
 
 
-def _load_external_results(
-    result_dir: Path, projects: List[Project]
-) -> List[EngineResult]:
+def _load_external_results(result_dir: Path, projects: List[Project]) -> List[EngineResult]:
     results: List[EngineResult] = []
     if not result_dir.is_dir():
         return results
@@ -611,9 +597,7 @@ def _print_summary(results: Sequence[EngineResult]) -> None:
 
     for (engine, project), values in sorted(summary.items()):
         rt_str = (
-            f"{values['runtime_ms']:.2f}"
-            if values["runtime_ms"] == values["runtime_ms"]
-            else "N/A"
+            f"{values['runtime_ms']:.2f}" if values["runtime_ms"] == values["runtime_ms"] else "N/A"
         )
         print(
             f"{engine:<{engine_w}}{project:<{proj_w}}"
@@ -631,8 +615,7 @@ def _print_summary(results: Sequence[EngineResult]) -> None:
 
     eng_w = max(len(e) for e in engine_aggregates) + 1
     avg_header = (
-        f"{'Engine':<{eng_w}}{'Projects':>10}{'Avg Prec':>10}"
-        f"{'Avg Rec':>9}{'Avg RT(ms)':>12}"
+        f"{'Engine':<{eng_w}}{'Projects':>10}{'Avg Prec':>10}" f"{'Avg Rec':>9}{'Avg RT(ms)':>12}"
     )
     print(avg_header)
     print("-" * 80)
@@ -684,8 +667,7 @@ def _print_deltas(summary: Dict[Tuple[str, str], Dict[str, float]]) -> None:
             dp = cur["precision"] - base["precision"]
             dr = cur["recall"] - base["recall"]
             has_rt = (
-                cur["runtime_ms"] == cur["runtime_ms"]
-                and base["runtime_ms"] == base["runtime_ms"]
+                cur["runtime_ms"] == cur["runtime_ms"] and base["runtime_ms"] == base["runtime_ms"]
             )
             drt = (cur["runtime_ms"] - base["runtime_ms"]) if has_rt else float("nan")
             rt_str = f"{drt:+.2f}" if drt == drt else "N/A"
@@ -703,9 +685,7 @@ def _print_errors(results: Sequence[EngineResult]) -> None:
 
 
 def _print_mismatch_hint(results: Sequence[EngineResult]) -> None:
-    zero_recall = [
-        r for r in results if not r.error and r.recall == 0.0 and r.precision == 0.0
-    ]
+    zero_recall = [r for r in results if not r.error and r.recall == 0.0 and r.precision == 0.0]
     if not zero_recall:
         return
     print(f"\nNOTE: {len(zero_recall)} result(s) have zero precision AND zero recall.")
@@ -713,14 +693,8 @@ def _print_mismatch_hint(results: Sequence[EngineResult]) -> None:
         "This usually means naming conventions differ between the engine output "
         "and ground truth."
     )
-    print(
-        "Re-run with --dump-outputs /tmp/debug/ to compare the raw outputs "
-        "side-by-side:"
-    )
-    print(
-        f"  python {__file__} repositories --dump-outputs /tmp/debug/ "
-        "--project <name>"
-    )
+    print("Re-run with --dump-outputs /tmp/debug/ to compare the raw outputs " "side-by-side:")
+    print(f"  python {__file__} repositories --dump-outputs /tmp/debug/ " "--project <name>")
     print("  cat /tmp/debug/<project>/constraint.json")
     print("  cat /tmp/debug/<project>/ground_truth.json")
 
@@ -764,7 +738,7 @@ def main() -> int:
     snippets.add_argument(
         "--snippets-root",
         type=Path,
-        default=Path("tests/analysis/callgraph/snippets"),
+        default=DEFAULT_SNIPPETS,
         help="Fixture root (default: tests/analysis/callgraph/snippets).",
     )
     repositories = commands.add_parser(
@@ -775,8 +749,8 @@ def main() -> int:
     repositories.add_argument(
         "--corpus",
         type=Path,
-        default=Path("evaluation/callgraph_repositories"),
-        help="Corpus root (default: evaluation/callgraph_repositories).",
+        default=DEFAULT_CORPUS,
+        help="Corpus root (default: evaluation/callgraph/data).",
     )
     repositories.add_argument(
         "--dump-outputs",
@@ -789,8 +763,7 @@ def main() -> int:
         type=Path,
         default=None,
         help=(
-            "Dump edges present in ground truth but missing from engine output "
-            "to a directory."
+            "Dump edges present in ground truth but missing from engine output " "to a directory."
         ),
     )
     repositories.add_argument(
@@ -806,9 +779,7 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    engines = args.engine or (
-        ["constraint", "pycg"] if PYCG_AVAILABLE else ["constraint"]
-    )
+    engines = args.engine or (["constraint", "pycg"] if PYCG_AVAILABLE else ["constraint"])
 
     if args.command == "snippets":
         try:
@@ -868,9 +839,7 @@ def main() -> int:
             _dump_project_graphs(project, args.dump_outputs)
 
     if args.external_result_dir:
-        ext_results = _load_external_results(
-            args.external_result_dir.resolve(), projects
-        )
+        ext_results = _load_external_results(args.external_result_dir.resolve(), projects)
         results.extend(ext_results)
 
     _print_summary(results)
