@@ -60,6 +60,7 @@ class Config:
     log_unknown_details: bool = False
     type: str = "pointer analysis"
     index_sensitive: bool = False
+    merge_subscript_reads: bool = False
     native_effects: Optional[List[Dict]] = None
     worklist_policy: str = "fifo"
     worklist_seed: int = 0
@@ -122,6 +123,7 @@ class Config:
             "track_unknowns": self.track_unknowns,
             "log_unknown_details": self.log_unknown_details,
             "index_sensitive": self.index_sensitive,
+            "merge_subscript_reads": self.merge_subscript_reads,
             "native_effects": self.native_effects,
             "worklist_policy": self.worklist_policy,
             "worklist_seed": self.worklist_seed,

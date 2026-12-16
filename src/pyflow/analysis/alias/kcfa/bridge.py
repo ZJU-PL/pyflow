@@ -631,6 +631,7 @@ class PointerAnalysis:
         worklist_policy: str = "fifo",
         worklist_seed: int = 0,
         flow_sensitive_ssa: bool = True,
+        merge_subscript_reads: bool = False,
         modular_summaries: bool = True,
         summary_max_iterations: int = DEFAULT_SUMMARY_MAX_ITERATIONS,
         lazy_builtins: bool = True,
@@ -664,6 +665,7 @@ class PointerAnalysis:
         self._worklist_policy = worklist_policy
         self._worklist_seed = worklist_seed
         self._flow_sensitive_ssa = bool(flow_sensitive_ssa)
+        self._merge_subscript_reads = bool(merge_subscript_reads)
         self._modular_summaries = bool(modular_summaries)
         self._summary_max_iterations = int(summary_max_iterations)
         self._lazy_builtins = bool(lazy_builtins)
@@ -696,6 +698,7 @@ class PointerAnalysis:
         worklist_policy: str = "fifo",
         worklist_seed: int = 0,
         flow_sensitive_ssa: bool = True,
+        merge_subscript_reads: bool = False,
         modular_summaries: bool = True,
         summary_max_iterations: int = DEFAULT_SUMMARY_MAX_ITERATIONS,
         lazy_builtins: bool = True,
@@ -737,6 +740,7 @@ class PointerAnalysis:
             worklist_policy=worklist_policy,
             worklist_seed=worklist_seed,
             flow_sensitive_ssa=flow_sensitive_ssa,
+            merge_subscript_reads=merge_subscript_reads,
             modular_summaries=modular_summaries,
             summary_max_iterations=summary_max_iterations,
             lazy_builtins=lazy_builtins,
@@ -807,6 +811,7 @@ class PointerAnalysis:
                             # positions distinct. The low-level default also
                             # disables literal and container specialization.
                             "index_sensitive": True,
+                            "merge_subscript_reads": self._merge_subscript_reads,
                             "native_effects": list(self._native_effects),
                             "max_iterations": self._max_iterations,
                             "max_points_to_size": self._max_points_to_size,

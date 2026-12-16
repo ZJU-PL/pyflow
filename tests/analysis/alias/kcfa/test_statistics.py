@@ -1,9 +1,12 @@
-"""Tests for k-CFA precision clients, comparisons, and dynamic trace oracle."""
+"""Tests for k-CFA precision statistics, comparisons, and dynamic trace oracle."""
 
 from pyflow.analysis.alias.kcfa import (
     PointerAnalysis,
-    compare_client_reports,
-    evaluate_clients,
+)
+from pyflow.analysis.alias.kcfa.statistics import (
+    capability_statistics,
+    compare_statistics,
+    collect_statistics,
     evaluate_dynamic_recall,
     trace_python_execution,
 )
@@ -29,7 +32,9 @@ c_out = call_speak(Cat())
     res_0 = PointerAnalysis(source, context_policy="0-cfa").run()
     res_1 = PointerAnalysis(source, context_policy="1-cfa").run()
 
-    comp = compare_client_reports("0-cfa", res_0, "1-cfa", res_1)
+    comp = compare_statistics(
+        "0-cfa", collect_statistics(res_0), "1-cfa", collect_statistics(res_1)
+    )
     assert comp.common_call_sites >= 1
     assert comp.candidate_common_mono_rate >= comp.baseline_common_mono_rate
     assert comp.candidate_common_var_singleton_rate >= comp.baseline_common_var_singleton_rate
@@ -67,7 +72,7 @@ def probe():
 res = probe()
 """
     result = PointerAnalysis(source, context_policy="1-cfa").run()
-    report = evaluate_clients(result)
+    report = collect_statistics(result)
     assert report.call_graph.all_callee_sites >= 3
 
     attrs = report.cast_safety.attribute_safety
@@ -129,12 +134,10 @@ val = build(True)
     cap_no_ssa = cap_analyzer.analyze_pointer_result(res_no_ssa)
     cap_ssa = cap_analyzer.analyze_pointer_result(res_ssa)
 
-    rep_no_ssa = evaluate_clients(res_no_ssa, capability_result=cap_no_ssa)
-    rep_ssa = evaluate_clients(res_ssa, capability_result=cap_ssa)
-
-    assert rep_no_ssa.capability is not None and rep_ssa.capability is not None
-    assert rep_no_ssa.capability.capability_count >= 1
-    assert rep_ssa.capability.capability_count == 0
+    rep_no_ssa = collect_statistics(res_no_ssa)
+    rep_ssa = collect_statistics(res_ssa)
+    assert capability_statistics(res_no_ssa, cap_no_ssa).capability_count >= 1
+    assert capability_statistics(res_ssa, cap_ssa).capability_count == 0
     assert rep_ssa.call_graph.monomorphic_rate >= rep_no_ssa.call_graph.monomorphic_rate
     assert rep_ssa.escape.scope_local_allocs >= 1
     assert rep_ssa.points_to.does_not_alias_pairs >= rep_no_ssa.points_to.does_not_alias_pairs
@@ -176,16 +179,18 @@ def test_dynamic_trace_oracle_recall_on_project(tmp_path):
     assert rec_dict["recall_relaxed"] == 1.0
     assert rec_dict["dynamic_unique_edges"] == recall.dynamic_unique_edges
 
-    report = evaluate_clients(result)
+    report = collect_statistics(result)
     rep_dict = report.to_dict()
     assert rep_dict["call_graph"]["plain_edges"] == report.call_graph.plain_edges
     assert rep_dict["escape"]["total_user_allocs"] == report.escape.total_user_allocs
 
-    comp = compare_client_reports(
+    comp = compare_statistics(
         "0-cfa",
-        PointerAnalysis.from_project(entry, project_path=pkg, context_policy="0-cfa").run(),
+        collect_statistics(
+            PointerAnalysis.from_project(entry, project_path=pkg, context_policy="0-cfa").run()
+        ),
         "1-cfa",
-        result,
+        report,
     )
     comp_dict = comp.to_dict()
     assert comp_dict["baseline_label"] == "0-cfa"
@@ -196,7 +201,7 @@ def test_dynamic_trace_oracle_recall_on_project(tmp_path):
 
 def test_trace_python_execution_excludes_evaluation_harness_caller(tmp_path):
     from pathlib import Path
-    import pyflow.analysis.alias.kcfa.evaluation as eval_mod
+    import pyflow.analysis.alias.kcfa.statistics.dynamic as eval_mod
 
     entry = tmp_path / "target_app.py"
     entry.write_text(
