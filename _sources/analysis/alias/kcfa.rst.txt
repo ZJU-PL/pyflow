@@ -217,6 +217,127 @@ completion is explicit on the returned result:
            results.statistics(),
        )
 
+Derived facts, clients and statistics
+--------------------------------------
+
+The solver produces points-to sets, heap fields and resolved calls.
+``kcfa.derived`` derives reusable facts from one solved result.
+``kcfa.clients`` checks specific properties of the program.
+``kcfa.statistics`` measures analysis precision and summarizes results.
+Each layer can be used without running the other downstream analyses.
+
+Derived facts
+~~~~~~~~~~~~~
+
+``DerivedFacts`` lazily builds one Mod/Ref index and one set of function
+summaries. A new dictionary can share a mutable list with its input:
+
+.. code-block:: python
+
+   from pyflow.analysis.alias.kcfa import PointerAnalysis
+   from pyflow.analysis.alias.kcfa.derived import DerivedFacts
+
+   result = PointerAnalysis("""
+   def normalize(config):
+       local = config.copy()
+       local["options"].sort()
+       return local
+
+   original = {"options": [2, 1]}
+   output = normalize(original)
+   """).run()
+   facts = DerivedFacts(result)
+   query = facts.modref
+   original = query.objects("original")
+   output = query.objects("output")
+   assert original.isdisjoint(output)
+   shared = query.shared_mutable_objects(original, output)
+   assert shared & query.modified_objects("__main__.normalize")
+
+   (summary,) = facts.functions.for_function("__main__.normalize")
+   assert summary.modified_arguments == ("config",)
+   assert "argument:config['options']" in summary.writes
+   assert summary.returns_fresh and summary.shares_input
+   assert summary.side_effect_free is False
+
+Pass a ``BindingId`` from ``result.binding_ids_for_name()`` to select a
+single binding instead of joining names. ``reachable_objects(roots)``
+includes the roots; ``explain_reachability(root, obj)`` returns a shortest
+field path or ``None``. ``read_objects(scope)`` and ``modified_objects(scope)``
+include resolved callees unless ``transitive=False``. Pass a scope from
+``query.scopes`` to select a context. ``may_modify(scope, obj)`` returns
+``None`` for an unknown scope or inconclusive negative.
+
+Each reached function has one summary per context. ``summary.effects``
+records the operation, location, context and path relative to the
+summarized function. An initializer may write its receiver while its caller
+only writes a new local. Other roots include referenced globals, captured
+variables and defaults retained by callees.
+
+* ``readonly`` describes whether the call avoids writes to arguments,
+  receivers and shared state. ``side_effect_free`` additionally accounts
+  for selected external operations such as printing and opening files.
+  Neither is a proof of determinism or full I/O coverage.
+* ``return_aliases`` describes return targets reachable from the roots.
+  ``returns_fresh`` identifies modeled containers and instances allocated
+  in the call tree. Mixed or unclassified returns yield ``None``.
+  ``shares_input`` checks sharing of mutable descendants.
+* Inspect ``summary.unknown`` for inconclusive results, including incomplete
+  solving, excluded callees, deferred execution and potential exception escape.
+
+Application checks
+~~~~~~~~~~~~~~~~~~
+
+Select checks independently using the same facts:
+
+.. code-block:: python
+
+   from pyflow.analysis.alias.kcfa.clients import (
+       check_effect_contracts, check_iteration_invalidation,
+       check_protected_object_writes, check_shared_state_writes,
+   )
+
+   protected = check_protected_object_writes(facts, roots=("original",))
+   shared_writes = check_shared_state_writes(facts)
+   assert protected.findings[0].path == ("['options']",)
+   assert shared_writes.findings[0].kind == "shallow_copy"
+   assert not check_iteration_invalidation(facts).findings
+   assert not check_effect_contracts(facts)  # No declared contracts.
+
+* **Iteration invalidation** checks size-changing writes on paths back
+  to a synchronous loop header, including helper calls and dictionary
+  views. It distinguishes snapshots and common value replacements.
+* **Shared state writes** checks shallow copies, repeated list elements,
+  mutable defaults and returned fields. Pass ``pairs=(("original", "output"),)``
+  to check additional pairs.
+* **Protected object writes** checks each configured root and its fields.
+  Exempt writers or initialization lines using
+  ``allowed_scopes=("app.initialize",)`` or ``allowed_sites=(("app", 12),)``.
+* **Effect contracts** interprets decorators named ``readonly`` or ``pure``
+  and reports ``may_violate``, ``no_match`` or ``unknown`` with evidence.
+  The facts themselves do not interpret decorators as policies.
+
+A finding represents a possible effect. Heap fields may join writes from
+different times; custom iterators and unmodeled native effects may be
+missed. Check ``report.unknown`` before interpreting negative results.
+
+Statistics and evaluation
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Use ``kcfa.statistics.collect_statistics(result)`` for call graph, cast,
+points-to, alias and escape metrics. ``effect_statistics(facts)`` counts
+function contexts separately from distinct functions. ``compare_statistics``
+compares two labeled statistics objects. ``compare_checks(before, after)``
+compares complete, common checks from two write reports. Fewer matches
+alone do not establish that false positives decreased.
+
+Run ``python evaluation/kcfa/run.py app.py --stats full --functions --modref``
+to export facts and metrics, or select clients with repeated ``--client``
+options. Run ``python evaluation/kcfa/bench_object_writes.py`` for the
+22 paired examples with CPython-checked labels. The benchmark isolates
+specific precision mechanisms; its scores do not estimate precision on
+production projects.
+
 Modelled patterns
 -----------------
 
