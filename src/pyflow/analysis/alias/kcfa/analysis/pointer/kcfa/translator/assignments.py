@@ -545,9 +545,7 @@ class _AssignmentsTranslationMixin:
                     base=container_var, index=index_var, target=target_var, site=instr
                 )
             )
-        # Precision ablation: retain specialized objects, key facts and
-        # protocol calls, but let every element reach an indexed read.
-        if not self.config.index_sensitive or (self.config.merge_subscript_reads and not is_slice):
+        else:
             constraints.append(LoadConstraint(base=container_var, field=elem(), target=target_var))
 
         getitem_var = self._make_variable(f"$optional_callee@getitem:{stable_token(instr)}")

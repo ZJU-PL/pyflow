@@ -443,8 +443,80 @@ A finding represents a possible effect. Heap fields may join writes from
 different times; custom iterators and unmodeled native effects may be
 missed. Check ``report.unknown`` before interpreting negative results.
 
-Statistics and evaluation
+Runtime type-error checks
 ~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``check_type_errors`` checks canonical operations separately in each reached
+calling context. It reports the operation, source location, operand type
+sets and any missing or inferred evidence. For example, the same function
+can contain an invalid addition for one caller and a valid one for another:
+
+.. code-block:: python
+
+   from pyflow.analysis.alias.kcfa import PointerAnalysis
+   from pyflow.analysis.alias.kcfa.clients import check_type_errors, Verdict
+   from pyflow.analysis.alias.kcfa.derived import DerivedFacts
+
+   result = PointerAnalysis("""
+   def append_suffix(value):
+       return value + "!"
+   items = [42, "ok"]
+   bad = append_suffix(items[0])
+   good = append_suffix(items[1])
+   """, k=1).run()
+   facts = DerivedFacts(result)
+   report = check_type_errors(facts)
+   (issue,) = report.findings
+   assert issue.verdict == Verdict.DEFINITELY_INVALID
+   assert issue.operands == (("int",), ("str",))
+   print(issue.function, issue.line, issue.context, issue.code)
+
+``report.checks`` includes all four verdicts:
+
+* ``definitely_invalid``: every modeled type combination at this operation
+  fails the check, with no missing or speculative operand evidence.
+* ``possibly_invalid``: at least one combination fails but the evidence
+  is mixed, incomplete or speculative. Independent type sets can include
+  combinations that never occur together.
+* ``valid``: all modeled combinations pass this check.
+* ``unknown``: insufficient evidence. Empty points-to sets, opaque objects
+  and unmodeled protocols cannot establish validity.
+
+A verdict is about type compatibility **if the operation is reached**.
+It does not establish path feasibility or exclude value errors. A mismatch
+with a Python annotation is a contract violation and need not raise at
+runtime. ``report.findings`` contains only the two invalid verdicts.
+``report.to_dict()`` includes the findings, statistics and solver status.
+
+The checker covers builtin arithmetic, ordering, membership, unary
+operators, subscriptions and writes, hashability, iteration, callability,
+selected builtin arguments, context managers and awaiting. It checks
+Python call binding, explicit argument and return annotations, and
+supported external signatures from the stub resolver. Annotation checks
+compare runtime classes, not all generic parameters. Unrecognized custom
+operators, including possible reflected methods, remain unknown.
+A literal ``**kwargs`` mapping can support a possible binding diagnostic
+even if the analysis cannot rule out intervening changes.
+
+``facts.runtime_types.operand(scope, operand)`` provides the underlying
+type projection. The checker keeps the following hints separate from
+these facts:
+
+* With ``analyze_all_scopes=True``, the entry module's uncalled functions
+  are also analyzed. Unbound parameters can obtain hints from defaults,
+  annotations, surviving None branches or method use. Usage scoring
+  prefers a unique class matching method names, positional arity and
+  named keywords. Ties remain unresolved.
+* Class member defaults and None checks supply tentative types. When
+  the caller and receiver are unique, simple straight-line setter calls
+  can narrow a field read. This is not general temporal heap analysis.
+
+Use ``infer_usage=False`` or ``refine_members=False`` to disable receiver
+scoring or call-order refinement, respectively. The hints never change
+the solver or establish a definite verdict.
+
+Analysis statistics
+~~~~~~~~~~~~~~~~~~~
 
 Use ``kcfa.statistics.collect_statistics(result)`` for call graph, cast,
 points-to, alias and escape metrics. ``effect_statistics(facts)`` counts
@@ -452,13 +524,6 @@ function contexts separately from distinct functions. ``compare_statistics``
 compares two labeled statistics objects. ``compare_checks(before, after)``
 compares complete, common checks from two write reports. Fewer matches
 alone do not establish that false positives decreased.
-
-Run ``python evaluation/kcfa/run.py app.py --stats full --functions --modref``
-to export facts and metrics, or select clients with repeated ``--client``
-options. Run ``python evaluation/kcfa/bench_object_writes.py`` for the
-22 paired examples with CPython-checked labels. The benchmark isolates
-specific precision mechanisms; its scores do not estimate precision on
-production projects.
 
 Modelled patterns
 -----------------

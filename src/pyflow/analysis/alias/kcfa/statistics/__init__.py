@@ -1,5 +1,6 @@
 """Aggregate facts and compare precision without enabling any policy checks."""
 
+from .type_errors import type_error_statistics
 from ..derived import DerivedFacts
 from .checks import capability_statistics, compare_checks
 from .precision import (
@@ -34,6 +35,7 @@ def effect_statistics(facts: DerivedFacts) -> dict:
 
 
 __all__ = [
+    "type_error_statistics",
     "capability_statistics",
     "compare_checks",
     "AnalysisStatistics",

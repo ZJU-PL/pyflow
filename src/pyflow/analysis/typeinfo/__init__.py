@@ -21,6 +21,7 @@ from .publication import (
     type_fact_from_proper_type,
 )
 from .inference.engine import InferenceOptions, StaticTypeInferenceEngine
+from .query.operands import OperandEvidence
 from .inference.call_models import (
     CallModelProvider,
     CallModelRegistry,
@@ -82,6 +83,7 @@ __all__ = [
     "ModuleInferenceResult",
     "MappingCallModelProvider",
     "ObservedType",
+    "OperandEvidence",
     "ProjectInferenceResult",
     "ProjectTypeInferenceEngine",
     "SourceSpan",

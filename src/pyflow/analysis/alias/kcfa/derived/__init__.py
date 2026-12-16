@@ -4,6 +4,7 @@ from functools import cached_property
 
 from ..bridge import PointerAnalysisResult
 from .effects import FunctionEffect, FunctionEffectSummary, FunctionFacts, infer_function_effects
+from .runtime_types import RuntimeTypes, TypeSet
 from .modref import ModRefQuery, ObjectAccess
 
 
@@ -19,12 +20,18 @@ class DerivedFacts:
         return ModRefQuery(self.result, exclude_stubs=self.exclude_stubs)
 
     @cached_property
+    def runtime_types(self) -> RuntimeTypes:
+        return RuntimeTypes(self.modref)
+
+    @cached_property
     def functions(self) -> FunctionFacts:
         return infer_function_effects(self.modref)
 
 
 __all__ = [
     "DerivedFacts",
+    "RuntimeTypes",
+    "TypeSet",
     "FunctionEffect",
     "FunctionEffectSummary",
     "FunctionFacts",

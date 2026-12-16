@@ -222,13 +222,26 @@ class ModRefQuery:
         binding = self.result.relations.resolve(scope, scope.context, var)
         return frozenset(self.result.state.get_points_to(binding))
 
+    def register_version(self, reg):
+        """Only version local registers when the translator retained SSA."""
+        if self.result.flow_sensitive_ssa and reg.storage is StorageKind.LOCAL_SSA:
+            return reg.version
+        return None
+
     def register_objects(self, scope, reg):
         """Resolve a canonical SSA operand without falling back to a name union."""
         if not isinstance(reg, Reg):
             return frozenset()
         if reg.storage is StorageKind.GLOBAL_SLOT:
             scope = scope.module
-        return frozenset(self._regs.get((scope, reg.name, reg.version), ()))
+        if reg.storage is StorageKind.CELL_SLOT:
+            captured = self.result.relations.captured_binding(scope.obj, reg.name)
+            if captured is not None:
+                return frozenset(self.result.state.get_points_to(captured))
+        # The translator maps version-zero parameter registers to entry
+        # bindings. Only LOCAL_SSA carries an actual solver version.
+        version = self.register_version(reg)
+        return frozenset(self._regs.get((scope, reg.name, version), ()))
 
     def entry_objects(self, scope, name):
         """Parameter or channel objects before any SSA rebinding."""

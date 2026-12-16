@@ -228,7 +228,7 @@ def test_incomplete_checks_are_not_improvements():
     assert not check_protected_object_writes(DerivedFacts(limited), roots=roots).complete
 
 
-def test_merged_reads_ablation_preserves_container_effects(tmp_path):
+def test_iteration_and_write_on_distinct_list_elements(tmp_path):
     entry = tmp_path / "main.py"
     entry.write_text("""a = {"a": 1}
 b = {"b": 2}
@@ -236,14 +236,10 @@ seq = [a, b]
 for key in seq[0]:
     seq[1].clear()
 """)
-    precise = PointerAnalysis.from_project(entry).run()
-    merged = PointerAnalysis.from_project(entry, merge_subscript_reads=True).run()
-    changes = compare_checks(
-        check_iteration_invalidation(DerivedFacts(merged)),
-        check_iteration_invalidation(DerivedFacts(precise)),
-    )
-    assert changes["removed"] == ["iteration_invalidation:main:4:0"]
-    assert merged.complete and precise.complete
+    result = PointerAnalysis.from_project(entry).run()
+    report = check_iteration_invalidation(DerivedFacts(result))
+    assert report.complete
+    assert report.checks == {"iteration_invalidation:main:4:0": "no_match"}
 
 
 def test_loop_inside_closure_and_reentrant_analysis():
